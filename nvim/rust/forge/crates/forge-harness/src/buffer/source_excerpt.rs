@@ -265,11 +265,16 @@ async fn declaration_context(
     };
 
     let mut before = Vec::new();
-    for row in scope.signature.start..scope.signature.end.min(fence.source.start) {
+    for (row, &line) in lines
+        .iter()
+        .enumerate()
+        .take(scope.signature.end.min(fence.source.start))
+        .skip(scope.signature.start)
+    {
         let line = if row + 1 == scope.signature.end {
-            &lines[row][..scope.signature_end_column]
+            &line[..scope.signature_end_column]
         } else {
-            lines[row]
+            line
         };
         before.push(source_row(row, line)?);
     }

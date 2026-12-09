@@ -262,7 +262,7 @@ impl HarnessService {
                 };
                 let history = {
                     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-                    { crate::provider::text_generation::indexed_history(&store, &session_id)? }
+                    crate::provider::text_generation::indexed_history(purpose, &store, &session_id)?
                 };
                 let request = controller.catalog_request.read().await.clone();
                 let text = controller
@@ -1605,9 +1605,9 @@ impl SessionController {
     }
 
     /// Build one independently serialized controller from a durable broker session.
-    async fn new(broker: HarnessBroker) -> Result<Arc<Self>> {
+    fn new(broker: HarnessBroker) -> impl std::future::Future<Output = Result<Arc<Self>>> {
         let check_runs = crate::checks::owner::CheckOwnerRuns::new(broker.checks());
-        Self::with_check_runs(broker, check_runs).await
+        Box::pin(Self::with_check_runs(broker, check_runs))
     }
 
     /// Start the exchange owner with its check collection state.
@@ -1619,10 +1619,9 @@ impl SessionController {
         let session_id = observer.session_id().to_owned();
         // The inherited model settings are checked against the catalog after the open, in
         // `resolve_inherited_model_settings`, because a slow model list must not hold the open.
-        // Recovery leaves an exchange interrupted by host loss finalizing; capture its closing
-        // checkpoint before the first snapshot, so no client observes it as still saving.
+        // Complete staged detached closes before admitting work or publishing the first snapshot.
         let started = Instant::now();
-        broker.settle_recovered_finalization().await;
+        Box::pin(broker.settle_recovered_finalization()).await?;
         tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
             session_id, phase = "recovered_finalization",
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
@@ -1651,13 +1650,14 @@ impl SessionController {
 
         let input = observer.input.clone();
         broker.input_wakeup = Some(input.changed.clone());
+        let history = broker.history_writer.clone();
+        let pending = broker.pending.clone();
         let (exchange_owner, exchange_driver) = crate::exchange::ExchangeOwner::channel(
             &broker.data_root,
             &catalog_request.harness_session_id,
         )?;
         broker.question_events = Some(exchange_owner.question_events());
-        let publications = Arc::new(crate::exchange::SessionPublications::open(
-            &broker.data_root,
+        let publications = Arc::new(crate::exchange::SessionPublications::new(
             &catalog_request.harness_session_id,
         )?);
         let controller = Arc::new(Self {
@@ -1712,14 +1712,14 @@ impl SessionController {
                 provider_lifecycle: controller.provider_lifecycle(),
                 publications: controller.publications.clone(),
                 input: controller.coordinator.submissions.clone(),
-                check_inbox: controller.observer.check_inbox.clone(),
+                pending,
                 submissions: controller.submission_store.clone(),
                 provider: controller.provider.clone(),
                 provider_lane: controller.provider_lane.clone(),
                 catalog: controller.catalog_request.clone(),
                 resource_revision: controller.mcp_revision.clone(),
                 root: controller.data_root.clone(),
-                history: crate::storage::writer::HistoryWriter::for_root(&controller.data_root)?,
+                history,
                 tasks: controller.task_controller.clone(),
                 questions: controller.questions.clone(),
                 observer: controller.observer.clone(),
@@ -3291,8 +3291,8 @@ async fn route_request(
                     approval_mode: catalog.approval_mode,
                     provider_session_id: None,
                     submission: None,
-                    acknowledged_child_reports: Vec::new(),
-                    child_report_delivery_ids: Vec::new(),
+                    pending_inputs: Default::default(),
+                    pending_message_ids: Vec::new(),
                     recovered_input: Default::default(),
                     control_context: None,
                     child_agent: None,
@@ -3555,8 +3555,7 @@ async fn start_session_fork(
         .get(source_session_id)
         .cloned();
     if let Some(source) = &source {
-        // Native fork rejects a thread whose children still execute, and the optimistic child
-        // session would otherwise inherit their live rows with no runtime left to settle them.
+        // Native fork rejects a thread whose children still execute.
         anyhow::ensure!(
             source.agent_coordinator.active_count() == 0,
             "cannot fork while child agents are running; wait for them to finish or interrupt them"
@@ -3570,79 +3569,21 @@ async fn start_session_fork(
     };
     let descriptor = provider.descriptor();
     let data_root = std::path::Path::new(&registry.initialize.data_root);
-    let selected_turn = HarnessBroker::selected_fork_turn(&params)?;
-    let inherited = if descriptor.capability.native_fork
-        && let Some(controller) = &source
-        && let Some((exchange, turn)) = selected_turn
-    {
-        let candidate = crate::storage::HistoryReader::current(data_root)?
-            .event_inherited_fork_candidate(
-                source_session_id,
-                exchange,
-                turn,
-                descriptor.kind.as_str(),
-            )?;
-        if let Some(candidate) = candidate {
-            let reservation = controller
-                .coordinator
-                .execution
-                .try_acquire()
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "the inherited native checkpoint requires an idle source reservation"
-                    )
-                })?;
-            let owner = crate::provider::ThreadOwner::root(source_session_id);
-            let unavailable =
-                "inherited checkpoint is unavailable in the selected native conversation";
-            let binding = provider
-                .checkpoint_binding(
-                    &owner,
-                    &candidate.provider_session_id,
-                    &candidate.checkpoint,
-                )
-                .await
-                .with_context(|| unavailable)?
-                .context(unavailable)?;
-            Some((candidate, binding, reservation))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let (mut preparation, mut idle_reservation, event_history) = {
+    let (preparation, mut idle_reservation) = {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
-        {
-            let source_execution = source
-                .as_ref()
-                .map(|source| source.coordinator.execution.as_ref());
-            let checkpoint = inherited.as_ref().map(|(candidate, _, _)| {
-                crate::storage::InheritedForkCheckpoint {
-                    event_id: candidate.finish_event_id,
-                    thread_id: candidate.provider_session_id.as_str(),
-                    checkpoint_id: &candidate.checkpoint,
-                }
-            });
-            let (preparation, reservation) = HarnessBroker::prepare_event_fork(
-                &mut store,
-                descriptor.kind.as_str(),
-                &descriptor.capability,
-                &session_id,
-                &params,
-                (target, source_execution, checkpoint),
-            )?;
-            (preparation, reservation, true)
-        }
+        let source_execution = source
+            .as_ref()
+            .map(|source| source.coordinator.execution.as_ref());
+        HarnessBroker::prepare_event_fork(
+            &mut store,
+            descriptor.kind.as_str(),
+            &descriptor.capability,
+            &session_id,
+            &params,
+            target,
+            source_execution,
+        )?
     };
-    if let Some((_, binding, reservation)) = inherited {
-        let request = preparation
-            .provider_request
-            .as_mut()
-            .expect("admitted inherited checkpoint has a native fork request");
-        request.checkpoint_binding = Some(binding);
-        idle_reservation = Some(reservation);
-    }
     let child_session_id = preparation.child.id.clone();
     // The gate exists before the child controller, so resolution never mistakes this live fork for
     // one interrupted by a previous host and fails it.
@@ -3685,10 +3626,7 @@ async fn start_session_fork(
         &preparation.child.provider_fork_state,
     ) {
         (Some(provider_request), _) => {
-            let reservation = if event_history
-                && (provider_request.checkpoint_id.is_none()
-                    || provider_request.checkpoint_binding.is_some())
-            {
+            let reservation = if provider_request.checkpoint_id.is_none() {
                 idle_reservation.take().map(Some).ok_or_else(|| {
                     "source advanced before the inherited fork head could be reserved".into()
                 })

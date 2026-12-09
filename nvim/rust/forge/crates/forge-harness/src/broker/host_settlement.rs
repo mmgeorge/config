@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::HarnessBroker;
 use crate::provider::{InvocationScope, TurnId};
@@ -34,6 +34,19 @@ impl HostSettlementFence {
 }
 
 impl HarnessBroker {
+    /// Copy the addressed exchange from the owner projection after processing observations.
+    pub(super) fn retained_settlement_exchange(
+        &self,
+        exchange_id: &str,
+    ) -> Result<Option<crate::exchange::Exchange>> {
+        Ok(self
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .resident_exchange(exchange_id)
+            .cloned())
+    }
+
     /// Apply accepted observations before revalidating an original host checkpoint.
     pub(super) async fn refresh_settlement(
         &mut self,
@@ -46,10 +59,9 @@ impl HarnessBroker {
             let events = self.observe_session_event(observation)?;
             self.settlement_events.extend(events);
         }
-        let current = self
-            .store
-            .load_exchange(&interaction.id)?
-            .context("original exchange disappeared during host settlement")?;
+        let Some(mut current) = self.retained_settlement_exchange(&interaction.id)? else {
+            return Ok(false);
+        };
         anyhow::ensure!(
             current
                 .turn
@@ -57,9 +69,27 @@ impl HarnessBroker {
                 .is_none_or(|turn| &turn.provider().scope == scope),
             "host settlement cannot collect a successor invocation"
         );
+        preserve_local_settlement(interaction, &mut current);
         let changed = outcome != current.finalization_outcome()
             || host_change_count != current.host_file_changes.len();
         *interaction = current;
         Ok(changed)
+    }
+}
+
+pub(super) fn preserve_local_settlement(
+    owner: &crate::exchange::Exchange,
+    observed: &mut crate::exchange::Exchange,
+) {
+    if owner.state() == crate::exchange::ExchangeState::Finalizing
+        && observed.state() == crate::exchange::ExchangeState::Running
+    {
+        observed.phase = owner.phase.clone();
+    }
+    if observed.checkpoint_before.is_none() {
+        observed
+            .checkpoint_before
+            .clone_from(&owner.checkpoint_before);
+        observed.check_owner.clone_from(&owner.check_owner);
     }
 }

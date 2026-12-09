@@ -1,9 +1,19 @@
 use std::sync::Arc;
 
-use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+use forge_provider_api::{
+    InvocationScope, TurnId,
+    turn::{TurnCompletionReason, TurnOutcome},
+};
 
 use super::*;
-use crate::storage::event_store::{schema, turn::TurnFinish};
+use crate::{
+    exchange::{Exchange, ExchangeOpening, ExchangeState},
+    provider::{ThreadOwner, TurnAddress},
+    storage::event_store::{
+        notice::{self, NoticeKind},
+        schema,
+    },
+};
 
 #[test]
 fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Result<()> {
@@ -21,26 +31,39 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
         "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted,
                               created_at_ms, updated_at_ms)
          VALUES ('source', '.', '', 0, 'codex', '{}', 0, 0, 0);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id)
-         VALUES (1, 'source', 1, 0, 0, 1);
-         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
-         VALUES (1, 1, 'codex', 2, 1, 2), (2, 1, 'codex', 2, 3, 4);",
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (1, 'source', 1, 0, 0);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, completion_reason)
+         VALUES (1, 1, 'codex', 2, 1, 2, '\"normal\"'), (2, 1, 'codex', 2, 3, 4, '\"normal\"');",
     )?;
-    let finish = TurnFinish {
-        outcome: TurnOutcome::Completed {
-            stop_reason: TurnCompletionReason::Normal,
-        },
-        checkpoint_id: None,
-        observed_duration_ms: None,
-        reported_duration_ms: None,
-        cause: None,
-    };
+    let mut exchange = Exchange::retained_root(
+        "1".into(),
+        "source".into(),
+        1,
+        String::new(),
+        ExchangeOpening::user_text(String::new()),
+        ExchangeState::Running,
+        0,
+    )?;
     let mut artifacts = Vec::new();
     for (turn_id, revision) in [("1", 1), ("2", 2)] {
-        transaction.execute(
-            "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details)
-             VALUES ('source', 1, ?1, 'turn_finished', ?2, ?3)",
-            params![turn_id, i64::from(revision), serde_json::to_string(&finish)?],
+        let thread_id = ThreadOwner::root("source").thread_id();
+        let local_id = TurnId::new(turn_id)?;
+        let address = TurnAddress {
+            scope: InvocationScope {
+                thread_id: thread_id.clone(),
+                exchange_id: "1".into(),
+                turn_id: local_id.clone(),
+            },
+            thread_id,
+            turn_id: local_id,
+        };
+        exchange.start_turn(address.clone(), i64::from(revision))?;
+        exchange.turn_mut(&address)?.finish(
+            TurnOutcome::Completed {
+                stop_reason: TurnCompletionReason::Normal,
+            },
+            i64::from(revision),
         )?;
         let report = ImplementationReport {
             original_revision: 1,
@@ -55,7 +78,7 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
             report: Some(Arc::new(report)),
         };
         let history = ImplementationReportHistory {
-            exchange_id: "1",
+            exchange: &exchange,
             turn_id,
             node: &node,
         };

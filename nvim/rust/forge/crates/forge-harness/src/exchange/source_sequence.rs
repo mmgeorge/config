@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::ExchangeNode;
 
 /// Keep exchange nodes in source order while their storage slots stay stable across moves.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SourceSequence {
     root: Link,
     slots: Vec<Option<Slot>>,
@@ -35,7 +35,7 @@ pub(super) struct SourcePosition {
     pub(super) handle: SourceHandle,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Slot {
     node: ExchangeNode,
     parent: Link,

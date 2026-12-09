@@ -37,6 +37,8 @@ use std::{
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{Instrument, instrument::WithSubscriber};
 
+type BindingOperation = (BindingId, Arc<crate::retained_task::RetainedTask>);
+
 /// Own Codex app-server conversations, execution correlation, and native cleanup.
 #[derive(Clone)]
 pub struct CodexProvider {
@@ -53,7 +55,7 @@ pub struct CodexProvider {
     closed: Arc<AtomicBool>,
     closed_bindings: Arc<Mutex<std::collections::HashSet<BindingId>>>,
     opening: Arc<Mutex<()>>,
-    operations: Arc<Mutex<Vec<(BindingId, Arc<crate::retained_task::RetainedTask>)>>>,
+    operations: Arc<Mutex<Vec<BindingOperation>>>,
     pending: Arc<Mutex<HashMap<BindingId, Arc<PendingOpen>>>>,
     preparing: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PreparedProfile>>>>,
     fork_targets: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PendingFork>>>>,

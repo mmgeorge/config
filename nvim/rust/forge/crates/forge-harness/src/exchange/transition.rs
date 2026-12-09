@@ -397,9 +397,11 @@ impl ExchangeStop {
                 SettlementJob::Observation(task) => {
                     TransitionEvent::Observed(task.await.unwrap_or_else(|error| Err(error.into())))
                 }
-                SettlementJob::Initial(task) => {
-                    TransitionEvent::Initial(task.await.unwrap_or_else(|error| Err(error.into())))
-                }
+                SettlementJob::Initial(task) => TransitionEvent::Initial(
+                    task.await
+                        .unwrap_or_else(|error| Err(error.into()))
+                        .map(Box::new),
+                ),
                 SettlementJob::Final(task) => TransitionEvent::Final(
                     task.await
                         .unwrap_or_else(|error| Err(error.into()))
@@ -744,7 +746,7 @@ impl ExchangeStop {
                 let mut events = Vec::new();
                 let action = match event {
                     TransitionEvent::Initial(result) => broker
-                        .apply_prior_initial(prior, result)
+                        .apply_prior_initial(prior, result.map(|checkpoint| *checkpoint))
                         .and_then(|()| broker.advance_prior_finalization(prior, &mut events)),
                     TransitionEvent::Final(result) => {
                         broker.apply_prior_final(prior, result.map(|result| *result), &mut events)
@@ -1256,7 +1258,7 @@ pub(super) enum TransitionEvent {
     /// An identified observation wait ended while checkpoint ownership stayed retained.
     Observed(anyhow::Result<()>),
     /// Initial checkpoint work ended without mutating broker state in its worker.
-    Initial(anyhow::Result<crate::checkpoint::CheckpointRecord>),
+    Initial(anyhow::Result<Box<crate::checkpoint::CheckpointRecord>>),
     /// Final checkpoint work ended without mutating broker state in its worker.
     Final(anyhow::Result<Box<crate::broker::FinalCheckpointResult>>),
 }
@@ -1623,10 +1625,8 @@ mod tests {
                 1,
             )
             .expect("an idle coordinator admits one child");
-        match {
-            let task = admission.task.clone();
-            admission.commit(task).expect("the child admission commits")
-        } {
+        let task = admission.task.clone();
+        match admission.commit(task).expect("the child admission commits") {
             AgentCommit::Admitted(work) => work,
             AgentCommit::Existing(_) => panic!("a new request reused an admission"),
         }
@@ -1710,10 +1710,8 @@ mod tests {
             .expect("an idle coordinator admits one child");
         // A launch fence that begins between reservation and commit queues the task instead.
         let quiescence = coordinator.begin_quiescence();
-        let queued = match {
-            let task = admission.task.clone();
-            admission.commit(task).expect("the child admission commits")
-        } {
+        let task = admission.task.clone();
+        let queued = match admission.commit(task).expect("the child admission commits") {
             AgentCommit::Admitted(work) => work,
             AgentCommit::Existing(_) => panic!("a new request reused an admission"),
         };

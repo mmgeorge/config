@@ -1,52 +1,139 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
     exchange::{
-        Exchange, ExchangeClock, ExchangeCollection, ExchangeOpening, ExchangeOutcome,
-        ExchangeState, HistoryDisposition, command::InputId,
+        Exchange, ExchangeClock, ExchangeOpening, ExchangeOutcome, ExchangeState,
+        HistoryDisposition, command::InputId,
     },
     session::HarnessSession,
-    storage::{PromptId, SqliteStore},
+    storage::{ExchangeCloseIntent, PromptId, SqliteStore},
 };
 
 use super::super::{
-    admission::{self, ExchangeAdmission},
-    checkpoint, content, delegation, lineage, question, recovery,
+    admission::{self, ExchangeAdmission, row_id},
+    question,
+    state_code::StateCode,
+    turn::InterruptionCause,
 };
-use super::{ExchangeOwner, Finalization, Opening, OpeningInput, OpeningText};
+use super::{ExchangeOwner, Opening, OpeningInput};
 
-/// Retain the exchange clock and collection state known at one observation.
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(in crate::storage::event_store) struct ClockObservation {
-    /// Clock at this observation, before any later time accrues.
-    pub(in crate::storage::event_store) clock: crate::exchange::ExchangeClock,
-    /// Whether the owner already accepted a cancellation.
-    pub(in crate::storage::event_store) cancellation_requested: bool,
-    pub(super) collection: Option<ExchangeCollection>,
-    pub(super) occupancy: super::wait::Occupancy,
+/// Keep the terminal decision available while its checkpoint is captured.
+pub(in crate::storage::event_store) fn write_close_intent(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+    intent: &ExchangeCloseIntent,
+) -> Result<()> {
+    super::require_transaction(connection)?;
+    let updated = connection.execute(
+        "UPDATE exchange SET close_intent_json = ?3
+         WHERE id = ?1 AND session_id = ?2 AND state IN (?4, ?5)
+           AND (close_intent_json IS NULL
+                OR json_extract(close_intent_json, '$.outcome') = json_extract(?3, '$.outcome')
+                OR ?6 = ?7
+                OR (?6 = ?8 AND close_cause = 'stopped'))",
+        params![
+            row_id(owner.exchange_id)?,
+            owner.session_id,
+            serde_json::to_string(intent)?,
+            StateCode(ExchangeState::Queued),
+            StateCode(ExchangeState::Running),
+            StateCode(intent.outcome),
+            StateCode(ExchangeOutcome::Failed),
+            StateCode(ExchangeOutcome::Cancelled),
+        ],
+    )?;
+    ensure!(updated == 1, "exchange has no compatible closing boundary");
+    Ok(())
 }
 
-impl ClockObservation {
-    /// Report observed active time without counting the interval since the observation.
-    pub(in crate::storage::event_store) fn observed_elapsed_ms(&self) -> u64 {
-        self.clock
-            .duration_ms()
-            .max(self.occupancy.observed_elapsed_ms())
-    }
+/// Set the accepted Stop or owner-loss cause on the open exchange it applies to.
+pub(in crate::storage::event_store) fn write_close_cause(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+    cause: InterruptionCause,
+) -> Result<()> {
+    super::require_transaction(connection)?;
+    let cause = match cause {
+        InterruptionCause::OwnerLost => "owner_lost",
+        InterruptionCause::Stopped => "stopped",
+    };
+    let updated = connection.execute(
+        "UPDATE exchange SET close_cause = ?3
+         WHERE id = ?1 AND session_id = ?2 AND state IN (?4, ?5)
+           AND (close_cause IS NULL OR close_cause = ?3)",
+        params![
+            row_id(owner.exchange_id)?,
+            owner.session_id,
+            cause,
+            StateCode(ExchangeState::Queued),
+            StateCode(ExchangeState::Running),
+        ],
+    )?;
+    ensure!(
+        updated == 1,
+        "exchange has no compatible interruption cause"
+    );
+    Ok(())
+}
 
-    pub(in crate::storage::event_store) fn observe_background_tool(
-        &mut self,
-        previous_generation: Option<u64>,
-        running: bool,
-        elapsed_ms: u64,
-    ) -> Result<Option<u64>> {
-        self.occupancy
-            .observe_background_tool(previous_generation, running, elapsed_ms)
-    }
+/// Commit the terminal exchange row after its related facts have been staged.
+pub(in crate::storage::event_store) fn write_close(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+    intent: &ExchangeCloseIntent,
+    closing_checkpoint_id: Option<&str>,
+) -> Result<()> {
+    super::require_transaction(connection)?;
+    let outcome = match intent.outcome {
+        ExchangeOutcome::Complete => "complete",
+        ExchangeOutcome::Failed => "failed",
+        ExchangeOutcome::Cancelled => "cancelled",
+        ExchangeOutcome::Interrupted => "interrupted",
+    };
+    let updated = connection.execute(
+        "UPDATE exchange SET state = ?3, closed_at_ms = ?4, closing_checkpoint_id = ?5,
+            close_intent_json = NULL
+         WHERE id = ?1 AND session_id = ?2 AND state IN (?6, ?7)
+           AND (json_extract(close_intent_json, '$.outcome') = ?8
+                OR (close_intent_json IS NULL AND ?5 IS NULL))",
+        params![
+            row_id(owner.exchange_id)?,
+            owner.session_id,
+            StateCode(intent.outcome),
+            intent.occurred_at_ms,
+            closing_checkpoint_id,
+            StateCode(ExchangeState::Queued),
+            StateCode(ExchangeState::Running),
+            outcome,
+        ],
+    )?;
+    ensure!(updated == 1, "exchange has no matching close decision");
+    Ok(())
 }
 
 impl SqliteStore {
+    /// Record an accepted Stop and the elapsed time observed by its live owner.
+    pub(crate) fn save_resident_stop_cause(
+        &mut self,
+        session_id: &str,
+        exchange_id: &str,
+        elapsed_ms: u64,
+    ) -> Result<()> {
+        let writer = self.connection.writer(&self.data_root)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(session_id.to_owned()),
+            |transaction| {
+                let owner = ExchangeOwner {
+                    session_id,
+                    exchange_id,
+                };
+                write_close_cause(transaction, owner, InterruptionCause::Stopped)?;
+                retain_observed_elapsed(transaction, owner, elapsed_ms)
+            },
+        )
+    }
+
     pub(in crate::storage) fn event_next_exchange_ordinal(&self, session_id: &str) -> Result<u64> {
         super::next_opening_ordinal(&self.connection, session_id)
     }
@@ -55,162 +142,93 @@ impl SqliteStore {
     pub(crate) fn save_event_restart_pause(
         &mut self,
         exchange: &Exchange,
-        previous_clock: ExchangeClock,
+        _previous_clock: ExchangeClock,
         now_ms: i64,
     ) -> Result<()> {
-        self.verify_committed_exchange(exchange)?;
-        let writer = self.connection.writer(&self.data_root)?.clone();
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
-        let retained = clock_observation(&transaction, owner, i64::MAX)?
-            .context("restart pause has no durable clock")?;
-        // The recovered native result can reach the foreground before the collection label.
-        let collection_matches = retained.collection == exchange.collection
-            || matches!(
-                (retained.collection, exchange.collection),
-                (
-                    Some(ExchangeCollection::Pending | ExchangeCollection::TimedOut),
-                    Some(ExchangeCollection::Settling)
-                )
-            );
         ensure!(
             exchange.state() == ExchangeState::Running
-                && owner.state(&transaction)? == ExchangeState::Running
-                && owner.disposition(&transaction, i64::MAX)? == HistoryDisposition::Current
-                && retained.clock == previous_clock
-                && collection_matches
-                && retained.cancellation_requested == exchange.cancellation_requested
+                && exchange.disposition() == HistoryDisposition::Current
                 && exchange.execution_started_at_ms().is_none(),
-            "restart pause lost its exchange predecessor"
+            "restart pause lost its resident exchange predecessor"
         );
-
-        // The interrupted turn can be observed independently of the resumed exchange.
-        retained
-            .occupancy
-            .record_restart(&transaction, owner, now_ms)?;
-        Self::write_event_exchange_clock(&transaction, exchange, now_ms)?;
-        super::stop::interrupt_unsettled_execution(&transaction, exchange, now_ms, None)?;
-        transaction.commit()?;
-        writer.publish_commit();
-        Ok(())
-    }
-
-    pub(in crate::storage) fn save_event_exchange_clock(
-        &mut self,
-        exchange: &Exchange,
-        now_ms: i64,
-    ) -> Result<()> {
-        self.verify_committed_exchange(exchange)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::write_event_exchange_clock(&transaction, exchange, now_ms)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    pub(in crate::storage) fn save_event_exchange_collection(
-        &mut self,
-        exchange: &Exchange,
-        next: Option<ExchangeCollection>,
-        now_ms: i64,
-    ) -> Result<()> {
-        self.verify_committed_exchange(exchange)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous =
-            exchange_clock_details(&transaction, &exchange.session_id, &exchange.id, i64::MAX)?;
-        let retained: Option<ClockObservation> =
-            previous.as_deref().map(serde_json::from_str).transpose()?;
-        ensure!(
-            retained.and_then(|retained| retained.collection) == exchange.collection,
-            "durable exchange collection changed before acknowledgement"
-        );
-        write_clock(&transaction, exchange, next, now_ms, previous.as_deref())?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Keep an addressed clock observation in the same transaction as its execution boundary.
-    pub(in crate::storage) fn write_event_exchange_clock(
-        connection: &Connection,
-        exchange: &Exchange,
-        now_ms: i64,
-    ) -> Result<()> {
-        ensure!(
-            !connection.is_autocommit(),
-            "exchange clock requires a transaction"
-        );
-        let previous =
-            exchange_clock_details(connection, &exchange.session_id, &exchange.id, i64::MAX)?;
-        write_clock(
-            connection,
-            exchange,
-            exchange.collection,
-            now_ms,
-            previous.as_deref(),
+        let writer = self.connection.writer(&self.data_root)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+            |transaction| {
+                super::stop::interrupt_unsettled_execution(transaction, exchange, now_ms, None)?;
+                let owner = ExchangeOwner {
+                    session_id: &exchange.session_id,
+                    exchange_id: &exchange.id,
+                };
+                transaction.execute(
+                    "UPDATE exchange SET close_intent_json = NULL
+                    WHERE id = ?1 AND session_id = ?2 AND state = ?3 AND close_cause IS NULL",
+                    params![
+                        row_id(owner.exchange_id)?,
+                        owner.session_id,
+                        StateCode(ExchangeState::Running)
+                    ],
+                )?;
+                retain_observed_elapsed(transaction, owner, exchange.elapsed(now_ms))
+            },
         )
     }
 
+    /// Commit a task-owned close, leaving transient wait state on the resident exchange.
     pub(in crate::storage) fn write_event_task_exchange(
         connection: &Connection,
         session: &str,
         exchange: &Exchange,
-        now: i64,
+        _now: i64,
     ) -> Result<()> {
         ensure!(
-            !connection.is_autocommit(),
-            "task exchange effect requires a write transaction"
-        );
-        ensure!(
             exchange.session_id == session
-                && exchange.agent_id == crate::session::HarnessSession::primary_agent_id(session),
-            "task exchange belongs to another owner"
+                && exchange.agent_id == crate::session::HarnessSession::primary_agent_id(session)
+                && exchange.disposition() == HistoryDisposition::Current,
+            "task exchange belongs to another owner or was retired"
         );
-        let owner = ExchangeOwner {
-            session_id: session,
-            exchange_id: &exchange.id,
-        };
-        let state = owner.state(connection)?;
-        ensure!(
-            owner.disposition(connection, i64::MAX)?
-                == crate::exchange::HistoryDisposition::Current,
-            "task exchange was already retired"
-        );
-        if state != exchange.state() {
-            ensure!(
-                state == ExchangeState::Running && exchange.is_finished(),
-                "task exchange state changed before commit"
-            );
-            return Self::write_event_exchange_close(connection, exchange);
+        if exchange.is_finished() {
+            Self::write_event_exchange_close(connection, exchange)?;
         }
-        let previous = task_wait(connection, owner, i64::MAX)?;
-        let waiting = TaskWait {
-            awaiting_input: exchange.awaiting_input(),
-            check_setup: exchange.check_setup,
+        Self::write_event_check_setup(connection, exchange)
+    }
+
+    /// Persist the setup hint together with its opening or clarification decision.
+    pub(in crate::storage) fn write_event_check_setup(
+        connection: &Connection,
+        exchange: &Exchange,
+    ) -> Result<()> {
+        use crate::checks::CheckSetupState;
+
+        let setup = match exchange.check_setup {
+            Some(CheckSetupState::Discovery) => "discovery",
+            Some(CheckSetupState::Reviewed) => "reviewed",
+            None => return Ok(()),
         };
-        if previous.as_ref().unwrap_or(&TaskWait::default()) != &waiting {
-            let details = serde_json::to_string(&waiting)?;
-            owner.append(
-                connection,
-                "exchange_task_wait_changed",
-                now,
-                Some(&details),
-                None,
-            )?;
-        }
+        super::require_transaction(connection)?;
+        let changed = connection.execute(
+            "UPDATE exchange SET check_setup = ?3
+             WHERE session_id = ?1 AND id = ?2 AND retracted_at_ms IS NULL
+               AND (check_setup IS NULL OR check_setup = ?3 OR (check_setup = 'discovery' AND ?3 = 'reviewed'))",
+            params![exchange.session_id, row_id(&exchange.id)?, setup],
+        )?;
+        ensure!(changed == 1, "check setup lost its exchange predecessor");
         Ok(())
     }
 
-    /// Admit a new root exchange and its transcript introduction on the event store.
+    /// Admit a root exchange whose ID the fixture has already assigned.
+    #[cfg(test)]
     pub(crate) fn save_event_exchange_opening(&mut self, exchange: &Exchange) -> Result<()> {
-        self.save_event_exchange_admission(exchange, None)
+        ensure!(
+            exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id),
+            "exchange must belong to its session's own runtime"
+        );
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        open_admission(&transaction, exchange)?;
+        transaction.commit()?;
+        self.publish_resident_exchange_membership(exchange)
     }
 
     /// Allocate and commit a staged exchange with the saved prompt and authorizing revision.
@@ -228,29 +246,28 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prompt_id = prompt_id.map(|id| id.get().to_string());
-        let text = if let Some(prompt_id) = prompt_id.as_deref() {
-            let stream = format!("prompt:{prompt_id}");
-            let stored =
-                content::read_bytes(&transaction, &stream, 0, exchange.prompt.len().max(1))?;
-            if stored.total == exchange.prompt.len() && stored.content == exchange.prompt.as_bytes()
-            {
-                Some(OpeningText::AuthoredPrompt)
-            } else {
-                Some(OpeningText::Dispatched(&exchange.prompt))
-            }
-        } else {
-            Some(OpeningText::Dispatched(&exchange.prompt))
-        };
+        let text = Some(exchange.prompt.as_str());
         let input_id = exchange
             .input_message_id
             .as_deref()
             .map(InputId::new)
             .transpose()?;
         let opening = opening_facts(exchange, prompt_id)?;
-        let answers = opening_answers(&opening)?;
+        let answers = opening_answers(&opening)?
+            .into_iter()
+            .map(|(id, message)| {
+                let source = crate::question::answer_opening_source(
+                    &self.data_root,
+                    &exchange.session_id,
+                    &id,
+                    message,
+                )?;
+                Ok((id, message, row_id(&source)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let question_id = answers
             .first()
-            .map(|(id, _)| question::display::stored_id(&exchange.session_id, id));
+            .map(|(id, _, _)| question::display::stored_id(&exchange.session_id, id));
         let exchange_id = admission::allocate_exchange(
             &transaction,
             ExchangeAdmission {
@@ -263,15 +280,19 @@ impl SqliteStore {
                 assigning_exchange_id: None,
             },
         )?;
+        let ordinal = u64::try_from(admission::row_id(exchange_id.as_str())?)?;
         let previous_id = std::mem::replace(&mut exchange.id, exchange_id.to_string());
+        let previous_ordinal = std::mem::replace(&mut exchange.ordinal, ordinal);
         let write = (|| {
-            write_opening_dependencies(&transaction, exchange, opening.prompt_id.is_some())?;
-            for (id, message_id) in answers {
+            Self::write_event_check_setup(&transaction, exchange)?;
+            super::super::usage::retain_baseline(&transaction, exchange)?;
+            for (id, message_id, source_exchange) in answers {
                 question::display::bind_answer_opening(
                     &transaction,
                     &exchange.session_id,
                     &id,
                     message_id,
+                    source_exchange,
                     admission::row_id(exchange_id.as_str())?,
                 )?;
             }
@@ -283,38 +304,10 @@ impl SqliteStore {
         })();
         if let Err(error) = write {
             exchange.id = previous_id;
+            exchange.ordinal = previous_ordinal;
             return Err(error);
         }
-        self.publish_admission_exchange(&exchange.session_id, &exchange.id, Some(false))
-    }
-
-    /// Commit an exchange opening and any review decision that authorized it.
-    pub(in crate::storage) fn save_event_exchange_admission(
-        &mut self,
-        exchange: &Exchange,
-        review_decision: Option<&str>,
-    ) -> Result<()> {
-        self.commit_event_exchange_admission(exchange, review_decision)
-    }
-
-    fn commit_event_exchange_admission(
-        &mut self,
-        exchange: &Exchange,
-        review_decision: Option<&str>,
-    ) -> Result<()> {
-        ensure!(
-            exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id),
-            "exchange must belong to its session's own runtime"
-        );
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        open_admission(&transaction, exchange)?;
-        if let Some(decision) = review_decision {
-            Self::event_plan_anchor_revision(&transaction, exchange, decision)?;
-        }
-        transaction.commit()?;
-        self.publish_admission_exchange(&exchange.session_id, &exchange.id, Some(false))
+        self.publish_resident_exchange_membership(exchange)
     }
 
     /// Freeze the owned execution boundary before capturing its closing workspace state.
@@ -324,12 +317,11 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        write_finalization(&transaction, exchange, now_ms)?;
-        transaction.commit()?;
-        Ok(())
+        let writer = self.connection.writer(&self.data_root)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+            |transaction| write_finalization(transaction, exchange, now_ms),
+        )
     }
 
     /// Record the collected foreground's failure before its checkpoint or terminal publication.
@@ -339,32 +331,31 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
-        let writer = self.connection.writer(&self.data_root)?.clone();
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        super::super::tool::timeout::retain(&transaction, exchange, now_ms)?;
-        super::stop::settle_failed_execution(&transaction, exchange, now_ms)?;
-        match exchange.state() {
-            ExchangeState::Finalizing => write_finalization(&transaction, exchange, now_ms)?,
-            ExchangeState::Failed | ExchangeState::Cancelled => {
-                Self::write_event_exchange_close(&transaction, exchange)?;
-            }
-            _ => anyhow::bail!("foreground failure must be finalizing or settled"),
-        }
-        transaction.commit()?;
-        writer.publish_commit();
-        Ok(())
+        let writer = self.connection.writer(&self.data_root)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+            |transaction| {
+                super::super::tool::timeout::retain(transaction, exchange)?;
+                super::stop::settle_failed_execution(transaction, exchange, now_ms)?;
+                match exchange.state() {
+                    ExchangeState::Finalizing => write_finalization(transaction, exchange, now_ms),
+                    ExchangeState::Failed | ExchangeState::Cancelled => {
+                        Self::write_event_exchange_close(transaction, exchange)
+                    }
+                    _ => anyhow::bail!("foreground failure must be finalizing or settled"),
+                }
+            },
+        )
     }
 
     /// Complete a finalization that has no workspace checkpoint to publish.
     pub(crate) fn save_event_exchange_close(&mut self, exchange: &Exchange) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::write_event_exchange_close(&transaction, exchange)?;
-        transaction.commit()?;
+        let writer = self.connection.writer(&self.data_root)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+            |transaction| Self::write_event_exchange_close(transaction, exchange),
+        )?;
         self.publish_checkpoint_exchange(exchange)
     }
 
@@ -381,52 +372,43 @@ impl SqliteStore {
         let completed_at_ms = exchange
             .completed_at_ms()
             .context("exchange close has no completion time")?;
-        let closing = checkpoint::closing_in_cycle(connection, owner, i64::MAX)?;
         ensure!(
-            closing
-                .as_ref()
-                .map(|capture| capture.checkpoint_id.as_str())
-                == exchange.checkpoint_after.as_deref(),
-            "exchange close has no matching closing checkpoint evidence"
+            exchange
+                .turn
+                .iter()
+                .all(|turn| matches!(turn.state(), crate::turn::TurnState::Finished { .. })),
+            "exchange {} has an unsettled resident turn",
+            owner.exchange_id,
         );
-        let finish = retained_finish(connection, owner, exchange)?;
-        let cause = if outcome == ExchangeOutcome::Interrupted {
-            owner
-                .finalization_cause(connection)?
-                .or_else(|| finish.and_then(|finish| finish.details?.cause))
-        } else {
-            None
+        let intent = ExchangeCloseIntent {
+            outcome,
+            occurred_at_ms: completed_at_ms,
         };
         if outcome == ExchangeOutcome::Cancelled && exchange.cancellation_requested {
-            // Graceful shutdown closes through ordinary finalization after collecting the children.
-            delegation::retire_stopped_assignments(connection, owner, completed_at_ms)?;
-        } else if outcome == ExchangeOutcome::Complete {
-            delegation::carry_stopped_reports(connection, owner, completed_at_ms)?;
-        } else if outcome == ExchangeOutcome::Failed {
-            delegation::retire_failed_reports(connection, owner, completed_at_ms)?;
+            write_close_cause(connection, owner, InterruptionCause::Stopped)?;
         }
-        let outstanding = recovery::outstanding(connection, owner.session_id)?;
-        ensure!(
-            outstanding
-                .turns
-                .iter()
-                .all(|turn| turn.owner().exchange_id != owner.exchange_id),
-            "exchange {} has an unsettled turn request",
-            owner.exchange_id
-        );
-        Self::write_event_exchange_clock(connection, exchange, completed_at_ms)?;
-        owner.close_with_finalization(
+        if outcome == ExchangeOutcome::Failed
+            || (outcome == ExchangeOutcome::Cancelled && exchange.cancellation_requested)
+        {
+            write_close_intent(connection, owner, &intent)?;
+        }
+        write_close(
             connection,
-            completed_at_ms,
-            Finalization {
-                outcome,
-                cause,
-                finalization_error: exchange.finalization_error.clone(),
-            },
-            outstanding.pending_work(),
-            Some(exchange),
+            owner,
+            &intent,
+            exchange.checkpoint_after.as_deref(),
         )?;
-        Ok(())
+        connection.execute(
+            "UPDATE exchange SET observed_elapsed_ms = ?3, close_diagnostic = COALESCE(?4, close_diagnostic)
+             WHERE id = ?1 AND session_id = ?2",
+            params![
+                row_id(owner.exchange_id)?,
+                owner.session_id,
+                i64::try_from(exchange.elapsed(completed_at_ms))?,
+                exchange.finalization_error,
+            ],
+        )?;
+        super::super::exchange_summary::write_resident(connection, exchange)
     }
 }
 
@@ -438,295 +420,83 @@ fn write_finalization(connection: &Connection, exchange: &Exchange, now_ms: i64)
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
-    retained_finish(connection, owner, exchange)?;
-    SqliteStore::write_event_exchange_clock(connection, exchange, now_ms)?;
-    owner.record_finalization(
+    write_close_intent(
         connection,
-        now_ms,
-        Finalization {
+        owner,
+        &ExchangeCloseIntent {
             outcome,
-            cause: None,
-            finalization_error: exchange.finalization_error.clone(),
+            occurred_at_ms: now_ms,
         },
-    )?;
-    Ok(())
-}
-
-/// Restore clock and collection observations through the inclusive history boundary.
-pub(in crate::storage::event_store) fn restore_clock(
-    connection: &Connection,
-    exchange: &mut Exchange,
-    cutoff: i64,
-) -> Result<()> {
-    let owner = ExchangeOwner {
-        session_id: &exchange.session_id,
-        exchange_id: &exchange.id,
-    };
-    if let Some(observation) = clock_observation(connection, owner, cutoff)? {
-        exchange.clock = observation.clock;
-        exchange.cancellation_requested = observation.cancellation_requested;
-        exchange.collection = observation.collection;
-        restore_background_occupancy(connection, exchange, &observation.occupancy, cutoff)?;
-        observation.occupancy.restore(&mut exchange.metrics);
-    }
-    Ok(())
-}
-
-fn restore_background_occupancy(
-    connection: &Connection,
-    exchange: &mut Exchange,
-    occupancy: &super::wait::Occupancy,
-    cutoff: i64,
-) -> Result<()> {
-    let mut released = Vec::new();
-    for (turn_id, tool, execution) in exchange.tool_history_records() {
-        if !execution.is_running_background(tool)
-            || exchange
-                .turn_by_address(&execution.address)
-                .is_none_or(|turn| turn.state() == crate::turn::TurnState::Running)
-        {
-            continue;
-        }
-        let call = crate::turn::ToolAddress {
-            turn: execution.address.clone(),
-            item_id: execution.item_id.clone(),
-        };
-        let generation = super::super::tool::runtime::background_occupancy_generation(
-            connection,
-            &exchange.session_id,
-            &call,
-            cutoff,
-        )?;
-        if !occupancy.contains_background_tool(generation) {
-            released.push(crate::exchange::ExchangeMetrics::tool_blocker_id(
-                turn_id, &tool.id,
-            ));
-        }
-    }
-    let elapsed = exchange.metrics.observed_elapsed_ms;
-    for blocker in released {
-        exchange.metrics.block(blocker, false, elapsed);
-    }
-    Ok(())
-}
-
-/// Seek the last committed clock observation through the transcript cutoff.
-pub(in crate::storage::event_store) fn clock_observation(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    cutoff: i64,
-) -> Result<Option<ClockObservation>> {
-    Ok(
-        exchange_clock_details(connection, owner.session_id, owner.exchange_id, cutoff)?
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?,
     )
 }
 
-/// Freeze an ownerless exchange at the last observed elapsed time.
-pub(in crate::storage::event_store) fn pause_detached_exchange(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    now_ms: i64,
-) -> Result<()> {
-    let Some(previous) =
-        exchange_clock_details(connection, owner.session_id, owner.exchange_id, i64::MAX)?
-    else {
-        return Ok(());
-    };
-    let mut observation: ClockObservation = serde_json::from_str(&previous)?;
-    if observation.clock.started_at_ms().is_some() {
-        observation.clock = crate::exchange::ExchangeClock::Paused {
-            elapsed_ms: observation.observed_elapsed_ms(),
-        };
-        observation.occupancy.user_wait_resume = false;
-    }
-    append_clock(connection, owner, now_ms, &observation, Some(&previous))
-}
-
-/// Advance the measured elapsed time without replacing the exchange's retained lifecycle state.
-pub(in crate::storage::event_store) fn advance_observed_elapsed(
+/// Retain elapsed time in the transaction that commits the owning activity.
+pub(in crate::storage::event_store) fn retain_observed_elapsed(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
     elapsed_ms: u64,
-    occurred_at_ms: i64,
 ) -> Result<()> {
-    let previous =
-        exchange_clock_details(connection, owner.session_id, owner.exchange_id, i64::MAX)?
-            .context("exchange has no retained clock")?;
-    let mut observation: ClockObservation = serde_json::from_str(&previous)?;
-    observation.occupancy.observe_elapsed(elapsed_ms);
-    append_clock(
-        connection,
-        owner,
-        occurred_at_ms,
-        &observation,
-        Some(&previous),
-    )
-}
-
-fn write_clock(
-    connection: &Connection,
-    exchange: &Exchange,
-    collection: Option<ExchangeCollection>,
-    now_ms: i64,
-    previous: Option<&str>,
-) -> Result<()> {
-    let mut observation = ClockObservation {
-        clock: exchange.clock,
-        cancellation_requested: exchange.cancellation_requested,
-        collection,
-        occupancy: super::wait::Occupancy::from(&exchange.metrics),
-    };
-    if let Some(previous) = previous {
-        let previous: ClockObservation = serde_json::from_str(previous)?;
-        observation
-            .occupancy
-            .preserve_tool_generation(&previous.occupancy);
-    }
-    let owner = ExchangeOwner {
-        session_id: &exchange.session_id,
-        exchange_id: &exchange.id,
-    };
-    append_clock(connection, owner, now_ms, &observation, previous)
-}
-
-/// Apply a terminal release before the turn's cutoff fixes its timing.
-pub(in crate::storage::event_store) fn release_turn_tools(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    terminal: &crate::exchange::TerminalTurn,
-    completed_at_ms: i64,
-) -> Result<()> {
-    let previous =
-        exchange_clock_details(connection, owner.session_id, owner.exchange_id, i64::MAX)?;
-    if let Some(previous) = previous.as_deref() {
-        let mut observation: ClockObservation = serde_json::from_str(previous)?;
-        observation
-            .occupancy
-            .release_tools(terminal.tool_blockers.len(), terminal.elapsed_ms)?;
-        append_clock(
-            connection,
-            owner,
-            completed_at_ms,
-            &observation,
-            Some(previous),
-        )?;
-    }
+    super::require_transaction(connection)?;
+    let updated = connection.execute(
+        "UPDATE exchange SET observed_elapsed_ms = max(observed_elapsed_ms, ?3)
+         WHERE id = ?1 AND session_id = ?2",
+        params![
+            row_id(owner.exchange_id)?,
+            owner.session_id,
+            i64::try_from(elapsed_ms)?
+        ],
+    )?;
+    ensure!(updated == 1, "elapsed observation lost its exchange owner");
     Ok(())
-}
-
-fn append_clock(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    now_ms: i64,
-    observation: &ClockObservation,
-    previous: Option<&str>,
-) -> Result<()> {
-    let details = serde_json::to_string(observation)?;
-    if previous != Some(details.as_str()) {
-        owner.append(
-            connection,
-            "exchange_clock_changed",
-            now_ms,
-            Some(&details),
-            None,
-        )?;
-    }
-    Ok(())
-}
-
-pub(in crate::storage::event_store) fn retain_clock_observation(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    now_ms: i64,
-    observation: &ClockObservation,
-) -> Result<()> {
-    let previous =
-        exchange_clock_details(connection, owner.session_id, owner.exchange_id, i64::MAX)?;
-    append_clock(connection, owner, now_ms, observation, previous.as_deref())
-}
-
-fn exchange_clock_details(
-    connection: &Connection,
-    session: &str,
-    exchange: &str,
-    cutoff: i64,
-) -> Result<Option<String>> {
-    Ok(connection
-        .query_row(
-            "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-         AND kind = 'exchange_clock_changed' AND event_id <= ?3 ORDER BY event_id DESC LIMIT 1",
-            params![session, exchange, cutoff],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
-#[derive(Default, PartialEq, serde::Deserialize, serde::Serialize)]
-pub(super) struct TaskWait {
-    pub(super) awaiting_input: bool,
-    pub(super) check_setup: Option<crate::checks::CheckSetupState>,
-}
-
-/// Get the task's latest wait state through an inclusive history boundary.
-pub(super) fn task_wait(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    cutoff: i64,
-) -> Result<Option<TaskWait>> {
-    let details: Option<String> = connection.query_row(
-        "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-           AND kind = 'exchange_task_wait_changed' AND event_id <= ?3 ORDER BY event_id DESC LIMIT 1",
-        params![owner.session_id, owner.exchange_id, cutoff], |row| row.get(0),
-    ).optional()?;
-    Ok(details.as_deref().map(serde_json::from_str).transpose()?)
 }
 
 impl SqliteStore {
-    /// Read open question gates from the local resume boundary without replaying inherited work.
+    /// Read the exchange IDs that own unresolved required questions for this session.
     pub(in crate::storage) fn event_waiting_exchanges(&self, session: &str) -> Result<Vec<String>> {
         self.read_snapshot(|| {
-            let close = super::latest_local_close(&self.connection, session)?;
-            Ok(
-                question::recover(&self.connection, session, close.as_ref())?
-                    .into_iter()
-                    .filter(|question| {
-                        question.opening.requirement
-                            == crate::question::QuestionRequirement::Required
-                    })
-                    .map(|question| question.exchange_id)
-                    .collect(),
-            )
+            let mut statement = self.connection.prepare_cached(
+                "SELECT question.exchange_id FROM exchange
+                 JOIN question ON question.exchange_id = exchange.id
+                 WHERE exchange.session_id = ?1 AND question.delivery IS NOT NULL
+                   AND question.state = 0 AND question.requirement = ?2
+                 ORDER BY question.display_at_ms, question.question_set_id, question.ordinal, question.id",
+            )?;
+            let rows = statement.query_map(
+                params![session, StateCode(crate::question::QuestionRequirement::Required)],
+                |row| admission::read_id(row, 0),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 }
 
-pub(in crate::storage::event_store) fn open(
-    connection: &Connection,
-    exchange: &Exchange,
-) -> Result<()> {
-    open_admission(connection, exchange)
-}
-
+#[cfg(test)]
 fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<()> {
-    let owner = ExchangeOwner {
-        session_id: &exchange.session_id,
-        exchange_id: &exchange.id,
-    };
     let opening = opening_facts(exchange, None)?;
-    owner.open_with_prompt(
+    let input_id = exchange
+        .input_message_id
+        .as_deref()
+        .map(InputId::new)
+        .transpose()?;
+    let allocated = admission::allocate_exchange(
         connection,
-        exchange.created_at_ms,
-        &opening,
-        Some(OpeningText::Dispatched(&exchange.prompt)),
+        ExchangeAdmission {
+            session_id: &exchange.session_id,
+            opened_at_ms: exchange.created_at_ms,
+            opening: &opening,
+            text: Some(&exchange.prompt),
+            input_id: input_id.as_ref(),
+            question_id: None,
+            assigning_exchange_id: None,
+        },
     )?;
-    connection.execute(
-        "UPDATE exchange SET opening_input_id = ?2 WHERE id = ?1",
-        params![admission::row_id(&exchange.id)?, exchange.input_message_id],
-    )?;
-    write_opening_dependencies(connection, exchange, false)
+    ensure!(
+        allocated.as_str() == exchange.id,
+        "allocated exchange {allocated} did not match expected {}",
+        exchange.id
+    );
+    SqliteStore::write_event_check_setup(connection, exchange)?;
+    super::super::usage::retain_baseline(connection, exchange)
 }
 
 fn opening_facts(exchange: &Exchange, prompt_id: Option<String>) -> Result<Opening> {
@@ -775,51 +545,6 @@ fn opening_answers(opening: &Opening) -> Result<Vec<(crate::question::QuestionId
         .collect()
 }
 
-fn write_opening_dependencies(
-    connection: &Connection,
-    exchange: &Exchange,
-    has_authored_prompt: bool,
-) -> Result<()> {
-    SqliteStore::write_event_exchange_clock(connection, exchange, exchange.created_at_ms)?;
-    if !has_authored_prompt && let Some(input) = exchange.input_message_id.as_deref() {
-        connection.execute(
-            "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms)
-             SELECT ?1, ?2, ?3, 'exchange_generated_input', ?4 WHERE NOT EXISTS (
-               SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-                 AND kind = 'exchange_generated_input'
-             )",
-            params![
-                exchange.session_id,
-                exchange.id,
-                input,
-                exchange.created_at_ms
-            ],
-        )?;
-    }
-    super::super::usage::retain_baseline(connection, exchange)?;
-    Ok(())
-}
-
-fn retained_finish(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    exchange: &Exchange,
-) -> Result<Option<lineage::TurnFinish>> {
-    let Some(turn) = exchange.turn.last() else {
-        return Ok(None);
-    };
-    let scope = &turn.provider().scope;
-    let finish = lineage::turn_finish(connection, scope.turn_id.as_str())?
-        .context("exchange settlement has no retained turn finish")?;
-    ensure!(
-        finish.session_id == owner.session_id
-            && finish.exchange_id == owner.exchange_id
-            && turn.completed_at_ms() == Some(finish.occurred_at_ms),
-        "exchange settlement lost its durable turn predecessor"
-    );
-    Ok(Some(finish))
-}
-
 #[cfg(test)]
 mod tests {
     use forge_provider_api::{
@@ -832,8 +557,60 @@ mod tests {
         storage::test::{running_exchange, seed_event_turn_request, session},
     };
 
+    use super::super::super::lineage;
     use super::super::super::turn::{TurnFinish, TurnOwner};
     use super::*;
+
+    #[test]
+    fn resident_close_preserves_open_neighbors_and_issues_no_selects() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let mut connection = Connection::open_in_memory()?;
+        super::super::super::schema::initialize_current(&mut connection)?;
+        connection.execute_batch(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('session', '.', '', 0, 'mock', '{}', 0, 0, 0);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+             VALUES (1, 'session', 1, 10, 0), (2, 'session', 0, 14, 0);",
+        )?;
+        let owner = ExchangeOwner {
+            session_id: "session",
+            exchange_id: "1",
+        };
+        let mut exchange = running_exchange(owner.exchange_id);
+        exchange.cancellation_requested = true;
+        exchange.finish(ExchangeOutcome::Cancelled, 20)?;
+        connection.flush_prepared_statement_cache();
+        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Select => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        let transaction = connection.transaction()?;
+        SqliteStore::write_event_exchange_close(&transaction, &exchange)?;
+        transaction.commit()?;
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+
+        let stopped = connection.query_row(
+            "SELECT state, close_cause, closed_at_ms, close_intent_json FROM exchange WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?;
+        assert_eq!(stopped, (5, "stopped".to_owned(), 20, None));
+        let queued = connection.query_row(
+            "SELECT state, closed_at_ms FROM exchange WHERE id = 2",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )?;
+        assert_eq!(queued, (0, None));
+        Ok(())
+    }
 
     #[test]
     fn foreground_failure_closes_requested_work_without_fabricating_a_start() -> Result<()> {
@@ -865,7 +642,13 @@ mod tests {
             cause: None,
         };
         let transaction = store.connection.transaction()?;
-        let rejected_event = rejected_owner.finish(&transaction, 3, &rejected_finish)?;
+        assert!(super::super::super::turn::record::settle(
+            &transaction,
+            rejected_owner,
+            3,
+            None,
+            &rejected_finish,
+        )?);
         transaction.commit()?;
         seed_event_turn_request(&store, &uncertain.scope, 4)?;
 
@@ -881,17 +664,10 @@ mod tests {
         assert!(saved.checkpoint_before.is_none() && saved.checkpoint_after.is_none());
         let original = lineage::turn_finish(store.connection(), rejected_id)?
             .context("rejected turn finish was lost")?;
-        assert_eq!(original.event_id, rejected_event);
-        assert_eq!(original.details.as_ref(), Some(&rejected_finish));
+        assert_eq!(original.details, rejected_finish);
         let finish = lineage::turn_finish(store.connection(), uncertain.scope.turn_id.as_str())?
             .context("uncertain turn was not settled")?;
-        assert_eq!(
-            finish
-                .details
-                .context("turn finish has no evidence")?
-                .outcome,
-            TurnOutcome::Interrupted
-        );
+        assert_eq!(finish.details.outcome, TurnOutcome::Interrupted);
         Ok(())
     }
 
@@ -917,7 +693,7 @@ mod tests {
             )?
             .turn_start
             .context("provider start was not admitted")?;
-        store.save_native_turn_start(&exchange, &start)?;
+        store.save_native_turn_start(&exchange, &start, &[])?;
 
         exchange.begin_finalization(ExchangeOutcome::Failed, 5)?;
         exchange.settle_running_turns(ExchangeOutcome::Failed, 5)?;

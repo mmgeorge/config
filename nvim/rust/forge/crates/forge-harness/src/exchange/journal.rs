@@ -52,6 +52,8 @@ pub(crate) struct CommandRecord {
     pub(crate) sequence: u64,
     /// Progress and result retained by the live owner.
     pub(crate) state: CommandState,
+    /// Question continuation reserved for this live owner epoch.
+    pub(super) question_continuation: Option<crate::question::QuestionContinuationInput>,
 }
 
 /// Identify an admitted command without copying its intent or outcome.
@@ -146,9 +148,8 @@ impl CommandRecords {
     }
 }
 
-/// Own live command state and write required core observations through the history writer.
+/// Own live command progress and route core observations to the session trace.
 pub(crate) struct CommandJournal {
-    writer: crate::storage::writer::HistoryWriter,
     key: OwnerKey,
     records: Option<OwnerRecords>,
 }
@@ -196,10 +197,7 @@ impl CommandJournal {
         if session.trim().is_empty() {
             return Err(CommandJournalError::InvalidSession);
         }
-        let writer = crate::storage::writer::HistoryWriter::for_root(root)
-            .map_err(crate::storage::database::DatabaseError::Initialization)?;
         Ok(Self {
-            writer,
             key: owner_key(root, session)?,
             records: None,
         })
@@ -211,10 +209,8 @@ impl CommandJournal {
         record: CoreRecord,
     ) -> Result<Option<u64>, CommandJournalError> {
         let session = self.key.1.clone();
-        {
-            record.trace(&session);
-            return Ok(None);
-        }
+        record.trace(&session);
+        Ok(None)
     }
 
     /// Read progress retained by this owner.
@@ -279,7 +275,9 @@ impl CommandJournal {
                 (Command::Agent(previous), Command::Agent(request))
                     if !previous.matches_live_prompt(request)
             );
-            if different_live_prompt || serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
+            if different_live_prompt
+                || serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)?
+            {
                 return Err(CommandJournalError::IdentityConflict);
             }
             return Ok(CommandAdmissionReceipt {
@@ -301,6 +299,7 @@ impl CommandJournal {
             request: request.clone(),
             sequence,
             state,
+            question_continuation: None,
         });
         Ok(receipt)
     }
@@ -416,6 +415,48 @@ fn live_records(root: &Path, session: &str) -> Result<Option<OwnerRecords>, Comm
     Ok(owner_records(&key))
 }
 
+/// Read the continuation of the current active command without reopening an old exchange.
+pub(crate) fn question_continuation(
+    root: &Path,
+    session: &str,
+) -> Result<Option<crate::question::QuestionContinuationInput>, CommandJournalError> {
+    let Some(owner) = live_records(root, session)? else {
+        return Ok(None);
+    };
+    let records = owner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(records.records.values().find_map(|record| {
+        matches!(record.state, CommandState::Active { .. })
+            .then(|| record.question_continuation.clone())
+            .flatten()
+    }))
+}
+
+/// Release an accepted or cancelled input from its live command.
+pub(crate) fn retire_question_continuation(
+    root: &Path,
+    session: &str,
+    input_id: Option<&str>,
+) -> Result<(), CommandJournalError> {
+    let Some(owner) = live_records(root, session)? else {
+        return Ok(());
+    };
+    let mut records = owner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for record in records.records.values_mut() {
+        if record
+            .question_continuation
+            .as_ref()
+            .is_some_and(|input| input_id.is_none_or(|id| input.id.as_str() == id))
+        {
+            record.question_continuation = None;
+        }
+    }
+    Ok(())
+}
+
 fn owner_records(key: &OwnerKey) -> Option<OwnerRecords> {
     owners()
         .lock()
@@ -449,7 +490,6 @@ fn active_record(
 
 /// Validate the active command and stage its progress beside the domain commit.
 pub(crate) fn commit_task_command(
-    transaction: &rusqlite::Transaction<'_>,
     root: &Path,
     session: &str,
     commit: TaskCommandCommit,
@@ -477,18 +517,11 @@ pub(crate) fn commit_task_command(
                 if task.is_some() || question.id != input {
                     return Err(CommandJournalError::IdentityConflict);
                 }
-                crate::question::QuestionController::reserve_explicit_continuation(
-                    transaction,
-                    session,
-                    *question,
-                )
-                .map_err(|_| CommandJournalError::InputCommit)?;
+                record.question_continuation = Some(*question);
             } else if task.is_none() {
                 return Err(CommandJournalError::IdentityConflict);
             }
             checkpoint_task_command(
-                transaction,
-                session,
                 &mut record,
                 TaskCommandCheckpoint::WorkflowInputPending { task, input },
             )?;
@@ -528,8 +561,6 @@ pub(crate) fn commit_task_command(
                 return Err(CommandJournalError::IdentityConflict);
             }
             checkpoint_task_command(
-                transaction,
-                session,
                 &mut record,
                 TaskCommandCheckpoint::InputPending { task, input },
             )?;
@@ -559,8 +590,6 @@ pub(crate) fn commit_task_command(
 }
 
 fn checkpoint_task_command(
-    transaction: &rusqlite::Transaction<'_>,
-    session: &str,
     record: &mut CommandRecord,
     checkpoint: super::command::TaskCommandCheckpoint,
 ) -> Result<(), CommandJournalError> {
@@ -579,12 +608,15 @@ fn checkpoint_task_command(
 
 /// Stage progress beside input state. Host-generated input needs only its domain receipt.
 pub(crate) fn commit_input_command(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &rusqlite::Connection,
     root: &Path,
     session: &str,
     id: &str,
     update: &crate::input::InputUpdate,
 ) -> Result<Option<PendingCommandState>, CommandJournalError> {
+    if transaction.is_autocommit() {
+        return Err(CommandJournalError::InputCommit);
+    }
     let Some(owner) = live_records(root, session)? else {
         return Ok(None);
     };
@@ -731,7 +763,7 @@ mod tests {
             root,
             std::sync::Arc::new(crate::trace::TraceStore::open(root)?),
         )?;
-        SessionInputQueue::open(root, "session", &submissions, &Default::default())
+        SessionInputQueue::open(root, "session", &submissions, root)
     }
 
     /// Create caller input without native delivery evidence.

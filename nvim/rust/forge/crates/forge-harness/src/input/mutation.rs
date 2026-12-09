@@ -17,7 +17,6 @@ pub(super) struct QueueMutation<'queue> {
 }
 
 enum Undo {
-    Replace(usize, Box<InputMessage>),
     Delivery(usize, Box<DeliveryUndo>),
     Content(usize, Box<ContentUndo>),
     Insert(usize, Box<InputMessage>, Option<String>),
@@ -49,7 +48,6 @@ impl<'queue> QueueMutation<'queue> {
                 Undo::Insert(_, message, submission) => {
                     Some((message.id.as_str(), submission.as_deref()))
                 }
-                Undo::Replace(_, message) => Some((message.id.as_str(), None)),
                 _ => None,
             })
             .collect()
@@ -96,12 +94,6 @@ impl<'queue> QueueMutation<'queue> {
     pub(super) fn insert(&mut self, index: usize, message: InputMessage) {
         self.snapshot.messages.insert(index, message);
         self.undo.push(Undo::Remove(index));
-    }
-
-    pub(super) fn replace(&mut self, index: usize, message: InputMessage) -> &mut InputMessage {
-        let previous = std::mem::replace(&mut self.snapshot.messages[index], message);
-        self.undo.push(Undo::Replace(index, Box::new(previous)));
-        &mut self.snapshot.messages[index]
     }
 
     pub(super) fn remove(&mut self, index: usize) -> &InputMessage {
@@ -176,7 +168,6 @@ impl Drop for QueueMutation<'_> {
         }
         for edit in self.undo.drain(..).rev() {
             match edit {
-                Undo::Replace(index, message) => self.snapshot.messages[index] = *message,
                 Undo::Delivery(index, prior) => {
                     self.snapshot.messages[index].restore_delivery(*prior)
                 }

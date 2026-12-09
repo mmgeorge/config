@@ -4,10 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    CheckEvent, CheckFinish, CheckFinishOrigin, CheckOwner, CheckRunState, CheckState,
-    ExchangeOwner, INVOCATION, PROGRESS,
-};
+use super::{CheckOwner, CheckRunState, CheckState, ExchangeOwner, INVOCATION, PROGRESS};
 use crate::{
     checks::CheckRun,
     storage::{
@@ -43,6 +40,12 @@ pub(in crate::storage::event_store) struct SavedCheck {
     pub(in crate::storage::event_store) state: CheckRunState,
     /// Admission timestamp used for display ordering.
     pub(in crate::storage::event_store) admitted_at_ms: i64,
+    /// First recorded process start.
+    pub(in crate::storage::event_store) started_at_ms: Option<i64>,
+    /// Process exit observed while collecting.
+    pub(in crate::storage::event_store) collected_at_ms: Option<i64>,
+    /// Exit code observed for a single command.
+    pub(in crate::storage::event_store) exit_code: Option<i32>,
     /// Result reference for a finished run.
     pub(in crate::storage::event_store) result: Option<FinishedCheck>,
 }
@@ -104,38 +107,122 @@ pub(in crate::storage::event_store) fn admit(
     Ok(())
 }
 
-/// Commit a validated transition in the same transaction as its lifecycle observation.
-pub(in crate::storage::event_store) fn transition(
+/// Insert a check under an exchange already authorized by its resident owner.
+pub(super) fn admit_live(
     connection: &Connection,
     owner: CheckOwner<'_>,
-    previous: CheckRunState,
-    next: CheckRunState,
-    result: Option<&FinishedCheck>,
+    admitted_at_ms: i64,
+    name: &str,
 ) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "check transition requires a transaction"
-    );
-    ensure!(
-        is_finished(next) == result.is_some(),
-        "check terminal state and result reference must be committed together"
-    );
+    let exchange_id = super::super::admission::row_id(owner.exchange.exchange_id)?;
+    connection.execute(
+        "INSERT INTO \"check\" (id, exchange_id, name, state, admitted_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            owner.check_id,
+            exchange_id,
+            name,
+            StateCode(CheckRunState::Command(CheckState::Pending)),
+            admitted_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Enter Running by the admitted check and exchange identities.
+pub(super) fn start(
+    connection: &Connection,
+    owner: CheckOwner<'_>,
+    started_at_ms: i64,
+) -> Result<()> {
     let updated = connection.execute(
-        "UPDATE \"check\" SET state = ?1, finished_at_ms = ?2, result_artifact_id = ?3
-         WHERE id = ?4 AND state = ?5 AND exchange_id = (
-             SELECT id FROM exchange WHERE id = ?6 AND session_id = ?7
+        "UPDATE \"check\"
+         SET state = CASE WHEN started_at_ms IS NULL THEN ?1 ELSE state END,
+             started_at_ms = COALESCE(started_at_ms, ?2)
+         WHERE id = ?3 AND exchange_id = ?4 AND (state = ?5 OR started_at_ms IS NOT NULL)",
+        params![
+            StateCode(CheckRunState::Command(CheckState::Running)),
+            started_at_ms,
+            owner.check_id,
+            owner.exchange.exchange_id,
+            StateCode(CheckRunState::Command(CheckState::Pending)),
+        ],
+    )?;
+    ensure!(updated == 1, "check is not admitted for start");
+    Ok(())
+}
+
+/// Enter collection while retaining the first process exit.
+pub(super) fn collect(
+    connection: &Connection,
+    owner: CheckOwner<'_>,
+    collected_at_ms: i64,
+    exit_code: Option<i32>,
+) -> Result<()> {
+    let updated = connection.execute(
+        "UPDATE \"check\"
+         SET state = CASE WHEN collected_at_ms IS NULL THEN ?1 ELSE state END,
+             collected_at_ms = COALESCE(collected_at_ms, ?2),
+             exit_code = ?3
+         WHERE id = ?4 AND exchange_id = ?5
+           AND (state = ?6 OR (collected_at_ms IS NOT NULL AND exit_code IS ?3))",
+        params![
+            StateCode(CheckRunState::Collecting),
+            collected_at_ms,
+            exit_code,
+            owner.check_id,
+            owner.exchange.exchange_id,
+            StateCode(CheckRunState::Command(CheckState::Running)),
+        ],
+    )?;
+    ensure!(
+        updated == 1,
+        "check cannot collect or its recorded exit code changed"
+    );
+    Ok(())
+}
+
+/// Write terminal facts, keeping the original completion time on an exact retry.
+pub(super) fn finish(
+    connection: &Connection,
+    owner: CheckOwner<'_>,
+    outcome: CheckState,
+    exit_code: Option<i32>,
+    facts: Option<&crate::buffer::projection::CheckRunFacts>,
+    result: &FinishedCheck,
+) -> Result<()> {
+    let next = CheckRunState::Command(outcome);
+    ensure!(
+        is_finished(next),
+        "check finish requires a terminal outcome"
+    );
+    let facts = facts.map(crate::codec::to_string).transpose()?;
+    let updated = connection.execute(
+        "UPDATE \"check\"
+         SET state = ?1, finished_at_ms = COALESCE(finished_at_ms, ?2),
+             result_artifact_id = ?3, exit_code = ?4, result_facts_json = ?5
+         WHERE id = ?6 AND exchange_id = ?7 AND (
+              (state IN (?8, ?9, ?10) AND (collected_at_ms IS NULL OR exit_code IS ?4))
+              OR (state = ?1 AND result_artifact_id = ?3 AND exit_code IS ?4
+                  AND result_facts_json IS ?5)
          )",
         params![
             StateCode(next),
-            result.map(|result| result.finished_at_ms),
-            result.map(|result| result.artifact_id),
+            result.finished_at_ms,
+            result.artifact_id,
+            exit_code,
+            facts,
             owner.check_id,
-            StateCode(previous),
             owner.exchange.exchange_id,
-            owner.exchange.session_id,
+            StateCode(CheckRunState::Command(CheckState::Pending)),
+            StateCode(CheckRunState::Command(CheckState::Running)),
+            StateCode(CheckRunState::Collecting),
         ],
     )?;
-    ensure!(updated == 1, "check state or ownership changed");
+    ensure!(
+        updated == 1,
+        "check finish conflicts with its current state or saved result"
+    );
     Ok(())
 }
 
@@ -146,7 +233,8 @@ pub(in crate::storage::event_store) fn current(
 ) -> Result<Option<SavedCheck>> {
     Ok(connection
         .query_row(
-            "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id
+            "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id,
+                    run.started_at_ms, run.collected_at_ms, run.exit_code
              FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
              WHERE run.id = ?1 AND run.exchange_id = ?2 AND exchange.session_id = ?3",
             params![
@@ -165,7 +253,8 @@ pub(in crate::storage::event_store) fn runs_in_order(
     owner: ExchangeOwner<'_>,
 ) -> Result<Vec<SavedCheck>> {
     let mut statement = connection.prepare_cached(
-        "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id
+        "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id,
+                    run.started_at_ms, run.collected_at_ms, run.exit_code
          FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
          WHERE run.exchange_id = ?1 AND exchange.session_id = ?2
          ORDER BY run.admitted_at_ms, run.id",
@@ -175,22 +264,17 @@ pub(in crate::storage::event_store) fn runs_in_order(
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Read work that can still block exchange settlement.
+/// Read the unfinished check rows owned by this exchange.
 pub(in crate::storage::event_store) fn outstanding(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
 ) -> Result<Vec<SavedCheck>> {
     let mut statement = connection.prepare_cached(
-        "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id
+        "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id,
+                    run.started_at_ms, run.collected_at_ms, run.exit_code
          FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
          WHERE run.exchange_id = ?1 AND exchange.session_id = ?2
            AND run.state IN (?3, ?4, ?5)
-           AND NOT EXISTS (
-               SELECT 1 FROM session_event AS retired
-               WHERE retired.item_id = run.id AND retired.session_id = ?2
-                 AND retired.exchange_id = ?1 AND retired.kind = 'check_retired'
-                 AND retired.kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished')
-           )
          ORDER BY run.admitted_at_ms, run.id",
     )?;
     Ok(statement
@@ -207,85 +291,22 @@ pub(in crate::storage::event_store) fn outstanding(
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Get collected result IDs in the order an unfinished exchange should replay them.
-///
-/// Acceptance by a prior owner leaves the result replayable. Explicit retirement and
-/// terminal diagnostics created by recovery remove its delivery authority.
-pub(in crate::storage::event_store) fn replayable_results(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-) -> Result<Vec<String>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT run.id FROM \"check\" AS run
-         JOIN exchange ON exchange.id = run.exchange_id
-         JOIN session_event AS finished ON finished.item_id = run.id
-           AND finished.session_id = exchange.session_id AND finished.exchange_id = exchange.id
-           AND finished.kind = 'check_finished'
-           AND finished.kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished')
-         WHERE run.exchange_id = ?1 AND exchange.session_id = ?2
-           AND exchange.state IN (?3, ?4, ?5)
-           AND run.state IN (?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-           AND exchange.history_disposition = ?15 AND exchange.retracted_at_ms IS NULL
-           AND run.result_artifact_id IS NOT NULL
-           AND COALESCE(json_extract(finished.details, '$.origin'), 'collected') = 'collected'
-           AND EXISTS (
-               SELECT 1 FROM artifact_reference AS receipt
-               WHERE receipt.owner_kind = 'check' AND receipt.owner_id = run.id AND receipt.role = 'tool_receipt'
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM session_event AS retired
-               WHERE retired.item_id = run.id AND retired.session_id = ?2
-                 AND retired.exchange_id = ?1 AND retired.kind = 'check_retired'
-                 AND retired.kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished')
-           )
-         ORDER BY run.admitted_at_ms, run.id",
-    )?;
-    Ok(statement
-        .query_map(
-            params![
-                owner.exchange_id,
-                owner.session_id,
-                StateCode(crate::exchange::ExchangeState::Queued),
-                StateCode(crate::exchange::ExchangeState::Running),
-                StateCode(crate::exchange::ExchangeState::Finalizing),
-                StateCode(CheckRunState::Command(CheckState::Passed)),
-                StateCode(CheckRunState::Command(CheckState::Failed)),
-                StateCode(CheckRunState::Command(CheckState::Blocked)),
-                StateCode(CheckRunState::Command(CheckState::Interrupted)),
-                StateCode(CheckRunState::Command(CheckState::Skipped)),
-                StateCode(CheckRunState::Command(CheckState::ConfigurationError)),
-                StateCode(CheckRunState::Command(CheckState::ExecutionError)),
-                StateCode(CheckRunState::Command(CheckState::Stale)),
-                StateCode(CheckRunState::Command(CheckState::Stopped)),
-                StateCode(crate::exchange::HistoryDisposition::Current),
-            ],
-            |row| row.get(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
 /// Apply committed check facts while the writer builds the collapsed summary.
 pub(in crate::storage::event_store) fn apply_summary(
     connection: &Connection,
     summary: &mut CompletedExchangeSummary,
 ) -> Result<()> {
     let mut statement = connection.prepare_cached(
-        "SELECT finished.details FROM \"check\" AS run
-         JOIN session_event AS finished ON finished.item_id = run.id
-           AND finished.exchange_id = run.exchange_id
-           AND finished.kind = 'check_finished'
-           AND finished.kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished')
-         WHERE run.exchange_id = ?1 AND run.result_artifact_id IS NOT NULL
-         ORDER BY run.admitted_at_ms, run.id",
+        "SELECT result_facts_json FROM \"check\"
+         WHERE exchange_id = ?1 AND result_facts_json IS NOT NULL
+         ORDER BY admitted_at_ms, id",
     )?;
     let mut rows = statement.query([summary.exchange_id])?;
     let mut facts = Vec::new();
     while let Some(row) = rows.next()? {
-        let details: String = row.get(0)?;
-        let finish: CheckFinish = crate::codec::from_str(&details)?;
-        if let Some(finish_facts) = finish.facts {
-            facts.push(finish_facts);
-        }
+        facts.push(crate::codec::from_str::<
+            crate::buffer::projection::CheckRunFacts,
+        >(&row.get::<_, String>(0)?)?);
     }
     let Some(group) = crate::buffer::projection::CheckRunFacts::settled(&facts) else {
         return Ok(());
@@ -303,10 +324,45 @@ pub(in crate::storage::event_store) fn apply_summary(
     Ok(())
 }
 
-/// Settle an admitted check whose worker was lost, preserving its saved progress for display.
-///
-/// The caller holds the session recovery authority and rolls back its transaction on error.
-/// The operational finish records that this result is ineligible for provider delivery.
+/// Close this exchange's unfinished check rows after acquiring a replacement owner.
+pub(in crate::storage::event_store) fn interrupt_detached_for_exchange(
+    connection: &Connection,
+    objects: &ObjectStore,
+    exchange: ExchangeOwner<'_>,
+    stopped: bool,
+    now_ms: i64,
+) -> Result<()> {
+    if stopped {
+        use crate::storage::pending_messages::{self, PendingPayload};
+        for message in pending_messages::load_for_recipient(connection, exchange.session_id)? {
+            let payload @ PendingPayload::Provider(_) = message.decode()? else {
+                continue;
+            };
+            let (input, _) = payload.into_input_and_source()?;
+            if input
+                .turn()
+                .check_results()
+                .any(|result| result.exchange_id == exchange.exchange_id)
+            {
+                pending_messages::remove(connection, exchange.session_id, &message.id)?;
+            }
+        }
+    }
+    for run in outstanding(connection, exchange)? {
+        interrupt_detached(
+            connection,
+            objects,
+            CheckOwner {
+                exchange,
+                check_id: &run.id,
+            },
+            now_ms,
+        )?;
+    }
+    Ok(())
+}
+
+/// Preserve saved progress when an admitted check loses its collection worker.
 pub(in crate::storage::event_store) fn interrupt_detached(
     connection: &Connection,
     objects: &ObjectStore,
@@ -344,39 +400,13 @@ pub(in crate::storage::event_store) fn interrupt_detached(
         }
     }
     let artifact = artifact_put(connection, objects, &crate::codec::to_vec(&run)?)?;
-    transition(
-        connection,
-        owner,
-        saved.state,
-        CheckRunState::Command(CheckState::Interrupted),
-        Some(&FinishedCheck {
-            finished_at_ms,
-            artifact_id: artifact.id,
-        }),
-    )?;
-    let exit_code = if saved.state == CheckRunState::Collecting {
-        owner
-            .history(connection)?
-            .into_iter()
-            .find_map(|entry| match entry.event {
-                CheckEvent::Collecting { exit_code } => Some(exit_code),
-                _ => None,
-            })
-            .context("recover collecting check without a process exit observation")?
-    } else {
-        None
-    };
-    owner.append(
+    owner.finish(
         connection,
         finished_at_ms,
-        "check_finished",
-        Some(&crate::codec::to_string(&CheckFinish {
-            outcome: CheckState::Interrupted,
-            exit_code,
-            diagnostic: None,
-            facts: Some(crate::buffer::projection::CheckRunFacts::capture(&run)),
-            origin: CheckFinishOrigin::OwnerLost,
-        })?),
+        CheckState::Interrupted,
+        saved.exit_code,
+        Some(&crate::buffer::projection::CheckRunFacts::capture(&run)),
+        artifact.id,
     )?;
     Ok(())
 }
@@ -430,6 +460,9 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<SavedCheck> {
         name: row.get(1)?,
         state,
         admitted_at_ms: row.get(3)?,
+        started_at_ms: row.get(6)?,
+        collected_at_ms: row.get(7)?,
+        exit_code: row.get(8)?,
         result,
     })
 }
@@ -470,7 +503,6 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let objects = ObjectStore::open(directory.path())?;
         let transaction = connection.transaction()?;
-        transaction.execute_batch("DROP TABLE session_event")?;
         admit(&transaction, check("second"), 20, "lint")?;
         admit(&transaction, check("first"), 20, "format")?;
         admit(&transaction, check("earliest"), 10, "compile")?;
@@ -480,12 +512,13 @@ mod tests {
             finished_at_ms: 21,
             artifact_id: artifact.id,
         };
-        transition(
+        finish(
             &transaction,
             check("earliest"),
-            CheckRunState::Command(CheckState::Pending),
-            CheckRunState::Command(CheckState::Interrupted),
-            Some(&result),
+            CheckState::Interrupted,
+            None,
+            None,
+            &result,
         )?;
         transaction.commit()?;
         let runs = runs_in_order(&connection, EXCHANGE)?;
@@ -511,6 +544,9 @@ mod tests {
                 name: "compile".into(),
                 state: CheckRunState::Command(CheckState::Interrupted),
                 admitted_at_ms: 10,
+                started_at_ms: None,
+                collected_at_ms: None,
+                exit_code: None,
                 result: Some(result),
             })
         );
@@ -519,25 +555,19 @@ mod tests {
 
     #[test]
     fn interrupted_collection_saves_a_display_result_without_delivery_authority() -> Result<()> {
+        use crate::checks::adapter::{
+            AdapterResult, TestItemId,
+            events::{CaseStatus, TestEvent, TestEventSink},
+        };
+
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
         let objects = ObjectStore::open(directory.path())?;
         let transaction = connection.transaction()?;
         let owner = check("collecting");
         admit(&transaction, owner, 10, "lint")?;
-        transition(
-            &transaction,
-            owner,
-            CheckRunState::Command(CheckState::Pending),
-            CheckRunState::Collecting,
-            None,
-        )?;
-        owner.append(
-            &transaction,
-            11,
-            "check_collecting",
-            Some(r#"{"exit_code":1}"#),
-        )?;
+        start(&transaction, owner, 10)?;
+        collect(&transaction, owner, 11, Some(1))?;
         let pending = check_run(owner.check_id, CheckState::Running, None)?;
         reference_put(
             &transaction,
@@ -552,6 +582,37 @@ mod tests {
             &crate::codec::to_vec(&pending)?,
         )?;
         record_tool_receipt(&transaction, &objects, owner)?;
+
+        let mut observed = pending;
+        let command: crate::checks::CommandCheck = serde_json::from_value(serde_json::json!({
+            "id": "cases", "command": "test", "state": "running", "selected": true,
+            "started_at_ms": 10, "stdout": "unused.stdout", "stderr": "unused.stderr",
+            "output": "unused.log", "output_bytes": 0, "preview": "",
+        }))?;
+        let mut collected = command.clone();
+        collected.id = "lint".into();
+        collected.state = CheckState::Passed;
+        collected.completed_at_ms = Some(11);
+        let mut executing = command;
+        let passed = TestItemId::try_from("passed-case".to_owned())?;
+        let pending = "pending-case".to_owned().try_into()?;
+        let mut events = TestEventSink::new(Default::default(), directory.path())?;
+        events.accept(TestEvent::Plan {
+            cases: vec![passed.clone(), pending],
+            widened: None,
+            items: Vec::new(),
+        })?;
+        events.accept(TestEvent::Started { id: passed.clone() })?;
+        events.accept(TestEvent::Finished {
+            id: passed,
+            status: CaseStatus::Passed,
+            duration_ms: Some(1),
+            failures: Vec::new(),
+        })?;
+        executing.result = Some(AdapterResult::Tests(events.finish(None, true)));
+        observed.commands.extend([collected, executing]);
+        assert!(super::super::runtime::write(&transaction, &objects, &observed)?.is_empty());
+
         interrupt_detached(&transaction, &objects, owner, 20)?;
         interrupt_detached(&transaction, &objects, owner, 21)?;
         transaction.commit()?;
@@ -562,71 +623,70 @@ mod tests {
             .context("missing interrupted result")?;
         assert_eq!(result.state, CheckState::Interrupted);
         assert_eq!(result.completed_at_ms, Some(20));
-        let history = owner.history(&connection)?;
-        let [_, finished] = history.as_slice() else {
-            anyhow::bail!("expected one collection observation and one recovered finish");
-        };
-        let CheckEvent::Finished(finish) = &finished.event else {
-            anyhow::bail!("expected an interrupted check finish");
-        };
-        assert_eq!(finish.outcome, CheckState::Interrupted);
-        assert_eq!(finish.exit_code, Some(1));
-        assert_eq!(finish.origin, CheckFinishOrigin::OwnerLost);
-        assert!(finish.facts.is_some());
-        assert!(replayable_results(&connection, EXCHANGE)?.is_empty());
+        assert_eq!(result.commands[0].state, CheckState::Passed);
+        assert_eq!(result.commands[0].completed_at_ms, Some(11));
+        assert_eq!(result.commands[1].state, CheckState::Interrupted);
+        assert_eq!(result.commands[1].completed_at_ms, Some(20));
+        let cases = &result.commands[1]
+            .result
+            .as_ref()
+            .and_then(AdapterResult::tests)
+            .context("saved cases")?
+            .cases;
+        assert_eq!(cases[0].status, Some(CaseStatus::Passed));
+        assert_eq!(cases[1].status, None);
+        assert_eq!(saved.exit_code, Some(1));
+        assert_eq!(saved.collected_at_ms, Some(11));
+        assert!(
+            crate::storage::pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?
+                .is_empty()
+        );
         Ok(())
     }
 
     #[test]
-    fn accepted_check_result_stays_replayable_until_retired_or_exchange_completed() -> Result<()> {
+    fn result_and_owed_message_commit_together() -> Result<()> {
+        use crate::storage::pending_messages;
+
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
         let objects = ObjectStore::open(directory.path())?;
+        let owner = check("lint");
+        let mut run = check_run(owner.check_id, CheckState::Running, None)?;
         let transaction = connection.transaction()?;
-        for (id, admitted_at_ms) in [("second", 11), ("first", 10)] {
-            let owner = check(id);
-            admit(&transaction, owner, admitted_at_ms, "lint")?;
-            let run = check_run(id, CheckState::Passed, Some(20))?;
-            let artifact = artifact_put(&transaction, &objects, &crate::codec::to_vec(&run)?)?;
-            transition(
-                &transaction,
-                owner,
-                CheckRunState::Command(CheckState::Pending),
-                CheckRunState::Command(CheckState::Passed),
-                Some(&FinishedCheck {
-                    finished_at_ms: 20,
-                    artifact_id: artifact.id,
-                }),
-            )?;
-            owner.append(
-                &transaction,
-                20,
-                "check_finished",
-                Some(&crate::codec::to_string(&CheckFinish {
-                    outcome: CheckState::Passed,
-                    exit_code: None,
-                    diagnostic: None,
-                    facts: Some(crate::buffer::projection::CheckRunFacts::capture(&run)),
-                    origin: CheckFinishOrigin::Collected,
-                })?),
-            )?;
-            record_tool_receipt(&transaction, &objects, owner)?;
-            owner.append(&transaction, 21, "check_result_delivered", None)?;
-        }
-        assert_eq!(
-            replayable_results(&transaction, EXCHANGE)?,
-            ["first", "second"]
-        );
-        check("first").append(&transaction, 22, "check_retired", None)?;
-        assert_eq!(replayable_results(&transaction, EXCHANGE)?, ["second"]);
-        transaction.execute(
-            "UPDATE exchange SET state = ?1, closed_at_ms = 23 WHERE id = ?2",
-            params![
-                StateCode(crate::exchange::ExchangeState::Complete),
-                EXCHANGE.exchange_id
-            ],
+        super::super::runtime::write(&transaction, &objects, &run)?;
+        record_tool_receipt(&transaction, &objects, owner)?;
+        transaction.commit()?;
+
+        run.state = CheckState::Passed;
+        run.completed_at_ms = Some(20);
+        connection.execute_batch(
+            "CREATE TRIGGER reject_pending BEFORE INSERT ON pending_messages
+             BEGIN SELECT RAISE(ABORT, 'fixture rejects pending message'); END;",
         )?;
-        assert!(replayable_results(&transaction, EXCHANGE)?.is_empty());
+        let transaction = connection.transaction()?;
+        assert!(super::super::runtime::write(&transaction, &objects, &run).is_err());
+        transaction.rollback()?;
+        assert!(current(&connection, owner)?.unwrap().result.is_none());
+        assert!(pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?.is_empty());
+        connection.execute_batch("DROP TRIGGER reject_pending")?;
+
+        let transaction = connection.transaction()?;
+        assert_eq!(
+            super::super::runtime::write(&transaction, &objects, &run)?.len(),
+            1
+        );
+        transaction.commit()?;
+        assert!(current(&connection, owner)?.unwrap().result.is_some());
+        let pending = pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?;
+        let [result] = pending.as_slice() else {
+            anyhow::bail!("expected one queued check result");
+        };
+        pending_messages::remove(&connection, EXCHANGE.session_id, &result.id)?;
+        let transaction = connection.transaction()?;
+        assert!(super::super::runtime::write(&transaction, &objects, &run)?.is_empty());
+        transaction.commit()?;
+        assert!(pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?.is_empty());
         Ok(())
     }
 
@@ -655,7 +715,7 @@ mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v109.sql"))?;
+        connection.execute_batch(include_str!("../schema_v110.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                  id, workspace_path, name, session_type, provider, settings, deleted,

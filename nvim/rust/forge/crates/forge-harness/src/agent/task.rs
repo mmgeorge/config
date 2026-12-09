@@ -52,6 +52,16 @@ pub struct AgentMessage {
     pub created_at_ms: i64,
 }
 
+impl AgentMessage {
+    /// Address a managed send across all recipient inboxes.
+    pub(crate) fn pending_id(recipient: &str, operation_id: &str) -> String {
+        format!(
+            "managed-message:{}:{recipient}:{operation_id}",
+            recipient.chars().count()
+        )
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Separates one child task's execution and parent delivery from the reusable identity.
 pub struct AgentTask {
@@ -92,6 +102,11 @@ pub struct AgentTask {
 }
 
 impl AgentTask {
+    /// Address the pending report for the child exchange that produced it.
+    pub(crate) fn report_id(exchange_id: &str) -> String {
+        format!("child-report:{exchange_id}")
+    }
+
     /// Report whether this settled task's result wakes its waiting parent for a continuation.
     ///
     /// A child the parent's own model interrupted does not, because the model decided that
@@ -106,8 +121,7 @@ impl AgentTask {
     /// Tell the model, with the next prompt after a request the user stopped, that this child
     /// was cancelled with that request, so it neither waits for the child nor reports it.
     pub const STOPPED_REQUEST_CANCELLATION: &str = "Cancelled when the user stopped the request \
-        that started it. This agent will not report; do not wait for it or resume its task \
-        unless the user asks.";
+        that started it. This agent will not report on that task.";
 }
 
 #[cfg(test)]

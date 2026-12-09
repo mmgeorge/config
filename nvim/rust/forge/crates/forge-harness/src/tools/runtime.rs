@@ -2,7 +2,7 @@ use super::{ControlToolInvocation, apply_invocation};
 use crate::plan::{PlanDocument, PlanState};
 use crate::provider::{PromptMode, ProviderCompletion};
 use crate::tools::ToolResult as Result;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,7 +17,6 @@ pub struct ControlTurnContext {
     /// Commit live callback effects before acknowledging the native tool call.
     pub(crate) live_host_effects: Option<crate::provider::LiveHostEffectSender>,
     /// Retain registered native-child physical facts on its binding-owned observation channel.
-    pub(crate) observed_file_changes: Option<crate::provider::HarnessEventSink>,
     pub(crate) question_exchange_id: Option<String>,
     /// Authenticated provider invocation bound by the host control endpoint.
     pub(crate) question_invocation: Option<crate::provider::InvocationScope>,
@@ -90,76 +89,6 @@ pub(crate) struct ProviderExecutionPreview {
 }
 
 impl ControlTurnContext {
-    /// Fork independent native-child tool ownership after exact original registration and sink validation.
-    pub(crate) fn fork_observed(
-        &self,
-        association: &crate::provider::ObservedAgentAssociation,
-        sink: crate::provider::HarnessEventSink,
-    ) -> std::result::Result<Self, crate::provider::ProviderError> {
-        let rejected = || {
-            crate::provider::ProviderError::Observation(
-                forge_provider_api::ObservationFailure::ownership_conflict(),
-            )
-        };
-        let scope = association.turn().cloned().ok_or_else(rejected)?;
-        if self.question_invocation.as_ref() != Some(association.parent())
-            || sink.scope().invocation() != Some(&scope)
-        {
-            return Err(rejected());
-        }
-        let mut context = self.clone();
-        context.provider_completion = Arc::default();
-        context.lsp = self
-            .lsp
-            .as_ref()
-            .map(|lsp| lsp.fork_observed(&scope))
-            .transpose()
-            .map_err(|error| {
-                crate::provider::lifecycle_error::classify_source(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    error.as_ref(),
-                )
-            })?;
-        context.repository = self
-            .repository
-            .as_ref()
-            .map(|repository| repository.fork_observed(&scope))
-            .transpose()
-            .map_err(|error| {
-                crate::provider::lifecycle_error::classify_source(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    error.as_ref(),
-                )
-            })?;
-        context.question_invocation = Some(scope.clone());
-        context.question_exchange_id = Some(scope.exchange_id.to_string());
-        context.live_host_effects = None;
-        context.observed_file_changes = Some(sink);
-        context.submission_cancelled = None;
-        context.task_permit = self.current_task_permit().map_err(|error| {
-            crate::provider::lifecycle_error::classify_source(
-                forge_provider_api::ProviderOperation::TurnStart,
-                error.as_ref(),
-            )
-        })?;
-        context.task_authority_progress = self
-            .task_authority_progress
-            .as_ref()
-            .zip(context.task_permit.as_ref())
-            .map(|(progress, permit)| Arc::new(progress.fork(permit.clone())));
-        context.task_start = None;
-        context.agent = None;
-        context.questions = None;
-        context.question_events = None;
-        context.checks = None;
-        context.execution = None;
-        context.plan_authoring = None;
-        context.submission_log = None;
-        context.file_permissions = None;
-        context.tool_watchdog = None;
-        Ok(context)
-    }
-
     /// Install one shared revision handle before permission and tool contexts are cloned.
     pub(crate) fn bind_task_authority_progress(&mut self) {
         if self.task_authority_progress.is_none() {
@@ -276,7 +205,6 @@ impl ControlTurnContext {
             questions: None,
             question_events: None,
             live_host_effects: None,
-            observed_file_changes: None,
             question_exchange_id: None,
             question_invocation: None,
             question_discussion: false,
@@ -322,7 +250,6 @@ pub struct ControlToolRuntime {
     pub(super) plan_document: Option<PlanDocument>,
     pub(super) terminal: bool,
     pub(super) completion: Option<(String, String)>,
-    pub(super) inspected: BTreeMap<String, String>,
 }
 
 /// Returns one accepted invocation or an idempotent provider-visible result.
@@ -341,7 +268,6 @@ impl ControlToolRuntime {
             context,
             terminal: false,
             completion: None,
-            inspected: BTreeMap::new(),
         }
     }
 
@@ -354,14 +280,6 @@ impl ControlToolRuntime {
                 "{}",
                 super::unavailable_tool_reason(&invocation.name)
             );
-        }
-        if self.context.observed_file_changes.is_some()
-            && !(super::lsp::is_tool(&invocation.name)
-                || super::repository::is_tool(&invocation.name))
-        {
-            return Err(crate::tools::ToolError::Rejected(
-                "Native child context does not authorize parent workflow controls.".into(),
-            ));
         }
         self.context.task_permit = self.context.current_task_permit()?;
         if let Some(authority) = super::TaskAuthority::capture(&self.context) {
@@ -1054,9 +972,9 @@ mod test {
         store.save_plan(&plan.record).unwrap();
         let previous = controller.current().unwrap().unwrap();
         let record: crate::plan::PlanExecutionRecord = serde_json::from_value(json!({
-            "id":"execution", "session_id":"session", "plan_id":"plan",
+            "id":"execution", "session_id":"session", "plan_id":plan.record.id,
             "state":"active", "phase":"implement", "original_revision":1,"revision":1,
-            "generation":2, "baseline_checkpoint":"captured-before-provider",
+            "generation":2,
             "lifecycle":[],"findings":[],
             "progress":crate::plan::execution::SemanticProgress::default(),
             "verification":[],"revision_history":[],"resume_after_review":false,
@@ -1134,7 +1052,6 @@ mod test {
             questions: None,
             question_events: None,
             live_host_effects: None,
-            observed_file_changes: None,
             question_exchange_id: None,
             question_invocation: None,
             question_discussion: false,

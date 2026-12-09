@@ -5,17 +5,15 @@
 //! one named thread. Callers queue commands; the thread drains the queue, runs every queued
 //! command inside one transaction, and commits once, so a burst of writes shares one sync.
 //!
-//! Two kinds of command exist. An awaited command returns only after its batch commits, and
-//! reports its own failure to its caller. A write-behind command returns a [`WriteTicket`] at
-//! once; its caller has already shown the content and accepts that a crash loses the queued
-//! tail. A failed write-behind command fences its [`WriteScope`], which skips every later
-//! write-behind command in that scope, so the saved state always stays a prefix of what was
-//! shown.
+//! Commands return their outputs only after their batch commits. A command whose rollback can
+//! be verified leaves its scope available for retry. When the writer cannot establish the
+//! durable result, it fences the affected scope before reporting the failure.
 //!
 //! The API blocks on standard-library primitives. Async callers wrap the blocking calls in
 //! `tokio::task::spawn_blocking`.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc},
@@ -26,11 +24,9 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use super::SqliteStore;
+use super::pending_messages::{self, PendingInbox, PendingInboxes, PendingMessage};
 
-/// How many write-behind commands may queue before `enqueue` waits for the writer.
-const WRITE_BEHIND_HIGH_WATER: usize = 256;
-
-/// Name the state whose saved prefix a failed write-behind command ends.
+/// Name the state protected by a write fence.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WriteScope {
     Session(String),
@@ -46,22 +42,53 @@ impl std::fmt::Display for WriteScope {
 
 /// Report that a scope's saved state stopped at an earlier write.
 #[derive(Clone, Debug, thiserror::Error)]
-#[error("history write-behind failed for {scope}: {reason}")]
-pub(crate) struct WriteBehindFailure {
+#[error("history write failed for {scope}: {reason}")]
+pub(crate) struct HistoryWriteFailure {
     scope: WriteScope,
     reason: String,
-}
-
-/// Identify one queued write-behind command to a caller that later waits for it.
-#[derive(Clone, Debug)]
-pub(crate) struct WriteTicket {
-    sequence: u64,
-    scope: WriteScope,
 }
 
 /// Lend the batch transaction to one command. The command runs inside its own savepoint.
 pub(crate) struct HistoryTransaction<'batch> {
     connection: &'batch Connection,
+    pending_changes: RefCell<Vec<PendingChange>>,
+}
+
+enum PendingChange {
+    Enqueued(PendingMessage),
+    Removed { session_id: String, id: String },
+}
+
+impl HistoryTransaction<'_> {
+    /// Insert owed input with its source and publish it in writer commit order.
+    pub(crate) fn enqueue_pending(&self, message: PendingMessage) -> Result<()> {
+        pending_messages::enqueue(self.connection, &message)?;
+        self.pending_changes
+            .borrow_mut()
+            .push(PendingChange::Enqueued(message));
+        Ok(())
+    }
+
+    /// Reuse the same pending input when a source retries its exact dispatch admission.
+    pub(crate) fn ensure_pending(&self, message: PendingMessage) -> Result<()> {
+        pending_messages::ensure_pending(self.connection, &message)?;
+        self.pending_changes
+            .borrow_mut()
+            .push(PendingChange::Enqueued(message));
+        Ok(())
+    }
+
+    /// Delete an accepted input and retire the resident copy after commit.
+    pub(crate) fn remove_pending(&self, session_id: &str, id: &str) -> Result<()> {
+        pending_messages::remove(self.connection, session_id, id)?;
+        self.pending_changes
+            .borrow_mut()
+            .push(PendingChange::Removed {
+                session_id: session_id.to_owned(),
+                id: id.to_owned(),
+            });
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for HistoryTransaction<'_> {
@@ -72,15 +99,13 @@ impl std::ops::Deref for HistoryTransaction<'_> {
 }
 
 type TransactionCommand = Box<dyn FnOnce(&HistoryTransaction<'_>) -> Result<()> + Send>;
+type CommandSettlement = Box<dyn FnOnce(Result<()>) + Send>;
 
 enum QueuedCommand {
-    WriteBehind {
-        ticket: WriteTicket,
-        work: TransactionCommand,
-    },
     Awaited {
+        scope: Option<WriteScope>,
         run: TransactionCommand,
-        settle: Box<dyn FnOnce(Result<()>) + Send>,
+        settle: CommandSettlement,
     },
     /// A caller waiting to borrow the store between batches.
     Lend(LendOffer),
@@ -208,11 +233,7 @@ impl Drop for WriterLease {
 #[derive(Default)]
 struct WriterQueue {
     commands: VecDeque<QueuedCommand>,
-    queued_write_behind: usize,
-    issued: u64,
-    /// Every ticket at or below this sequence committed, failed, or was skipped.
-    settled: u64,
-    failure: HashMap<WriteScope, WriteBehindFailure>,
+    failure: HashMap<WriteScope, HistoryWriteFailure>,
     closing: bool,
     stopped: bool,
 }
@@ -221,12 +242,11 @@ struct WriterShared {
     queue: Mutex<WriterQueue>,
     /// Wakes the writer thread for new work or closing.
     work: Condvar,
-    /// Wakes callers waiting for the watermark, queue capacity, or thread exit.
-    progress: Condvar,
     /// Counts failed scopes, so a watcher that subscribes late still observes a failure.
     failed: tokio::sync::watch::Sender<u64>,
     /// Advance after a batch changes durable history.
     committed: tokio::sync::watch::Sender<u64>,
+    pending_inboxes: PendingInboxes,
 }
 
 impl WriterShared {
@@ -303,9 +323,9 @@ impl HistoryWriter {
         let shared = Arc::new(WriterShared {
             queue: Mutex::new(WriterQueue::default()),
             work: Condvar::new(),
-            progress: Condvar::new(),
             failed: tokio::sync::watch::Sender::new(0),
             committed: tokio::sync::watch::Sender::new(0),
+            pending_inboxes: PendingInboxes::default(),
         });
         let (opened, open_result) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
@@ -363,45 +383,36 @@ impl HistoryWriter {
         &self.thread.shared
     }
 
-    /// Queue one write-behind command and return without waiting for its commit.
-    pub(crate) fn enqueue(
+    /// Attach one owner to its committed pending inputs and change notifications.
+    pub(crate) fn attach_pending(
         &self,
-        scope: WriteScope,
-        command: impl FnOnce(&HistoryTransaction<'_>) -> Result<()> + Send + 'static,
-    ) -> Result<WriteTicket, WriteBehindFailure> {
-        let shared = self.shared();
-        let mut queue = shared.lock();
-        // A lease holder cannot wait for capacity: the writer drains nothing until the lease
-        // returns.
-        let may_wait = !LEASE_HELD.with(std::cell::Cell::get);
-        while may_wait && queue.queued_write_behind >= WRITE_BEHIND_HIGH_WATER && !queue.stopped {
-            queue = shared
-                .progress
-                .wait(queue)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        if let Some(failure) = queue.failure.get(&scope) {
-            return Err(failure.clone());
-        }
-        if queue.closing || queue.stopped {
-            return Err(WriteBehindFailure {
-                scope,
-                reason: "the history writer is closed".into(),
-            });
-        }
-        queue.issued += 1;
-        let ticket = WriteTicket {
-            sequence: queue.issued,
-            scope,
-        };
-        queue.commands.push_back(QueuedCommand::WriteBehind {
-            ticket: ticket.clone(),
-            work: Box::new(command),
-        });
-        queue.queued_write_behind += 1;
-        drop(queue);
-        shared.work.notify_one();
-        Ok(ticket)
+        session_id: &str,
+        changed: Arc<tokio::sync::Notify>,
+    ) -> Result<Arc<PendingInbox>> {
+        let lease = self.lease()?;
+        self.shared()
+            .pending_inboxes
+            .attach(lease.connection(), session_id, changed)
+    }
+
+    /// Get a recipient's committed inbox when its owner is attached.
+    pub(crate) fn pending(&self, session_id: &str) -> Option<Arc<PendingInbox>> {
+        self.shared().pending_inboxes.owner(session_id)
+    }
+
+    /// Publish a committed input from a source that owns a writer lease.
+    ///
+    /// Keep the lease through publication so a later writer batch or attachment
+    /// observes the same order as the committed rows.
+    pub(crate) fn publish_pending(&self, message: PendingMessage) {
+        self.shared().pending_inboxes.publish(message);
+    }
+
+    /// Publish a committed queue deletion while holding the source writer lease.
+    pub(crate) fn publish_pending_removed(&self, recipient_session_id: &str, id: &str) {
+        self.shared()
+            .pending_inboxes
+            .publish_removed(recipient_session_id, id);
     }
 
     /// Run one command in the next batch and return its output after that batch commits.
@@ -409,10 +420,96 @@ impl HistoryWriter {
         &self,
         command: impl FnOnce(&HistoryTransaction<'_>) -> Result<Output> + Send + 'static,
     ) -> Result<Output> {
+        self.commit_with_scope(None, command)
+    }
+
+    /// Wait for a live write whose owner can retry a confirmed rollback.
+    pub(crate) fn commit_scoped<Output: Send + 'static>(
+        &self,
+        scope: WriteScope,
+        command: impl FnOnce(&HistoryTransaction<'_>) -> Result<Output> + Send + 'static,
+    ) -> Result<Output> {
+        self.commit_with_scope(Some(scope), command)
+    }
+
+    /// Commit one transaction over borrowed resident facts in writer queue order.
+    /// Publish its inbox edits while the lease still excludes other writers.
+    pub(crate) fn commit_borrowed<Output>(
+        &self,
+        scope: WriteScope,
+        command: impl FnOnce(&HistoryTransaction<'_>) -> Result<Output>,
+    ) -> Result<Output> {
+        self.commit_borrowed_then(Some(scope), command, |_| {})
+    }
+
+    /// Publish a prepared resident value after commit and before returning the writer lease.
+    pub(super) fn commit_borrowed_then<Output>(
+        &self,
+        scope: Option<WriteScope>,
+        command: impl FnOnce(&HistoryTransaction<'_>) -> Result<Output>,
+        publish: impl FnOnce(&Output),
+    ) -> Result<Output> {
+        off_worker(|| {
+            let mut lease = self.connection()?;
+            if let Some(failure) = scope.as_ref().and_then(|scope| self.failure(scope)) {
+                return Err(failure.into());
+            }
+            let write = lease
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .context("begin history write")?;
+            let connection: &Connection = &write;
+            let transaction = HistoryTransaction {
+                connection,
+                pending_changes: RefCell::new(Vec::new()),
+            };
+            let changed = connection.total_changes();
+            let output = match command(&transaction) {
+                Ok(output) => output,
+                Err(error) => {
+                    if !connection.is_autocommit()
+                        && let Err(rollback) = connection.execute_batch("ROLLBACK")
+                    {
+                        let error = error.context(SavepointRollbackFailure(rollback));
+                        if let Some(scope) = scope {
+                            self.fence_scope(scope, format!("{error:#}"));
+                        }
+                        return Err(error);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Err(error) = connection
+                .execute_batch("COMMIT")
+                .context("commit history write")
+            {
+                if let Err(rollback) = connection.execute_batch("ROLLBACK") {
+                    let error = error.context(SavepointRollbackFailure(rollback));
+                    if let Some(scope) = scope {
+                        self.fence_scope(scope, format!("{error:#}"));
+                    }
+                    return Err(error);
+                }
+                return Err(error);
+            }
+            publish(&output);
+            publish_pending_changes(self.shared(), transaction.pending_changes.into_inner());
+            if changed != connection.total_changes() {
+                self.publish_commit();
+            }
+            Ok(output)
+        })
+    }
+
+    fn commit_with_scope<Output: Send + 'static>(
+        &self,
+        scope: Option<WriteScope>,
+        command: impl FnOnce(&HistoryTransaction<'_>) -> Result<Output> + Send + 'static,
+    ) -> Result<Output> {
         let output = Arc::new(Mutex::new(None));
         let written = output.clone();
         let (settled, settlement) = mpsc::sync_channel(1);
         self.push(QueuedCommand::Awaited {
+            scope,
             run: Box::new(move |transaction| {
                 let value = command(transaction)?;
                 *written
@@ -514,46 +611,15 @@ impl HistoryWriter {
         Ok(())
     }
 
-    /// Wait until the ticket's command settled, and report a failure of its scope.
-    pub(crate) fn wait_committed(&self, ticket: &WriteTicket) -> Result<(), WriteBehindFailure> {
-        let queue = self.wait_settled(ticket.sequence);
-        match queue.failure.get(&ticket.scope) {
-            Some(failure) => Err(failure.clone()),
-            None if queue.settled < ticket.sequence => Err(WriteBehindFailure {
-                scope: ticket.scope.clone(),
-                reason: "the history writer stopped before this write committed".into(),
-            }),
-            None => Ok(()),
-        }
-    }
-
-    /// Wait until every write-behind command queued so far has settled. A reader on another
-    /// connection calls this before a read that must include content already shown.
-    pub(crate) fn barrier(&self) {
-        // A lease holder is already ordered after every earlier command, and the writer
-        // cannot settle later ones until the lease returns.
-        if LEASE_HELD.with(std::cell::Cell::get) {
-            return;
-        }
-        let issued = self.shared().lock().issued;
-        drop(self.wait_settled(issued));
-    }
-
-    fn wait_settled(&self, sequence: u64) -> MutexGuard<'_, WriterQueue> {
-        let shared = self.shared();
-        let mut queue = shared.lock();
-        while queue.settled < sequence && !queue.stopped {
-            queue = shared
-                .progress
-                .wait(queue)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        queue
-    }
-
     /// Get the failure that ended a scope's saved prefix, if any.
-    pub(crate) fn failure(&self, scope: &WriteScope) -> Option<WriteBehindFailure> {
+    pub(crate) fn failure(&self, scope: &WriteScope) -> Option<HistoryWriteFailure> {
         self.shared().lock().failure.get(scope).cloned()
+    }
+
+    /// Stop later writes to a scope whose commit could not be verified or rolled back.
+    fn fence_scope(&self, scope: WriteScope, reason: String) {
+        let shared = self.shared();
+        fence_scopes(shared, vec![(scope, reason)]);
     }
 
     /// Watch the count of failed scopes. A watcher then asks `failure` about its own scope.
@@ -601,9 +667,6 @@ impl Drop for StoppedOnExit {
         let mut queue = self.0.lock();
         queue.stopped = true;
         queue.commands.clear();
-        queue.queued_write_behind = 0;
-        drop(queue);
-        self.0.progress.notify_all();
     }
 }
 
@@ -640,200 +703,171 @@ fn run(mut store: SqliteStore, shared: &WriterShared) {
     }
 }
 
-/// Recognize a lock timeout, which leaves the database unchanged and is worth retrying.
-fn is_busy(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    )
-}
-
-/// Run one batch in one transaction, then publish, settle, and advance the watermark.
+/// Run one batch in one transaction and publish its effects before acknowledging callers.
 fn run_batch(
     store: &SqliteStore,
     shared: &WriterShared,
     batch: Vec<QueuedCommand>,
-    mut fenced: std::collections::HashSet<WriteScope>,
+    fenced: std::collections::HashSet<WriteScope>,
 ) {
     let connection: &Connection = store.connection();
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
-        let busy = is_busy(&error);
-        let reason = format!(
-            "{:#}",
-            anyhow::Error::from(error).context("begin history batch")
-        );
-        let mut retained = Vec::new();
-        let mut failures = Vec::new();
-        let mut settled = 0;
+        let reason = anyhow::Error::from(error).context("begin history batch");
         for command in batch {
-            match command {
-                QueuedCommand::Awaited { settle, .. } => settle(Err(anyhow::anyhow!("{reason}"))),
-                // A lock timeout changed nothing, so the shown content stays queued.
-                QueuedCommand::WriteBehind { .. } if busy => retained.push(command),
-                QueuedCommand::WriteBehind { ticket, .. } => {
-                    settled = settled.max(ticket.sequence);
-                    failures.push(ticket.scope);
-                }
-                QueuedCommand::Lend(_) => unreachable!("a batch holds no lease"),
-            }
+            let QueuedCommand::Awaited { settle, .. } = command else {
+                unreachable!("a batch holds no lease");
+            };
+            settle(Err(anyhow::anyhow!("{reason:#}")));
         }
-        let mut queue = shared.lock();
-        for command in retained.into_iter().rev() {
-            queue.commands.push_front(command);
-        }
-        finish_batch(shared, queue, settled, 0, failures, &reason);
         return;
     }
 
-    let transaction = HistoryTransaction { connection };
-    let mut settled = 0;
-    let mut write_behind = 0;
-    let mut failures: Vec<(WriteScope, String)> = Vec::new();
-    let mut committed_scopes = Vec::new();
+    // Prepare each command in its savepoint and collect the acknowledgements.
+    let transaction = HistoryTransaction {
+        connection,
+        pending_changes: RefCell::new(Vec::new()),
+    };
     let mut awaiting = Vec::new();
+    let mut unconfirmed_rollback = None;
     let mut changed = false;
     for command in batch {
-        match command {
-            QueuedCommand::WriteBehind { ticket, work } => {
-                settled = settled.max(ticket.sequence);
-                write_behind += 1;
-                if fenced.contains(&ticket.scope) {
-                    continue;
-                }
-                let before = connection.total_changes();
-                let result = in_savepoint(connection, || work(&transaction));
-                match result {
-                    Ok(()) => {
-                        changed |= connection.total_changes() != before;
-                        committed_scopes.push(ticket.scope);
-                    }
-                    Err(error) => {
-                        fenced.insert(ticket.scope.clone());
-                        failures.push((ticket.scope, format!("{error:#}")));
-                    }
-                }
+        let QueuedCommand::Awaited { scope, run, settle } = command else {
+            unreachable!("a batch holds no lease");
+        };
+        if unconfirmed_rollback.is_some() {
+            settle(Err(anyhow::anyhow!("history batch lost its transaction")));
+            continue;
+        }
+        if let Some(scope) = &scope
+            && fenced.contains(scope)
+        {
+            settle(Err(anyhow::anyhow!(
+                "{scope} has an unresolved history write"
+            )));
+            continue;
+        }
+        let before = connection.total_changes();
+        match run_transaction_command(&transaction, run) {
+            Ok(()) => {
+                changed |= connection.total_changes() != before;
+                awaiting.push((scope, settle));
             }
-            QueuedCommand::Awaited { run, settle } => {
-                let before = connection.total_changes();
-                match in_savepoint(connection, || run(&transaction)) {
-                    Ok(()) => {
-                        changed |= connection.total_changes() != before;
-                        awaiting.push(settle);
-                    }
-                    Err(error) => settle(Err(error)),
-                }
+            Err(error) if error.downcast_ref::<SavepointRollbackFailure>().is_some() => {
+                unconfirmed_rollback = Some((scope, error, settle));
             }
-            QueuedCommand::Lend(_) => unreachable!("a batch holds no lease"),
+            Err(error) => settle(Err(error)),
         }
     }
 
-    if let Err(error) = connection.execute_batch("COMMIT") {
-        let _ = connection.execute_batch("ROLLBACK");
-        let reason = format!(
-            "{:#}",
-            anyhow::Error::from(error).context("commit history batch")
-        );
-        for settle in awaiting {
+    // Resolve the durability of the batch before publishing or fencing its scopes.
+    let commit = if unconfirmed_rollback.is_some() {
+        Err(anyhow::anyhow!("history batch lost its transaction"))
+    } else {
+        connection
+            .execute_batch("COMMIT")
+            .context("commit history batch")
+    };
+    if let Err(error) = commit {
+        let rolled_back = connection.execute_batch("ROLLBACK").is_ok()
+            || (unconfirmed_rollback.is_some() && connection.is_autocommit());
+        let reason = format!("{error:#}");
+        if !rolled_back {
+            let mut failures: Vec<_> = awaiting
+                .iter()
+                .filter_map(|(scope, _)| scope.clone().map(|scope| (scope, reason.clone())))
+                .collect();
+            if let Some((Some(scope), error, _)) = &unconfirmed_rollback {
+                failures.push((scope.clone(), format!("{error:#}")));
+            }
+            fence_scopes(shared, failures);
+        }
+        if let Some((_, error, settle)) = unconfirmed_rollback {
+            settle(Err(error));
+        }
+        for (_, settle) in awaiting {
             settle(Err(anyhow::anyhow!("{reason}")));
         }
-        // Nothing in this batch was saved, so every scope that wrote in it ends here.
-        failures.extend(
-            committed_scopes
-                .into_iter()
-                .map(|scope| (scope, reason.clone())),
-        );
-    } else {
-        if changed {
-            shared
-                .committed
-                .send_modify(|revision| *revision = revision.wrapping_add(1));
-        }
-        for settle in awaiting {
-            settle(Ok(()));
+        return;
+    }
+
+    publish_pending_changes(shared, transaction.pending_changes.into_inner());
+    if changed {
+        shared
+            .committed
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    for (_, settle) in awaiting {
+        settle(Ok(()));
+    }
+}
+
+fn publish_pending_changes(shared: &WriterShared, changes: Vec<PendingChange>) {
+    for change in changes {
+        match change {
+            PendingChange::Enqueued(message) => shared.pending_inboxes.publish(message),
+            PendingChange::Removed { session_id, id } => {
+                shared.pending_inboxes.publish_removed(&session_id, &id);
+            }
         }
     }
-    let queue = shared.lock();
-    let mut scopes = Vec::new();
-    let mut reasons = HashMap::new();
-    for (scope, reason) in failures {
-        reasons.entry(scope.clone()).or_insert(reason);
-        scopes.push(scope);
+}
+
+fn run_transaction_command(
+    transaction: &HistoryTransaction<'_>,
+    command: TransactionCommand,
+) -> Result<()> {
+    let start = transaction.pending_changes.borrow().len();
+    let result = in_savepoint(transaction.connection, || command(transaction));
+    if result.is_err() {
+        transaction.pending_changes.borrow_mut().truncate(start);
     }
-    finish_batch_with(shared, queue, settled, write_behind, scopes, |scope| {
-        reasons.get(scope).cloned().unwrap_or_default()
-    });
+    result
 }
 
 /// Run one command inside a savepoint so its failure leaves the rest of the batch intact.
 fn in_savepoint(connection: &Connection, command: impl FnOnce() -> Result<()>) -> Result<()> {
     connection.execute_batch("SAVEPOINT history_command")?;
-    match command() {
-        Ok(()) => {
-            connection.execute_batch("RELEASE history_command")?;
-            Ok(())
-        }
+    match command().and_then(|()| {
+        connection
+            .execute_batch("RELEASE history_command")
+            .context("release history command")
+    }) {
+        Ok(()) => Ok(()),
         Err(error) => {
-            connection
-                .execute_batch("ROLLBACK TO history_command; RELEASE history_command")
-                .context("roll back failed history command")?;
+            if let Err(rollback) =
+                connection.execute_batch("ROLLBACK TO history_command; RELEASE history_command")
+            {
+                return Err(error.context(SavepointRollbackFailure(rollback)));
+            }
             Err(error)
         }
     }
 }
 
-fn finish_batch(
-    shared: &WriterShared,
-    queue: MutexGuard<'_, WriterQueue>,
-    settled: u64,
-    write_behind: usize,
-    failures: Vec<WriteScope>,
-    reason: &str,
-) {
-    let settled_write_behind = write_behind + failures.len();
-    finish_batch_with(
-        shared,
-        queue,
-        settled,
-        settled_write_behind,
-        failures,
-        |_| reason.to_owned(),
-    );
-}
+#[derive(Debug, thiserror::Error)]
+#[error("could not roll back history command: {0}")]
+struct SavepointRollbackFailure(rusqlite::Error);
 
-/// Record failures, advance the watermark, and wake every waiter.
-fn finish_batch_with(
-    shared: &WriterShared,
-    mut queue: MutexGuard<'_, WriterQueue>,
-    settled: u64,
-    write_behind: usize,
-    failures: Vec<WriteScope>,
-    reason: impl Fn(&WriteScope) -> String,
-) {
-    let failed = !failures.is_empty();
-    for scope in failures {
-        let reason = reason(&scope);
+/// Block later writes for scopes whose last result cannot be established.
+fn fence_scopes(shared: &WriterShared, failures: Vec<(WriteScope, String)>) {
+    if failures.is_empty() {
+        return;
+    }
+    let mut queue = shared.lock();
+    for (scope, reason) in failures {
         queue
             .failure
             .entry(scope.clone())
-            .or_insert(WriteBehindFailure { scope, reason });
+            .or_insert(HistoryWriteFailure { scope, reason });
     }
-    queue.settled = queue.settled.max(settled);
-    queue.queued_write_behind = queue.queued_write_behind.saturating_sub(write_behind);
     drop(queue);
-    shared.progress.notify_all();
-    if failed {
-        shared.failed.send_modify(|count| *count += 1);
-    }
+    shared.failed.send_modify(|count| *count += 1);
 }
 
-/// Keep one store handle from reading or writing ahead of the write-behind work it queued.
-///
-/// Dereferencing waits for that work first. The wait keeps every direct statement on this
-/// handle ordered after the queued writes, which run on the writer's own connection.
+/// Keep a store's history connection and its lazily attached writer.
 pub(super) struct OrderedConnection {
     connection: super::database::HistoryConnection,
     writer: std::cell::OnceCell<HistoryWriter>,
-    outstanding: std::cell::RefCell<Option<WriteTicket>>,
 }
 
 impl OrderedConnection {
@@ -841,11 +875,10 @@ impl OrderedConnection {
         Self {
             connection,
             writer: std::cell::OnceCell::new(),
-            outstanding: std::cell::RefCell::new(None),
         }
     }
 
-    /// Get this root's writer, starting it on the first write-behind save.
+    /// Get this root's writer, starting it on the first use.
     pub(super) fn writer(&self, root: &Path) -> Result<&HistoryWriter> {
         if let Some(writer) = self.writer.get() {
             return Ok(writer);
@@ -854,50 +887,31 @@ impl OrderedConnection {
         Ok(self.writer.get_or_init(|| writer))
     }
 
-    /// Get the writer only if this handle has already queued work on it.
+    /// Get the writer already attached to this handle.
     pub(super) fn started_writer(&self) -> Option<&HistoryWriter> {
         self.writer.get()
     }
 
-    /// Remember the newest queued write; the next direct statement waits for it.
-    pub(super) fn retain(&self, ticket: WriteTicket) {
-        *self.outstanding.borrow_mut() = Some(ticket);
-    }
-
-    /// Borrow SQLite without waiting, for the writer thread's own handle.
+    /// Borrow the writer thread's own SQLite connection.
     pub(super) fn unordered(&self) -> &Connection {
         &self.connection
     }
 
-    /// Borrow SQLite mutably without waiting, for the writer thread's own handle.
+    /// Borrow the writer thread's own SQLite connection mutably.
     pub(super) fn unordered_mut(&mut self) -> &mut Connection {
         &mut self.connection
-    }
-
-    pub(super) fn settle(&self) {
-        // A lease holder is ordered by its lease; the writer settles nothing until it returns.
-        if LEASE_HELD.with(std::cell::Cell::get) {
-            return;
-        }
-        let ticket = self.outstanding.borrow_mut().take();
-        if let (Some(ticket), Some(writer)) = (ticket, self.writer.get()) {
-            // A failure is reported through the scope's fence, not through this statement.
-            let _ = writer.wait_committed(&ticket);
-        }
     }
 }
 
 impl std::ops::Deref for OrderedConnection {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        self.settle();
         &self.connection
     }
 }
 
 impl std::ops::DerefMut for OrderedConnection {
     fn deref_mut(&mut self) -> &mut Connection {
-        self.settle();
         &mut self.connection
     }
 }
@@ -926,14 +940,19 @@ mod tests {
         WriteScope::Session(session.into())
     }
 
-    fn enqueue_notice(
+    fn queue_commit(
         writer: &HistoryWriter,
-        session: &'static str,
-        message: &'static str,
-    ) -> Result<WriteTicket, WriteBehindFailure> {
-        writer.enqueue(scope(session), move |transaction| {
-            insert_notice(transaction, session, message)
-        })
+        session: &str,
+        queue_length: usize,
+        command: impl FnOnce(&HistoryTransaction<'_>) -> Result<()> + Send + 'static,
+    ) -> std::thread::JoinHandle<Result<()>> {
+        let owner = writer.clone();
+        let scope = scope(session);
+        let pending = std::thread::spawn(move || owner.commit_scoped(scope, command));
+        while writer.shared().lock().commands.len() < queue_length {
+            std::thread::yield_now();
+        }
+        pending
     }
 
     fn insert_notice(connection: &Connection, session: &str, message: &str) -> Result<()> {
@@ -946,15 +965,11 @@ mod tests {
                 message: message.into(),
             },
         };
-        { SqliteStore::event_task_timeline(connection, &event) }
+        SqliteStore::event_task_timeline(connection, &event)
     }
 
     fn notices(observer: &Connection) -> Result<Vec<String>> {
-        let sql = {
-            "SELECT json_extract(details, '$.message') FROM session_event
-             WHERE kind = 'task_timeline' ORDER BY event_id"
-        };
-        let mut statement = observer.prepare(sql)?;
+        let mut statement = observer.prepare("SELECT heading FROM notice ORDER BY id")?;
         let rows = statement.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1012,13 +1027,21 @@ mod tests {
                 .unwrap()
         };
         let (release, holder) = park(&writer);
-        enqueue_notice(&writer, "session", "one")?;
-        enqueue_notice(&writer, "session", "two")?;
-        let last = enqueue_notice(&writer, "other", "three")?;
+        let first = queue_commit(&writer, "session", 1, |transaction| {
+            insert_notice(transaction, "session", "one")
+        });
+        let second = queue_commit(&writer, "session", 2, |transaction| {
+            insert_notice(transaction, "session", "two")
+        });
+        let last = queue_commit(&writer, "other", 3, |transaction| {
+            insert_notice(transaction, "other", "three")
+        });
         let before = version(&observer);
         release.send(()).unwrap();
         holder.join().unwrap()?;
-        writer.wait_committed(&last)?;
+        for command in [first, second, last] {
+            command.join().unwrap()?;
+        }
         assert_eq!(notices(&observer)?, ["one", "two", "three"]);
         assert_eq!(
             version(&observer),
@@ -1033,83 +1056,73 @@ mod tests {
     fn failed_command_rolls_back_alone() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let (release, holder) = park(&writer);
-        let kept = enqueue_notice(&writer, "session", "kept")?;
-        let failing = writer.clone();
-        let awaited = std::thread::spawn(move || {
-            failing.commit(|transaction| {
-                insert_notice(transaction, "session", "discarded")?;
-                anyhow::ensure!(transaction.is_autocommit(), "refused");
-                Ok(())
-            })
+        let kept = queue_commit(&writer, "session", 1, |transaction| {
+            insert_notice(transaction, "session", "kept")
         });
-        // The awaited command is queued once two commands wait behind the parked one.
-        while writer.shared().lock().commands.len() < 2 {
-            std::thread::yield_now();
-        }
+        let refused = queue_commit(&writer, "session", 2, |transaction| {
+            insert_notice(transaction, "session", "discarded")?;
+            anyhow::bail!("refused");
+        });
+        let retried = queue_commit(&writer, "session", 3, |transaction| {
+            insert_notice(transaction, "session", "retried")
+        });
         release.send(()).unwrap();
         holder.join().unwrap()?;
-        assert!(awaited.join().unwrap().is_err());
-        writer.wait_committed(&kept)?;
-        assert_eq!(notices(&observer)?, ["kept"]);
-        assert_eq!(writer.commit(|_| Ok(7))?, 7);
+        assert!(refused.join().unwrap().is_err());
+        kept.join().unwrap()?;
+        retried.join().unwrap()?;
+        assert_eq!(notices(&observer)?, ["kept", "retried"]);
+        assert!(writer.failure(&scope("session")).is_none());
         Ok(())
     }
 
-    /// A failed write-behind command fences its scope and skips that scope's later commands.
+    /// Block settled writes to a fenced scope while other scopes can still commit.
     #[test]
-    fn failed_write_behind_fences_only_its_scope() -> Result<()> {
+    fn unresolved_history_write_fences_only_its_scope() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let failures = writer.failed();
-        let trigger = {
-            "CREATE TEMP TRIGGER refuse_notice BEFORE INSERT ON main.session_event
-             WHEN NEW.kind = 'task_timeline' AND json_extract(NEW.details, '$.message') = 'refused'
-             BEGIN SELECT RAISE(ABORT, 'notice refused'); END;"
-        };
-        writer.exclusive(|store| store.connection().execute_batch(trigger))??;
-        let (release, holder) = park(&writer);
-        enqueue_notice(&writer, "session", "before")?;
-        let refused = enqueue_notice(&writer, "session", "refused")?;
-        let skipped = enqueue_notice(&writer, "session", "after")?;
-        let other = enqueue_notice(&writer, "other", "unrelated")?;
-        release.send(()).unwrap();
-        holder.join().unwrap()?;
-
-        writer.wait_committed(&other)?;
-        assert!(writer.wait_committed(&refused).is_err());
-        assert!(writer.wait_committed(&skipped).is_err());
-        assert_eq!(notices(&observer)?, ["before", "unrelated"]);
+        writer.fence_scope(scope("session"), "commit result unavailable".into());
+        let refused = writer.commit_scoped(scope("session"), |transaction| {
+            insert_notice(transaction, "session", "refused")
+        });
+        assert!(refused.is_err());
+        writer.commit_scoped(scope("other"), |transaction| {
+            insert_notice(transaction, "other", "unrelated")
+        })?;
+        assert_eq!(notices(&observer)?, ["unrelated"]);
         assert!(
             writer
                 .failure(&scope("session"))
-                .is_some_and(|failure| failure.to_string().contains("notice refused"))
+                .is_some_and(|failure| failure.to_string().contains("commit result unavailable"))
         );
         assert!(writer.failure(&scope("other")).is_none());
         assert!(failures.has_changed().unwrap());
-        assert!(enqueue_notice(&writer, "session", "later").is_err());
         Ok(())
     }
 
-    /// A commit that fails saves nothing, so every scope that wrote in the batch is fenced.
+    /// A rejected batch whose rollback succeeds leaves every command retryable.
     #[test]
-    fn failed_commit_fences_every_scope_in_the_batch() -> Result<()> {
+    fn rolled_back_batch_does_not_fence_its_scopes() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let (release, holder) = park(&writer);
-        let first = enqueue_notice(&writer, "session", "lost")?;
-        let orphan = writer.enqueue(scope("other"), defer_missing_owner)?;
+        let first = queue_commit(&writer, "session", 1, |transaction| {
+            insert_notice(transaction, "session", "lost")
+        });
+        let orphan = queue_commit(&writer, "other", 2, defer_missing_owner);
         release.send(()).unwrap();
         holder.join().unwrap()?;
 
-        for ticket in [&orphan, &first] {
-            let error = writer.wait_committed(ticket).unwrap_err();
+        for command in [first, orphan] {
+            let error = command.join().unwrap().unwrap_err();
             assert!(error.to_string().contains("commit history batch"));
         }
         assert!(notices(&observer)?.is_empty());
-        writer.barrier();
-        assert_eq!(
-            writer.commit(|_| Ok(1))?,
-            1,
-            "the writer stopped after a failed commit"
-        );
+        assert!(writer.failure(&scope("session")).is_none());
+        assert!(writer.failure(&scope("other")).is_none());
+        writer.commit_scoped(scope("session"), |transaction| {
+            insert_notice(transaction, "session", "retried")
+        })?;
+        assert_eq!(notices(&observer)?, ["retried"]);
         Ok(())
     }
 }

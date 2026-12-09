@@ -5,7 +5,7 @@ use forge_provider_api::{ExchangeId, InvocationScope, TurnId};
 use rusqlite::{Connection, Row, TransactionBehavior, params, types::Type};
 
 use crate::{
-    exchange::{ExchangeState, HistoryDisposition, command::InputId},
+    exchange::{ExchangeState, command::InputId},
     provider::ProviderRequest,
     storage::{PromptId, SqliteStore, writer::HistoryWriter},
 };
@@ -13,8 +13,7 @@ use crate::{
 use super::{
     admitted_input::{self, AdmittedTurnInput},
     content,
-    exchange::{Opening, OpeningInput, OpeningText},
-    session::record::ForkState,
+    exchange::{Opening, OpeningInput},
     state_code::{OpeningKind, StateCode},
     turn::record::Lifecycle,
 };
@@ -28,7 +27,7 @@ pub(super) struct ExchangeAdmission<'opening> {
     /// The workflow and access facts captured at admission.
     pub(super) opening: &'opening Opening,
     /// The visible text source for this opening.
-    pub(super) text: Option<OpeningText<'opening>>,
+    pub(super) text: Option<&'opening str>,
     /// The logical input that supplied the opening, when it has one.
     pub(super) input_id: Option<&'opening InputId>,
     /// Stored question key qualified by the question's owning session.
@@ -37,7 +36,7 @@ pub(super) struct ExchangeAdmission<'opening> {
     pub(super) assigning_exchange_id: Option<&'opening ExchangeId>,
 }
 
-/// Allocate an exchange and persist the opening and its source position.
+/// Allocate an exchange and persist its opening facts and text.
 ///
 /// The caller owns the transaction. Roll it back on an admission error and publish the returned
 /// identity after commit.
@@ -88,90 +87,52 @@ pub(super) fn allocate_exchange(
         "only delegated openings have an assigning exchange"
     );
     let prompt_id = opening.prompt_id.as_deref().map(row_id).transpose()?;
-    if let Some(prompt_id) = prompt_id {
-        let owned: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM prompt WHERE id = ?1 AND session_id = ?2)",
-            params![prompt_id, session_id],
-            |row| row.get(0),
-        )?;
-        ensure!(owned, "opening prompt belongs to another session");
-    }
-    if let Some(question_id) = question_id {
-        let owned: bool = transaction.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM question AS question
-                JOIN exchange AS owner ON owner.id = question.exchange_id
-                WHERE question.id = ?1 AND owner.session_id = ?2
-            )",
-            params![question_id, session_id],
-            |row| row.get(0),
-        )?;
-        ensure!(owned, "opening question is outside the session");
-    }
-    let authored_stream = match text.as_ref() {
-        Some(OpeningText::AuthoredPrompt) => Some(format!(
-            "prompt:{}",
-            prompt_id.context("exchange opening has no authored prompt")?
-        )),
-        Some(OpeningText::Dispatched(_)) | None => None,
+    let (generated_input, task) = match &opening.input {
+        OpeningInput::Generated { content } => (Some(serde_json::to_string(content)?), None),
+        OpeningInput::TaskStarted { start } => (None, Some(serde_json::to_string(start)?)),
+        OpeningInput::UserText | OpeningInput::TaskContinuation { .. } => (None, None),
     };
-
-    // Insert before forming stream and event identities derived from the allocated exchange ID.
-    let exchange_id: i64 = transaction
-        .query_row(
-            "INSERT INTO exchange (
-                 session_id, opened_at_ms, state, opening_kind, opening_prompt_id,
-                 opening_input_id, opening_task_kind, opening_task_title, assigning_exchange_id,
-                 opening_question_id
-             )
-             SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 FROM session
-             WHERE id = ?1 AND deleted = 0 AND NOT EXISTS (
-                 SELECT 1 FROM fork WHERE session_id = session.id AND state <> ?11
-             )
-             RETURNING id",
-            params![
-                session_id,
-                opened_at_ms,
-                StateCode(opening.state),
-                StateCode(opening_kind),
-                prompt_id,
-                input_id.map(InputId::as_str),
-                task_kind,
-                task_title,
-                assigning_exchange_id,
-                question_id,
-                StateCode(ForkState::Ready),
-            ],
-            |row| row.get(0),
-        )
-        .context("session cannot open an exchange")?;
-    let stream_id = match text {
-        Some(OpeningText::Dispatched(text)) => {
-            let stream_id = format!("exchange-prompt:{exchange_id}");
-            if !text.is_empty() {
-                content::append(transaction, &stream_id, 0, text)?;
-            }
-            Some(stream_id)
-        }
-        Some(OpeningText::AuthoredPrompt) | None => authored_stream,
-    };
-    let opening_event_id: i64 = transaction.query_row(
-        "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms, details, stream_id)
-         VALUES (?1, ?2, 'exchange_opened', ?3, ?4, ?5)
-         RETURNING event_id",
+    let approval_mode = opening
+        .approval_mode
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let exchange_id: i64 = transaction.query_row(
+        "INSERT INTO exchange (
+             session_id, opened_at_ms, state, opening_kind, opening_prompt_id,
+             opening_input_id, opening_task_kind, opening_task_title, assigning_exchange_id,
+             opening_question_id, opening_access_label, opening_approval_mode,
+             opening_generated_input_json, opening_task_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         RETURNING id",
         params![
             session_id,
-            exchange_id,
             opened_at_ms,
-            serde_json::to_string(opening)?,
-            stream_id,
+            StateCode(opening.state),
+            StateCode(opening_kind),
+            prompt_id,
+            input_id.map(InputId::as_str),
+            task_kind,
+            task_title,
+            assigning_exchange_id,
+            question_id,
+            opening.access_label,
+            approval_mode,
+            generated_input,
+            task,
         ],
         |row| row.get(0),
     )?;
-    transaction.execute(
-        "UPDATE exchange SET opening_source_event_id = ?2, opening_stream_id = ?3 WHERE id = ?1",
-        params![exchange_id, opening_event_id, stream_id],
-    )?;
+    if let Some(text) = text {
+        let stream_id = format!("exchange-prompt:{exchange_id}");
+        if !text.is_empty() {
+            content::append_prepared(transaction, &stream_id, 0, 0, text)?;
+        }
+        transaction.execute(
+            "UPDATE exchange SET opening_stream_id = ?2, opening_text_end_byte = ?3 WHERE id = ?1",
+            params![exchange_id, stream_id, i64::try_from(text.len())?],
+        )?;
+    }
     Ok(ExchangeId::from(exchange_id.to_string()))
 }
 
@@ -180,7 +141,6 @@ pub(super) fn allocate_exchange(
 /// The caller commits the transaction before constructing a provider scope or dispatching input.
 pub(super) fn allocate_turn(
     transaction: &Connection,
-    session_id: &str,
     exchange_id: &ExchangeId,
     provider: &str,
     reasoning_effort: Option<&str>,
@@ -191,109 +151,32 @@ pub(super) fn allocate_turn(
         !transaction.is_autocommit(),
         "turn admission requires a transaction"
     );
-    let owner = super::exchange::ExchangeOwner {
-        session_id,
-        exchange_id: exchange_id.as_str(),
-    };
-    let exchange_id = row_id(owner.exchange_id)?;
-    if let Some(prompt_id) = input.authored_prompt_id() {
-        let owned: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM prompt WHERE id = ?1 AND session_id = ?2)",
-            params![prompt_id, session_id],
-            |row| row.get(0),
-        )?;
-        ensure!(owned, "admitted input prompt belongs to another session");
-    }
-    let carried_steering = input.carried_steering().collect::<Vec<_>>();
-    for input_id in &carried_steering {
-        ensure!(
-            !super::steering::restart_consumed(transaction, owner, input_id, i64::MAX)?,
-            "replacement would resend steering input {input_id}"
-        );
-    }
-    let details = (input.authored_prompt_id().is_some()
-        || input.input_id().is_some()
-        || !carried_steering.is_empty())
-    .then(|| {
-        serde_json::to_string(&RequestSources {
-            prompt_id: input.authored_prompt_id(),
-            input_id: input.input_id(),
-            carried_steering,
-        })
-    })
-    .transpose()?;
-    let turn_row_id: i64 = transaction
-        .query_row(
-            "INSERT INTO turn (exchange_id, provider, reasoning_effort, state, requested_at_ms)
-             SELECT exchange.id, ?3, ?8, ?9, ?4 FROM exchange
-             JOIN session ON session.id = exchange.session_id
-             WHERE exchange.id = ?1 AND session.id = ?2 AND session.deleted = 0
-                 AND exchange.history_disposition = ?5 AND exchange.retracted_at_ms IS NULL
-                 AND exchange.opening_source_event_id IS NOT NULL
-                 AND (
-                     exchange.state IN (?6, ?7)
-                     OR (
-                         exchange.state = ?10 AND (
-                             SELECT json_extract(details, '$.outcome') FROM session_event
-                             WHERE session_id = ?2 AND exchange_id = ?1 AND kind = 'exchange_finalizing'
-                             ORDER BY event_id DESC LIMIT 1
-                         ) = 'complete' AND NOT EXISTS (
-                             SELECT 1 FROM turn WHERE exchange_id = ?1 AND state NOT IN (?11, ?12, ?13)
-                         )
-                     )
-                 )
-             RETURNING id",
-            params![
-                exchange_id,
-                session_id,
-                provider,
-                requested_at_ms,
-                StateCode(HistoryDisposition::Current),
-                StateCode(ExchangeState::Queued),
-                StateCode(ExchangeState::Running),
-                reasoning_effort,
-                StateCode(Lifecycle::Requested),
-                StateCode(ExchangeState::Finalizing),
-                StateCode(Lifecycle::Completed),
-                StateCode(Lifecycle::Failed),
-                StateCode(Lifecycle::Interrupted),
-            ],
-            |row| row.get(0),
-        )
-        .context("turn admission has no current exchange under this session")?;
+    let exchange_id = row_id(exchange_id.as_str())?;
+    let turn_row_id: i64 = transaction.query_row(
+        "INSERT INTO turn (
+             exchange_id, provider, reasoning_effort, state, requested_at_ms,
+             authored_prompt_id, admitted_input_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         RETURNING id",
+        params![
+            exchange_id,
+            provider,
+            reasoning_effort,
+            StateCode(Lifecycle::Requested),
+            requested_at_ms,
+            input.authored_prompt_id(),
+            input.input_id(),
+        ],
+        |row| row.get(0),
+    )?;
     let turn_id =
         TurnId::new(turn_row_id.to_string()).expect("SQLite allocated a nonempty turn identity");
     let stream_id = admitted_input::write(transaction, turn_id.as_str(), input)?;
     transaction.execute(
-        "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, stream_id, details)
-         VALUES (?1, ?2, ?3, 'turn_requested', ?4, ?5, ?6)",
-        params![
-            session_id,
-            exchange_id,
-            turn_row_id,
-            requested_at_ms,
-            stream_id,
-            details,
-        ],
-    )?;
-    super::delivery::child_report::attach(
-        transaction,
-        owner,
-        turn_row_id,
-        input.child_report_delivery_ids(),
-        requested_at_ms,
+        "UPDATE turn SET admitted_input_stream_id = ?2 WHERE id = ?1",
+        params![turn_row_id, stream_id],
     )?;
     Ok(turn_id)
-}
-
-#[derive(serde::Serialize)]
-struct RequestSources<'source> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input_id: Option<&'source str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    carried_steering: Vec<&'source str>,
 }
 
 impl SqliteStore {
@@ -317,45 +200,8 @@ impl SqliteStore {
             prompt_id,
             requested_at_ms,
         )?;
-        use forge_provider_api::forge::TurnKind;
-        let mut generated_dispatch = None;
-        if !matches!(
-            request.input.turn().kind(),
-            TurnKind::UserMessage { .. } | TurnKind::PlanDiscussion { .. }
-        ) && let Some(submission) = &request.submission
-        {
-            let record = submission.record()?;
-            if let Some(input_id) = &record.input_message_id
-                && Self::bind_event_generated_dispatch(&transaction, &scope, &record, input_id)?
-            {
-                generated_dispatch = Some((submission, record.attempt_id));
-            }
-        }
         transaction.commit()?;
-        if let Some((submission, attempt_id)) = generated_dispatch {
-            submission.bind_turn_scope(attempt_id, scope.clone())?;
-        }
         Ok(scope)
-    }
-
-    /// Attach any recovered context to a new exchange's opening request.
-    pub(crate) fn admit_foreground_scope(
-        &mut self,
-        request: &mut ProviderRequest,
-        provider: &str,
-        exchange_id: ExchangeId,
-        prompt_id: Option<PromptId>,
-        requested_at_ms: i64,
-    ) -> Result<InvocationScope> {
-        let packet = super::recovery_packet::opening_packet(
-            &self.connection,
-            super::exchange::ExchangeOwner {
-                session_id: &request.harness_session_id,
-                exchange_id: exchange_id.as_str(),
-            },
-        )?;
-        request.input.set_session_recovery(packet);
-        self.admit_provider_scope(request, provider, exchange_id, prompt_id, requested_at_ms)
     }
 
     /// Allocate a native successor without retaining the broker or history writer across dispatch.
@@ -388,11 +234,7 @@ fn allocate_scope(
     requested_at_ms: i64,
 ) -> Result<InvocationScope> {
     let owner = request.owner()?;
-    let mut input = AdmittedTurnInput::new(
-        request.input.clone(),
-        request.acknowledged_child_reports.clone(),
-        request.child_report_delivery_ids.clone(),
-    );
+    let mut input = AdmittedTurnInput::new(request.input.clone());
     if let Some(prompt_id) = prompt_id.or_else(|| request.input.authored_prompt_id()) {
         input.bind_prompt(prompt_id);
     }
@@ -407,18 +249,11 @@ fn allocate_scope(
     }
     let turn_id = allocate_turn(
         transaction,
-        owner.session_id().as_str(),
         &exchange_id,
         provider,
         (!request.effort.is_empty()).then_some(request.effort.as_str()),
         requested_at_ms,
         &input,
-    )?;
-    super::recovery_packet::claim(
-        transaction,
-        owner.session_id().as_str(),
-        turn_id.as_str(),
-        request.input.turn().session_recovery(),
     )?;
     Ok(InvocationScope {
         thread_id: owner.thread_id(),
@@ -478,13 +313,12 @@ pub(in crate::storage) fn seed_turn_request(
 ) -> Result<()> {
     use crate::provider::ScopeOwner;
     let owner = scope.owner();
-    super::turn::TurnOwner {
+    let turn = super::turn::TurnOwner {
         session_id: owner.session_id().as_str(),
         exchange_id: scope.exchange_id.as_str(),
         turn_id: scope.turn_id.as_str(),
-    }
-    .request(connection, now)?;
-    Ok(())
+    };
+    super::turn::fixture::admit(connection, turn, now)
 }
 
 /// Allocate a fixture's ordinary provider turn and preserve its authored input.
@@ -499,20 +333,10 @@ pub(in crate::storage) fn allocate_fixture_turn(
         forge_provider_api::agent::AgentId::new(exchange.agent_id.clone())?,
     )?;
     let exchange_id = ExchangeId::from(exchange.id.clone());
-    let input = AdmittedTurnInput::new(
-        crate::provider::ProviderInput::from_user_text(exchange.prompt.clone()),
-        Vec::new(),
-        Vec::new(),
-    );
-    let turn_id = allocate_turn(
-        connection,
-        &exchange.session_id,
-        &exchange_id,
-        "mock",
-        None,
-        now_ms,
-        &input,
-    )?;
+    let input = AdmittedTurnInput::new(crate::provider::ProviderInput::from_user_text(
+        exchange.prompt.clone(),
+    ));
+    let turn_id = allocate_turn(connection, &exchange_id, "mock", None, now_ms, &input)?;
     Ok(InvocationScope {
         thread_id: owner.into(),
         exchange_id,
@@ -524,60 +348,35 @@ pub(in crate::storage) fn allocate_fixture_turn(
 mod tests {
     use super::*;
     use crate::provider::ProviderInput;
-    use rusqlite::{Connection, Transaction};
+    use rusqlite::{
+        Connection, Transaction,
+        hooks::{AuthAction, AuthContext, Authorization},
+    };
 
     #[test]
-    fn allocated_rows_and_events_commit_together() -> Result<()> {
+    fn allocated_rows_commit_without_selects() -> Result<()> {
         let mut connection = store()?;
+        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Select => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
         let transaction = connection.transaction()?;
-        let input = AdmittedTurnInput::new(
-            ProviderInput::from_user_text("hello"),
-            Vec::new(),
-            Vec::new(),
-        );
+        let input = AdmittedTurnInput::new(ProviderInput::from_user_text("hello"));
         let exchange_id = open(&transaction)?;
-        let first = allocate_turn(
-            &transaction,
-            "session",
-            &exchange_id,
-            "mock",
-            None,
-            12,
-            &input,
-        )?;
-        let second = allocate_turn(
-            &transaction,
-            "session",
-            &exchange_id,
-            "mock",
-            Some("high"),
-            13,
-            &input,
-        )?;
+        let first = allocate_turn(&transaction, &exchange_id, "mock", None, 12, &input)?;
+        let second = allocate_turn(&transaction, &exchange_id, "mock", Some("high"), 13, &input)?;
         transaction.commit()?;
 
-        let opening: (i64, i64, String) = connection.query_row(
-            "SELECT exchange.id, event.event_id, exchange.opening_stream_id
-             FROM exchange JOIN session_event AS event
-               ON event.event_id = exchange.opening_source_event_id
-             WHERE event.kind = 'exchange_opened' AND event.exchange_id = exchange.id",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        assert_eq!(opening.0, row_id(exchange_id.as_str())?);
-        assert_eq!(opening.1, 1);
-        let text = content::read_bytes(&connection, &opening.2, 0, 5)?;
-        assert_eq!(text.content, b"hello");
-
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        let opening = super::super::exchange::read_opening(&connection, exchange_id.as_str())?
+            .context("allocated exchange must have retained opening facts")?;
+        assert_eq!(opening.prompt, "hello");
         let mut statement = connection.prepare(
-            "SELECT turn.id, turn.requested_at_ms, event.stream_id
-             FROM turn JOIN session_event AS event
-               ON (event.exchange_id, event.turn_id) = (turn.exchange_id, turn.id)
-             WHERE event.kind = 'turn_requested' AND event.session_id = 'session'
-             ORDER BY turn.id",
+            "SELECT id, requested_at_ms, admitted_input_stream_id
+             FROM turn WHERE exchange_id = ?1 ORDER BY id",
         )?;
         let requests = statement
-            .query_map([], |row| {
+            .query_map([row_id(exchange_id.as_str())?], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
@@ -594,24 +393,12 @@ mod tests {
         );
         drop(statement);
         let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "DELETE FROM session_event;
-             DELETE FROM turn;
-             DELETE FROM exchange;",
-        )?;
+        transaction.execute_batch("DELETE FROM turn; DELETE FROM exchange;")?;
         transaction.commit()?;
 
         let transaction = connection.transaction()?;
         let next_exchange = open(&transaction)?;
-        let next_turn = allocate_turn(
-            &transaction,
-            "session",
-            &next_exchange,
-            "mock",
-            None,
-            14,
-            &input,
-        )?;
+        let next_turn = allocate_turn(&transaction, &next_exchange, "mock", None, 14, &input)?;
         transaction.commit()?;
         assert!(row_id(next_exchange.as_str())? > row_id(exchange_id.as_str())?);
         assert!(row_id(next_turn.as_str())? > row_id(second.as_str())?);
@@ -622,26 +409,13 @@ mod tests {
     fn rollback_discards_admission_records_and_content() -> Result<()> {
         let mut connection = store()?;
         let transaction = connection.transaction()?;
-        let input = AdmittedTurnInput::new(
-            ProviderInput::from_user_text("hello"),
-            Vec::new(),
-            Vec::new(),
-        );
+        let input = AdmittedTurnInput::new(ProviderInput::from_user_text("hello"));
         let exchange_id = open(&transaction)?;
-        allocate_turn(
-            &transaction,
-            "session",
-            &exchange_id,
-            "mock",
-            None,
-            12,
-            &input,
-        )?;
+        allocate_turn(&transaction, &exchange_id, "mock", None, 12, &input)?;
         assert!(
             allocate_turn(
                 &transaction,
-                "other",
-                &exchange_id,
+                &ExchangeId::from("999"),
                 "mock",
                 None,
                 13,
@@ -651,13 +425,13 @@ mod tests {
         );
         transaction.rollback()?;
 
-        let counts: (i64, i64, i64, i64) = connection.query_row(
+        let counts: (i64, i64, i64) = connection.query_row(
             "SELECT (SELECT count(*) FROM exchange), (SELECT count(*) FROM turn),
-                    (SELECT count(*) FROM session_event), (SELECT count(*) FROM content_chunk)",
+                    (SELECT count(*) FROM content_chunk)",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(counts, (0, 0, 0, 0));
+        assert_eq!(counts, (0, 0, 0));
         Ok(())
     }
 
@@ -722,7 +496,7 @@ mod tests {
     fn store() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v109.sql"))?;
+        connection.execute_batch(include_str!("schema_v110.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                 id, workspace_path, name, session_type, provider, settings,
@@ -748,7 +522,7 @@ mod tests {
                     access_label: None,
                     input: OpeningInput::UserText,
                 },
-                text: Some(OpeningText::Dispatched("hello")),
+                text: Some("hello"),
                 input_id: None,
                 question_id: None,
                 assigning_exchange_id: None,

@@ -1,5 +1,5 @@
 use crate::tools::ControlToolDefinition;
-use crate::tools::error::{ToolContext, ToolResult as Result};
+use crate::tools::error::ToolContext;
 use crate::tools::schema::strict_object_input_schema;
 use crate::tools::schema::string_schema;
 

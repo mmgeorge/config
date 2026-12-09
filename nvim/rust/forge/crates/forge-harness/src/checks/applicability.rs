@@ -122,15 +122,6 @@ impl ChangeInventory {
     }
 }
 
-/// Resolves overlapping path triggers and includes prerequisites of selected checks.
-pub(super) fn resolve(
-    request: &RunRequest,
-    config: &CheckConfig,
-    inventory: &ChangeInventory,
-) -> Result<Vec<CheckApplicability>> {
-    resolve_selection(request, config, inventory, true)
-}
-
 /// Apply change triggers only when the caller requests automatic selection.
 pub(super) fn resolve_selection(
     request: &RunRequest,

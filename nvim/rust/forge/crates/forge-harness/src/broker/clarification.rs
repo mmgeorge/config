@@ -19,11 +19,11 @@ impl HarnessBroker {
 
     /// End the interrupted tool waits while keeping replies already committed by the user.
     pub(crate) fn interrupt_chat_questions(&mut self, exchange_id: &str) -> Result<()> {
-        let lost = self.questions.interrupt_chat(exchange_id)?;
+        let lost = self.questions.cancel_chat(Some(exchange_id))?;
         self.report_lost_questions(&lost).map(drop)
     }
 
-    /// Retire the questions of the running or latest exchange without reporting them yet.
+    /// Revoke the live question destinations before a task command collects the turn.
     ///
     /// A task command revokes delivery before it collects the turn, but whether its task
     /// survives is known only once the command commits; the caller passes the returned
@@ -31,13 +31,7 @@ impl HarnessBroker {
     pub(crate) fn revoke_question_delivery(
         &mut self,
     ) -> Result<Vec<crate::question::QuestionRecord>> {
-        let active = match self
-            .store
-            .exchange_in_state(&self.session.id, ExchangeState::Running)?
-        {
-            Some(active) => Some(active),
-            None => self.store.latest_exchange(&self.session.id)?,
-        };
+        let active = self.owner_current_exchange()?;
         self.questions
             .cancel_chat(active.as_ref().map(|exchange| exchange.id.as_str()))
     }
@@ -65,11 +59,18 @@ impl HarnessBroker {
                 if let Some(owner) = owner_by_exchange.get(question.exchange_id.as_str()) {
                     owner.clone()
                 } else {
-                    let exchange = self
-                        .store
-                        .load_event_exchange_with_message_nodes(&question.exchange_id)?
-                        .context("retired question has no source exchange")?;
-                    let owner = TimelineOwner::exchange(&exchange);
+                    let presentation = self
+                        .presentation
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                    let owner = presentation
+                        .resident_exchange(&question.exchange_id)
+                        .map(TimelineOwner::exchange)
+                        .unwrap_or_else(|| TimelineOwner::Exchange {
+                            session_id: self.session.id.clone(),
+                            exchange_id: question.exchange_id.clone(),
+                            node_count: 0,
+                        });
                     owner_by_exchange.insert(question.exchange_id.as_str(), owner.clone());
                     owner
                 }
@@ -97,15 +98,17 @@ impl HarnessBroker {
             return Ok(None);
         };
         let target = target.clone();
-        anyhow::ensure!(
-            crate::exchange::input_target::is_current(
-                &self.data_root,
-                &self.session.id,
-                &target,
-                false
-            )?,
-            "selected clarification question changed before dispatch"
-        );
+        if !matches!(&target, InputSubmissionTarget::Interaction { .. }) {
+            anyhow::ensure!(
+                crate::exchange::input_target::is_current(
+                    &self.data_root,
+                    &self.session.id,
+                    &target,
+                    false,
+                )?,
+                "selected clarification question changed before dispatch"
+            );
+        }
         let discussion = self.prepare_question_discussion(admission)?;
         let text = admission.text.clone();
         let staged = match target {
@@ -113,18 +116,28 @@ impl HarnessBroker {
                 anyhow::bail!("plan question clarification requires a retained discussion");
             }
             InputSubmissionTarget::Interaction {
-                id, question_id, ..
+                id,
+                set_id,
+                revision,
+                question_id,
             } => {
                 let mut exchange = self
-                    .store
-                    .load_exchange(id.as_str())?
-                    .context("selected question exchange is missing")?;
-                let questions = exchange
-                    .elicitation_mut()
+                    .owner_current_exchange()?
+                    .filter(|exchange| exchange.id == id.as_str())
+                    .context("selected question exchange lost its live owner")?;
+                let mut questions = self
+                    .questions
+                    .interaction(id.as_str())
                     .context("selected exchange questions are missing")?;
+                anyhow::ensure!(
+                    questions.question_set.id == set_id.as_str()
+                        && questions.revision == revision.get()
+                        && questions.question(question_id.as_str()).is_some(),
+                    "selected clarification question changed before dispatch"
+                );
                 questions.begin_clarification(question_id.as_str())?;
                 let prompt = PlanPrompt::question_follow_up(
-                    questions,
+                    &questions,
                     crate::provider::parse_user_input(&text),
                 );
                 let question = crate::exchange::QuestionInput {
@@ -132,6 +145,7 @@ impl HarnessBroker {
                     question_id: Some(question_id.as_str().into()),
                     answer: Vec::new(),
                 };
+                exchange.set_elicitation(Some(questions));
                 exchange.append_question_input(
                     crate::exchange::InputIntent::Clarification,
                     text.clone(),

@@ -2,8 +2,18 @@
 
 use super::foreground_dispatch::{ForegroundProviderContext, StagedInteraction};
 use super::*;
+use crate::storage::pending_messages::PendingSource;
 
 impl HarnessBroker {
+    /// Get the still-resident exchange whose provider turn is waiting for a continuation.
+    pub(crate) fn parked_exchange_id(&self) -> Option<&str> {
+        self.exchange_runtime
+            .as_ref()?
+            .parked
+            .as_ref()
+            .map(|exchange| exchange.id.as_str())
+    }
+
     /// Start one prepared native submission with owned observation, tools, and task provenance.
     pub(crate) fn construct_foreground_transaction(
         &mut self,
@@ -18,10 +28,6 @@ impl HarnessBroker {
             .as_ref()
             .context("staged interaction is missing")?;
         let mode = staged.mode;
-        let historical_check = matches!(
-            staged.input.turn().kind(),
-            forge_provider_api::forge::TurnKind::CheckResult { .. }
-        ) && self.store.has_later_current_exchange(&staged.exchange)?;
         let ForegroundProviderContext {
             mut request,
             repository_lease,
@@ -42,56 +48,59 @@ impl HarnessBroker {
         if let Some(context) = request.control_context.as_mut() {
             context.live_host_effects = Some(live_host_sender);
         }
-        let has_user_input = request.input.turn().user_input().is_some();
-        let attached_results =
-            self.deliverable_child_results(&staged.exchange.id, has_user_input)?;
-        let detached_report_turn = matches!(
-            request.input.turn().kind(),
-            forge_provider_api::forge::TurnKind::ChildResults
-        );
-        if detached_report_turn || !attached_results.is_empty() {
-            // Child results travel as `final_answer` `<agent_message>` elements beside the input,
-            // never inside the user's text.
-            let results = attached_results
-                .iter()
-                .map(|task| self.agent_result(task))
-                .collect::<Result<Vec<_>>>()?;
-            if detached_report_turn {
-                request.input = ProviderInput::new(
-                    forge_provider_api::forge::TurnInput::child_continuation(results)
-                        .context("parked exchange has no ready child report")?,
-                );
-            } else {
-                request.input.push_child_results(results);
+        let sent_input = staged.submission.record()?.input_message_id;
+        if let Some(id) = &sent_input
+            && self.pending.contains(id)
+        {
+            request.pending_message_ids.push(id.clone());
+        }
+        for id in request.input.turn().restarted_steering_ids() {
+            if self.pending.contains(id)
+                && !request.pending_message_ids.iter().any(|sent| sent == id)
+            {
+                request.pending_message_ids.push(id.to_owned());
             }
         }
-
-        request.acknowledged_child_reports = attached_results
-            .iter()
-            .filter(|task| {
-                has_user_input
-                    && task.source == crate::agent::AgentSource::Model
-                    && task.parent_exchange_id == staged.exchange.id
-                    && matches!(
-                        task.state,
-                        ExchangeState::Interrupted
-                            | ExchangeState::Cancelled
-                            | ExchangeState::Failed
-                    )
-            })
-            .map(|task| task.id.clone().into())
-            .collect();
-
-        request.child_report_delivery_ids = self.store.capture_child_report_ids(
-            &staged.exchange.session_id,
-            attached_results.iter().map(|task| task.id.as_str()),
-        )?;
-        let prompt_id = match staged.submission.record()?.input_message_id.as_deref() {
-            Some(input_id) => self.authored_prompt_id(input_id)?,
-            None => None,
+        if staged.exchange.turn.is_empty() {
+            self.include_pending_input(&mut request, sent_input.as_deref())?;
+        } else if matches!(
+            request.input.turn().kind(),
+            forge_provider_api::forge::TurnKind::ChildResults
+        ) || request.input.turn().notices().iter().any(|notice| {
+            matches!(
+                notice,
+                forge_provider_api::forge::Notice::TurnRestarted { .. }
+            )
+        }) {
+            for (id, input) in self.pending_child_reports(&staged.exchange.id)? {
+                if request.pending_message_ids.contains(&id) {
+                    continue;
+                }
+                let reports = input
+                    .turn()
+                    .child_results()
+                    .iter()
+                    .filter(|report| {
+                        !request
+                            .input
+                            .turn()
+                            .child_results()
+                            .iter()
+                            .any(|carried| carried.task_id == report.task_id)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                request.input.push_child_results(reports);
+                request.pending_message_ids.push(id);
+            }
+        }
+        let prompt_id = match (request.input.authored_prompt_id(), sent_input.as_deref()) {
+            (Some(id), _) => Some(id),
+            (None, Some(input_id)) => self.authored_prompt_id(input_id)?,
+            (None, None) => None,
         };
-        let scope = self.store.admit_foreground_scope(
-            &mut request,
+        let scope = self.store.admit_provider_scope(
+            &request,
             self.provider.descriptor().kind.as_str(),
             crate::provider::ExchangeId::from(staged.exchange.id.as_str()),
             prompt_id,
@@ -236,7 +245,11 @@ impl HarnessBroker {
             self.turn_cancellation.capture(),
             watchdog,
         )?;
-        let state = self.begin_owned_foreground(staged_interaction, scope)?;
+        let state = self.begin_owned_foreground(
+            staged_interaction,
+            scope,
+            request.pending_message_ids.clone().into(),
+        )?;
         self.pending_host_settlement = Some(settlement.clone());
         // Prior-turn usage remains useful for display but cannot authorize maintenance
         // for a new submission until that submission reports fresh context usage.
@@ -253,7 +266,6 @@ impl HarnessBroker {
             live_host: None,
             state,
             request,
-            historical_check,
             mode,
             settlement,
             continuation_count: 0,
@@ -281,7 +293,6 @@ impl HarnessBroker {
             pending_execution_phase: None,
             task_authority,
             agent_command_active: false,
-            attached_results,
             pending_agent_launch: std::collections::VecDeque::new(),
             pending_agent_reply: None,
             user_publication: None,
@@ -312,5 +323,88 @@ impl HarnessBroker {
             failure: None,
             failure_secondary: Vec::new(),
         })
+    }
+
+    /// Include the owner's earlier owed inputs in the opening of a new exchange.
+    fn include_pending_input(
+        &self,
+        request: &mut ProviderRequest,
+        opening_id: Option<&str>,
+    ) -> Result<()> {
+        let mut earlier = Vec::new();
+        for pending in self.pending.snapshot() {
+            if opening_id == Some(pending.id.as_str())
+                || request.pending_message_ids.contains(&pending.id)
+                || self.pending.awaits_tool_confirmation(&pending.id)
+            {
+                continue;
+            }
+            let payload = pending.decode()?;
+            if matches!(
+                &payload,
+                crate::storage::pending_messages::PendingPayload::ManagedMessage(_)
+            ) {
+                continue;
+            }
+            let (input, source) = payload.into_input_and_source()?;
+            if let PendingSource::Question(question) = source {
+                if let Some(task_id) = question.task_id
+                    && self
+                        .task_controller
+                        .current()?
+                        .as_ref()
+                        .is_none_or(|task| task.id.as_str() != task_id)
+                {
+                    continue;
+                }
+                let replies = match input.turn().kind() {
+                    forge_provider_api::forge::TurnKind::QuestionResponse { response } => {
+                        std::slice::from_ref(response)
+                    }
+                    forge_provider_api::forge::TurnKind::QuestionBatch { responses } => {
+                        responses.as_slice()
+                    }
+                    _ => {
+                        anyhow::bail!("pending question reply has a different provider input kind")
+                    }
+                };
+                if replies.iter().any(|reply| {
+                    crate::question::QuestionId::try_from(reply.question_id.clone())
+                        .is_ok_and(|id| self.questions.has_live_wait(&id))
+                }) {
+                    continue;
+                }
+            }
+            request.pending_message_ids.push(pending.id.clone());
+            earlier.push(input);
+        }
+        request.pending_inputs = earlier.into();
+        Ok(())
+    }
+
+    /// Read child results assigned to this resident exchange from its committed inbox.
+    pub(super) fn pending_child_reports(
+        &self,
+        exchange_id: &str,
+    ) -> Result<Vec<(String, ProviderInput)>> {
+        let mut reports = Vec::new();
+        for pending in self.pending.snapshot() {
+            let payload = pending.decode()?;
+            if matches!(
+                &payload,
+                crate::storage::pending_messages::PendingPayload::ManagedMessage(_)
+            ) {
+                continue;
+            }
+            let (input, source) = payload.into_input_and_source()?;
+            if let PendingSource::ChildReport {
+                assigning_exchange_id,
+            } = source
+                && assigning_exchange_id == exchange_id
+            {
+                reports.push((pending.id.clone(), input));
+            }
+        }
+        Ok(reports)
     }
 }

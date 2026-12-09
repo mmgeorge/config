@@ -7,12 +7,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::turn::ToolKind;
 
-use super::{
-    state_code::{StateCode, StoredState, UnknownStateCode, stored_state},
-    transcript::SourcePosition,
-};
+use super::state_code::{StateCode, stored_state};
 
 pub(super) mod write;
+
+/// Order saved display items by time, row family, and stable row ID.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct DisplayOrder(pub(super) i64, pub(super) DisplayKind, pub(super) i64);
+
+/// Break timestamp ties across display families with independent row IDs.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum DisplayKind {
+    Exchange,
+    Tool,
+    Skill,
+    Instruction,
+    Text,
+    Steer,
+    Compaction,
+    Question,
+    Notice,
+}
 
 /// Describe one display row at its captured position within the timeline.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -23,10 +38,23 @@ pub(super) struct ActivityRow {
     pub(super) turn_id: Option<i64>,
     /// Time shown alongside the activity.
     pub(super) display_at_ms: i64,
-    /// Order captured from the observation that positions this row.
-    pub(super) position: SourcePosition,
     /// Display facts and references to lazily loaded content.
     pub(super) activity: Activity,
+}
+
+impl ActivityRow {
+    /// Get the position for merging this row with other saved activity.
+    pub(super) fn display_order(&self) -> DisplayOrder {
+        let kind = match self.activity {
+            Activity::Tool(_) => DisplayKind::Tool,
+            Activity::Skill(_) => DisplayKind::Skill,
+            Activity::Instruction { .. } => DisplayKind::Instruction,
+            Activity::Text(_) => DisplayKind::Text,
+            Activity::Steer(_) => DisplayKind::Steer,
+            Activity::Compaction(_) => DisplayKind::Compaction,
+        };
+        DisplayOrder(self.display_at_ms, kind, self.id)
+    }
 }
 
 /// Identify the rendering behavior of a saved Thought entry.
@@ -116,8 +144,8 @@ pub(super) enum TextKind {
 /// Reference the immutable prompt sent as a steer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Steer {
-    pub(super) prompt_id: i64,
-    pub(super) unconfirmed: bool,
+    /// Authored prompt range retained at acceptance.
+    pub(super) body: StreamRange,
 }
 
 /// Keep a compaction's display state separate from its operational evidence.
@@ -215,7 +243,8 @@ pub(super) fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<
         connection,
         "exchange_text",
         "item_id, kind, stream_id, text_end_byte",
-        EXCHANGE,
+        "exchange_id = ?1 AND kind IS NOT NULL AND text_end_byte > 0
+         AND stream_id IS NOT (SELECT response_stream_id FROM exchange_summary WHERE exchange_id = ?1)",
         &[&exchange_id],
         |row| {
             Ok(Activity::Text(ExchangeText {
@@ -231,13 +260,16 @@ pub(super) fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<
     activity.extend(select(
         connection,
         "steer",
-        "prompt_id, unconfirmed",
+        "(SELECT authored_stream_id FROM prompt WHERE prompt.id = steer.prompt_id) AS stream_id,
+         (SELECT authored_text_end_byte FROM prompt WHERE prompt.id = steer.prompt_id) AS text_end_byte",
         EXCHANGE,
         &[&exchange_id],
         |row| {
             Ok(Activity::Steer(Steer {
-                prompt_id: row.get("prompt_id")?,
-                unconfirmed: row.get("unconfirmed")?,
+                body: StreamRange {
+                    stream_id: row.get("stream_id")?,
+                    end_byte: row.get("text_end_byte")?,
+                },
             }))
         },
     )?);
@@ -245,15 +277,16 @@ pub(super) fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<
         connection,
         "compaction",
         COMPACTION_COLUMNS,
-        "exchange_id = ?1 AND state <> 0",
+        "exchange_id = ?1 AND state <> 0 AND visible = 1",
         &[&exchange_id],
         read_compaction,
     )?);
-    activity.sort_by_key(|entry| entry.position);
+    activity.sort_by_key(ActivityRow::display_order);
     Ok(activity)
 }
 
 /// Resolve a tool by its provider item identifier in the original turn.
+#[cfg(test)]
 pub(super) fn tool(
     connection: &Connection,
     turn_id: i64,
@@ -279,7 +312,7 @@ pub(super) fn standalone_compactions(
         connection,
         "compaction",
         COMPACTION_COLUMNS,
-        "session_id = ?1 AND exchange_id IS NULL AND state <> 0",
+        "session_id = ?1 AND exchange_id IS NULL AND state <> 0 AND visible = 1",
         &[&session_id],
         read_compaction,
     )
@@ -297,7 +330,7 @@ pub(super) fn standalone_compaction(
         "compaction",
         COMPACTION_COLUMNS,
         "session_id = ?1 AND provider_thread_id = ?2 AND provider_operation_id = ?3
-         AND exchange_id IS NULL AND state <> 0",
+         AND exchange_id IS NULL AND state <> 0 AND visible = 1",
         &[&session_id, &thread_id, &operation_id],
         read_compaction,
     )?
@@ -305,6 +338,7 @@ pub(super) fn standalone_compaction(
 }
 
 /// Resolve a saved local tool only while its exchange remains visible.
+#[cfg(test)]
 pub(super) fn visible_local_tool_by_id(
     connection: &Connection,
     session_id: &str,
@@ -341,7 +375,7 @@ pub(super) fn visible_local_compaction_by_id(
         connection,
         "compaction",
         COMPACTION_COLUMNS,
-        "id = ?1 AND session_id = ?2 AND state <> 0 AND (exchange_id IS NULL OR EXISTS (
+        "id = ?1 AND session_id = ?2 AND state <> 0 AND visible = 1 AND (exchange_id IS NULL OR EXISTS (
             SELECT 1 FROM exchange WHERE exchange.id = compaction.exchange_id
             AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL
          ))",
@@ -366,23 +400,19 @@ fn select(
     read_activity: impl Fn(&Row<'_>) -> Result<Activity>,
 ) -> Result<Vec<ActivityRow>> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT id, turn_id, display_at_ms, source_event_id, source_relative_position,
-                introduction_event_id, {columns}
+        "SELECT id, turn_id, display_at_ms, {columns}
          FROM {table} WHERE {predicate}
-         ORDER BY source_event_id, source_relative_position, introduction_event_id, id"
+         ORDER BY display_at_ms, id"
     ))?;
     let mut rows = statement.query(parameters)?;
     let mut activity = Vec::new();
     while let Some(row) = rows.next()? {
+        let id = row.get("id")?;
+        let display_at_ms = row.get("display_at_ms")?;
         activity.push(ActivityRow {
-            id: row.get("id")?,
+            id,
             turn_id: row.get("turn_id")?,
-            display_at_ms: row.get("display_at_ms")?,
-            position: SourcePosition::from_display_parts(
-                row.get("source_event_id")?,
-                row.get("source_relative_position")?,
-                row.get("introduction_event_id")?,
-            )?,
+            display_at_ms,
             activity: read_activity(row)?,
         });
     }

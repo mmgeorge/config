@@ -668,17 +668,16 @@ impl CopilotEventDecoder {
             turn.model = Some(model);
         }
         self.observed.insert(event.id.clone(), snapshot);
-        if let Some(callbacks) = &self.callbacks {
-            if let Some(address) = self.callback_address(event)
-                && let Some(call_id) = event.data.get("toolCallId").and_then(Value::as_str)
-            {
-                if event.event_type == "tool.execution_complete" {
-                    callbacks
-                        .release_owned_native_call(call_id, &address.scope)
-                        .await;
-                } else {
-                    callbacks.bind_native_call(call_id, &address.scope).await?;
-                }
+        if let Some(callbacks) = &self.callbacks
+            && let Some(address) = self.callback_address(event)
+            && let Some(call_id) = event.data.get("toolCallId").and_then(Value::as_str)
+        {
+            if event.event_type == "tool.execution_complete" {
+                callbacks
+                    .release_owned_native_call(call_id, &address.scope)
+                    .await;
+            } else {
+                callbacks.bind_native_call(call_id, &address.scope).await?;
             }
         }
         Ok(())

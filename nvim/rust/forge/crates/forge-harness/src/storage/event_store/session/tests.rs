@@ -3,9 +3,10 @@ use forge_provider_api::{
     turn::{TurnCompletionReason, TurnOutcome},
 };
 
+use super::super::turn;
 use super::*;
 use crate::{
-    session::SessionStore,
+    session::{ContextUsage, SessionStore},
     storage::{SqliteStore, test::session},
 };
 
@@ -29,18 +30,50 @@ fn ordinary_session_operations_use_current_history() -> Result<()> {
     assert!(events.save_owned_session(&owned, "other").is_err());
     assert!(events.delete_session(&original.id).is_err());
 
-    events.initialize_session_name(&original.id, "owner", "automatic")?;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let history = crate::storage::writer::HistoryWriter::for_root(root.path())?;
+    let deny_select = |request: AuthContext<'_>| {
+        if request.action == AuthAction::Select {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    };
     let metadata = events.session_metadata_writer(&original.id, "owner")?;
+    assert_eq!(metadata.published_name().as_deref(), Some(""));
+    history.connection()?.authorizer(Some(deny_select))?;
+    assert_eq!(
+        events
+            .change_automatic_session_name(&original.id, "owner", "", "automatic", 1)?
+            .0,
+        "automatic",
+    );
+    assert_eq!(metadata.published_name().as_deref(), Some("automatic"));
+    history
+        .connection()?
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     assert_eq!(
         metadata.rename("user name", Some("automatic"), 2)?.name,
         "user name"
     );
+    assert!(
+        metadata
+            .rename("stale generated name", Some("automatic"), 3)
+            .is_err()
+    );
+    assert_eq!(metadata.published_name().as_deref(), Some("user name"));
+    history.connection()?.authorizer(Some(deny_select))?;
     assert_eq!(
         events
-            .release_session_name(&original.id, "owner", "automatic")?
-            .name,
+            .change_automatic_session_name(&original.id, "owner", "automatic", "", 3)?
+            .0,
         "user name",
     );
+    assert_eq!(metadata.published_name().as_deref(), Some("user name"));
+    history
+        .connection()?
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     owned.model = "new-model".into();
     owned.context_usage = ContextUsage::reported(15, 100);
     owned.updated_at_ms = 3;
@@ -49,14 +82,8 @@ fn ordinary_session_operations_use_current_history() -> Result<()> {
         .load_session(&original.id)?
         .context("event session is available")?;
     assert_eq!(loaded.name, "user name");
-    let rename_events: i64 = events.connection.query_row(
-        "SELECT count(*) FROM session_event WHERE session_id = ?1 AND kind = 'session_renamed'",
-        [&original.id],
-        |row| row.get(0),
-    )?;
-    assert_eq!(rename_events, 0);
     assert_eq!(loaded.model, "new-model");
-    assert_eq!(loaded.context_usage, owned.context_usage);
+    assert!(loaded.context_usage.is_none());
     assert!(loaded.lease_owner.is_none());
 
     events.release_session_lease(&original.id, "owner")?;
@@ -92,12 +119,8 @@ fn subagent_task_name_survives_session_name_commands() -> Result<()> {
         create(&transaction, &child)?;
         record::create_subagent(
             &transaction,
-            "child",
-            &record::SubagentSelection {
-                profile: "worker".into(),
-                model_id: "mock".into(),
-                service_tier: ServiceTier::Standard,
-            },
+            &child,
+            &record::tests::captured_profile(&child.provider)?,
         )?;
         transaction.commit()?;
     }
@@ -110,8 +133,8 @@ fn subagent_task_name_survives_session_name_commands() -> Result<()> {
     assert!(format!("{error:#}").contains("subagent task names are fixed at admission"));
     assert_eq!(
         store
-            .release_session_name("child", "owner", "worker-1")?
-            .name,
+            .change_automatic_session_name("child", "owner", "worker-1", "", 3)?
+            .0,
         "worker-1"
     );
     Ok(())
@@ -134,7 +157,6 @@ fn aside_forks_resolve_their_origin_name_when_reopened() -> Result<()> {
         ForkCreation::Aside,
         None,
         || Ok(()),
-        None,
     )?;
     let fork = store.event_session_fork(
         &aside.id,
@@ -142,7 +164,6 @@ fn aside_forks_resolve_their_origin_name_when_reopened() -> Result<()> {
         ForkCreation::Fork,
         None,
         || Ok(()),
-        None,
     )?;
     store.acquire_session_lease("source", "owner")?;
     store
@@ -171,39 +192,12 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
     source_owner.save_session(&session("worker", workspace))?;
     let transaction = source_owner.connection.transaction()?;
     transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id, assigning_exchange_id) VALUES
-           (1, 'source', 1, 1, 0, 1, NULL), (2, 'unrelated', 1, 1, 0, 1, NULL),
-           (3, 'worker', 1, 1, 1, 1, 2);
-         INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
-           VALUES ('source', 1, 'exchange_opened', 1);",
-    )?;
-    let turn = turn::TurnOwner {
-        session_id: "source",
-        exchange_id: "1",
-        turn_id: "1",
-    };
-    turn.request(&transaction, 2)?;
-    let finish_id = turn.finish(
-        &transaction,
-        3,
-        &turn::TurnFinish {
-            outcome: TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            },
-            checkpoint_id: Some(CheckpointId::new("pinned-checkpoint")?),
-            observed_duration_ms: None,
-            reported_duration_ms: None,
-            cause: None,
-        },
-    )?;
-    use super::super::timeline_manifest::{TimelineManifest, seal};
-    seal(
-        &transaction,
-        &source_owner.objects,
-        1,
-        &TimelineManifest {
-            entries: Vec::new(),
-        },
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, assigning_exchange_id) VALUES
+           (1, 'source', 1, 1, 0, NULL), (2, 'unrelated', 1, 1, 0, NULL),
+           (3, 'worker', 1, 1, 1, 2);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
+                           finished_at_ms, provider_boundary_id)
+           VALUES (1, 1, 'codex', 2, 2, 3, 'pinned-checkpoint');",
     )?;
     transaction.commit()?;
 
@@ -216,18 +210,17 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
         crate::session::ForkCreation::Fork,
         Some(("1", "1", false)),
         || anyhow::bail!("checkpoint admission must not reserve live execution"),
-        None,
     )?;
     let ProviderForkState::Preparing { point, .. } = admitted.provider_fork_state else {
         anyhow::bail!("the fork should prepare from its committed checkpoint");
     };
     assert_eq!(point.checkpoint_id.as_deref(), Some("pinned-checkpoint"));
-    let child_events: i64 = admission.connection.query_row(
-        "SELECT count(*) FROM session_event WHERE session_id = ?1",
+    let child_exchanges: i64 = admission.connection.query_row(
+        "SELECT count(*) FROM exchange WHERE session_id = ?1",
         [&child.id],
         |row| row.get(0),
     )?;
-    assert_eq!(child_events, 0);
+    assert_eq!(child_exchanges, 0);
 
     source_owner.connection.execute(
         "UPDATE exchange SET assigning_exchange_id = 1 WHERE id = 3",
@@ -241,7 +234,6 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
             crate::session::ForkCreation::Fork,
             Some(("1", "1", false)),
             || Ok(()),
-            None,
         )
         .unwrap_err();
     assert!(error.to_string().contains("child agents are running"));
@@ -256,56 +248,14 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
             &grandchild,
             crate::session::ForkCreation::Fork,
             Some(("1", "1", false)),
-            || anyhow::bail!("no idle source reservation"),
-            None,
+            || anyhow::bail!("a foreign address must not reserve the native head"),
         )
         .unwrap_err();
-    assert!(error.to_string().contains("no idle source reservation"));
+    assert!(
+        error.to_string().contains("outside session fork"),
+        "{error:#}"
+    );
     assert!(admission.load_session("grandchild")?.is_none());
-
-    let transaction = admission.connection.transaction()?;
-    transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id)
-           VALUES (4, 'fork', 1, 5, 0, 4);
-         INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
-           VALUES ('fork', 4, 'exchange_opened', 5);",
-    )?;
-    let local = turn::TurnOwner {
-        session_id: "fork",
-        exchange_id: "4",
-        turn_id: "2",
-    };
-    local.request(&transaction, 6)?;
-    transaction.commit()?;
-    let error = admission
-        .event_session_fork(
-            "fork",
-            &grandchild,
-            crate::session::ForkCreation::Fork,
-            Some(("1", "1", false)),
-            || anyhow::bail!("older inherited checkpoints require an adapter mapping"),
-            None,
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("checkpoint is unavailable"));
-    let mapped = CheckpointId::new("mapped-in-fork")?;
-    let admitted = admission.event_session_fork(
-        "fork",
-        &grandchild,
-        crate::session::ForkCreation::Fork,
-        Some(("1", "1", false)),
-        || anyhow::bail!("mapped checkpoint admission must not reserve live execution"),
-        Some(InheritedForkCheckpoint {
-            event_id: finish_id,
-            thread_id: "native-fork",
-            checkpoint_id: &mapped,
-        }),
-    )?;
-    assert!(matches!(
-        admitted.provider_fork_state,
-        ProviderForkState::Preparing { point, .. }
-            if point.checkpoint_id.as_deref() == Some("mapped-in-fork")
-    ));
     Ok(())
 }
 
@@ -313,40 +263,61 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
 fn observations_use_only_current_session_evidence_and_honor_explicit_clears() -> Result<()> {
     let mut connection = database()?;
     let transaction = connection.transaction()?;
-    let mut source = session("source", "/workspace");
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let source = session("source", "/workspace");
     create(&transaction, &SessionRow::from_session(&source, None))?;
-    admit_source_exchange(&transaction)?;
-    let owner = turn::TurnOwner {
-        session_id: "source",
-        exchange_id: "1",
-        turn_id: "1",
-    };
-    owner.request(&transaction, 2)?;
-    let cutoff = owner.finish(
-        &transaction,
-        3,
-        &turn::TurnFinish {
+    transaction.execute(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (1, 'source', 0, 1, 0), (2, 'source', 0, 2, 0)",
+        [],
+    )?;
+    transaction.execute(
+        "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+         VALUES (1, 1, 'mock', 0, 1)",
+        [],
+    )?;
+    transaction.authorizer(Some(|request: AuthContext<'_>| match request.action {
+        AuthAction::Read {
+            table_name: "session_event",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+
+    let finish = |connection: &Connection, id: &str, boundary: &str| -> Result<()> {
+        let finish = turn::TurnFinish {
             outcome: TurnOutcome::Completed {
                 stop_reason: TurnCompletionReason::Normal,
             },
-            checkpoint_id: Some(CheckpointId::new("finish")?),
+            checkpoint_id: Some(CheckpointId::new(boundary)?),
             observed_duration_ms: None,
             reported_duration_ms: None,
             cause: None,
-        },
-    )?;
-    source.context_usage = ContextUsage::reported(50, 100);
-    source.last_compaction_turn = Some("compaction-turn".into());
-    source.updated_at_ms = 4;
-    observation::retain(&transaction, &source)?;
-    observation::retain(&transaction, &source)?;
+        };
+        assert!(turn::record::settle(
+            connection,
+            turn::TurnOwner {
+                session_id: "source",
+                exchange_id: id,
+                turn_id: id
+            },
+            3,
+            Some(&turn::fixture::collected(&finish, 3)?),
+            &finish,
+        )?);
+        Ok(())
+    };
+    finish(&transaction, "1", "first")?;
+    observation::set_compaction_attempt(&transaction, "source", Some("1"))?;
     let fork = ForkLineage {
         parent_id: source.id.clone(),
-        event_id: Some(cutoff),
+        source_turn_id: Some(1),
+        copied_native_history: false,
         state: Some(ForkState::Preparing {
             point: ProviderForkPoint {
                 provider_session_id: Some("native".into()),
-                checkpoint_id: Some("finish".into()),
+                checkpoint_id: Some("first".into()),
             },
         }),
     };
@@ -357,29 +328,36 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     let child = observation::load(&transaction, "child", Some("child-editor".into()))?;
     assert_eq!(child.lease_owner.as_deref(), Some("child-editor"));
     assert!(child.provider_checkpoint_id.is_none());
-    assert!(child.context_usage.is_none());
     assert!(child.last_compaction_turn.is_none());
 
     let current = observation::load(&transaction, "source", None)?;
-    assert_eq!(current.provider_checkpoint_id.as_deref(), Some("finish"));
-    assert_eq!(current.context_usage, source.context_usage);
-    assert_eq!(current.last_compaction_turn, source.last_compaction_turn);
-    let count: i64 = transaction.query_row(
-        "SELECT count(*) FROM session_event WHERE kind = 'session_context_usage'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(count, 1);
+    assert_eq!(current.provider_checkpoint_id.as_deref(), Some("first"));
+    assert_eq!(current.last_compaction_turn.as_deref(), Some("1"));
     observation::set_checkpoint(&transaction, "source", None, 5)?;
-    source.context_usage = None;
-    source.last_compaction_turn = None;
-    source.updated_at_ms = 5;
-    observation::retain(&transaction, &source)?;
+    observation::set_compaction_attempt(&transaction, "source", None)?;
+    assert!(
+        observation::load(&transaction, "source", None)?
+            .provider_checkpoint_id
+            .is_none()
+    );
+
+    transaction.execute(
+        "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+         VALUES (2, 2, 'mock', 0, 6)",
+        [],
+    )?;
+    finish(&transaction, "2", "after-rewind")?;
+    assert_eq!(
+        observation::load(&transaction, "source", None)?
+            .provider_checkpoint_id
+            .as_deref(),
+        Some("after-rewind")
+    );
+    transaction.execute("UPDATE exchange SET retracted_at_ms = 7 WHERE id = 2", [])?;
     transaction.commit()?;
 
     let current = observation::load(&connection, "source", None)?;
     assert!(current.provider_checkpoint_id.is_none());
-    assert!(current.context_usage.is_none());
     assert!(current.last_compaction_turn.is_none());
     Ok(())
 }
@@ -399,8 +377,14 @@ fn settings_can_replace_only_a_provisional_native_conversation() -> Result<()> {
         exchange_id: "1",
         turn_id: "1",
     };
-    turn.request(&transaction, 3)?;
-    turn.resolve(&transaction, 4, &TurnId::new("native-turn")?)?;
+    turn::fixture::admit(&transaction, turn, 3)?;
+    turn::record::start(
+        &transaction,
+        turn,
+        4,
+        Some(&TurnId::new("native-turn")?),
+        None,
+    )?;
     assert!(set_settings(&transaction, "source", &settings, Some("replacement"), 5).is_err());
     assert!(set_settings(&transaction, "source", &settings, None, 5).is_err());
     set_settings(&transaction, "source", &settings, Some("native"), 6)?;
@@ -421,7 +405,6 @@ fn targeted_updates_preserve_the_projection_and_tombstone() -> Result<()> {
     original.provider_session_id = Some("native".into());
     original.provider_checkpoint_id = Some("checkpoint".into());
     original.lease_owner = Some("editor".into());
-    original.context_usage = ContextUsage::reported(10, 100);
     original.last_compaction_turn = Some("compacted-turn".into());
 
     let transaction = connection.transaction()?;
@@ -460,7 +443,6 @@ fn targeted_updates_preserve_the_projection_and_tombstone() -> Result<()> {
         SessionObservations {
             lease_owner: original.lease_owner.clone(),
             provider_checkpoint_id: original.provider_checkpoint_id.clone(),
-            context_usage: original.context_usage.clone(),
             last_compaction_turn: original.last_compaction_turn.clone(),
         },
         record::InheritedContext::default(),
@@ -488,18 +470,19 @@ fn targeted_updates_preserve_the_projection_and_tombstone() -> Result<()> {
 fn fork_publishes_only_the_pinned_finish_and_retries_native_failure() -> Result<()> {
     let mut connection = database()?;
     let transaction = connection.transaction()?;
-    let source = session("source", "/workspace");
+    let mut source = session("source", "/workspace");
+    source.provider_session_id = Some("native".into());
     create(&transaction, &SessionRow::from_session(&source, None))?;
-    admit_source_exchange(&transaction)?;
-    let owner = turn::TurnOwner {
-        session_id: "source",
-        exchange_id: "1",
-        turn_id: "1",
-    };
-    owner.request(&transaction, 2)?;
+    transaction.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+           VALUES (1, 'source', 1, 1, 0);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+           VALUES (1, 1, 'codex', 1, 2);",
+    )?;
     let fork = ForkLineage {
         parent_id: "source".into(),
-        event_id: None,
+        source_turn_id: Some(1),
+        copied_native_history: false,
         state: Some(ForkState::WaitingForTurn {
             turn_id: "1".into(),
         }),
@@ -511,44 +494,33 @@ fn fork_publishes_only_the_pinned_finish_and_retries_native_failure() -> Result<
     transaction.commit()?;
 
     let transaction = connection.transaction()?;
-    assert!(publish_fork_cutoff(&transaction, "child", "1", "native", 3).is_err());
-    fail_pending_fork(&transaction, "child", "1", "Source unavailable".into(), 3)?;
-    let finish = turn::TurnFinish {
-        outcome: TurnOutcome::Completed {
-            stop_reason: TurnCompletionReason::Normal,
-        },
-        checkpoint_id: Some(CheckpointId::new("pinned-checkpoint")?),
-        observed_duration_ms: None,
-        reported_duration_ms: None,
-        cause: None,
-    };
-    let cutoff = owner.finish(&transaction, 4, &finish)?;
-    let newer = turn::TurnOwner {
-        turn_id: "2",
-        ..owner
-    };
-    newer.request(&transaction, 5)?;
-    newer.finish(&transaction, 6, &finish)?;
-    assert!(publish_fork_cutoff(&transaction, "child", "2", "native", 6).is_err());
-    assert_eq!(
-        publish_fork_cutoff(&transaction, "child", "1", "native", 6)?,
-        cutoff
-    );
-    transaction.commit()?;
-
-    let child = get(&connection, "child")?.context("child should be active")?;
-    let fork = child.fork.context("child should have lineage")?;
-    assert_eq!(fork.event_id, Some(cutoff));
+    let waiting = super::super::fork::advance_waiting(&transaction, "child", 3, false)?;
+    assert!(matches!(
+        waiting.fork.and_then(|fork| fork.state),
+        Some(ForkState::WaitingForTurn { turn_id }) if turn_id == "1"
+    ));
+    transaction.execute_batch(
+        "UPDATE turn SET state = 2, finished_at_ms = 4,
+            provider_boundary_id = 'pinned-checkpoint' WHERE id = 1;
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
+                           provider_boundary_id)
+           VALUES (2, 1, 'codex', 2, 5, 6, 'newer-checkpoint');",
+    )?;
     let point = ProviderForkPoint {
         provider_session_id: Some("native".into()),
         checkpoint_id: Some("pinned-checkpoint".into()),
     };
+    assert!(publish_fork_boundary(&transaction, "child", 2, point.clone(), 6).is_err());
+    let child = super::super::fork::advance_waiting(&transaction, "child", 6, false)?;
+    let fork = child.fork.context("child should have lineage")?;
+    assert_eq!(fork.source_turn_id, Some(1));
     assert_eq!(
         fork.state,
         Some(ForkState::Preparing {
             point: point.clone()
         })
     );
+    transaction.commit()?;
     let transaction = connection.transaction()?;
     settle_native_fork(
         &transaction,
@@ -595,11 +567,13 @@ fn fork_publishes_only_the_pinned_finish_and_retries_native_failure() -> Result<
 
     let child = get(&connection, "child")?.context("child should be active")?;
     assert_eq!(child.provider_thread_id.as_deref(), Some("child-native"));
-    assert_eq!(child.fork.and_then(|fork| fork.event_id), Some(cutoff));
-    let inherited = lineage::visible_ranges(&connection, "child")?;
-    assert_eq!(inherited[1].through_event_id, cutoff);
+    let fork = child
+        .fork
+        .context("child should retain its native-copy status")?;
+    assert_eq!(fork.source_turn_id, None);
+    assert!(fork.copied_native_history);
     let copied_count: i64 = connection.query_row(
-        "SELECT count(*) FROM session_event WHERE session_id = 'child'",
+        "SELECT count(*) FROM exchange WHERE session_id = 'child'",
         [],
         |row| row.get(0),
     )?;

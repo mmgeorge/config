@@ -1,15 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// Whether the caller should record a new event for this append.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum AppendDisposition {
-    /// The transaction now contains the new chunk.
-    Written,
-    /// The stored chunk matches. Reuse its referencing event.
-    Replayed,
-}
-
 #[derive(Clone, Copy)]
 enum OffsetUnit {
     Byte,
@@ -27,44 +18,23 @@ pub(super) struct ContentPage<Content> {
     pub(super) total: usize,
 }
 
-/// Append nonempty UTF-8 text at the stream's committed byte end.
+/// Insert a chunk using the byte and character frontiers supplied by the stream owner.
 ///
-/// An exact replay at a stored chunk's starting offset reuses that chunk.
-/// Gaps, overlaps, conflicting bytes, and offsets outside SQLite's integer
-/// range fail before inserting a row. Commit a newly written chunk with its
-/// referencing event in the supplied transaction.
-pub(super) fn append(
+/// The owner validates contiguity and resolves replays before dispatch. Commit the
+/// chunk and its owning row in the same transaction. A conflicting offset aborts
+/// the insert, so an uncertain commit must be reconciled before retrying.
+pub(super) fn append_prepared(
     transaction: &Connection,
     stream_id: &str,
-    byte_offset: usize,
+    byte_offset: i64,
+    character_offset: i64,
     text: &str,
-) -> Result<AppendDisposition> {
+) -> Result<()> {
     ensure!(
         !transaction.is_autocommit(),
         "content append requires a write transaction"
     );
     ensure!(!text.is_empty(), "content chunk must contain text");
-    let byte_offset = i64::try_from(byte_offset)?;
-    let existing = transaction
-        .query_row(
-            "SELECT bytes FROM content_chunk WHERE stream_id = ?1 AND byte_offset = ?2",
-            params![stream_id, byte_offset],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()?;
-    if let Some(existing) = existing {
-        ensure!(
-            existing == text.as_bytes(),
-            "content stream {stream_id} has conflicting bytes at offset {byte_offset}"
-        );
-        return Ok(AppendDisposition::Replayed);
-    }
-
-    let (byte_end, character_offset) = stream_end(transaction, stream_id)?;
-    ensure!(
-        byte_offset == byte_end,
-        "content stream {stream_id} append starts at byte {byte_offset}, expected {byte_end}"
-    );
     checked_end(byte_offset, text.len())?;
     checked_end(character_offset, text.chars().count())?;
     transaction.execute(
@@ -72,7 +42,7 @@ pub(super) fn append(
          VALUES (?1, ?2, ?3, ?4)",
         params![stream_id, byte_offset, character_offset, text.as_bytes()],
     )?;
-    Ok(AppendDisposition::Written)
+    Ok(())
 }
 
 /// Read up to `limit` bytes from `offset` in the caller’s SQLite snapshot.

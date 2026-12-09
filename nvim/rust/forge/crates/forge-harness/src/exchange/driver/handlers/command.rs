@@ -339,14 +339,7 @@ impl ExchangeDriver {
                             services,
                         ));
                         // Publish the new task revision before reporting its confirmed dispatch.
-                        publish_task_state(
-                            command_messages.as_ref(),
-                            services,
-                            trace,
-                            session_id,
-                            &id,
-                            step,
-                        );
+                        publish_task_state(env, &id, step).await;
                         if from_queue && let Ok(snapshot) = services.input.snapshot() {
                             publish_input_observation(
                                 crate::input::InputUpdate {
@@ -394,14 +387,7 @@ impl ExchangeDriver {
                                     run,
                                     planning: PlanningSettlement::Sealed { exchange, turn },
                                 });
-                                publish_task_state(
-                                    command_messages.as_ref(),
-                                    services,
-                                    trace,
-                                    session_id,
-                                    &id,
-                                    step,
-                                );
+                                publish_task_state(env, &id, step).await;
                                 trace.record(session_id, "plan.acceptance_pending", serde_json::json!({"command_id":id.as_str(),"update_step":step}));
                             }
                             Err(error) if crate::exchange::failure::storage_failure(&error) => {
@@ -514,14 +500,7 @@ impl ExchangeDriver {
                                 }
                             }
                         }
-                        publish_task_state(
-                            command_messages.as_ref(),
-                            services,
-                            trace,
-                            session_id,
-                            &id,
-                            step,
-                        );
+                        publish_task_state(env, &id, step).await;
                         publish_control(events, None, env.context(step), &id);
                         match self.commands.committed(&id) {
                             Ok(Some(record)) if record.completion().is_some() => self

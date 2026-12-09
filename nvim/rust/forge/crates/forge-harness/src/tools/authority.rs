@@ -55,14 +55,6 @@ impl TaskAuthorityProgress {
             admission: Arc::default(),
         }
     }
-    /// Freeze child revision authority while retaining the original invocation's mutation seal.
-    pub(crate) fn fork(&self, permit: TaskPermit) -> Self {
-        Self {
-            current: std::sync::Mutex::new(permit),
-            admission: self.admission.clone(),
-        }
-    }
-
     pub(crate) fn permit(&self) -> Result<TaskPermit> {
         Ok(self
             .current
@@ -168,6 +160,7 @@ impl TaskAuthority {
     }
 
     /// Capture the last owner-confirmed permit without following later parent advancement.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<Self> {
         let mut snapshot = self.clone();
         snapshot.permit = self.current_permit()?;
@@ -226,24 +219,6 @@ impl TaskAuthority {
             );
             *current = next.clone();
             drop(permission);
-            Ok(())
-        })
-    }
-
-    /// Rejects callbacks whose task was replaced, suspended, cleared, or not acknowledged.
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.commit(|| {
-            if self.permit.is_some() {
-                let current = self
-                    .controller
-                    .as_ref()
-                    .context("task callback has no session controller")?
-                    .current()?;
-                ensure!(
-                    current.as_ref().is_some_and(|task| task.entry_accepted()),
-                    "task entry has not been acknowledged by the provider"
-                );
-            }
             Ok(())
         })
     }
@@ -326,8 +301,6 @@ impl TaskAuthority {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::provider::ScopeOwner;
-    use crate::task::TaskChange;
 
     /// Sealing rejects new mutations, including snapshots, without revoking settlement authority.
     #[test]
@@ -367,90 +340,6 @@ mod test {
                 .is_err()
         );
         authority.admit_mutation()?;
-        Ok(())
-    }
-
-    /// Share the persisted baseline receipt across parent collection while retaining the child's original task fence.
-    #[tokio::test]
-    async fn child_checkpoint_survives_parent_collection_but_task_revocation_denies_mutation()
-    -> Result<()> {
-        let (directory, mut store, controller) = SessionTaskController::test_goal();
-        let parent_scope = crate::provider::InvocationScope::new(
-            crate::provider::ThreadOwner::root("session"),
-            "exchange",
-        );
-        let child_scope = crate::provider::InvocationScope::new(
-            crate::provider::ThreadOwner::new(
-                "session".into(),
-                forge_provider_api::AgentId::new("native-child-owner")?,
-            )?,
-            "exchange",
-        );
-        let child_address = forge_provider_api::TurnAddress {
-            thread_id: child_scope.owner().thread_id(),
-            turn_id: child_scope.turn_id()?,
-            scope: child_scope.clone(),
-        };
-        let public_agent = forge_provider_api::AgentId::new("native-child")?;
-        let proof = crate::provider::test_support::observed_agent_fixture(
-            forge_provider_api::BindingId::new("binding")?,
-            parent_scope.clone(),
-            vec![(
-                public_agent.clone(),
-                forge_provider_api::agent::AgentDescription {
-                    parent_agent_id: Some(parent_scope.owner().agent_id().clone()),
-                    delegation: Some(forge_provider_api::agent::AgentDelegation {
-                        parent_thread_id: parent_scope.owner().thread_id(),
-                        parent_turn_id: parent_scope.turn_id()?,
-                        parent_item_id: None,
-                    }),
-                    thread_id: Some(child_address.thread_id.clone()),
-                    definition: None,
-                    nickname: None,
-                    task: None,
-                },
-                Some(child_address.clone()),
-            )],
-            public_agent,
-            Some(child_address.turn_id),
-        )?;
-        let checkpoint = crate::checkpoint::ToolGate::new();
-        checkpoint.complete(Ok(()));
-        let mut parent =
-            super::super::ControlTurnContext::inactive(crate::provider::PromptMode::Chat);
-        parent.bind_test_task_controller(controller.clone());
-        parent.question_invocation = Some(parent_scope);
-        parent.checkpoint = Some(checkpoint.clone());
-        let (sink, _events) = crate::provider::events::channel(child_scope);
-        let child = parent.fork_observed(&proof, sink)?;
-        assert!(!Arc::ptr_eq(
-            &parent.provider_completion,
-            &child.provider_completion
-        ));
-        let authority = TaskAuthority::capture(&child).context("child task authority missing")?;
-        crate::tools::ControlToolExecutor::new(parent)
-            .finish()
-            .await;
-        checkpoint.complete(Err(crate::checkpoint::CheckpointGateError::OwnerEnded));
-        child.checkpoint.as_ref().unwrap().wait().await?;
-        let path = directory.path().join("child-write");
-        authority.commit(|| {
-            std::fs::write(&path, "committed child change")?;
-            Ok(())
-        })?;
-        let task = controller
-            .current()?
-            .context("task disappeared before revocation")?;
-        controller.change(&mut store, Some(&task.revision), TaskChange::Clear, 3)?;
-        assert!(
-            authority
-                .commit(|| {
-                    std::fs::write(&path, "revoked write")?;
-                    Ok(())
-                })
-                .is_err()
-        );
-        assert_eq!(std::fs::read_to_string(path)?, "committed child change");
         Ok(())
     }
 

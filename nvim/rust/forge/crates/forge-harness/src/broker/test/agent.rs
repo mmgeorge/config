@@ -89,7 +89,6 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     let mut approval_streams = Vec::new();
     let mut waiters = Vec::new();
     let mut event = Vec::new();
-    let database = crate::storage::test::raw_connection(data.path())?;
     for admission in [&first, &sibling] {
         let owner = crate::provider::ThreadOwner::new(
             (broker.session.id.clone()).into(),
@@ -144,21 +143,19 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             forge_provider_api::agent::AgentId::new(admission.agent.id.clone()).unwrap(),
         )
         .expect("registered session and agent identities are nonempty");
-        let history = { "session_event" };
-        database.execute_batch(&format!(
-            "CREATE TRIGGER freeze_child_approval_turn BEFORE UPDATE ON {history}
+        crate::storage::test::execute_fixture_sql(
+            &broker.store,
+            "CREATE TEMP TRIGGER freeze_child_approval_turn BEFORE UPDATE ON turn
              BEGIN SELECT RAISE(ABORT,'managed approval rewrote child turn history'); END;",
-        ))?;
+        )?;
         let before_approval = event.len();
         broker
             .observe_child_fixture(owner.clone(), &admission.task.id, requested, &mut event)
             .await?;
-        database.execute_batch("DROP TRIGGER freeze_child_approval_turn")?;
-        assert!(
-            event[before_approval..]
-                .iter()
-                .all(|event| event.payload["kind"] != "agent_updated")
-        );
+        crate::storage::test::execute_fixture_sql(
+            &broker.store,
+            "DROP TRIGGER freeze_child_approval_turn",
+        )?;
         let activity = query_child(
             &mut broker,
             crate::agent::AgentOperation::Activity {
@@ -168,14 +165,16 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         )
         .await?;
         assert_eq!(activity["awaiting_approval"], true);
-        assert!(
-            event
+        assert_eq!(
+            event[before_approval..]
                 .iter()
-                .any(|event| event.payload["kind"] == "approval_requested"
+                .filter(|event| event.payload["kind"] == "approval_requested"
                     && event.payload["data"]["scope"]["Turn"]["turn_id"]
                         == address.turn_id.as_str()
                     && event.payload["data"]["execution_owner"]["agent_id"]
                         == execution_owner.agent_id().as_str())
+                .count(),
+            1,
         );
     }
     broker
@@ -317,7 +316,9 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
             .to_string()
             .contains("child execution")
     );
-    let thread_id = broker.managed_execution_owner(&owner).thread_id();
+    let address = child_address(&broker, &owner, &admission.task.id);
+    broker.prepare_child_fixture(&owner, &address.scope).await?;
+    let thread_id = address.thread_id;
     let identity = crate::provider::test_support::native_event(
         forge_provider_api::EventScope::Binding {
             thread_id: thread_id.clone(),
@@ -397,6 +398,10 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
             .instructions
     );
     assert_eq!(request.standing_sections().agent, Some(section));
+    // The fixture acquired the lease directly, so no child worker releases it at completion.
+    broker
+        .store
+        .release_session_lease(&retained.id, &broker.client_id)?;
     broker
         .store
         .interrupt_detached_execution(&broker.session.id)?;
@@ -458,12 +463,9 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
             &parent.id,
             100,
         )?;
-        let task = broker.store.admit_agent_task(
-            &admitted.agent,
-            &admitted.task,
-            &parent,
-            admitted.continuation_authorization(),
-        )?;
+        let task = broker
+            .store
+            .admit_agent_task(&admitted.agent, &admitted.task, &parent)?;
         parent.append_agent_task(&task)?;
         let admitted = match admitted.commit(task)? {
             crate::agent::AgentCommit::Admitted(work)
@@ -623,12 +625,9 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         &parent.id,
         101,
     )?;
-    let task = broker.store.admit_agent_task(
-        &next.agent,
-        &next.task,
-        &parent,
-        next.continuation_authorization(),
-    )?;
+    let task = broker
+        .store
+        .admit_agent_task(&next.agent, &next.task, &parent)?;
     parent.append_agent_task(&task)?;
     let next = match next.commit(task)? {
         crate::agent::AgentCommit::Admitted(work) | crate::agent::AgentCommit::Existing(work) => {
@@ -875,8 +874,8 @@ async fn durable_operation_receipts_prevent_duplicate_child_tasks_before_and_aft
     {
         let connection = crate::storage::test::raw_connection(data.path())?;
         connection.execute_batch(
-            "CREATE TRIGGER reject_manual_admission_close BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'exchange_closed'
+            "CREATE TRIGGER reject_manual_admission_close BEFORE UPDATE OF closed_at_ms ON exchange
+             WHEN NEW.closed_at_ms IS NOT NULL
              BEGIN SELECT RAISE(ABORT, 'manual admission close rejected'); END;",
         )?;
         let error = broker
@@ -955,6 +954,7 @@ async fn durable_operation_receipts_prevent_duplicate_child_tasks_before_and_aft
 struct ResultReceivingProvider {
     turn: Arc<std::sync::atomic::AtomicUsize>,
     input: Arc<std::sync::Mutex<Vec<String>>>,
+    followup_target: Option<String>,
 }
 
 impl ResultReceivingProvider {
@@ -966,19 +966,35 @@ impl ResultReceivingProvider {
         };
         let turn = self.turn.clone();
         let input = self.input.clone();
+        let followup_target = self.followup_target.clone();
         let provider = crate::provider::test_support::EventFixtureProvider::new(
             descriptor,
             move |request, sink, start, _cancelled| {
                 let turn = turn.clone();
                 let input = input.clone();
+                let followup_target = followup_target.clone();
                 async move {
                     start.observed(0).await?;
 
                     let first = turn.fetch_add(1, Ordering::AcqRel) == 0;
                     let text = crate::provider::test_support::input_text(&request.input);
-                    input.lock().unwrap().push(text.clone());
-                    // Attached child results render before the user's words, so match anywhere.
-                    if first && !text.contains("EXPLICIT_NEXT_TURN") {
+                    let delivered = request
+                        .recovered_inputs
+                        .iter()
+                        .map(|earlier| crate::provider::test_support::input_text(&earlier.input))
+                        .chain(std::iter::once(text.clone()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    input.lock().unwrap().push(delivered);
+                    if first && let Some(target) = followup_target {
+                        let admitted = crate::provider::test_support::call_tool(
+                            &request,
+                            "agent_followup",
+                            json!({"target":target,"message":"Inspect the new request"}),
+                        )
+                        .await?;
+                        assert!(admitted.to_string().contains("admitted"), "{admitted}");
+                    } else if first && !text.contains("EXPLICIT_NEXT_TURN") {
                         for task in ["first", "second"] {
                             crate::provider::test_support::call_tool(
                                 &request,
@@ -1242,14 +1258,11 @@ pub(super) fn admit_model_task(
             .reserve_followup(&request, target, message, &parent.id, 100)?,
         _ => anyhow::bail!("fixture admits only spawns and follow-ups"),
     };
-    let task = broker.store.admit_agent_task(
-        &admission.agent,
-        &admission.task,
+    let work = match broker.commit_agent_reservation(
         parent,
-        admission.continuation_authorization(),
-    )?;
-    parent.append_agent_task(&task)?;
-    let work = match admission.commit(task)? {
+        admission,
+        crate::storage::SqliteStore::admit_agent_task,
+    )? {
         crate::agent::AgentCommit::Admitted(work) => work,
         crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
     };
@@ -1358,150 +1371,165 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
     Ok(())
 }
 
-/// A child stop that requires authorization settles every follow-up queued behind it, a model
-/// retry is rejected without new work, and the parent's settlement and next prompt proceed.
-///
-/// The queued follow-up previously moved to the launch queue, where it waited forever for a
-/// grant; checkpoint settlement then rejected the parent on every later prompt.
+/// A resumed parent can assign fresh work to the same child after Stop and after reopen.
 #[tokio::test]
-async fn stopped_child_retry_rejects_without_blocking_parent_save() -> Result<()> {
-    let stops: [fn() -> anyhow::Error; 2] = [
-        || anyhow::anyhow!("provider failed"),
-        || anyhow::Error::new(crate::broker::TurnCancelled),
-    ];
-    for (stop, expected) in stops
-        .into_iter()
-        .zip([ExchangeState::Failed, ExchangeState::Cancelled])
-    {
-        let repository = repository();
-        let data = tempfile::tempdir()?;
-        let mut broker = planning_question_broker(repository.path(), data.path(), false);
-        let provider = Arc::new(ResultReceivingProvider::default());
-        broker.provider = super::workflow_fixture_bridge(&broker, provider.fixture());
-        broker.agent_coordinator.set_enabled(true);
-        let mut parent = open_model_parent(&mut broker, "Delegating parent", 100)?;
-        let first = admit_model_task(
-            &mut broker,
-            &mut parent,
-            crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-                fork: false,
-                profile: Some("explorer".into()),
-                access: None,
-                text: "Inspect".into(),
-            }),
-        )?;
-        let followup = admit_model_task(
-            &mut broker,
-            &mut parent,
-            crate::agent::AgentOperation::Followup {
-                target: first.agent.id.clone(),
-                message: "Inspect more".into(),
-            },
-        )?;
-        assert!(
-            !followup.launch,
-            "the follow-up waits behind the running task"
-        );
-        let owner = crate::provider::ThreadOwner::new(
-            broker.session.id.clone().into(),
-            forge_provider_api::agent::AgentId::new(first.agent.id.clone())?,
-        )?;
-        let mut event = Vec::new();
+async fn resumed_parent_can_reuse_a_stopped_child() -> Result<()> {
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.agent_coordinator.set_enabled(true);
+    let mut parent = open_model_parent(&mut broker, "Delegating parent", 100)?;
+    let first = admit_model_task(
+        &mut broker,
+        &mut parent,
+        crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+            fork: false,
+            profile: Some("explorer".into()),
+            access: None,
+            text: "Inspect".into(),
+        }),
+    )?;
+    let queued = admit_model_task(
+        &mut broker,
+        &mut parent,
+        crate::agent::AgentOperation::Followup {
+            target: first.agent.id.clone(),
+            message: "Inspect more".into(),
+        },
+    )?;
+    assert!(
+        !queued.launch,
+        "the follow-up waits behind the current task"
+    );
+    let owner = first.owner().clone();
+    let mut event = Vec::new();
+    let address = child_address(&broker, &owner, &first.task.id);
+    broker
+        .observe_child_fixture(
+            owner.clone(),
+            &first.task.id,
+            child_event(
+                &address,
+                crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(
+                    100,
+                )),
+            ),
+            &mut event,
+        )
+        .await?;
+    broker.owner_stop_children()?;
+    broker
+        .complete_managed_agent(
+            owner,
+            first.task.id.clone(),
+            Err(anyhow::Error::new(crate::broker::TurnCancelled)),
+            Vec::new(),
+            None,
+            &mut event,
+        )
+        .await?;
+    assert!(!broker.agent_coordinator.collection_count().has_work());
+
+    broker.persist_finalization_entry(
+        &mut parent,
+        crate::exchange::ExchangeOutcome::Cancelled,
+        100,
+    )?;
+    let mut prior = broker.retain_prior_finalization(parent.clone());
+    assert!(matches!(
+        broker.advance_prior_finalization(&mut prior, &mut event)?,
+        super::super::prior_finalization::PriorFinalizationAction::Ready
+    ));
+    assert_eq!(
         broker
-            .complete_managed_agent(
-                owner,
-                first.task.id.clone(),
-                Err(stop()),
-                Vec::new(),
-                None,
-                &mut event,
-            )
-            .await?;
-
-        let tasks = broker.store.list_agent_task(&broker.session.id)?;
-        let stopped = tasks.iter().find(|task| task.id == first.task.id).unwrap();
-        assert_eq!(stopped.state, expected);
-        let cancelled = tasks
-            .iter()
-            .find(|task| task.id == followup.task.id)
-            .unwrap();
-        assert_eq!(cancelled.state, ExchangeState::Cancelled);
-        assert!(cancelled.completed_at_ms.is_some());
-        assert!(cancelled.parent_reported);
-        assert!(
-            cancelled
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains(&first.task.id))
-        );
-        assert_eq!(
-            broker
-                .store
-                .load_exchange(&followup.task.id)?
-                .context("follow-up exchange retained")?
-                .state(),
-            ExchangeState::Cancelled
-        );
-        assert_eq!(broker.agent_coordinator.active_count(), 0);
-        assert!(!broker.agent_coordinator.collection_count().has_work());
-
-        let retry = broker
-            .handle_agent_request(
-                crate::agent::AgentRequest {
-                    selection: None,
-                    operation_id: "model-retry".into(),
-                    source: crate::agent::AgentSource::Model,
-                    operation: crate::agent::AgentOperation::Followup {
-                        target: first.agent.id.clone(),
-                        message: "Retry".into(),
-                    },
-                },
-                Some(&mut parent),
-                &mut event,
-            )
-            .await
-            .err()
-            .context("a model retry of a stopped child must fail")?;
-        let required = retry
-            .downcast_ref::<crate::agent::ContinuationRequired>()
-            .context("the retry error names the stopped task")?;
-        assert_eq!(required.stopped_task_id.as_str(), first.task.id);
-        assert_eq!(broker.store.list_agent_task(&broker.session.id)?.len(), 2);
-        assert_eq!(broker.agent_coordinator.collection_count().queued, 0);
-
-        // The parent's delegation tree is settled, so its pending finalization commits.
-        broker.persist_finalization_entry(
-            &mut parent,
-            crate::exchange::ExchangeOutcome::Complete,
-            100,
-        )?;
-        let mut prior = broker
-            .begin_prior_finalization()?
-            .context("the parent remains finalizing")?;
-        assert!(matches!(
-            broker.advance_prior_finalization(&mut prior, &mut event)?,
-            super::super::prior_finalization::PriorFinalizationAction::Ready
-        ));
-        let saved = broker
             .store
             .load_exchange(&parent.id)?
-            .context("parent retained")?;
-        assert!(saved.is_finished());
-        assert_eq!(saved.finalization_error, None);
+            .context("parent retained")?
+            .state(),
+        ExchangeState::Cancelled
+    );
 
-        broker
-            .run_interaction(
-                "EXPLICIT_NEXT_TURN".into(),
-                PromptMode::Chat,
-                Some(ExchangeAdmission::chat("EXPLICIT_NEXT_TURN".into())),
-            )
-            .await?;
-        assert_eq!(provider.turn.load(Ordering::Acquire), 1);
-        assert!(
-            provider.input.lock().unwrap()[0].contains(&first.task.id),
-            "the stopped report travels with the next user input"
-        );
+    run_resumed_child_assignment(&mut broker, &first, &queued, 1).await?;
+    let session = broker.session.id.clone();
+    broker.provider.shutdown().await?;
+    drop(broker);
+
+    let mut reopened = HarnessBroker::initialize(InitializeRequest {
+        background: false,
+        provider_launch_by_provider: Default::default(),
+        config_dir: None,
+        data_root: data.path().to_string_lossy().into_owned(),
+        permission_file: None,
+        workspace: repository.path().to_string_lossy().into_owned(),
+        client_id: "stopped-child-reopen".into(),
+        provider: ProviderLaunch {
+            kind: forge_providers::registry::nonselectable_id()
+                .expect("registry supplies a nonselectable fixture identity"),
+            command: vec!["mock".into()],
+        },
+        model: "mock-model".into(),
+        effort: "low".into(),
+        session_id: Some(session),
+        new_session_name: None,
+        goal_max_turns: 20,
+        lease_conflict_action: None,
+    })?;
+    run_resumed_child_assignment(&mut reopened, &first, &queued, 2).await
+}
+
+/// Have the resumed model admit a new task and inspect all original child outcomes.
+async fn run_resumed_child_assignment(
+    broker: &mut HarnessBroker,
+    stopped: &crate::agent::AgentWork,
+    queued: &crate::agent::AgentWork,
+    fresh_task_count: usize,
+) -> Result<()> {
+    let provider = Arc::new(ResultReceivingProvider {
+        followup_target: Some(stopped.agent.id.clone()),
+        ..Default::default()
+    });
+    broker.provider = super::workflow_fixture_bridge(broker, provider.fixture());
+    broker.agent_coordinator.set_enabled(true);
+    let prompt = "Assign fresh work to the same child";
+    broker
+        .run_interaction(
+            prompt.into(),
+            PromptMode::Chat,
+            Some(ExchangeAdmission::chat(prompt.into())),
+        )
+        .await?;
+    settle_managed_children(broker).await?;
+
+    let tasks = broker.store.list_agent_task(&broker.session.id)?;
+    assert_eq!(tasks.len(), 2 + fresh_task_count);
+    for work in [stopped, queued] {
+        let task = tasks
+            .iter()
+            .find(|task| task.id == work.task.id)
+            .context("stopped task retained")?;
+        assert_eq!(task.state, ExchangeState::Cancelled);
+        assert!(task.completed_at_ms.is_some());
+        let exchange = broker
+            .store
+            .load_exchange(&task.id)?
+            .context("stopped child exchange retained")?;
+        assert_eq!(exchange.state(), ExchangeState::Cancelled);
+        if work.task.id == queued.task.id {
+            assert!(
+                exchange.turn.is_empty(),
+                "Stop must cancel queued work before it starts"
+            );
+        }
     }
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|task| task.agent_id == stopped.agent.id
+                && task.parent_exchange_id != stopped.task.parent_exchange_id
+                && task.message == "Inspect the new request")
+            .count(),
+        fresh_task_count
+    );
     Ok(())
 }
 
@@ -1549,7 +1577,7 @@ async fn child_with_cleanup_obligation(
             owner.clone(),
             &admission.task.id,
             child_event(
-                &child_address(&broker, &owner, &admission.task.id),
+                &child_address(broker, &owner, &admission.task.id),
                 crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(0)),
             ),
             event,
@@ -1640,8 +1668,7 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
         broker.agent_coordinator.resolve(&ordered[1])?.state,
         crate::agent::AgentState::Ready
     );
-    // A successful retry clears only the collection obligation; the turn's own failure and the
-    // stop policy bound to it survive.
+    // A successful retry clears only the collection obligation.
     let collected = broker
         .store
         .list_agent_task(&broker.session.id)?
@@ -1658,11 +1685,6 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
             .finalization_error,
         None
     );
-    assert!(matches!(
-        broker.agent_coordinator.resolve(&ordered[1])?.continuation,
-        crate::agent::AgentContinuationPolicy::RequiresAuthorization { ref task_id }
-            if task_id.as_str() == collected.id
-    ));
     Ok(())
 }
 #[tokio::test]
@@ -1776,7 +1798,7 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
     runtime
         .exchange
         .commit_host_file_change(&previous, |staged, edit| {
-            { store.save_managed_host_file_change(staged, &previous, now) }
+            store.save_managed_host_file_change(staged, edit, now)
         })?;
     broker
         .observe_child_fixture(
@@ -1796,7 +1818,15 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
         .store
         .load_exchange(&work.task.id)?
         .context("native terminal owner")?;
-    assert!(original.turn[0].completed().is_some());
+    assert_eq!(
+        original.turn[0].state(),
+        crate::turn::TurnState::Finished {
+            outcome: crate::turn::TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            },
+        },
+    );
+    assert_eq!(original.turn[0].completed_at_ms(), Some(110));
     assert_eq!(original.state(), ExchangeState::Running);
     assert!(
         original
@@ -1810,17 +1840,15 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
     let mut correlated = previous.clone();
     correlated.native_item_id = Some(item_id);
     let appended = file_change("new-edit")?;
-    let database = crate::storage::test::raw_connection(data.path())?;
-    {
-        database.execute_batch(
-            "CREATE TRIGGER freeze_settled_child_turn BEFORE INSERT ON session_event
-             WHEN NEW.kind IN ('turn_requested', 'turn_resolved', 'turn_finished')
+    crate::storage::test::execute_fixture_sql(
+        &broker.store,
+        "CREATE TEMP TRIGGER freeze_settled_child_turn BEFORE UPDATE ON turn
+             WHEN OLD.finished_at_ms IS NOT NULL
              BEGIN SELECT RAISE(ABORT,'managed cleanup rewrote a native turn'); END;
-             CREATE TRIGGER reject_managed_agent_finish BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'assignment_finished'
+             CREATE TEMP TRIGGER reject_managed_agent_finish BEFORE UPDATE OF closed_at_ms ON exchange
+             WHEN NEW.assignment_operation_id IS NOT NULL AND NEW.closed_at_ms IS NOT NULL
              BEGIN SELECT RAISE(ABORT,'managed agent completion rejected'); END;",
-        )?;
-    }
+    )?;
     let cleanup = |broker: &mut HarnessBroker| {
         broker.apply_managed_agent_completion(
             owner.clone(),
@@ -1846,18 +1874,30 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
             .is_none()
     );
 
-    database.execute_batch("DROP TRIGGER reject_managed_agent_finish")?;
-    {
-        database.execute_batch("DROP TRIGGER freeze_settled_child_turn")?;
-    }
+    crate::storage::test::execute_fixture_sql(
+        &broker.store,
+        "DROP TRIGGER reject_managed_agent_finish",
+    )?;
     cleanup(&mut broker).context("commit and publish the correlated managed cleanup")?;
+    crate::storage::test::execute_fixture_sql(
+        &broker.store,
+        "DROP TRIGGER freeze_settled_child_turn",
+    )?;
     let finished = broker
         .store
         .load_exchange(&work.task.id)?
         .context("finished child")?;
     assert_eq!(finished.state(), ExchangeState::Complete);
     assert_eq!(finished.host_file_changes, vec![correlated, appended]);
-    assert_eq!(finished.turn[0].completed(), original.turn[0].completed());
+    assert_eq!(finished.turn[0].state(), original.turn[0].state());
+    assert_eq!(
+        finished.turn[0].completed_at_ms(),
+        original.turn[0].completed_at_ms()
+    );
+    assert_eq!(
+        finished.turn[0].provider_boundary(),
+        original.turn[0].provider_boundary()
+    );
     assert_eq!(finished.source_node_count(), original.source_node_count());
     let tasks = broker.store.list_agent_task(&broker.session.id)?;
     let task = &tasks[0];
@@ -1904,8 +1944,8 @@ async fn child_file_change_reservation_requires_durable_completion() -> Result<(
     };
     let database = crate::storage::test::raw_connection(data.path())?;
     let trigger = {
-        "CREATE TRIGGER refuse_child_change BEFORE INSERT ON session_event
-         WHEN NEW.kind = 'managed_host_file_changed'
+        "CREATE TRIGGER refuse_child_change BEFORE INSERT ON artifact_reference
+         WHEN NEW.owner_kind = 'exchange' AND NEW.role = 'host_file_change'
          BEGIN SELECT RAISE(ABORT,'child change refused'); END;"
     };
     database.execute_batch(trigger)?;
@@ -1978,11 +2018,15 @@ fn failing_root_after_spawn() -> Arc<crate::provider::test_support::EventFixture
                 json!({"profile":"worker","text":"DELEGATED_BEFORE_FAILURE"}),
             )
             .await?;
-            Err(crate::provider::ProviderError::Failure(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Protocol,
-                ),
+            Ok(crate::provider::test_support::native_result(
+                &request,
+                crate::turn::TurnOutcome::Failed {
+                    error: forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::Protocol,
+                    ),
+                    retry: forge_provider_api::turn::RetryDecision::NotAllowed,
+                },
             ))
         },
     )
@@ -2027,161 +2071,23 @@ async fn root_failure_settles_unfinished_children_before_finalizing() -> Result<
         (root.state(), root.finalization_error.as_deref()),
         (ExchangeState::Failed, None)
     );
-    {
-        assert_eq!(
-            tasks[0].parent_reported,
-            tasks[0].state != ExchangeState::Cancelled
-        );
-    }
-    Ok(())
-}
-
-/// A user grant reserved against one stop cannot commit after a newer stop became durable.
-///
-/// The coordinator reserves a user continuation against the stop it observed. Storage rechecks
-/// the persisted policy inside the admission transaction, so a newer stop rejects the grant and
-/// the failed admission leaves no task, delegation, policy change, or queued reservation behind.
-#[tokio::test]
-async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
-    let repository = repository();
-    let data = tempfile::tempdir()?;
-    let mut broker = planning_question_broker(repository.path(), data.path(), false);
-    broker.agent_coordinator.set_enabled(true);
-    let mut parent = open_model_parent(&mut broker, "Delegating parent", 100)?;
-    let first = admit_model_task(
-        &mut broker,
-        &mut parent,
-        crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-            fork: false,
-            profile: Some("explorer".into()),
-            access: None,
-            text: "Inspect".into(),
-        }),
-    )?;
-    let queued = admit_model_task(
-        &mut broker,
-        &mut parent,
-        crate::agent::AgentOperation::Followup {
-            target: first.agent.id.clone(),
-            message: "Inspect more".into(),
-        },
-    )?;
-    let owner = crate::provider::ThreadOwner::new(
-        broker.session.id.clone().into(),
-        forge_provider_api::agent::AgentId::new(first.agent.id.clone())?,
-    )?;
-    let mut event = Vec::new();
-    broker
-        .complete_managed_agent(
-            owner,
-            first.task.id.clone(),
-            Err(anyhow::anyhow!("provider failed")),
-            Vec::new(),
-            None,
-            &mut event,
-        )
-        .await?;
-    // Persist a newer stop on the follow-up the first stop cancelled, as a concurrent owner would.
-    let mut newer = broker.agent_coordinator.resolve(&first.agent.id)?;
-    newer.continuation = crate::agent::AgentContinuationPolicy::RequiresAuthorization {
-        task_id: queued.task.id.as_str().into(),
-    };
-    {
-        let database = crate::storage::test::raw_connection(data.path())?;
-        let changed = database.execute(
-            "UPDATE session_event SET details = json_set(details, '$.continuation', json(?3))
-             WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'assignment_finished'",
-            rusqlite::params![
-                newer.id,
-                queued.task.id,
-                serde_json::to_string(&newer.continuation)?
-            ],
-        )?;
-        assert_eq!(
-            changed, 1,
-            "the newer stop belongs to the cancelled follow-up"
-        );
-    }
-    let tasks_before = broker.store.list_agent_task(&broker.session.id)?.len();
-    let delegation_before = parent.node_list.len();
-
-    let request = crate::agent::AgentRequest {
-        selection: None,
-        operation_id: "stale-grant".into(),
-        source: crate::agent::AgentSource::User,
-        operation: crate::agent::AgentOperation::Followup {
-            target: first.agent.id.clone(),
-            message: "Continue".into(),
-        },
-    };
-    let admission = broker.agent_coordinator.reserve_followup(
-        &request,
-        &first.agent.id,
-        "Continue",
-        &parent.id,
-        200,
-    )?;
-    assert_eq!(
-        admission
-            .continuation_authorization()
-            .map(|grant| grant.as_str()),
-        Some(first.task.id.as_str()),
-        "the coordinator granted the stop it observed"
-    );
-    let parent_id = parent.id.clone();
-    let mut staged = parent;
-    staged.append_agent_task(&admission.task)?;
-    let rejected = broker
-        .store
-        .admit_agent_task(
-            &admission.agent,
-            &admission.task,
-            &staged,
-            admission.continuation_authorization(),
-        )
-        .err()
-        .context("a grant for an older stop must not commit")?;
-    let stale_grant = { "requires an explicit grant for the stopped assignment" };
+    assert!(!tasks[0].parent_reported);
     assert!(
-        format!("{rejected:#}").contains(stale_grant),
-        "{rejected:#}"
+        broker
+            .pending
+            .contains(&crate::agent::AgentTask::report_id(&tasks[0].id))
     );
-    drop(admission);
-
-    assert_eq!(
-        broker.store.list_agent_task(&broker.session.id)?.len(),
-        tasks_before
-    );
-    let stored_parent = broker
-        .store
-        .load_exchange(&parent_id)?
-        .context("parent retained")?;
-    assert_eq!(
-        stored_parent.node_list.len(),
-        delegation_before,
-        "the rejected grant left a delegation reference"
-    );
-    let durable = broker
-        .store
-        .list_agent_run(&broker.session.id)?
-        .into_iter()
-        .find(|agent| agent.id == first.agent.id)
-        .context("child retained")?;
-    assert_eq!(durable.continuation, newer.continuation);
-    let count = broker.agent_coordinator.collection_count();
-    assert_eq!((count.running, count.queued), (0, 0));
     Ok(())
 }
 
-/// Recovery terminalizes a crashed parent's children without replay, then the parent settles;
-/// a delegation whose child exchange vanished is reported by identity instead.
+/// Recover child results before the parent checkpoint, then deliver them on fresh work.
 #[tokio::test]
 async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
-    let repository = repository();
+    let repository = super::git_repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     broker.agent_coordinator.set_enabled(true);
-    let mut parent = open_model_parent(&mut broker, "Delegating parent", 100)?;
+    let mut parent = super::save_host_interrupted_exchange(&mut broker, "abandoned-parent").await;
     let running = admit_model_task(
         &mut broker,
         &mut parent,
@@ -2192,6 +2098,9 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
             text: "Inspect".into(),
         }),
     )?;
+    broker
+        .store
+        .start_managed_task(&running.agent, &running.task.id)?;
     let queued = admit_model_task(
         &mut broker,
         &mut parent,
@@ -2200,126 +2109,336 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
             message: "Inspect more".into(),
         },
     )?;
-    // The host stopped while the parent was finalizing and both child tasks were unfinished.
-    broker.persist_finalization_entry(
-        &mut parent,
-        crate::exchange::ExchangeOutcome::Complete,
-        100,
-    )?;
+    let session_id = broker.session.id.clone();
+    drop(broker);
 
-    broker
-        .store
-        .interrupt_detached_execution(&broker.session.id)?;
-    for task in broker.store.list_agent_task(&broker.session.id)? {
-        assert_eq!(task.state, ExchangeState::Interrupted, "{task:?}");
+    let mut restarted = planning_question_broker(repository.path(), data.path(), false);
+    assert_eq!(restarted.session.id, session_id);
+    restarted.settle_recovered_finalization().await?;
+    let tasks = restarted.store.list_agent_task(&session_id)?;
+    assert_eq!(tasks.len(), 2);
+    for task in &tasks {
+        assert_eq!(task.state, ExchangeState::Interrupted);
         assert!(task.completed_at_ms.is_some() && !task.parent_reported);
-        assert!(
-            broker
-                .store
-                .load_exchange(&task.id)?
-                .context("child exchange retained")?
-                .is_finished(),
-            "recovery left child exchange {} open",
-            task.id
-        );
     }
-    for task in [&running.task, &queued.task] {
-        assert!(
-            broker
-                .store
-                .list_agent_task(&broker.session.id)?
-                .iter()
-                .any(|recovered| recovered.id == task.id),
-            "recovery dropped task {}",
-            task.id
-        );
-    }
-    assert_eq!(broker.store.list_agent_task(&broker.session.id)?.len(), 2);
-    let recovered_parent = broker
+    let recovered = restarted
         .store
         .load_exchange(&parent.id)?
-        .context("parent retained")?;
-    assert!(recovered_parent.is_parked());
-    assert_eq!(recovered_parent.finalization_error, None);
-    broker
-        .store
-        .require_settled_descendants(&recovered_parent)?;
-    let ready = broker
-        .store
-        .ready_child_reports(&broker.session.id, &parent.id)?;
-    assert_eq!(
-        ready.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-        [running.task.id.as_str(), queued.task.id.as_str()]
-    );
-    broker.agent_coordinator = crate::agent::AgentCoordinator::new(broker.session.id.clone());
-    broker.agent_coordinator.set_enabled(true);
-    broker.agent_coordinator.restore(
-        broker.store.list_agent_run(&broker.session.id)?,
-        broker.store.list_agent_task(&broker.session.id)?,
-    )?;
-    let input = broker
-        .pending_child_result_input(&parent.id)?
-        .context("recovered child reports did not offer a continuation")?;
-    let reports = input
-        .turn()
-        .context("child continuation lost its typed input")?
-        .child_results();
-    assert_eq!(
-        reports
+        .context("detached parent missing")?;
+    assert_eq!(recovered.state(), ExchangeState::Interrupted);
+    assert!(recovered.checkpoint_after.is_some());
+    assert!(restarted.pending_child_result_input(&parent.id)?.is_none());
+    let queued_reports = restarted
+        .pending_child_reports(&parent.id)?
+        .into_iter()
+        .flat_map(|(_, input)| input.turn().child_results().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(queued_reports.len(), 2);
+    assert!(
+        queued_reports
             .iter()
-            .map(|report| report.task_id.as_str())
-            .collect::<Vec<_>>(),
-        [running.task.id.as_str(), queued.task.id.as_str()]
+            .any(|report| report.task_id == running.task.id)
     );
+    assert!(
+        queued_reports
+            .iter()
+            .any(|report| report.task_id == queued.task.id)
+    );
+
+    let selected = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&selected);
+    let native = crate::provider::test_support::EventFixtureProvider::new(
+        restarted.provider.descriptor().clone(),
+        move |request, _sink, start, _cancelled| {
+            let captured = Arc::clone(&captured);
+            async move {
+                start.observed(101).await?;
+                let reports = request
+                    .recovered_inputs
+                    .iter()
+                    .flat_map(|earlier| earlier.input.child_results().iter().cloned())
+                    .collect::<Vec<_>>();
+                captured
+                    .lock()
+                    .expect("capture lock poisoned")
+                    .push((request.scope.exchange_id.clone(), reports));
+                Ok(forge_provider_api::TurnResult::new(
+                    crate::turn::TurnOutcome::Completed {
+                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    },
+                    102,
+                    None,
+                    request.input_coverage(),
+                    Vec::new(),
+                    None,
+                )
+                .expect("fixture coverage is valid"))
+            }
+        },
+    );
+    restarted.provider = super::workflow_fixture_bridge(&restarted, native);
+    restarted
+        .submit_prompt(json!({"text": "Resume work with a fresh prompt"}))
+        .await?;
+    let requests = selected.lock().expect("capture lock poisoned");
+    let [(fresh_exchange_id, reports)] = requests.as_slice() else {
+        anyhow::bail!("expected one provider turn for the new prompt");
+    };
+    assert_ne!(fresh_exchange_id.as_str(), parent.id);
+    assert_eq!(reports, &queued_reports);
     assert!(
         reports
             .iter()
             .all(|report| report.status == "interrupted" && report.error.is_some())
     );
+    assert!(restarted.pending.snapshot().is_empty());
+    drop(requests);
+    drop(restarted);
 
-    // A delegation whose child exchange is missing fails with that child's identity.
-    let mut orphaned = open_model_parent(&mut broker, "Orphaned parent", 200)?;
-    let missing = admit_model_task(
-        &mut broker,
-        &mut orphaned,
-        crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-            fork: false,
-            profile: Some("explorer".into()),
-            access: None,
-            text: "Inspect elsewhere".into(),
-        }),
-    )?;
-    let missing_owner = broker
-        .store
-        .load_exchange(&missing.task.id)?
-        .context("the child must exist before simulating a damaged record")?
-        .agent_id;
-    {
-        // Simulate a damaged database with a delegation whose required child row is missing.
-        let database = crate::storage::test::raw_connection(data.path())?;
-        database.pragma_update(None, "foreign_keys", "OFF")?;
+    let reopened = planning_question_broker(repository.path(), data.path(), false);
+    assert_eq!(reopened.session.id, session_id);
+    assert!(reopened.pending.snapshot().is_empty());
+    assert!(
+        reopened
+            .store
+            .list_agent_task(&session_id)?
+            .iter()
+            .all(|task| task.parent_reported)
+    );
+    Ok(())
+}
+
+/// Keep child results private until the original background terminal exits or Stop takes over.
+#[tokio::test]
+async fn child_report_waits_for_owned_background_terminal() -> Result<()> {
+    use crate::{
+        agent::{AgentCommand, AgentRuntime, AgentSource, AgentTask},
+        provider::session_execution::SessionExecutionRegistry,
+        storage::writer::HistoryWriter,
+    };
+    use forge_provider_api::{
+        InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion,
+        ToolDescriptor, ToolItemEvent, ToolOutcome,
+        turn::{TurnCompletionReason, TurnOutcome},
+    };
+
+    for stop in [false, true] {
+        let repository = repository();
+        let data = tempfile::tempdir()?;
+        let mut broker = planning_question_broker(repository.path(), data.path(), false);
+        broker.agent_coordinator.set_enabled(true);
+        let mut parent = open_model_parent(&mut broker, "Waiting parent", 100)?;
+        let child = admit_model_task(
+            &mut broker,
+            &mut parent,
+            crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+                fork: false,
+                profile: Some("explorer".into()),
+                access: None,
+                text: "Run a background terminal".into(),
+            }),
+        )?;
+        let agent_id = &child.agent.id;
+        let task_id = &child.task.id;
+        let owner = child.owner().clone();
+        let scope_capture = Arc::new(std::sync::Mutex::new(None));
+        let captured = Arc::clone(&scope_capture);
+        let native = crate::provider::test_support::EventFixtureProvider::new(
+            broker.provider.descriptor().clone(),
+            move |request, sink, start, _cancelled| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    start.observed(101).await?;
+                    *captured.lock().expect("scope capture lock poisoned") =
+                        Some(request.scope.clone());
+                    for event in [
+                        ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
+                            name: "exec".into(),
+                            title: "Background terminal".into(),
+                            semantics: Default::default(),
+                            arguments: InspectableArguments::new(Value::Null),
+                        })),
+                        ItemEvent::Tool {
+                            event: ToolItemEvent::ExecutionStarted,
+                        },
+                        ItemEvent::Tool {
+                            event: ToolItemEvent::Backgrounded,
+                        },
+                    ] {
+                        sink.send_wait(crate::provider::test_support::activity(
+                            ProviderEvent::Item {
+                                thread_id: request.thread_id.clone(),
+                                turn_id: request.turn_id.clone(),
+                                item_id: ItemId::new("background").expect("fixture item ID"),
+                                event,
+                            },
+                        )?)
+                        .await?;
+                    }
+                    Ok(forge_provider_api::TurnResult::new(
+                        TurnOutcome::Completed {
+                            stop_reason: TurnCompletionReason::Normal,
+                        },
+                        102,
+                        None,
+                        request.input_coverage(),
+                        Vec::new(),
+                        None,
+                    )
+                    .expect("fixture coverage is valid"))
+                }
+            },
+        );
+        let provider = super::workflow_fixture_bridge(&broker, Arc::clone(&native));
+        let registry = Arc::new(SessionExecutionRegistry::new(
+            Arc::clone(&provider),
+            Arc::clone(&broker.trace),
+        ));
+        let child_session = broker
+            .store
+            .acquire_session_lease(agent_id, &broker.client_id)?;
+        broker.store.start_managed_task(&child.agent, task_id)?;
+        let pending = HistoryWriter::for_root(data.path())?
+            .attach_pending(agent_id, Arc::new(tokio::sync::Notify::new()))?;
+        broker.child_exchange_runtime_by_agent.insert(
+            agent_id.clone(),
+            super::super::ChildExchangeRuntime {
+                exchange: HarnessBroker::child_assignment_exchange(&child.task),
+                checklist: Default::default(),
+                pending,
+                pending_offer: None,
+                background_settled: None,
+            },
+        );
+        broker
+            .child_execution_by_agent
+            .insert(agent_id.clone(), Arc::clone(&registry));
+        broker
+            .child_provider_by_agent
+            .insert(agent_id.clone(), Arc::clone(&provider));
+        let mut request = broker.agent_provider_factory.request(
+            &broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
+            &child,
+            forge_provider_api::forge::AgentTask {
+                task_id: task_id.clone(),
+                from: "/root".into(),
+                text: child.task.message.clone(),
+                builtin_prompt: None,
+                messages: Vec::new(),
+            },
+        )?;
+        request.harness_session_id = child_session.id;
+        request.execution_owner = Some(broker.managed_execution_owner(&owner));
+        let mut commands = broker.agent_coordinator.subscribe();
+        let runtime = AgentRuntime {
+            provider,
+            execution_registry: registry,
+            tool_timeout: Default::default(),
+            trace: Arc::clone(&broker.trace),
+            submission_store: Arc::clone(&broker.submission_store),
+            permission: Arc::clone(&broker.permission_coordinator),
+            request,
+            assignment_owner: owner.clone(),
+            task_id: task_id.clone(),
+            cancellation: broker.agent_coordinator.cancellation(agent_id, task_id)?,
+            coordinator: Arc::clone(&broker.agent_coordinator),
+            sender: broker.agent_coordinator.sender(),
+            lsp_lease: None,
+        };
+        let mut runtime = tokio::spawn(runtime.run());
+        let mut events = Vec::new();
+        let report_id = AgentTask::report_id(task_id);
+        loop {
+            let Some(command) = broker.agent_coordinator.try_receive() else {
+                tokio::select! {
+                    changed = commands.changed() => changed?,
+                    finished = &mut runtime => {
+                        finished??;
+                        anyhow::bail!("child exited before requesting its background wait");
+                    }
+                }
+                continue;
+            };
+            assert!(
+                !matches!(command, AgentCommand::Completed { .. }),
+                "child reported before its terminal exit"
+            );
+            let waiting = matches!(command, AgentCommand::AwaitBackgroundTerminals { .. });
+            broker
+                .apply_agent_command(command, Some(&mut parent), &mut events)
+                .await?;
+            if waiting {
+                break;
+            }
+        }
+        assert!(
+            broker.child_exchange_runtime_by_agent[agent_id]
+                .background_settled
+                .is_some()
+        );
+        assert!(!broker.pending.contains(&report_id));
+        if stop {
+            broker
+                .flag_managed_agent_interrupt(agent_id, AgentSource::User, &mut events)
+                .await?;
+        } else {
+            let scope = scope_capture
+                .lock()
+                .expect("scope capture lock poisoned")
+                .clone()
+                .context("mock invocation was not captured")?;
+            native
+                .invocation_sink(&scope)
+                .await?
+                .send_wait(crate::provider::test_support::activity(
+                    ProviderEvent::Item {
+                        thread_id: scope.owner().thread_id(),
+                        turn_id: scope.turn_id().expect("fixture turn ID"),
+                        item_id: ItemId::new("background")?,
+                        event: ItemEvent::Completed(ItemCompletion::CommandExecution(
+                            ToolCompletion {
+                                outcome: ToolOutcome::Succeeded,
+                                descriptor: None,
+                                output: Some("finished".into()),
+                                changes: Default::default(),
+                            },
+                        )),
+                    },
+                )?)
+                .await?;
+        }
+        while !broker.pending.contains(&report_id) {
+            if let Some(command) = broker.agent_coordinator.try_receive() {
+                broker
+                    .apply_agent_command(command, Some(&mut parent), &mut events)
+                    .await?;
+            } else {
+                commands.changed().await?;
+            }
+        }
+        runtime.await??;
+        let task = broker
+            .agent_coordinator
+            .task(task_id)
+            .context("child result missing")?;
         assert_eq!(
-            database.execute("DELETE FROM exchange WHERE id = ?1", [&missing.task.id])?,
+            task.state,
+            if stop {
+                ExchangeState::Cancelled
+            } else {
+                ExchangeState::Complete
+            }
+        );
+        assert_eq!(
+            broker
+                .pending
+                .snapshot()
+                .iter()
+                .filter(|pending| pending.id == report_id)
+                .count(),
             1
         );
     }
-    let error = broker
-        .store
-        .require_settled_descendants(&orphaned)
-        .err()
-        .context("a missing child exchange cannot settle its parent")?;
-    let unsettled = error
-        .downcast_ref::<crate::storage::DescendantUnsettled>()
-        .context("the guard names the missing child")?;
-    assert_eq!(
-        (unsettled.agent_id.as_str(), unsettled.exchange_id.as_str()),
-        (missing_owner.as_str(), missing.task.id.as_str())
-    );
-    assert_eq!(
-        unsettled.parent_exchange_id.as_deref(),
-        Some(orphaned.id.as_str())
-    );
-    assert_eq!(format!("{:?}", unsettled.obligation), "Missing");
     Ok(())
 }
 
@@ -2445,12 +2564,9 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
     )?;
     // A launch fence that begins between reservation and commit queues the admitted task.
     let quiescence = broker.agent_coordinator.begin_quiescence();
-    let task = broker.store.admit_agent_task(
-        &admission.agent,
-        &admission.task,
-        &parent,
-        admission.continuation_authorization(),
-    )?;
+    let task = broker
+        .store
+        .admit_agent_task(&admission.agent, &admission.task, &parent)?;
     parent.append_agent_task(&task)?;
     let queued = match admission.commit(task)? {
         crate::agent::AgentCommit::Admitted(work) => work,
@@ -2461,7 +2577,11 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
     let count = broker.agent_coordinator.collection_count();
     assert_eq!((count.running, count.queued), (0, 1));
 
-    // The cancel transition's collection sends exactly this request when work is admitted.
+    // Stop records the parent decision before its collection settles queued children.
+    broker
+        .store
+        .save_resident_stop_cause(&parent.session_id, &parent.id, parent.elapsed(100))?;
+    parent.cancellation_requested = true;
     let mut event = Vec::new();
     broker
         .handle_agent_request(
@@ -2495,24 +2615,12 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
         ExchangeState::Cancelled
     );
 
-    // The fixture calls the child interrupt directly. Production's parent collection signal
-    // records the Stop intent before this closing path can carry the child's notice.
-    parent.cancellation_requested = true;
     broker.persist_finalization_entry(
         &mut parent,
         crate::exchange::ExchangeOutcome::Cancelled,
         100,
     )?;
-    assert!(
-        broker
-            .store
-            .load_exchange(&parent.id)?
-            .context("cancelled parent retained its finalization")?
-            .cancellation_requested
-    );
-    let mut prior = broker
-        .begin_prior_finalization()?
-        .context("the cancelled parent remains finalizing")?;
+    let mut prior = broker.retain_prior_finalization(parent);
     assert!(matches!(
         broker.advance_prior_finalization(&mut prior, &mut event)?,
         super::super::prior_finalization::PriorFinalizationAction::Ready
@@ -2561,6 +2669,7 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
 async fn running_children_move_from_status_to_the_agents_summary() -> Result<()> {
     use crate::timeline::TimelineEntry;
     use forge_buffer::width::WidthProfile;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
@@ -2618,6 +2727,24 @@ async fn running_children_move_from_status_to_the_agents_summary() -> Result<()>
     let heading =
         agents_heading(&broker)?.context("the settled child has no saved Agents heading")?;
     assert!(heading.contains("Agents · 0/1 completed"), "{heading}");
+
+    let connection = crate::storage::test::fixture_connection(&broker.store);
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Select => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let packet = broker.observer.agent_snapshot(&broker);
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    let packet = packet?;
+    assert_eq!(
+        packet.summary[&work.agent.id]["state"],
+        json!(ExchangeState::Failed)
+    );
+    assert_eq!(packet.summary[&work.agent.id]["exchange_count"], 1);
+    assert_eq!(
+        packet.summary[&work.agent.id]["latest_exchange_id"],
+        work.task.id
+    );
     Ok(())
 }
 
@@ -3154,12 +3281,16 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
             .store
             .load_exchange(&admission.task.id)?
             .context("stopped child exchange missing")?;
-        assert!(
-            retained
-                .turn_by_address(&address)
-                .and_then(|turn| turn.completed())
-                .is_some()
+        let collected = retained
+            .turn_by_address(&address)
+            .context("stopped turn missing")?;
+        assert_eq!(
+            collected.state(),
+            crate::turn::TurnState::Finished {
+                outcome: crate::turn::TurnOutcome::Interrupted,
+            }
         );
+        assert_eq!(collected.completed_at_ms(), Some(110));
     }
     broker
         .complete_managed_agent(

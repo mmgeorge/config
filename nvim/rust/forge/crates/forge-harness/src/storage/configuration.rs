@@ -1,5 +1,4 @@
 use super::*;
-use crate::broker::{Clock, SystemClock};
 
 pub(crate) mod event_settings {
     pub(crate) use super::super::event_store::configuration::{
@@ -9,8 +8,6 @@ pub(crate) mod event_settings {
         set_settings_overrides, settings_overrides,
     };
 }
-
-const INTENT_KIND: &str = "configuration_intent_v1";
 
 /// Retain the exact settings mutation paired with a committed session configuration.
 #[derive(Clone, Deserialize, Serialize)]
@@ -25,13 +22,6 @@ pub(crate) struct ConfigurationIntent {
     pub(crate) provider_setting: Option<serde_json::Value>,
 }
 
-/// Retain the settings request and preference write in the same session transaction.
-#[derive(Deserialize, Serialize)]
-struct PendingConfiguration<Intent, Preference> {
-    intent: Intent,
-    preference: Option<Preference>,
-}
-
 impl SqliteStore {
     /// Open a settings reader bound to this history handle's session layer.
     pub(crate) fn open_settings_for_history(&self) -> Result<crate::settings::SettingsStore> {
@@ -40,12 +30,8 @@ impl SqliteStore {
     }
 
     /// Replay only an unacknowledged settings mutation from an owned host commit.
-    pub(crate) fn recover_configuration_intent(
-        &mut self,
-        data_root: &Path,
-        session: &str,
-    ) -> Result<bool> {
-        return self.recover_owned_event_configuration(session);
+    pub(crate) fn recover_configuration_intent(&mut self, session: &str) -> Result<bool> {
+        self.recover_owned_event_configuration(session)
     }
     /// Atomically retain the settings and preference intent with the owned session.
     pub(crate) fn commit_configuration_intent(
@@ -56,14 +42,14 @@ impl SqliteStore {
         intent: &ConfigurationIntent,
     ) -> Result<()> {
         self.event_session_configure(session, client, intent.clone(), preference.cloned())?;
-        return self.publish_admission(&session.id);
+        self.publish_admission(&session.id)
     }
 
     pub(crate) fn pending_configuration_intent(
         &self,
         session: &str,
     ) -> Result<Option<ConfigurationIntent>> {
-        return self.event_session_pending_configuration(session);
+        self.event_session_pending_configuration(session)
     }
 
     pub(crate) fn clear_configuration_intent(
@@ -81,7 +67,7 @@ impl SqliteStore {
             self.recover_owned_event_configuration(&intent.session)?,
             "configuration intent disappeared before completion"
         );
-        return Ok(());
+        Ok(())
     }
 
     fn recover_owned_event_configuration(&self, session: &str) -> Result<bool> {
@@ -89,6 +75,6 @@ impl SqliteStore {
             .session_lock
             .get(session)
             .context("configuration recovery requires a session owner")?;
-        self.event_session_recover_configuration(session, &owner.client_id, SystemClock.now_ms())
+        self.event_session_recover_configuration(session, &owner.client_id)
     }
 }

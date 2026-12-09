@@ -1,16 +1,18 @@
 # Provider input delivery
 
-Harness saves an admitted input under its owning exchange and turn before dispatch. The session owner manages the live queue and matches each native attempt to its admitted input. Editor reconnects use that owner's current queue. A new owner starts with an empty queue, and the composer can recall saved authored prompts and attachment paths.
+Harness commits the admitted turn under its exchange before native dispatch. The session owner keeps the input and native attempt together in memory. Editor reconnects use that owner's current queue. A replacement owner loads any owed inputs by recipient session, and the composer can recall saved authored prompts and attachment paths.
 
 ## Handoff and Stop
 
-Provider adapters confirm the exact native handoff through `DispatchReporter`. Stop and handoff use the same admission boundary. A Stop that wins before handoff can retract the provisional opening and restore the draft. After handoff, Stop keeps the exchange and interrupts the exact native invocation. Any resend requires a user action. An expired acknowledgement or a disconnected transport reports its concrete failure. The inability to observe acceptance does not establish that the provider left the input undispatched.
+Provider adapters confirm the exact native handoff through `DispatchReporter`. Stop and handoff use the same admission boundary. A Stop that wins before handoff can retract the provisional opening and restore the draft. After handoff, Stop keeps the exchange and interrupts the exact native invocation. The user can explicitly resend a stopped prompt. An expired acknowledgement or a disconnected transport reports its concrete failure. The inability to observe acceptance does not establish that the provider left the input undispatched.
 
 Return `NotConsumed` only when the adapter has positive proof that the attempt cannot be consumed. If Harness has a steer that failed before handoff, it can queue that input for a separate turn. An ordinary follow-up opens its own exchange at admission. A consumed steer stays in the turn that owned its send.
 
 ## Acceptance and consumption
 
-Acceptance proves native admission. Consumption identifies where the model reads a steer. Harness keeps an accepted steer awaiting consumption until a correlated native user item arrives. The item carries the submission identity and arrives on the admitted invocation. Harness uses its source position even when the acknowledgement arrives later. An accepted steer can remain unconfirmed when the turn ends without a consumption report.
+Acceptance proves native admission. Consumption identifies where the model reads a steer. The live owner keeps an accepted steer awaiting consumption until a correlated native user item arrives. The item carries the submission identity and arrives on the admitted invocation. Harness uses the observed placement even when the acknowledgement arrives later. Saved history records accepted steering under its original turn.
+
+Before dispatch, the steering claim saves the prepared input and its exchange address in the recipient's pending queue. When the provider accepts the steer, the owner inserts its history row and deletes the pending row in one transaction. The steering row names its admitted turn and original authored prompt, whose text and attachment paths remain available for recall. A correlated consumption observation can update the row's display time.
 
 - **Codex** acknowledges input through the native `turn/start` or `turn/steer` response. The adapter sends an attempt-specific `clientUserMessageId` and reports consumption from the matching native `userMessage.clientId`.
 - **Copilot** acknowledges input when `session.send` returns its native message ID. It reports consumption from the root `user.message` with that ID.
@@ -24,9 +26,11 @@ Antigravity's ACP v1 `session/prompt` call responds at turn completion. Root-tur
 
 ## Recovery and replacement
 
-After restart, a persisted admitted turn without terminal evidence settles as interrupted. Its opening and observed activity remain in history. User resend is explicit. Pending check results, child reports, and task continuations recover under their workflow owners. Collected check results can be delivered again to an unfinished exchange regardless of acknowledgement. Exchange completion or Stop retirement ends eligibility. [Check recovery](architecture/project-checks.md#exchange-completion)
+After owner loss, the replacement settles unfinished turns and exchanges from their stored rows. The old opening and committed activity remain in history. Eligible check results, child reports, question answers, and steering use the next exchange. Their owning operations write each owed input to `pending_messages`. Positive native acceptance removes the addressed queue row. A crash between native acceptance and that delete can repeat the send. [Check recovery](architecture/project-checks.md#exchange-completion)
 
-Live turn replacement uses the owning typed request and its selected input. An explicitly selected continuation uses the admitted input recorded with its turn. Both retain the exact steer attachments and generated context they include. [Harness recovery](architecture/harness.md#tasks-and-recovery)
+Live turn replacement uses the typed input collected by the current owner for that exact invocation. It retains the selected steering attachments and generated context in memory until the successor is admitted. [Harness recovery](architecture/harness.md#tasks-and-recovery)
+
+When the user selects an unsent draft for a live replacement, the transfer saves its prepared input before removing it from the editor queue. The successor records the adopted draft when it confirms acceptance. Stop retires the addressed pending steering for the stopped exchange and the editor presents any drafts returned by the handoff boundary.
 
 ## Attachments
 

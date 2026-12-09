@@ -59,14 +59,23 @@ impl SqliteStore {
         if eligible.is_empty() {
             return Ok(());
         }
-        let mut retained = retained_history(&transaction, &self.objects, &eligible)?;
-        reclaim_submitted_revisions(&transaction, &plan_files, &eligible, &mut retained)?;
+        let retained = retained_history(&transaction, &eligible)?;
+        reclaim_submitted_revisions(&transaction, &plan_files, &eligible, &retained)?;
         for (session_id, cleanup) in callbacks {
             if !retained.sessions.contains(&session_id) {
                 cleanup().with_context(|| {
                     format!("clean up deleting Harness session {session_id}; deletion remains pending and can be retried")
                 })?;
             }
+        }
+        // A retained parent shell keeps its identity and cannot accept new work.
+        let deleting = serde_json::to_string(&eligible)?;
+        for statement in [
+            "DELETE FROM pending_messages WHERE recipient_session_id IN (SELECT value FROM json_each(?1))",
+            "DELETE FROM question_operation WHERE session_id IN (SELECT value FROM json_each(?1))",
+            "DELETE FROM command_receipt WHERE session_id IN (SELECT value FROM json_each(?1))",
+        ] {
+            transaction.execute(statement, [&deleting])?;
         }
         prune_reachable(&transaction, &retained)?;
         let pending = version_root.join(crate::storage::OBJECT_RECLAMATION_PENDING);
@@ -96,44 +105,46 @@ fn reclaim_submitted_revisions(
     connection: &Connection,
     files: &PlanFileStore,
     deleting: &BTreeSet<String>,
-    retained: &mut RetainedHistory,
+    retained: &RetainedHistory,
 ) -> Result<()> {
+    type FrozenRevisionRow = (String, String, u32, Option<u32>, Option<u32>);
+
     let mut query = connection.prepare(
-        "SELECT frozen.event_id, frozen.session_id, frozen.item_id,
-                json_extract(frozen.details, '$.revision'), plan.submitted_revision, plan.accepted_revision
-         FROM session_event AS frozen
-         LEFT JOIN plan ON plan.id = frozen.item_id AND plan.session_id = frozen.session_id
-         WHERE frozen.kind = 'plan_revision_frozen'
-           AND frozen.session_id IN (SELECT value FROM json_each(?1))
-         ORDER BY frozen.event_id",
+        "SELECT plan.session_id, plan.id, CAST(frozen.key AS INTEGER),
+                plan.submitted_revision, plan.accepted_revision
+         FROM plan JOIN json_each(plan.frozen_revisions_json) AS frozen
+         WHERE plan.session_id IN (SELECT value FROM json_each(?1))
+         ORDER BY plan.session_id, plan.id, CAST(frozen.key AS INTEGER)",
     )?;
-    let mut rows = query.query([serde_json::to_string(deleting)?])?;
-    while let Some(row) = rows.next()? {
-        let event_id: i64 = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        if retained.events.contains(&event_id) || !retained.sessions.contains(&session_id) {
+    let revisions: Vec<FrozenRevisionRow> = query
+        .query_map([serde_json::to_string(deleting)?], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (session, plan, revision, submitted, accepted) in revisions {
+        if !retained.sessions.contains(&session)
+            || (retained.plans.contains(&plan) && [submitted, accepted].contains(&Some(revision)))
+            || retained.plan_revisions.contains(&(plan.clone(), revision))
+            || !files.remove_unreachable_submitted_revision(&session, &plan, revision)?
+        {
             continue;
         }
-        let plan_id: String = row.get(2)?;
-        let revision: u32 = row.get(3)?;
-        let submitted: Option<u32> = row.get(4)?;
-        let accepted: Option<u32> = row.get(5)?;
-        let current_revision =
-            retained.plans.contains(&plan_id) && [submitted, accepted].contains(&Some(revision));
-        if current_revision
-            || retained
-                .plan_revisions
-                .contains(&(plan_id.clone(), revision))
-            || !files.remove_unreachable_submitted_revision(&session_id, &plan_id, revision)?
-        {
-            // These files still have an owner. Keep the event so later cleanup can recheck it.
-            retained.events.insert(event_id);
-        }
+        connection.execute(
+            "UPDATE plan SET frozen_revisions_json = json_remove(frozen_revisions_json, ?3)
+             WHERE id = ?1 AND session_id = ?2",
+            params![plan, session, super::super::plan::revision_key(revision)],
+        )?;
     }
     Ok(())
 }
 
-/// Delete rows excluded by the v108 retention graph before releasing their artifacts.
+/// Delete rows excluded by the retention graph before releasing their artifacts.
 pub(super) fn prune_reachable(connection: &Connection, retained: &RetainedHistory) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
@@ -147,11 +158,6 @@ pub(super) fn prune_reachable(connection: &Connection, retained: &RetainedHistor
     let dead_exchanges =
         candidates::<i64>(connection, "SELECT id FROM exchange", &retained.exchanges)?;
     let dead_turns = candidates::<i64>(connection, "SELECT id FROM turn", &retained.turns)?;
-    let dead_events = candidates::<i64>(
-        connection,
-        "SELECT event_id FROM session_event",
-        &retained.events,
-    )?;
     let dead_prompts = candidates::<i64>(connection, "SELECT id FROM prompt", &retained.prompts)?;
     let dead_plans = candidates::<String>(connection, "SELECT id FROM plan", &retained.plans)?;
     let dead_checks =
@@ -217,11 +223,6 @@ pub(super) fn prune_reachable(connection: &Connection, retained: &RetainedHistor
     }
     remove(
         connection,
-        "DELETE FROM session_event WHERE event_id = ?1",
-        &dead_events,
-    )?;
-    remove(
-        connection,
         "DELETE FROM \"check\" WHERE id = ?1",
         &dead_checks,
     )?;
@@ -281,7 +282,6 @@ fn prune_unowned_references(connection: &Connection, retained: &RetainedHistory)
         .prepare("DELETE FROM artifact_reference WHERE owner_kind = ?1 AND owner_id = ?2")?;
     for (kind, id) in owners {
         let survives = match kind.as_str() {
-            "event" => retained.events.contains(&id.parse()?),
             "exchange" => retained.exchanges.contains(&id.parse()?),
             "turn" => retained.turns.contains(&id.parse()?),
             "notice" => retained.notices.contains(&id.parse()?),
@@ -289,8 +289,7 @@ fn prune_unowned_references(connection: &Connection, retained: &RetainedHistory)
             "check" => retained.checks.contains(&id),
             "plan" => retained.plans.contains(&id),
             "checkpoint" => retained.checkpoints.contains(&id),
-            "tool" => retained.tools.contains(&id),
-            _ => true,
+            _ => anyhow::bail!("unknown history artifact owner kind {kind}"),
         };
         if !survives {
             delete.execute(params![kind, id])?;

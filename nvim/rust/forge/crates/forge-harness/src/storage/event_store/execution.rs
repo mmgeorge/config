@@ -1,19 +1,19 @@
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{CompactionState, InvocationScope};
+use forge_provider_api::InvocationScope;
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
     exchange::{Exchange, MessageAppend, MessageUpdate, NativeTurnStart, TerminalTurn},
     provider::ScopeOwner,
     storage::{SqliteStore, writer::HistoryWriter},
-    turn::{MessageDelivery, MessageState, TurnState},
+    turn::TurnState,
 };
 
 use super::{
-    compaction, item, lineage,
-    message::{BodyVersion, MessageOwner, Opening, Placement},
-    tool::{ToolFinish, ToolOwner},
-    turn::{TurnFinish, TurnOwner, TurnTiming},
+    compaction,
+    message::MessageOwner,
+    tool::ToolOwner,
+    turn::{TurnFinish, TurnOwner},
     usage,
 };
 
@@ -34,78 +34,40 @@ pub(in crate::storage) fn commit_message(
         turn_id: address.scope.turn_id.as_str(),
     };
     ensure!(
-        address.scope.exchange_id.as_str() == exchange.id,
-        "message belongs to a different exchange"
+        address.scope.exchange_id.as_str() == exchange.id
+            && address.scope.owner().session_id().as_str() == exchange.session_id,
+        "message belongs to a different exchange owner"
     );
     if let MessageUpdate::Appended(append) = update {
-        return commit_message_append(connection, &exchange.session_id, occurred_at_ms, append);
+        return commit_message_append(connection, &exchange.session_id, append);
     }
-    let message = exchange
+    let accepted_turn = exchange
         .turn_by_address(address)
-        .and_then(|turn| turn.provider_message(native_item))
-        .context("accepted message has no current owner")?;
+        .context("accepted message has no current turn")?;
+    let message = accepted_turn
+        .provider_message(native_item)
+        .context("accepted message has no current item")?;
     let owner = MessageOwner {
         turn,
         item_id: message.id(),
     };
     if matches!(update, MessageUpdate::Started(_)) {
-        let opening = Opening {
-            native_item_id: native_item.clone(),
-            kind: message.kind(),
-            classification: message.classification(),
-            pending_check_ids: message.pending_check_results.clone(),
-            body: BodyVersion {
-                byte_end: message.text().len(),
-            },
-        };
-        if message.submission_id().is_some() {
-            owner.open_native_echo(connection, occurred_at_ms, &opening, message.text())?;
-            return Ok(());
-        }
-        let placement = match message.delivery() {
-            MessageDelivery::Commentary => Placement::Commentary,
-            MessageDelivery::Final | MessageDelivery::Unknown => Placement::Message,
-        };
-        owner.open(
-            connection,
-            occurred_at_ms,
-            placement,
-            &opening,
-            message.text(),
-        )?;
-        return Ok(());
+        return owner.open_entity(connection, message);
     }
     let previous = update
         .durable_predecessor()
         .context("message update has no predecessor")?;
-    let body = owner.body(connection, i64::MAX)?;
-    ensure!(
-        body.byte_end == previous.bytes,
-        "message update changed its retained body extent"
-    );
-    match update {
-        MessageUpdate::Classified(_) => {
-            let role = message
-                .role()
-                .context("accepted classification has no positive role")?;
-            owner.classify(
-                connection,
-                occurred_at_ms,
-                role,
-                &message.pending_check_results,
-            )?;
-        }
-        MessageUpdate::Completed(_) => {
-            if previous.replace_text {
-                owner.replace(connection, occurred_at_ms, &body, message.text())?;
-            }
-            owner.finish(connection, occurred_at_ms, message.state())?;
-        }
-        MessageUpdate::Started(_) | MessageUpdate::Appended(_) => {
-            unreachable!("message admission and append returned")
-        }
-    }
-    Ok(())
+    let waits_for_check = !message.pending_check_results.is_empty()
+        && exchange
+            .content_node(&format!("{}:content:{}", accepted_turn.id(), message.id()))
+            .is_some_and(|node| exchange.awaits_check_result(node, message));
+    owner.update_entity(
+        connection,
+        occurred_at_ms,
+        previous,
+        message,
+        waits_for_check,
+    )
 }
 
 /// Retain a positive provider start under the attempt committed before dispatch.
@@ -122,35 +84,21 @@ pub(in crate::storage) fn commit_native_start(
         turn_id: scope.turn_id.as_str(),
     };
     let started_at_ms = start.observation.started_at_ms;
-    if let Some(native_turn_id) = &start.observation.native_turn_id {
-        owner.resolve(connection, started_at_ms, native_turn_id)?;
-    }
-    let observed_duration_ms = owner
-        .timing(connection)?
-        .and_then(|(_, timing)| timing.observed_duration_ms);
-    owner.observe_timing(
+    super::turn::record::start(
         connection,
+        owner,
         started_at_ms,
-        TurnTiming {
-            native_started_at_ms: Some(started_at_ms),
-            observed_duration_ms,
-            access_label: access_label.map(str::to_owned),
-        },
+        start.observation.native_turn_id.as_ref(),
+        access_label,
     )?;
-    super::recovery_packet::acknowledge(connection, session_id, owner.turn_id)?;
-    super::delivery::child_report::acknowledge_turn(
+    super::activity::write::mark_restarted_compactions(
         connection,
-        super::exchange::ExchangeOwner {
-            session_id,
-            exchange_id: owner.exchange_id,
-        },
-        owner.turn_id,
+        super::admission::row_id(owner.exchange_id)?,
         started_at_ms,
-    )?;
-    Ok(())
+    )
 }
 
-/// Commit the prepared terminal edits before publishing the turn's fork cutoff.
+/// Commit the prepared terminal facts and confirmed native boundary together.
 ///
 /// The caller owns the write transaction and rolls it back on error. Native
 /// addresses route live callbacks, while the invocation's local turn ID names
@@ -176,13 +124,9 @@ pub(in crate::storage) fn commit_terminal(
     };
     let result = turn.completed.result();
     let completed_at_ms = result.completed_at_ms();
-    let observed_duration_ms = owner
-        .timing(connection)?
-        .and_then(|(_, timing)| timing.observed_duration_ms)
-        .or_else(|| {
-            let duration = completed_at_ms.checked_sub(turn.started_at_ms)?;
-            u64::try_from(duration).ok()
-        });
+    let observed_duration_ms = completed_at_ms
+        .checked_sub(turn.started_at_ms)
+        .and_then(|duration| u64::try_from(duration).ok());
     let finish = TurnFinish {
         outcome: result.outcome(),
         checkpoint_id: result.checkpoint_id().cloned(),
@@ -190,147 +134,83 @@ pub(in crate::storage) fn commit_terminal(
         reported_duration_ms: turn.reported_duration_ms,
         cause: None,
     };
-    if let Some(previous) = lineage::turn_finish(connection, owner.turn_id)? {
-        ensure!(
-            previous.session_id == owner.session_id
-                && previous.exchange_id == owner.exchange_id
-                && previous.occurred_at_ms == completed_at_ms
-                && previous.details.as_ref() == Some(&finish)
-                && owner.collection(connection)? == Some(turn.completed.without_input_coverage()),
-            "native completion conflicts with the retained turn boundary"
-        );
-        return Ok(previous.event_id);
-    }
-
-    // Settle every visible dependency before assigning the cutoff event ID.
-    commit_collection(connection, owner, terminal)?;
-    if matches!(result.outcome(), crate::turn::TurnOutcome::Completed { .. }) {
-        super::recovery_packet::acknowledge(connection, session_id, owner.turn_id)?;
-        super::delivery::child_report::acknowledge_turn(
+    ensure!(
+        super::turn::record::settle(
             connection,
-            super::exchange::ExchangeOwner {
-                session_id,
-                exchange_id: owner.exchange_id,
-            },
-            owner.turn_id,
+            owner,
             completed_at_ms,
-        )?;
-    }
-    super::exchange::runtime::release_turn_tools(
-        connection,
-        super::exchange::ExchangeOwner {
-            session_id,
-            exchange_id: owner.exchange_id,
-        },
-        terminal,
-        completed_at_ms,
-    )?;
-    owner.finish(connection, completed_at_ms, &finish)
-}
+            Some(&turn.completed),
+            &finish
+        )?,
+        "native completion lost its admitted turn"
+    );
 
-fn commit_collection(
-    connection: &Connection,
-    owner: TurnOwner<'_>,
-    terminal: &TerminalTurn,
-) -> Result<()> {
-    let turn = &terminal.turn;
-    let completed_at_ms = turn.completed.result().completed_at_ms();
-    for (_, _, report) in terminal.usage.records() {
-        usage::retain(connection, owner, report, terminal.elapsed_ms)?;
-    }
+    // Commit the owned terminal facts before the caller publishes this transition.
+    owner.retain_terminal_notice(connection, completed_at_ms, &finish)?;
+    usage::commit_completion(connection, owner, terminal)?;
     for edit in turn.streaming_messages() {
-        let message = MessageOwner {
+        MessageOwner {
             turn: owner,
             item_id: &edit.id,
-        };
-        message.verify_streaming(connection, edit)?;
-        if let Some(role) = edit.settled_role {
-            message.classify(connection, completed_at_ms, role, &[])?;
         }
-        message.finish(connection, completed_at_ms, MessageState::Interrupted)?;
+        .finish_entity(connection, completed_at_ms, edit)?;
     }
     for edit in &terminal.tool_finishes {
         ensure!(
             edit.call.turn == turn.address,
             "terminal tool changed its turn owner"
         );
-        let retained = item::resolve(connection, owner, &edit.call.item_id)?
-            .filter(|item| item.class == item::Class::Tool)
-            .context("terminal tool has no retained opening")?;
-        let tool = ToolOwner {
+        ToolOwner {
             turn: owner,
-            item_id: &retained.id,
-        };
-        let observed_duration_ms = edit
-            .completed_active_ms
-            .zip(edit.started_active_ms)
-            .and_then(|(completed, started)| completed.checked_sub(started))
-            .or(tool.observed_duration(connection)?);
-        tool.finish(
-            connection,
-            edit.completed_at_ms.unwrap_or(completed_at_ms),
-            &ToolFinish {
-                outcome: edit.outcome.clone(),
-                observed_duration_ms,
-                cause: None,
-            },
-        )?;
+            item_id: edit.call.item_id.as_str(),
+        }
+        .finish_turn(connection, completed_at_ms, edit)?;
     }
     for edit in &terminal.compactions {
-        let predecessor = &edit.previous;
-        let previous = compaction::get(
-            connection,
-            owner.session_id,
-            &predecessor.thread_id,
-            &predecessor.id,
-            i64::MAX,
-        )?
-        .context("terminal compaction has no retained opening")?;
-        let mut expected = predecessor.clone();
-        expected.result.summary_content = None;
-        ensure!(
-            previous.exchange_id.as_deref() == Some(owner.exchange_id)
-                && previous.compaction == expected
-                && expected.state == CompactionState::Running,
-            "terminal compaction changed its retained predecessor"
-        );
-        edit.settle(&mut expected, turn.completed.result().outcome());
-        compaction::retain(
+        let previous = &edit.previous;
+        let mut settled = previous.clone();
+        edit.settle(&mut settled, result.outcome());
+        compaction::settle_running(
             connection,
             compaction::Scope {
                 session_id: owner.session_id,
                 exchange_id: Some(owner.exchange_id),
                 turn_id: Some(owner.turn_id),
             },
-            expected,
+            previous,
+            &settled,
             edit.completed_at_ms,
         )?;
     }
-    owner.retain_collection(connection, &turn.completed)
+    let changed = connection.execute(
+        "UPDATE exchange SET observed_elapsed_ms = max(observed_elapsed_ms, ?3)
+         WHERE session_id = ?1 AND id = ?2",
+        rusqlite::params![
+            owner.session_id,
+            super::admission::row_id(owner.exchange_id)?,
+            i64::try_from(terminal.elapsed_ms)?,
+        ],
+    )?;
+    ensure!(changed == 1, "native completion lost its owning exchange");
+    super::admission::row_id(owner.turn_id)
 }
 
 impl SqliteStore {
     pub(in crate::storage) fn commit_event_late_collection(
         &mut self,
-        session_id: &str,
+        exchange: &Exchange,
         terminal: &TerminalTurn,
     ) -> Result<crate::storage::SettledTerminal> {
         use crate::storage::SettledTerminal;
 
+        let session_id = &exchange.session_id;
         let owner = super::turn::addressed_owner(session_id, &terminal.turn.address)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(finish) = owner.retained_finish(&transaction)? else {
+        let Some((_, finish)) = super::turn::record::retained_finish(&transaction, owner)? else {
             return Ok(SettledTerminal::Unresolved);
         };
-        if let Some(previous) = owner.collection(&transaction)? {
-            ensure!(
-                previous == terminal.turn.completed.without_input_coverage(),
-                "collected turn result cannot change"
-            );
-            return Ok(SettledTerminal::Duplicate);
-        }
         let result = terminal.turn.completed.result();
         ensure!(
             finish.outcome == result.outcome(),
@@ -343,20 +223,19 @@ impl SqliteStore {
                 .is_none_or(|checkpoint| result.checkpoint_id() == Some(checkpoint)),
             "late collection changed the retained fork checkpoint"
         );
+        if super::turn::record::completion_matches(&transaction, owner, &terminal.turn.completed)? {
+            return Ok(SettledTerminal::Duplicate);
+        }
         ensure!(
             terminal.turn.streaming_messages().next().is_none() && terminal.compactions.is_empty(),
             "settled turn retains unresolved message or compaction work"
         );
-        commit_collection(&transaction, owner, terminal)?;
-        if !terminal.tool_finishes.is_empty() {
-            super::exchange_summary::refresh_closed(
-                &transaction,
-                super::exchange::ExchangeOwner {
-                    session_id,
-                    exchange_id: owner.exchange_id,
-                },
-            )?;
-        } else if terminal.usage.records().next().is_some() {
+        ensure!(
+            commit_retained_terminal(&transaction, session_id, terminal)?,
+            "late collection conflicts with the original terminal facts"
+        );
+        if exchange.is_finished() {
+            super::exchange_summary::update_resident_terminal(&transaction, exchange, terminal)?;
             super::exchange_summary::refresh_parent(&transaction, owner.exchange_id)?;
         }
         transaction.commit()?;
@@ -365,61 +244,17 @@ impl SqliteStore {
         })
     }
 
-    /// Commit an accepted message transition on the owning history connection.
+    /// Commit an accepted message transition before publishing the new item.
     pub(in crate::storage) fn event_save_message(
         &mut self,
         exchange: &Exchange,
         update: &MessageUpdate,
     ) -> Result<()> {
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
-            return Err(failure.into());
-        }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        commit_message(
-            &transaction,
-            exchange,
-            crate::provider::retry::now_ms(),
-            update,
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Confirm that the native handoff names one committed, dispatchable request.
-    pub(crate) async fn verify_provider_scope(
-        root: &std::path::Path,
-        scope: InvocationScope,
-    ) -> Result<()> {
-        use super::{admission::row_id, state_code::StateCode, turn::record::Lifecycle};
-
-        let root = root.to_owned();
-        tokio::task::spawn_blocking(move || {
-            HistoryWriter::for_root(&root)?.commit(move |transaction| {
-                let owner = scope.owner();
-                let has_request: bool = transaction.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM turn JOIN session_event AS event
-                          ON event.turn_id = turn.id AND event.exchange_id = turn.exchange_id
-                        JOIN exchange ON exchange.id = turn.exchange_id
-                        WHERE turn.id = ?1 AND turn.exchange_id = ?2 AND turn.state = ?3
-                          AND event.session_id = ?4 AND event.kind = 'turn_requested'
-                          AND event.stream_id IS NOT NULL AND exchange.retracted_at_ms IS NULL
-                    )",
-                    rusqlite::params![
-                        row_id(scope.turn_id.as_str())?,
-                        row_id(scope.exchange_id.as_str())?,
-                        StateCode(Lifecycle::Requested),
-                        owner.session_id().as_str(),
-                    ],
-                    |row| row.get(0),
-                )?;
-                ensure!(has_request, "native handoff has no committed turn request");
-                Ok(())
-            })
-        })
-        .await?
+        let observed_at_ms = crate::provider::retry::now_ms();
+        self.connection.writer(&self.data_root)?.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+            |transaction| commit_message(transaction, exchange, observed_at_ms, update),
+        )
     }
 
     /// Settle a dispatched request for which the adapter proved non-consumption and collection.
@@ -438,31 +273,26 @@ impl SqliteStore {
                     exchange_id: scope.exchange_id.as_str(),
                     turn_id: scope.turn_id.as_str(),
                 };
-                if let Some(finish) = lineage::turn_finish(transaction, turn.turn_id)? {
-                    ensure!(
-                        finish.session_id == turn.session_id
-                            && finish.exchange_id == turn.exchange_id,
-                        "non-consumption evidence belongs to a different turn owner"
-                    );
-                    return Ok(());
-                }
-                let observed_duration_ms = turn
-                    .timing(transaction)?
-                    .and_then(|(_, timing)| timing.observed_duration_ms);
-                turn.finish(
+                let changed = super::turn::record::settle(
                     transaction,
+                    turn,
                     occurred_at_ms,
+                    None,
                     &TurnFinish {
                         outcome: forge_provider_api::turn::TurnOutcome::Failed {
                             error: failure,
                             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
                         },
                         checkpoint_id: None,
-                        observed_duration_ms,
+                        observed_duration_ms: None,
                         reported_duration_ms: None,
                         cause: None,
                     },
                 )?;
+                ensure!(
+                    changed || super::turn::record::retained_finish(transaction, turn)?.is_some(),
+                    "non-consumption evidence has no admitted turn"
+                );
                 Ok(())
             })
         })
@@ -470,14 +300,59 @@ impl SqliteStore {
     }
 }
 
+/// Admit a retained native receipt against the exact settled predecessor.
+fn commit_retained_terminal(
+    connection: &Connection,
+    session_id: &str,
+    terminal: &TerminalTurn,
+) -> Result<bool> {
+    let owner = super::turn::addressed_owner(session_id, &terminal.turn.address)?;
+    if !super::turn::record::retain_late_completion(connection, owner, &terminal.turn)? {
+        return Ok(false);
+    }
+    usage::commit_completion(connection, owner, terminal)?;
+    for edit in &terminal.tool_finishes {
+        ensure!(
+            edit.call.turn == terminal.turn.address,
+            "late terminal tool changed its turn owner"
+        );
+        ToolOwner {
+            turn: owner,
+            item_id: edit.call.item_id.as_str(),
+        }
+        .retain_late_finish(connection, edit)?;
+    }
+    Ok(true)
+}
+
+/// Write a late resident receipt and its prepared summary measurements together.
+pub(in crate::storage) fn commit_resident_retained_terminal(
+    connection: &Connection,
+    exchange: &Exchange,
+    terminal: &TerminalTurn,
+) -> Result<bool> {
+    if !commit_retained_terminal(connection, &exchange.session_id, terminal)? {
+        return Ok(false);
+    }
+    // A resident child still collecting its native receipt contributes through its
+    // assigning exchange's normal close. Closed children use the addressed path.
+    if exchange.is_finished() {
+        super::exchange_summary::update_resident_terminal(connection, exchange, terminal)?;
+    }
+    Ok(true)
+}
+
 /// Append the live message's exact accepted range under the original local turn.
 pub(in crate::storage) fn commit_message_append(
     connection: &Connection,
     session_id: &str,
-    occurred_at_ms: i64,
     append: &MessageAppend,
 ) -> Result<()> {
     let scope = &append.turn.scope;
+    ensure!(
+        scope.owner().session_id().as_str() == session_id,
+        "message append belongs to a different session owner"
+    );
     let turn = TurnOwner {
         session_id,
         exchange_id: scope.exchange_id.as_str(),
@@ -487,8 +362,7 @@ pub(in crate::storage) fn commit_message_append(
         turn,
         item_id: &append.message_id,
     }
-    .append(connection, occurred_at_ms, append.offset, &append.text)?;
-    Ok(())
+    .append_entity(connection, append)
 }
 
 #[cfg(test)]

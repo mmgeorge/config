@@ -1,4 +1,3 @@
-use crate::provider::ScopeOwner;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -398,54 +397,6 @@ pub(crate) struct LspScope {
 }
 
 impl LspScope {
-    /// Fork the captured policy under an independently retired native-child interaction.
-    pub(crate) fn fork_observed(
-        &self,
-        scope: &crate::provider::InvocationScope,
-    ) -> Result<Arc<Self>> {
-        ensure!(
-            scope.owner().session_id().as_str() == self.session,
-            "native child editor scope crosses session"
-        );
-        let protected_path = self
-            .protected_path
-            .read()
-            .map_err(|_| anyhow::anyhow!("LSP protected path lock poisoned"))?
-            .clone();
-        let mutation_policy = self
-            .mutation_policy
-            .read()
-            .map_err(|_| anyhow::anyhow!("LSP mutation policy lock poisoned"))?
-            .clone();
-        let authority = self
-            .authority
-            .read()
-            .map_err(|_| anyhow::anyhow!("LSP authority lock poisoned"))?
-            .as_ref()
-            .map(crate::tools::TaskAuthority::snapshot)
-            .transpose()?;
-        Ok(Arc::new(Self {
-            service: self.service.clone(),
-            session: self.session.clone(),
-            interaction: scope.exchange_id.to_string(),
-            root: self.root.clone(),
-            workspace: self.workspace.clone(),
-            policy: self.policy.clone(),
-            protected_path: std::sync::RwLock::new(protected_path),
-            mutation_policy: std::sync::RwLock::new(mutation_policy),
-            cancelled: watch::channel(false).1,
-            active: watch::channel(true).0,
-            authority: std::sync::RwLock::new(authority),
-            selection: self.selection.clone(),
-            generation: self.generation,
-        }))
-    }
-
-    /// Retire this editor authority only after its own native-child callback owner stops admission.
-    pub(crate) fn retire(&self) {
-        self.active.send_replace(false);
-    }
-
     /// Reports whether this scope can advertise and invoke editor intelligence.
     pub(crate) fn available(&self) -> bool {
         self.check().is_ok() && self.service.sender.lock().unwrap().is_some()

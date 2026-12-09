@@ -214,8 +214,8 @@ impl SessionController {
         sink: &MessageSender,
         jobs: &mut JoinSet<()>,
     ) -> Result<InputProgress> {
-        if self.observer.check_inbox.has_pending()?.1 {
-            // Supply the current transport; the exchange owner schedules internal results itself.
+        if !self.observer.pending.is_empty() {
+            // Supply the current transport to the owner of already committed input.
             self.exchange_owner.input_ready(sink.clone()).await?;
         }
         if matches!(
@@ -361,7 +361,11 @@ impl SessionController {
             // one already belongs to the exchange owner.
             let id = crate::exchange::command::CommandId::new(command.operation_id.clone())?;
             if let Some(record) = self.exchange_owner.command_status(id).await? {
-                if record.completion().is_some() {
+                if record.completion().is_some()
+                    && let Some(current) = self.task_controller.current()?
+                    && crate::task::command::SessionCommand::approved_revision(&current)?
+                        .is_some_and(|eligible| eligible.operation_id == command.operation_id)
+                {
                     self.report_stopped_plan_acceptance(&command.operation_id, sink)
                         .await;
                 }

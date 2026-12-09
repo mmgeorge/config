@@ -50,7 +50,7 @@ pub(crate) struct FinalCheckpointJob {
     session_id: String,
     exchange_id: String,
     owner: CaptureOwner,
-    before: Option<crate::checkpoint::CheckpointRecord>,
+    before: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     paths: BTreeSet<String>,
     outcome: crate::exchange::ExchangeOutcome,
     captured_at_ms: i64,
@@ -76,21 +76,21 @@ impl FinalCheckpointJob {
             )
             .await?;
         let expected_before = self.before.as_ref().map(|before| before.id.clone());
-        let before = match self.before {
+        let before = match self.before.as_deref() {
             Some(before) => before,
             None => {
                 anyhow::ensure!(
                     self.outcome != crate::exchange::ExchangeOutcome::Complete,
                     "completed interaction has no initial checkpoint"
                 );
-                checkpoint.clone()
+                &checkpoint
             }
         };
         let checkpoint_diff_text = checkpoint_diff(
             &self.objects,
             &self.repositories.reads,
             &self.diff,
-            &before,
+            before,
             &checkpoint,
         )
         .await?;
@@ -102,7 +102,7 @@ impl FinalCheckpointJob {
                     &self.objects,
                     &self.repositories.reads,
                     &self.diff,
-                    &before,
+                    before,
                     &checkpoint,
                     &self.paths,
                 )
@@ -134,18 +134,6 @@ pub(crate) struct FinalCheckpointResult {
     checkpoint: crate::checkpoint::CheckpointRecord,
     checkpoint_diff_text: String,
     attributed_diff_text: Option<String>,
-}
-
-impl FinalCheckpointResult {
-    /// Read the in-memory capture for check evaluation. Staging assigns its canonical ID.
-    pub(crate) fn checkpoint(&self) -> &crate::checkpoint::CheckpointRecord {
-        &self.checkpoint
-    }
-
-    /// Read the workspace comparison without publishing a closing boundary.
-    pub(crate) fn workspace_diff(&self) -> &str {
-        &self.checkpoint_diff_text
-    }
 }
 
 /// Distinguish committed workspace evidence from a capture invalidated by newer work.
@@ -189,22 +177,19 @@ impl CheckpointFields {
 }
 
 impl HarnessBroker {
-    /// Freeze the exchange for checkpoint capture and persist the transition.
+    /// Freeze the resident exchange before finalization prepares a workspace capture.
     pub(crate) fn persist_finalization_entry(
         &mut self,
         exchange: &mut Exchange,
         outcome: crate::exchange::ExchangeOutcome,
         now_ms: i64,
     ) -> Result<()> {
-        exchange.commit_begin_finalization(outcome, now_ms, |staged, receipt| {
-            { self.store.save_event_finalization(staged, now_ms) }
-        })?;
-        self.store.publish_checkpoint_exchange(exchange)
+        exchange.commit_begin_finalization(outcome, now_ms, |_, _| Ok(()))
     }
 
     /// Capture final-checkpoint authority and inputs after initial checkpoint collection.
     pub(crate) fn prepare_final_checkpoint(
-        &self,
+        &mut self,
         interaction: &Exchange,
         outcome: crate::exchange::ExchangeOutcome,
     ) -> Result<FinalCheckpointJob> {
@@ -213,11 +198,11 @@ impl HarnessBroker {
             "checkpoint capture crosses session ownership"
         );
         anyhow::ensure!(
-            interaction.finalization_outcome() == Some(outcome),
+            interaction.finalization_outcome() == Some(outcome)
+                || (interaction.cancellation_requested && interaction.state() == outcome.state()),
             "checkpoint capture requires the admitted finalization outcome"
         );
-        self.store
-            .require_settled_descendants(interaction)
+        self.require_settled_resident_descendants(interaction)
             .context("checkpoint capture requires settled child work")?;
         let owner = match interaction
             .turn
@@ -243,19 +228,18 @@ impl HarnessBroker {
             }
             None => CaptureOwner::BeforeSubmission,
         };
-        let before = if interaction.checkpoint_before.is_some() {
+        let before = if let Some(expected) = interaction.checkpoint_before.as_deref() {
             Some(
-                self.store
-                    .load_exchange_checkpoint(
-                        interaction,
-                        crate::storage::ExchangeCheckpointRole::Initial,
-                    )?
-                    .context("interaction before checkpoint is missing")?,
+                self.resident_workspace_baseline
+                    .as_ref()
+                    .filter(|checkpoint| checkpoint.id == expected)
+                    .context("resident exchange lost its initial checkpoint")?
+                    .clone(),
             )
         } else {
             None
         };
-        Ok(FinalCheckpointJob {
+        let job = FinalCheckpointJob {
             checkpoint: self
                 .checkpoint
                 .clone()
@@ -273,7 +257,12 @@ impl HarnessBroker {
                 .clone(),
             outcome,
             captured_at_ms: self.clock.now_ms(),
-        })
+        };
+        if !interaction.is_finished() {
+            self.store
+                .save_event_finalization(interaction, job.captured_at_ms)?;
+        }
+        Ok(job)
     }
 
     /// Validate a provisional capture and assign its canonical manifest ID in memory.
@@ -289,7 +278,8 @@ impl HarnessBroker {
         anyhow::ensure!(
             captured.session_id == self.session.id
                 && captured.exchange_id == interaction.id
-                && interaction.session_id == self.session.id,
+                && interaction.session_id == self.session.id
+                && crate::workspace::same(&captured.checkpoint.workspace, &self.session.workspace),
             "checkpoint result crosses exchange ownership"
         );
         let current_scope = interaction.turn.last().map(|turn| &turn.provider().scope);
@@ -311,8 +301,7 @@ impl HarnessBroker {
         {
             return Ok(None);
         }
-        self.store
-            .require_settled_descendants(interaction)
+        self.require_settled_resident_descendants(interaction)
             .context("closing checkpoint requires settled child work")?;
         captured.checkpoint.id = self.store.checkpoint_identity(&captured.checkpoint)?;
         Ok(Some(captured))
@@ -379,9 +368,10 @@ impl HarnessBroker {
         let now = self.clock.now_ms();
         let task_close =
             task_events.is_some() && self.task_owns_exchange_progress(interaction.record_mut())?;
+        self.capture_settled_child_measurements(interaction.record_mut())?;
         let mut decision = None;
         fields.swap_into(interaction.record_mut());
-        let committed = interaction.commit_finish(outcome, now, |settled, receipt| {
+        let committed = interaction.commit_finish(outcome, now, |settled, _| {
             if task_close {
                 decision = self.store.save_foreground_task_close(
                     settled,
@@ -389,7 +379,6 @@ impl HarnessBroker {
                         checkpoint: &captured.checkpoint,
                         previous_before: fields.before.as_deref(),
                         previous_after: fields.after.as_deref(),
-                        settlement: receipt,
                     }),
                 )?;
                 Ok(())
@@ -406,6 +395,8 @@ impl HarnessBroker {
             fields.swap_into(interaction.record_mut());
         }
         committed?;
+        self.remember_following_usage(interaction.record_mut());
+        self.resident_workspace_baseline.take();
         if !task_close {
             self.store
                 .publish_checkpoint_exchange(interaction.record_mut())?;
@@ -430,6 +421,7 @@ impl HarnessBroker {
         outcome: crate::exchange::ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
     ) -> Result<()> {
+        self.capture_settled_child_measurements(exchange)?;
         let task_close = self.task_owns_exchange_progress(exchange)?;
         let mut decision = None;
         ClosingExchange::Owned(exchange).commit_finish(
@@ -444,7 +436,71 @@ impl HarnessBroker {
                 }
             },
         )?;
+        self.remember_following_usage(exchange);
         self.publish_task_close(decision, events)
+    }
+
+    /// Indicate that an acknowledged Stop still owes a durable close.
+    pub(crate) fn stopped_close_pending(&self) -> bool {
+        self.stopped_exchange.is_some()
+    }
+
+    /// Capture files after native Stop collection has released the prior owner.
+    pub(crate) fn prepare_stopped_checkpoint(&mut self) -> Result<Option<FinalCheckpointJob>> {
+        let Some(exchange) = self.stopped_exchange.take() else {
+            return Ok(None);
+        };
+        let prepared = if exchange.checkpoint_before.is_some() {
+            self.prepare_final_checkpoint(&exchange, crate::exchange::ExchangeOutcome::Cancelled)
+                .map(Some)
+        } else {
+            Ok(None)
+        };
+        self.stopped_exchange = Some(exchange);
+        prepared
+    }
+
+    /// Commit the acknowledged Stop's checkpoint, or record why comparison failed.
+    pub(crate) fn finish_stopped_close(
+        &mut self,
+        capture: Option<Result<FinalCheckpointResult>>,
+    ) -> Result<Vec<SessionEvent>> {
+        let mut exchange = self
+            .stopped_exchange
+            .take()
+            .context("stopped exchange lost its closing checkpoint owner")?;
+        let close = match capture {
+            Some(Ok(capture)) => match self.commit_final_checkpoint(&mut exchange, capture) {
+                Ok(FinalCheckpointCommit::Committed(_)) => Ok(()),
+                Ok(FinalCheckpointCommit::Stale) => {
+                    Err(anyhow::anyhow!("stopped checkpoint became stale"))
+                }
+                Err(error) => Err(error),
+            },
+            Some(Err(error)) => Err(error),
+            None => Ok(()),
+        };
+        if let Err(error) = close {
+            exchange.finalization_error = Some(format!("{error:#}"));
+        }
+        if exchange.checkpoint_after.is_none() {
+            let result = self
+                .require_settled_resident_descendants(&exchange)
+                .and_then(|_| self.capture_settled_child_measurements(&mut exchange))
+                .and_then(|_| self.store.save_event_exchange_close(&exchange));
+            if let Err(error) = result {
+                self.stopped_exchange = Some(exchange);
+                return Err(error);
+            }
+            self.remember_following_usage(&exchange);
+            self.resident_workspace_baseline.take();
+        }
+        let patch = self.present_admitted_interaction(*exchange)?;
+        Ok(if patch.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.event("document_changed", patch.notification())?]
+        })
     }
 
     pub(super) fn publish_task_close(

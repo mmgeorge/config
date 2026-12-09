@@ -14,7 +14,7 @@ use forge_buffer::view::DocumentViews;
 use forge_buffer::width::WidthProfile;
 use forge_diff::view::{DiffCapabilities, DiffPresentation, DiffViewOptions, DiffVisibility};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -904,7 +904,8 @@ impl EditablePlanReview<'_> {
             .filter(|annotation| {
                 annotation.kind == ReviewAnnotationKind::Question
                     && annotation.reply.is_none()
-                    && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
+                    && (!annotation.source.body.trim().is_empty()
+                        || !annotation.attachments.is_empty())
             })
         {
             let evidence = if let Some(diff) = &annotation.source.diff {
@@ -3048,6 +3049,7 @@ impl ReadOnlyPlanReview {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
 
     use super::*;
 

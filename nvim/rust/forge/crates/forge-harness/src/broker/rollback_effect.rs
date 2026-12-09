@@ -215,9 +215,19 @@ impl HarnessBroker {
                     .load_exchange_checkpoint(expected_exchange, expected_role)
                     .map_err(|_| RollbackFailure::PreparationFailed)?
                     .ok_or(RollbackFailure::PreparationFailed)?;
+                let (target_exchange, target_role) = history[..position]
+                    .iter()
+                    .rev()
+                    .find(|exchange| {
+                        exchange.disposition() == crate::exchange::HistoryDisposition::Current
+                    })
+                    .map_or(
+                        (&history[position], ExchangeCheckpointRole::Initial),
+                        |exchange| (exchange, ExchangeCheckpointRole::Closing),
+                    );
                 let target = self
                     .store
-                    .load_exchange_checkpoint(&history[position], ExchangeCheckpointRole::Initial)
+                    .load_exchange_checkpoint(target_exchange, target_role)
                     .map_err(|_| RollbackFailure::PreparationFailed)?
                     .ok_or(RollbackFailure::PreparationFailed)?;
                 if expected.session_id != self.session.id || target.session_id != self.session.id {

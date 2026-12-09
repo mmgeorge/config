@@ -4,9 +4,7 @@ use crate::{checkpoint::CheckpointRecord, plan::digest, storage::objects::Object
 
 pub(super) mod record;
 
-pub(super) use record::{
-    checkpoint_get, checkpoint_get_using, checkpoint_manifest, checkpoint_put,
-};
+pub(super) use record::{checkpoint_get, checkpoint_get_using, checkpoint_put};
 
 /// Select the reader for retained bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -175,7 +175,10 @@ async fn apply_owned_command(
                         ));
                     }
                     for annotation in &mut review.annotations {
-                        selected.push((&mut annotation.body, std::mem::take(&mut annotation.attachments)));
+                        selected.push((
+                            &mut annotation.body,
+                            std::mem::take(&mut annotation.attachments),
+                        ));
                     }
                 }
                 _ => {}
@@ -204,7 +207,9 @@ async fn apply_owned_command(
             Ok(())
         };
         prepare_sources().map_err(|error| {
-            ExecuteCommandError::Failed(CommandFailure::Task(TaskCommandFailure::preparation(&error)))
+            ExecuteCommandError::Failed(CommandFailure::Task(TaskCommandFailure::preparation(
+                &error,
+            )))
         })?;
         let intent = TaskCommand::from_session_action(
             &action,
@@ -474,10 +479,15 @@ fn capture_continuation(
     ingress: &ContinuationIngress,
 ) -> Result<crate::exchange::command::WorkflowContinuationRequest> {
     use crate::exchange::command::{
-        PlanExecutionSelection, PlanQuestionSetSelection, PlanSelection,
-        QuestionContinuationSelection, QuestionWorkflow, TaskSelection,
+        ExchangeContinuationSelection, PlanExecutionSelection, PlanQuestionSetSelection,
+        PlanSelection, QuestionContinuationSelection, QuestionWorkflow, TaskSelection,
         WorkflowContinuationRequest, WorkflowContinuationTarget,
     };
+    struct ExchangeSource {
+        selection: ExchangeContinuationSelection,
+        questions:
+            Option<Result<PlanQuestionSetSelection, crate::exchange::command::TaskCommandFailure>>,
+    }
     ensure!(
         ingress
             .message
@@ -488,7 +498,7 @@ fn capture_continuation(
     let snapshot = controller.observer.snapshot()?;
     let current = snapshot.session.active_task.as_ref();
     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-    let indexed_exchange = |id: &str| -> Result<Option<crate::broker::ExchangeContinuationSource>> {
+    let indexed_exchange = |id: &str| -> Result<Option<ExchangeSource>> {
         store.read_snapshot(|| {
             if !store.is_root_exchange(&snapshot.session.id, id)? {
                 return Ok(None);
@@ -497,7 +507,12 @@ fn capture_continuation(
                 .load_exchange_metadata(id)?
                 .as_ref()
                 .map(|exchange| {
-                    crate::broker::ExchangeContinuationSource::capture(exchange, current)
+                    Ok(ExchangeSource {
+                        selection: ExchangeContinuationSelection::capture(exchange, current)?,
+                        questions: exchange
+                            .elicitation()
+                            .map(PlanQuestionSetSelection::capture),
+                    })
                 })
                 .transpose()
         })

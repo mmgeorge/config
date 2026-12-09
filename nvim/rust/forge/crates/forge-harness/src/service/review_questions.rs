@@ -29,8 +29,10 @@ impl ReviewAnswerActivity {
             };
             match &entry.detail {
                 EntryDetail::Exchange {
-                    state, activity, ..
-                } if matches!(state, ExchangeState::Running | ExchangeState::Finalizing) => {
+                    state: ExchangeState::Running | ExchangeState::Finalizing,
+                    activity,
+                    ..
+                } => {
                     exchange = Some(activity);
                 }
                 EntryDetail::Status {
@@ -237,15 +239,14 @@ async fn observe_answer(
                 model = Some(progress);
             } else if let Some(model) = &model
                 && let SessionUpdate::DocumentChanged { patch } = update
+                && activity.observe(&patch)
             {
-                if activity.observe(&patch) {
-                    model.publish(
-                        &sink,
-                        request_id,
-                        activity.exchange.as_ref(),
-                        activity.reasoning_summary.as_deref(),
-                    )?;
-                }
+                model.publish(
+                    &sink,
+                    request_id,
+                    activity.exchange.as_ref(),
+                    activity.reasoning_summary.as_deref(),
+                )?;
             }
             Ok(())
         };

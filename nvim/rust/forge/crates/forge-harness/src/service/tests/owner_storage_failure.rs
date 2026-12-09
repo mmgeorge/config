@@ -43,8 +43,8 @@ async fn owner_startup_failure_reports_cause_and_rejects_prompt() -> Result<()> 
     // The schema passes opening validation; corrupt recovery content exercises the later boundary.
     {
         database.execute(
-            "INSERT INTO session_event(session_id,item_id,kind,occurred_at_ms,details)
-             VALUES(?1,'broken','task_terminal_requested',1,'invalid-json')",
+            "INSERT INTO command_receipt(session_id, command_id, request_json, state)
+             VALUES(?1, 'broken', 'invalid-json', 'pending')",
             [&session],
         )?;
     }
@@ -110,6 +110,8 @@ async fn owner_startup_failure_reports_cause_and_rejects_prompt() -> Result<()> 
 /// Permanent owner storage failure releases observers without dropping native cleanup ownership.
 #[tokio::test]
 async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
     let invoked = Arc::new(tokio::sync::Notify::new());
@@ -237,13 +239,27 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         &controller.data_root,
         controller.observer.session_id(),
     )?;
+    let session = controller.observer.session_id().to_owned();
+    let scope = WriteScope::Session(session.clone());
     {
-        history.connection()?.execute_batch(
-            "CREATE TEMP TRIGGER reject_owner_write_permanently BEFORE INSERT ON session_event
-             WHEN NEW.kind='task_timeline' AND NEW.item_id='refused-owner-notice'
-             BEGIN SELECT RAISE(ABORT,'permanent fixture history failure'); END;",
-        )?;
-        let session = controller.observer.session_id().to_owned();
+        {
+            let connection = history.connection()?;
+            connection.execute_batch(
+                "CREATE TEMP TRIGGER reject_owner_write BEFORE INSERT ON notice
+                 WHEN NEW.item_id='refused-owner-notice'
+                 BEGIN SELECT RAISE(ABORT,'fixture history failure'); END;",
+            )?;
+            connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Savepoint {
+                    operation: TransactionOperation::Rollback,
+                    ..
+                }
+                | AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+        }
         let notice = crate::timeline::SessionEventRecord {
             id: "refused-owner-notice".into(),
             session_id: session.clone(),
@@ -253,24 +269,22 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
                 message: "fixture history append".into(),
             },
         };
-        let details = crate::codec::to_string(&notice)?;
-        let ticket = history.enqueue(WriteScope::Session(session.clone()), move |transaction| {
-            transaction.execute(
-                "INSERT INTO session_event(session_id, item_id, kind, occurred_at_ms, details)
-                 VALUES (?1, ?2, 'task_timeline', ?3, ?4)",
-                rusqlite::params![session, notice.id, notice.created_at_ms, details],
-            )?;
-            Ok(())
-        })?;
         let error = history
-            .wait_committed(&ticket)
-            .expect_err("indexed write should fail");
+            .commit_scoped(scope.clone(), move |transaction| {
+                crate::storage::test::write_task_notice(transaction, &notice)
+            })
+            .expect_err("the failed write must report its cause");
+        {
+            let connection = history.connection()?;
+            // Restore the fixture connection after the writer has observed an unresolved rollback.
+            connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+            connection.execute_batch("ROLLBACK; DROP TRIGGER reject_owner_write;")?;
+        }
         assert!(
-            error
-                .to_string()
-                .contains("permanent fixture history failure"),
+            format!("{error:#}").contains("fixture history failure"),
             "{error:#}"
         );
+        assert!(history.failure(&scope).is_some());
     }
     let results = tokio::join!(operation, duplicate, queued);
     for result in [results.0, results.1, results.2] {
@@ -330,17 +344,10 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         ),
         "failed persistence must not manufacture a terminal result"
     );
-    let trigger_count: u32 = history.connection()?.query_row(
-        "SELECT count(*) FROM sqlite_temp_master WHERE type='trigger' AND name='reject_owner_write_permanently'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(
-        trigger_count, 1,
-        "storage remains failed throughout the regression"
+    assert!(
+        history.failure(&scope).is_some(),
+        "the failed scope must stay fenced"
     );
-    // Keep the trigger installed: the runtime may retain recovery ownership until
-    // the test executor tears down, but no live waiter or native cleanup is lost.
     controller.exchange_owner.close().await;
     reader.abort();
     Ok(())

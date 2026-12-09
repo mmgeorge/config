@@ -36,12 +36,12 @@ pub struct ProviderRequest {
     #[serde(default, skip_serializing_if = "<[ProviderInput]>::is_empty")]
     /// Earlier definitely undelivered input, ordered before the current instruction.
     pub recovered_input: Arc<[ProviderInput]>,
-    /// Identify child reports actually carried by this original explicit user input.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub acknowledged_child_reports: Vec<ExchangeId>,
-    /// Identify the exact durable inbox deliveries selected for this turn.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) child_report_delivery_ids: Vec<String>,
+    /// Ordered owed inputs carried before this invocation's own instruction.
+    #[serde(skip)]
+    pub(crate) pending_inputs: Arc<[ProviderInput]>,
+    /// Local pending row IDs presented in this invocation and retired on acceptance.
+    #[serde(skip)]
+    pub(crate) pending_message_ids: Vec<String>,
     #[serde(skip, default)]
     pub control_context: Option<crate::tools::ControlTurnContext>,
     /// The child agent this request runs as, delivered as the standing `<agent>` section; root
@@ -69,8 +69,8 @@ impl ProviderRequest {
             provider_session_id,
             submission: _,
             recovered_input,
-            acknowledged_child_reports,
-            child_report_delivery_ids,
+            pending_inputs,
+            pending_message_ids,
             control_context: _,
             child_agent,
         } = self;
@@ -90,8 +90,8 @@ impl ProviderRequest {
             provider_session_id: provider_session_id.clone(),
             submission: None,
             recovered_input: recovered_input.clone(),
-            acknowledged_child_reports: acknowledged_child_reports.clone(),
-            child_report_delivery_ids: child_report_delivery_ids.clone(),
+            pending_inputs: pending_inputs.clone(),
+            pending_message_ids: pending_message_ids.clone(),
             control_context: None,
             child_agent: child_agent.clone(),
         }
@@ -120,8 +120,7 @@ impl ProviderRequest {
             access: self.access.clone(),
             approval_mode: self.approval_mode,
             provider_session_id: self.provider_session_id.clone(),
-            acknowledged_child_reports: self.acknowledged_child_reports.clone(),
-            child_report_delivery_ids: self.child_report_delivery_ids.clone(),
+            pending_message_ids: self.pending_message_ids.clone(),
             child_agent: self.child_agent.clone(),
         }
     }
@@ -141,8 +140,7 @@ pub(crate) struct SubmissionInvocation {
     access: crate::session::AccessPolicy,
     approval_mode: ApprovalMode,
     provider_session_id: Option<forge_provider_api::ProviderSessionId>,
-    acknowledged_child_reports: Vec<ExchangeId>,
-    child_report_delivery_ids: Vec<String>,
+    pending_message_ids: Vec<String>,
     child_agent: Option<forge_provider_api::forge::ChildAgent>,
 }
 
@@ -172,8 +170,7 @@ impl SubmissionInvocation {
             access,
             approval_mode,
             provider_session_id,
-            acknowledged_child_reports,
-            child_report_delivery_ids,
+            pending_message_ids,
             child_agent,
         } = self;
         request.execution_owner = execution_owner;
@@ -185,8 +182,7 @@ impl SubmissionInvocation {
         request.access = access;
         request.approval_mode = approval_mode;
         request.provider_session_id = provider_session_id;
-        request.acknowledged_child_reports = acknowledged_child_reports;
-        request.child_report_delivery_ids = child_report_delivery_ids;
+        request.pending_message_ids = pending_message_ids;
         request.child_agent = child_agent;
     }
 }
@@ -330,8 +326,6 @@ pub struct ProviderForkRequest {
     /// Identify the owner that will open the copied conversation.
     pub target: ThreadOwner,
     pub checkpoint_id: Option<String>,
-    /// Supplements an inherited checkpoint with the exact binding that proved membership.
-    pub(crate) checkpoint_binding: Option<forge_provider_api::BindingId>,
     /// Distinguishes native attempts for one target. The bridge retains the first request and
     /// outcome under each operation identity, so a later attempt needs an identity of its own.
     pub attempt_id: String,

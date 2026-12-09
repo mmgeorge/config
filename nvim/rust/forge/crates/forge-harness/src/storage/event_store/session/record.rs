@@ -1,13 +1,17 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::ServiceTier;
-use rusqlite::{Connection, OptionalExtension, params};
+use forge_provider_api::{ProviderId, ServiceTier};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize, de::value::StrDeserializer};
 
-use crate::session::{AsideOrigin, AutoCompaction, ProviderForkPoint};
+use crate::{
+    agent::{AgentSelection, AgentSource},
+    session::{AccessPolicy, AsideOrigin, AutoCompaction, ProviderForkPoint},
+};
 
 use super::super::state_code::{StateCode, StoredState, UnknownStateCode};
-use super::{SessionSettings, read_json};
+use super::{SessionRow, SessionSettings, read_json};
 
 /// Identify how a session was created and retain its immediate source or spawning session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,9 +34,8 @@ pub(in crate::storage::event_store) struct InheritedContext {
 /// Keep the selected source turn and any native preparation required to materialize it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::storage::event_store) enum ForkRecord {
-    Ready {
-        source_turn_id: Option<i64>,
-    },
+    Ready,
+    ReadyCopied,
     WaitingForTurn {
         source_turn_id: i64,
     },
@@ -41,28 +44,25 @@ pub(in crate::storage::event_store) enum ForkRecord {
         error: String,
     },
     Preparing {
-        source_turn_id: i64,
+        source_turn_id: Option<i64>,
         point: ProviderForkPoint,
     },
     Failed {
-        source_turn_id: i64,
+        source_turn_id: Option<i64>,
         point: ProviderForkPoint,
         error: String,
     },
 }
 
-/// Identify the immediate history source and the turn inherited from its visible history.
-pub(in crate::storage::event_store) struct HistoryEdge {
-    pub(in crate::storage::event_store) source_session_id: String,
-    pub(in crate::storage::event_store) source_turn_id: Option<i64>,
-}
-
-/// Read the spawn-time selection used by historical Agents rows.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Capture the child's identity and invocation defaults at spawn.
+#[derive(Clone, Debug)]
 pub(in crate::storage::event_store) struct SubagentSelection {
-    pub(in crate::storage::event_store) profile: String,
-    pub(in crate::storage::event_store) model_id: String,
-    pub(in crate::storage::event_store) service_tier: ServiceTier,
+    /// Optional label for the resolved child profile.
+    pub(in crate::storage::event_store) nickname: Option<String>,
+    /// Origin of the managed conversation.
+    pub(in crate::storage::event_store) source: AgentSource,
+    /// Provider controls and access ceiling captured before the first assignment.
+    pub(in crate::storage::event_store) selection: AgentSelection,
 }
 
 /// Describe a saved Background conversation using only its session row.
@@ -87,6 +87,34 @@ enum SessionType {
     Fork,
 }
 
+/// Update a derived name and return the row's current name for the resident owner.
+pub(super) fn change_automatic_name(
+    connection: &Connection,
+    id: &str,
+    expected_name: &str,
+    name: &str,
+    now_ms: i64,
+) -> Result<(String, i64)> {
+    connection
+        .query_row(
+            "UPDATE session SET
+             name = CASE WHEN name = ?2 AND session_type <> ?5 THEN ?3 ELSE name END,
+             updated_at_ms = CASE WHEN name = ?2 AND session_type <> ?5
+                                  THEN max(updated_at_ms, ?4) ELSE updated_at_ms END
+         WHERE id = ?1 AND deleted = 0 RETURNING name, updated_at_ms",
+            params![
+                id,
+                expected_name,
+                name,
+                now_ms,
+                StateCode(SessionType::Subagent)
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .context("session is unavailable")
+}
+
 /// Identify a persisted fork lifecycle state without decoding its preparation.
 #[derive(Clone, Copy)]
 pub(in crate::storage::event_store) enum ForkState {
@@ -95,6 +123,7 @@ pub(in crate::storage::event_store) enum ForkState {
     TurnUnavailable,
     Preparing,
     Failed,
+    ReadyCopied,
 }
 
 impl SessionParent {
@@ -150,7 +179,7 @@ impl SessionParent {
 impl ForkRecord {
     /// Decode one fork row and reject payloads that cannot belong to its state.
     pub(super) fn decode(row: &rusqlite::Row<'_>) -> Result<Self> {
-        use ForkState::{Failed, Preparing, Ready, TurnUnavailable, WaitingForTurn};
+        use ForkState::{Failed, Preparing, Ready, ReadyCopied, TurnUnavailable, WaitingForTurn};
 
         let StateCode(state) = row.get::<_, StateCode<ForkState>>(0)?;
         let source_turn_id = row.get(1)?;
@@ -164,7 +193,8 @@ impl ForkRecord {
             checkpoint_id,
             error,
         ) {
-            (Ready, source_turn_id, None, None, None) => Self::Ready { source_turn_id },
+            (Ready, None, None, None, None) => Self::Ready,
+            (ReadyCopied, None, None, None, None) => Self::ReadyCopied,
             (WaitingForTurn, Some(source_turn_id), None, None, None) => {
                 Self::WaitingForTurn { source_turn_id }
             }
@@ -174,7 +204,7 @@ impl ForkRecord {
                     error,
                 }
             }
-            (Preparing, Some(source_turn_id), Some(provider_session_id), checkpoint_id, None) => {
+            (Preparing, source_turn_id, Some(provider_session_id), checkpoint_id, None) => {
                 Self::Preparing {
                     source_turn_id,
                     point: ProviderForkPoint {
@@ -183,45 +213,31 @@ impl ForkRecord {
                     },
                 }
             }
-            (
-                Failed,
-                Some(source_turn_id),
-                Some(provider_session_id),
-                checkpoint_id,
-                Some(error),
-            ) => Self::Failed {
-                source_turn_id,
-                point: ProviderForkPoint {
-                    provider_session_id: Some(provider_session_id),
-                    checkpoint_id,
-                },
-                error,
-            },
+            (Failed, source_turn_id, Some(provider_session_id), checkpoint_id, Some(error)) => {
+                Self::Failed {
+                    source_turn_id,
+                    point: ProviderForkPoint {
+                        provider_session_id: Some(provider_session_id),
+                        checkpoint_id,
+                    },
+                    error,
+                }
+            }
             _ => anyhow::bail!("fork state disagrees with its stored boundary or preparation"),
         };
         record.validate()?;
         Ok(record)
     }
 
-    /// Get the retained source turn, including after native preparation succeeds.
+    /// Get the exact turn pinned by an unresolved native fork.
     pub(super) fn source_turn(&self) -> Option<i64> {
         match self {
-            Self::Ready { source_turn_id } => *source_turn_id,
+            Self::Ready | Self::ReadyCopied => None,
             Self::WaitingForTurn { source_turn_id }
-            | Self::TurnUnavailable { source_turn_id, .. }
-            | Self::Preparing { source_turn_id, .. }
-            | Self::Failed { source_turn_id, .. } => Some(*source_turn_id),
-        }
-    }
-
-    /// Get the turn whose snapshot is visible through the fork.
-    pub(in crate::storage::event_store) fn inherited_turn(&self) -> Option<i64> {
-        match self {
-            Self::Ready { source_turn_id } => *source_turn_id,
+            | Self::TurnUnavailable { source_turn_id, .. } => Some(*source_turn_id),
             Self::Preparing { source_turn_id, .. } | Self::Failed { source_turn_id, .. } => {
-                Some(*source_turn_id)
+                *source_turn_id
             }
-            Self::WaitingForTurn { .. } | Self::TurnUnavailable { .. } => None,
         }
     }
 
@@ -230,7 +246,16 @@ impl ForkRecord {
             self.source_turn().is_none_or(|id| id > 0),
             "invalid selected source turn"
         );
-        if let Self::Preparing { point, .. } | Self::Failed { point, .. } = self {
+        if let Self::Preparing {
+            point,
+            source_turn_id,
+        }
+        | Self::Failed {
+            point,
+            source_turn_id,
+            ..
+        } = self
+        {
             ensure!(
                 point
                     .provider_session_id
@@ -242,13 +267,18 @@ impl ForkRecord {
                         .is_none_or(|id| !id.trim().is_empty()),
                 "invalid native fork point"
             );
+            ensure!(
+                source_turn_id.is_some() == point.checkpoint_id.is_some(),
+                "native checkpoint and selected turn disagree"
+            );
         }
         Ok(())
     }
 
     fn preparation(&self) -> (ForkState, Option<&ProviderForkPoint>, Option<&str>) {
         match self {
-            Self::Ready { .. } => (ForkState::Ready, None, None),
+            Self::Ready => (ForkState::Ready, None, None),
+            Self::ReadyCopied => (ForkState::ReadyCopied, None, None),
             Self::WaitingForTurn { .. } => (ForkState::WaitingForTurn, None, None),
             Self::TurnUnavailable { error, .. } => (ForkState::TurnUnavailable, None, Some(error)),
             Self::Preparing { point, .. } => (ForkState::Preparing, Some(point), None),
@@ -386,22 +416,6 @@ pub(in crate::storage::event_store) fn fork(
     rows.next()?.map(ForkRecord::decode).transpose()
 }
 
-/// Read the fork edge for a history-inheriting session.
-pub(in crate::storage::event_store) fn history_edge(
-    connection: &Connection,
-    session: &str,
-) -> Result<Option<HistoryEdge>> {
-    let (parent, _) = session_parent(connection, session)?;
-    let Some(source_session_id) = parent.history_source() else {
-        return Ok(None);
-    };
-    let boundary = fork(connection, session)?.context("session has no required fork record")?;
-    Ok(Some(HistoryEdge {
-        source_session_id: source_session_id.to_owned(),
-        source_turn_id: boundary.inherited_turn(),
-    }))
-}
-
 /// Insert a fork owned by a newly created history-inheriting session.
 ///
 /// The caller resolves the selected turn in the source's visible history under this transaction.
@@ -422,10 +436,7 @@ pub(super) fn create_fork(
     ensure!(
         matches!(
             record,
-            ForkRecord::Ready {
-                source_turn_id: None
-            } | ForkRecord::WaitingForTurn { .. }
-                | ForkRecord::Preparing { .. }
+            ForkRecord::Ready | ForkRecord::WaitingForTurn { .. } | ForkRecord::Preparing { .. }
         ),
         "invalid initial fork state"
     );
@@ -454,7 +465,7 @@ pub(super) fn update_fork(
     record.validate()?;
     let current = fork(transaction, session)?.context("fork is unavailable")?;
     ensure!(
-        current.source_turn() == record.source_turn(),
+        matches!(record, ForkRecord::ReadyCopied) || current.source_turn() == record.source_turn(),
         "fork for session {session} does not own the selected turn"
     );
     match (&current, record) {
@@ -463,7 +474,7 @@ pub(super) fn update_fork(
             ForkRecord::WaitingForTurn { .. } | ForkRecord::TurnUnavailable { .. },
             ForkRecord::Preparing { .. },
         )
-        | (ForkRecord::Preparing { .. } | ForkRecord::Failed { .. }, ForkRecord::Ready { .. }) => {}
+        | (ForkRecord::Preparing { .. } | ForkRecord::Failed { .. }, ForkRecord::ReadyCopied) => {}
         (
             ForkRecord::Preparing { point, .. } | ForkRecord::Failed { point, .. },
             ForkRecord::Failed { point: next, .. },
@@ -472,11 +483,18 @@ pub(super) fn update_fork(
     }
     let (state, point, error) = record.preparation();
     let changed = transaction.execute(
-        "UPDATE fork SET state = ?2, provider_session_id = ?4, provider_checkpoint_id = ?5, error = ?6
+        "UPDATE fork SET state = ?2, provider_session_id = ?4, provider_checkpoint_id = ?5,
+                         error = ?6, source_turn_id = ?7
          WHERE session_id = ?1 AND source_turn_id IS ?3",
-        params![session, StateCode(state), record.source_turn(),
+        params![
+            session,
+            StateCode(state),
+            current.source_turn(),
             point.and_then(|point| point.provider_session_id.as_deref()),
-            point.and_then(|point| point.checkpoint_id.as_deref()), error],
+            point.and_then(|point| point.checkpoint_id.as_deref()),
+            error,
+            record.source_turn()
+        ],
     )?;
     ensure!(
         changed == 1,
@@ -485,47 +503,103 @@ pub(super) fn update_fork(
     Ok(())
 }
 
-/// Persist the display selection in the transaction that creates its subagent session.
+/// Persist the captured profile in the transaction that creates its subagent session.
 pub(in crate::storage::event_store) fn create_subagent(
     transaction: &Connection,
-    session: &str,
-    selection: &SubagentSelection,
+    session: &SessionRow,
+    captured: &SubagentSelection,
 ) -> Result<()> {
     ensure!(
         !transaction.is_autocommit(),
         "subagent creation requires a transaction"
     );
-    let (parent, _) = session_parent(transaction, session)?;
     ensure!(
-        matches!(parent, SessionParent::Subagent(_)),
-        "session {session} is not a subagent"
+        matches!(session.parent, SessionParent::Subagent(_)),
+        "session {} is not a subagent",
+        session.id
+    );
+    let selection = &captured.selection;
+    ensure!(
+        session.provider == selection.provider.as_str(),
+        "session {} has a different provider from its captured profile",
+        session.id
     );
     transaction.execute(
-        "INSERT INTO subagent (session_id, profile, model_id, service_tier) VALUES (?1, ?2, ?3, ?4)",
-        params![session, selection.profile, selection.model_id, StateCode(selection.service_tier)],
+        "INSERT INTO subagent (session_id, profile, model_id, service_tier, nickname, source,
+                               instructions, builtin_agent_id, forked, reasoning_effort,
+                               context_window, approval_mode, write_access)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            session.id,
+            selection.profile,
+            selection.model,
+            StateCode(selection.service_tier),
+            captured.nickname,
+            scalar_encode(captured.source)?,
+            selection.instructions,
+            selection.builtin.map(scalar_encode).transpose()?,
+            selection.forked,
+            selection.reasoning_effort,
+            selection.context_window,
+            scalar_encode(selection.approval_mode)?,
+            scalar_encode(selection.access.write_access)?,
+        ],
     )?;
     Ok(())
 }
 
-/// Get the selected profile, model, and tier from the saved subagent row.
+/// Get the captured profile from the subagent row and its owning session.
 pub(in crate::storage::event_store) fn subagent(
     connection: &Connection,
     session: &str,
 ) -> Result<Option<SubagentSelection>> {
-    Ok(connection
-        .query_row(
-            "SELECT profile, model_id, service_tier FROM subagent WHERE session_id = ?1",
-            [session],
-            |row| {
-                let StateCode(service_tier) = row.get(2)?;
-                Ok(SubagentSelection {
-                    profile: row.get(0)?,
-                    model_id: row.get(1)?,
-                    service_tier,
-                })
+    let mut statement = connection.prepare_cached(
+        "SELECT subagent.*, child.provider FROM subagent
+         JOIN session AS child ON child.id = subagent.session_id WHERE child.id = ?1",
+    )?;
+    let mut rows = statement.query([session])?;
+    rows.next()?.map(decode_subagent).transpose()
+}
+
+/// Decode a captured profile with its child provider identity.
+///
+/// Only the stored write ceiling constrains the current root access policy.
+pub(in crate::storage::event_store) fn decode_subagent(row: &Row<'_>) -> Result<SubagentSelection> {
+    let StateCode(service_tier) = row.get::<_, StateCode<ServiceTier>>("service_tier")?;
+    let builtin: Option<String> = row.get("builtin_agent_id")?;
+    Ok(SubagentSelection {
+        nickname: row.get("nickname")?,
+        source: scalar_decode(row.get_ref("source")?.as_str()?)?,
+        selection: AgentSelection {
+            profile: row.get("profile")?,
+            instructions: row.get("instructions")?,
+            builtin: builtin.as_deref().map(scalar_decode).transpose()?,
+            provider: ProviderId::new(row.get::<_, String>("provider")?)?,
+            forked: row.get("forked")?,
+            model: row.get("model_id")?,
+            reasoning_effort: row.get("reasoning_effort")?,
+            context_window: row.get("context_window")?,
+            service_tier,
+            access: AccessPolicy {
+                write_access: scalar_decode(row.get_ref("write_access")?.as_str()?)?,
+                ..AccessPolicy::default()
             },
-        )
-        .optional()?)
+            approval_mode: scalar_decode(row.get_ref("approval_mode")?.as_str()?)?,
+        },
+    })
+}
+
+fn scalar_encode(value: impl Serialize) -> Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(value) => Ok(value),
+        _ => anyhow::bail!("captured subagent setting is not a string"),
+    }
+}
+
+fn scalar_decode<'value, Value: Deserialize<'value>>(value: &'value str) -> Result<Value> {
+    Ok(Value::deserialize(StrDeserializer::<
+        serde::de::value::Error,
+    >::new(value))?)
 }
 
 fn session_parent(connection: &Connection, session: &str) -> Result<(SessionParent, String)> {
@@ -571,6 +645,7 @@ impl StoredState for ForkState {
             Self::TurnUnavailable => 2,
             Self::Preparing => 3,
             Self::Failed => 4,
+            Self::ReadyCopied => 5,
         }
     }
 
@@ -581,19 +656,43 @@ impl StoredState for ForkState {
             2 => Ok(Self::TurnUnavailable),
             3 => Ok(Self::Preparing),
             4 => Ok(Self::Failed),
+            5 => Ok(Self::ReadyCopied),
             _ => Err(UnknownStateCode::new("ForkState", code)),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::storage::event_store) mod tests {
     use super::*;
+
+    /// Build a captured profile for a fixture child session.
+    pub(in crate::storage::event_store) fn captured_profile(
+        provider: &str,
+    ) -> Result<SubagentSelection> {
+        Ok(SubagentSelection {
+            nickname: None,
+            source: AgentSource::Model,
+            selection: AgentSelection {
+                profile: "worker".into(),
+                model: "mock".into(),
+                service_tier: ServiceTier::Standard,
+                builtin: None,
+                instructions: "Inspect the workspace.".into(),
+                provider: ProviderId::new(provider)?,
+                forked: false,
+                reasoning_effort: "low".into(),
+                context_window: None,
+                access: AccessPolicy::default(),
+                approval_mode: crate::session::ApprovalMode::Ask,
+            },
+        })
+    }
 
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v109.sql"))?;
+        connection.execute_batch(include_str!("../schema_v110.sql"))?;
         Ok(connection)
     }
 
@@ -664,25 +763,26 @@ mod tests {
             "first",
             SessionParent::Subagent("fork".into()),
         )?;
-        insert_session(
-            &transaction,
-            "nested",
-            SessionParent::Subagent("first".into()),
-        )?;
+        let mut child =
+            SessionRow::from_session(&crate::storage::test::session("nested", "."), None);
+        child.parent = SessionParent::Subagent("first".into());
+        super::super::create(&transaction, &child)?;
         transaction.execute("UPDATE session SET deleted = 1 WHERE id = 'first'", [])?;
-        let selection = SubagentSelection {
-            profile: "worker".into(),
-            model_id: "mock".into(),
-            service_tier: ServiceTier::Fast,
-        };
-        create_subagent(&transaction, "nested", &selection)?;
+        let captured = captured_profile(&child.provider)?;
+        create_subagent(&transaction, &child, &captured)?;
         transaction.commit()?;
 
         assert_eq!(subagent_root(&connection, "nested")?, "fork");
         assert_eq!(subagent_tree(&connection, "fork")?, ["nested"]);
         assert!(subagent_tree(&connection, "source")?.is_empty());
-        assert_eq!(subagent(&connection, "nested")?, Some(selection));
-        assert!(history_edge(&connection, "nested")?.is_none());
+        let loaded = subagent(&connection, "nested")?.context("nested profile was lost")?;
+        assert_eq!(loaded.selection.profile, captured.selection.profile);
+        assert!(
+            session_parent(&connection, "nested")?
+                .0
+                .history_source()
+                .is_none()
+        );
         Ok(())
     }
 
@@ -714,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_retains_its_selected_turn_after_failure_and_success() -> Result<()> {
+    fn fork_releases_the_selected_turn_after_native_success() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
         insert_session(&transaction, "source", SessionParent::Conversation)?;
@@ -733,44 +833,25 @@ mod tests {
             checkpoint_id: Some("native-checkpoint".into()),
         };
         let preparing = ForkRecord::Preparing {
-            source_turn_id: 7,
+            source_turn_id: Some(7),
             point: point.clone(),
         };
         update_fork(&transaction, "fork", &preparing)?;
         let failed = ForkRecord::Failed {
-            source_turn_id: 7,
+            source_turn_id: Some(7),
             point,
             error: "provider refused".into(),
         };
         update_fork(&transaction, "fork", &failed)?;
         assert_eq!(fork(&transaction, "fork")?, Some(failed));
-        assert!(
-            update_fork(
-                &transaction,
-                "fork",
-                &ForkRecord::Ready {
-                    source_turn_id: None
-                }
-            )
-            .is_err()
-        );
-        update_fork(
-            &transaction,
-            "fork",
-            &ForkRecord::Ready {
-                source_turn_id: Some(7),
-            },
-        )?;
+        assert!(update_fork(&transaction, "fork", &ForkRecord::Ready).is_err());
+        update_fork(&transaction, "fork", &ForkRecord::ReadyCopied)?;
         transaction.commit()?;
+        assert_eq!(fork(&connection, "fork")?, Some(ForkRecord::ReadyCopied));
         assert_eq!(
-            fork(&connection, "fork")?,
-            Some(ForkRecord::Ready {
-                source_turn_id: Some(7)
-            })
+            session_parent(&connection, "fork")?.0.history_source(),
+            Some("source")
         );
-        let edge = history_edge(&connection, "fork")?.context("fork lost its history edge")?;
-        assert_eq!(edge.source_session_id, "source");
-        assert_eq!(edge.source_turn_id, Some(7));
         Ok(())
     }
 }

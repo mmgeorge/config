@@ -611,16 +611,6 @@ impl PlanFileStore {
         Ok((changed, dirty))
     }
 
-    /// Capture baseline evidence and prepare a fixed-path copy with recoverable bookkeeping.
-    pub(crate) fn authoring_capture(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        path: &str,
-    ) -> Result<()> {
-        self.capture_from(session_id, plan_id, path, None)
-    }
-
     /// Bind an amendment's captured source to the workspace as implementation began.
     fn capture_from(
         &self,
@@ -1227,11 +1217,23 @@ impl PlanFileStore {
             .iter()
             .filter(|annotation| {
                 annotation.kind == super::ReviewAnnotationKind::Comment
-                    && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
+                    && (!annotation.source.body.trim().is_empty()
+                        || !annotation.attachments.is_empty())
             })
             .map(|annotation| store.feedback_input(annotation))
             .collect()
     }
+}
+
+/// Capture real workspace evidence for an authoring fixture before admitting its task.
+#[cfg(test)]
+pub(crate) fn capture_fixture_source(
+    files: &PlanFileStore,
+    session_id: &str,
+    plan_id: &str,
+    path: &str,
+) -> Result<()> {
+    files.capture_from(session_id, plan_id, path, None)
 }
 
 #[cfg(test)]
@@ -1376,7 +1378,7 @@ mod tests {
         assert_eq!(fs::read(&overview)?, b"");
         let authored = "# Source revision\n\n## Objective\nPreserve the caller contract.\n";
         fs::write(overview, authored)?;
-        files.authoring_capture("session", &first.record.id, "source.rs")?;
+        capture_fixture_source(&files, "session", &first.record.id, "source.rs")?;
         let proposed = "pub fn source();\nChange\n  + record_source()\n";
         fs::write(
             files
@@ -1472,7 +1474,7 @@ mod tests {
         let plan = files
             .prepare_entry("session", "Revise the callable.".into(), None, 1)?
             .record;
-        files.authoring_capture("session", &plan.id, "source.rs")?;
+        capture_fixture_source(&files, "session", &plan.id, "source.rs")?;
         let baseline = files
             .plan_dir("session", &plan.id)
             .join("baseline/source.rs");
@@ -1710,14 +1712,14 @@ mod tests {
         let files = PlanFileStore::new(temporary.path().join("state-owner"), &workspace)?;
         let prepared = files.prepare_entry("session", "Revise the original.".into(), None, 1)?;
         let plan_id = prepared.record.id;
-        files.authoring_capture("session", &plan_id, "src/original.rs")?;
+        capture_fixture_source(&files, "session", &plan_id, "src/original.rs")?;
         let directory = files.authoring_directory("session", &plan_id);
         let path = directory.join("files/src/original.rs");
         fs::write(
             &path,
             "/// Original callable.\npub fn original();\nChange\n  + record_source_identity()\n",
         )?;
-        files.authoring_capture("session", &plan_id, "src/original.rs")?;
+        capture_fixture_source(&files, "session", &plan_id, "src/original.rs")?;
         assert!(fs::read_to_string(&path)?.contains("Change"));
         let original = files.read_working_document("session", &plan_id)?;
         let proposal = files.authoring_import("session", &original)?;
@@ -1728,7 +1730,7 @@ mod tests {
         fs::remove_file(&path)?;
         drop(files);
         let files = PlanFileStore::new(temporary.path().join("state-owner"), &workspace)?;
-        files.authoring_capture("session", &plan_id, "src/original.rs")?;
+        capture_fixture_source(&files, "session", &plan_id, "src/original.rs")?;
         assert!(!path.exists());
         let proposal = files.authoring_import("session", &original)?;
         assert!(proposal.design.unwrap().proposed_source.is_empty());
@@ -1803,7 +1805,7 @@ mod tests {
         fs::write(directory.join("files/source.rs"), "pub fn proposed();\n")?;
         for path in ["source.rs", "../source.rs", "/source.rs", "C:\\source.rs"] {
             assert!(
-                files.authoring_capture("session", &plan_id, path).is_err(),
+                capture_fixture_source(&files, "session", &plan_id, path).is_err(),
                 "{path}"
             );
         }

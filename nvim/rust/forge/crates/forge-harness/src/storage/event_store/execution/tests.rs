@@ -15,7 +15,6 @@ use super::super::{
     fork::{self, Boundary},
     schema,
     session::{self, ForkState, SessionRow},
-    turn::resolve_native,
 };
 use super::*;
 
@@ -45,7 +44,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         turn_id: address.scope.turn_id.as_str(),
     };
     let transaction = store.connection_mut().transaction()?;
-    owner.request(&transaction, 9)?;
+    super::super::turn::fixture::admit(&transaction, owner, 9)?;
     transaction.commit()?;
     let frontier = store
         .latest_exchange_frontier("session")?
@@ -67,7 +66,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         )?
         .turn_start
         .context("missing initial start")?;
-    assert!(store.save_native_turn_start(&exchange, &start)?);
+    assert!(store.save_native_turn_start(&exchange, &start, &[])?);
     let frontier = store
         .latest_exchange_frontier("session")?
         .context("exchange frontier missing")?;
@@ -128,18 +127,13 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         &exchange,
         appended.append().context("append missing body")?.clone(),
     )?;
-    store.settle_write_behind();
-    assert!(store.write_behind_failure("session").is_none());
-    let item =
-        item::resolve(store.connection(), owner, &item_id)?.context("missing retained item")?;
-    let message = MessageOwner {
-        turn: owner,
-        item_id: &item.id,
-    };
-    assert_eq!(
-        message.body(store.connection(), i64::MAX)?.byte_end,
-        "first second".len()
-    );
+    assert!(store.history_write_failure("session").is_none());
+    let byte_end: usize = store.connection().query_row(
+        "SELECT text_end_byte FROM exchange_text WHERE turn_id = ?1 AND native_item_id = ?2",
+        rusqlite::params![owner.turn_id, item_id.as_str()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(byte_end, "first second".len());
 
     let completed = crate::provider::test_support::completed_turn(
         address.scope.clone(),
@@ -157,7 +151,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     let terminal = exchange
         .prepare_terminal_turn(&address, &completed, 19)?
         .context("missing prepared terminal edit")?;
-    store.save_terminal_turn(&exchange, &terminal)?;
+    store.save_terminal_turn(&exchange, &terminal, &[])?;
     assert!(store.settled_terminal_replay("session", &address, &completed)?);
     exchange.apply_terminal_turn(&terminal);
     exchange.commit_begin_finalization(ExchangeOutcome::Complete, 20, |exchange, _| {
@@ -165,10 +159,14 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     })?;
     assert_eq!(
         store
-            .exchange_id_in_state("session", ExchangeState::Finalizing)?
+            .exchange_id_in_state("session", ExchangeState::Running)?
             .as_deref(),
         Some("1")
     );
+    let finalizing = store
+        .load_exchange_metadata("1")?
+        .context("closing exchange is missing")?;
+    assert_eq!(finalizing.state(), ExchangeState::Finalizing);
     exchange.commit_finish(ExchangeOutcome::Complete, 21, |exchange, _| {
         store.save_event_exchange_close(exchange)
     })?;
@@ -185,14 +183,29 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         .turn_by_address(&address)
         .context("missing finished turn")?;
     assert_eq!(recovered_turn.errors(), &[failure]);
-    assert_eq!(recovered_turn.completed(), Some(&completed));
+    assert_eq!(
+        recovered_turn.state(),
+        crate::turn::TurnState::Finished {
+            outcome: completed.result().outcome(),
+        }
+    );
+    assert_eq!(
+        recovered_turn.completed_at_ms(),
+        Some(completed.result().completed_at_ms())
+    );
+    assert_eq!(
+        recovered_turn.provider_boundary(),
+        completed.result().checkpoint_id()
+    );
     assert_eq!(recovered_turn.messages()[0].text(), "first second");
     assert!(store.provider_turn_settled("session", &address)?);
     assert_eq!(
-        store.settled_turn_owner("session", &address)?.as_deref(),
+        store
+            .event_settled_turn_owner("session", &address)?
+            .as_deref(),
         Some("1")
     );
-    assert!(store.load_provider_exchange("session", &address)?.is_some());
+    assert!(store.load_exchange_metadata(&exchange.id)?.is_some());
     let late_failure = forge_provider_api::ProviderFailure::new(
         forge_provider_api::ProviderOperation::TurnStart,
         forge_provider_api::ProviderFailureKind::Protocol,
@@ -233,7 +246,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         .collect();
     let mut notices = store.connection().prepare(
         "SELECT 'notice:' || id FROM notice WHERE exchange_id = ?1 AND kind = 5
-         ORDER BY source_event_id, source_relative_position, introduction_event_id",
+         ORDER BY display_at_ms, id",
     )?;
     let stored_ids = notices
         .query_map([super::super::admission::row_id(&exchange.id)?], |row| {
@@ -245,17 +258,15 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     drop(notices);
     let usage = TurnUsageReport::timing(UsageReportId::new("late-native-usage")?, 23, 3);
     assert!(matches!(
-        store.save_settled_usage("session", &address, &usage, 23, None)?,
+        store.save_settled_usage("session", &address, &usage)?,
         crate::storage::SettledUsage::Committed { exchange_id, turn_count: 1, .. } if exchange_id == "1"
     ));
     assert!(matches!(
-        store.save_settled_usage("session", &address, &usage, 24, None)?,
+        store.save_settled_usage("session", &address, &usage)?,
         crate::storage::SettledUsage::Duplicate
     ));
-    let recovered = store
-        .load_exchange_metadata(&exchange.id)?
-        .context("missing finished exchange")?;
-    assert_eq!(recovered.metrics.history_reports().count(), 1);
+    let retained_reports = super::super::usage::reports(store.connection(), owner)?;
+    assert_eq!(retained_reports, [usage]);
     assert!(
         !crate::storage::state::version_directory(root, 106)
             .join("harness.sqlite3")
@@ -265,7 +276,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
 }
 
 #[test]
-fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
+fn late_native_collection_keeps_the_finish_and_adds_the_fork_boundary() -> Result<()> {
     use crate::session::SessionStore;
     use crate::storage::SettledTerminal;
 
@@ -295,11 +306,13 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
         turn_id: address.turn_id.as_str(),
     };
     let transaction = store.connection_mut().transaction()?;
-    owner.request(&transaction, 9)?;
+    super::super::turn::fixture::admit(&transaction, owner, 9)?;
     commit_native_start(&transaction, owner.session_id, &start, None)?;
-    let cutoff = owner.finish(
+    assert!(super::super::turn::record::settle(
         &transaction,
+        owner,
         15,
+        None,
         &TurnFinish {
             outcome: TurnOutcome::Interrupted,
             checkpoint_id: None,
@@ -307,9 +320,10 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
             reported_duration_ms: None,
             cause: Some(super::super::turn::InterruptionCause::OwnerLost),
         },
-    )?;
+    )?);
     transaction.commit()?;
 
+    let checkpoint = CheckpointId::new("late-native-boundary")?;
     let receipt = crate::provider::test_support::completed_turn(
         address.scope.clone(),
         TurnResult::new(
@@ -318,7 +332,7 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
             Some(3),
             Vec::new(),
             Vec::new(),
-            None,
+            Some(checkpoint.clone()),
         )?,
     )?;
     assert!(matches!(
@@ -326,9 +340,17 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
         SettledTerminal::Committed { .. }
     ));
     assert!(store.settled_terminal_replay("session", &address, &receipt)?);
-    let retained =
-        lineage::turn_finish(store.connection(), owner.turn_id)?.context("turn finish was lost")?;
-    assert_eq!(retained.event_id, cutoff);
+    let (finished_at_ms, finish) =
+        super::super::turn::record::retained_finish(store.connection(), owner)?
+            .context("turn finish was lost")?;
+    assert_eq!(finished_at_ms, 15);
+    assert_eq!(finish.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        finish.cause,
+        Some(super::super::turn::InterruptionCause::OwnerLost)
+    );
+    assert_eq!(finish.observed_duration_ms, Some(5));
+    assert_eq!(finish.reported_duration_ms, Some(3));
     let recovered = store
         .load_exchange_metadata("1")?
         .context("exchange was lost")?;
@@ -336,14 +358,14 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
         .turn_by_address(&address)
         .context("missing original turn")?;
     assert_eq!(turn.completed_at_ms(), Some(15));
-    assert_eq!(turn.completed(), Some(&receipt));
+    assert_eq!(turn.provider_boundary(), Some(&checkpoint));
+    assert_eq!(turn.duration_ms(), Some(3));
     Ok(())
 }
 
 #[test]
-fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let objects = crate::storage::objects::ObjectStore::open(directory.path())?;
+fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
+    use super::super::{pending_messages, turn::record};
     let mut connection = Connection::open_in_memory()?;
     schema::initialize_current(&mut connection)?;
     let mut exchange = crate::storage::test::running_exchange("1");
@@ -387,12 +409,14 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
         exchange_id: owner.exchange_id,
     }
     .open(&transaction, 1, ExchangeState::Running)?;
-    owner.request(&transaction, 9)?;
+    super::super::turn::fixture::admit(&transaction, owner, 9)?;
     commit_native_start(&transaction, owner.session_id, &start, None)?;
-    let resolved = resolve_native(&transaction, owner.session_id, &native_turn_id)?
-        .context("missing native turn mapping")?;
-    assert_eq!(resolved.turn_id, owner.turn_id);
-    assert!(resolve_native(&transaction, owner.session_id, &address.turn_id)?.is_none());
+    let saved_native_turn_id: String = transaction.query_row(
+        "SELECT native_turn_id FROM turn WHERE id = ?1 AND exchange_id = ?2",
+        [owner.turn_id, owner.exchange_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(saved_native_turn_id, native_turn_id.as_str());
     let opening = exchange
         .observe_provider_evidence(
             &address.scope.clone().into(),
@@ -410,16 +434,15 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
     commit_message(&transaction, &exchange, 11, &opening)?;
     let mut child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
     child.parent = session::SessionParent::Fork(owner.session_id.to_owned());
-    let admitted = fork::admit(
-        &transaction,
-        &objects,
-        owner.session_id,
-        child,
-        Boundary::Latest,
-        None,
-    )?;
+    let admitted = fork::admit(&transaction, owner.session_id, child, Boundary::Latest)?;
     let pin = admitted.fork.and_then(|fork| fork.state);
     assert!(matches!(pin, Some(ForkState::WaitingForTurn { turn_id }) if turn_id == owner.turn_id));
+    let pending = pending_messages::PendingMessage::prepare(
+        "owed-input".into(),
+        owner.session_id.into(),
+        &crate::provider::ProviderInput::from_user_text("continued work"),
+    )?;
+    pending_messages::enqueue(&transaction, &pending)?;
     transaction.commit()?;
 
     let append = exchange
@@ -433,7 +456,7 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
         )?
         .message
         .context("missing accepted message append")?;
-    let checkpoint_id = CheckpointId::new("checkpoint")?;
+    let checkpoint_id = CheckpointId::new(native_turn_id.as_str())?;
     let completed = crate::provider::test_support::completed_turn(
         address.scope.clone(),
         TurnResult::new(
@@ -455,52 +478,43 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
         .streaming_messages()
         .next()
         .context("missing streaming message")?;
-    let message = MessageOwner {
-        turn: owner,
-        item_id: &edit.id,
-    };
     let transaction = connection.transaction()?;
+    pending_messages::remove(&transaction, owner.session_id, "owed-input")?;
     let error = commit_terminal(&transaction, owner.session_id, &terminal).unwrap_err();
     assert!(
         error
             .to_string()
-            .contains("terminal message changed its retained predecessor")
+            .contains("terminal message changed its committed predecessor")
     );
     transaction.rollback()?;
-    assert!(lineage::turn_finish(&connection, owner.turn_id)?.is_none());
-    assert!(usage::reports(&connection, owner, i64::MAX)?.is_empty());
+    assert!(record::retained_finish(&connection, owner)?.is_none());
+    assert!(usage::reports(&connection, owner)?.is_empty());
+    assert_eq!(
+        pending_messages::load_for_recipient(&connection, owner.session_id)?.len(),
+        1
+    );
 
     let transaction = connection.transaction()?;
     commit_message(&transaction, &exchange, 12, &append)?;
-    let cutoff = commit_terminal(&transaction, owner.session_id, &terminal)?;
-    assert_eq!(
-        commit_terminal(&transaction, owner.session_id, &terminal)?,
-        cutoff
-    );
-    super::super::timeline_manifest::seal(
-        &transaction,
-        &objects,
-        1,
-        &super::super::timeline_manifest::TimelineManifest {
-            entries: Vec::new(),
-        },
-    )?;
+    pending_messages::remove(&transaction, owner.session_id, "owed-input")?;
+    commit_terminal(&transaction, owner.session_id, &terminal)?;
     transaction.commit()?;
-    let retained = lineage::turn_finish(&connection, owner.turn_id)?.context("missing finish")?;
-    assert_eq!(retained.event_id, cutoff);
-    assert_eq!(
-        retained
-            .details
-            .context("missing finish details")?
-            .checkpoint_id,
-        Some(checkpoint_id.clone())
-    );
-    assert_eq!(usage::reports(&connection, owner, cutoff)?.len(), 1);
-    assert!(message.verify_streaming(&connection, edit).is_err());
+    let (finished_at, retained) =
+        record::retained_finish(&connection, owner)?.context("missing finish")?;
+    assert_eq!(finished_at, 18);
+    assert_eq!(retained.checkpoint_id, Some(checkpoint_id.clone()));
+    assert_eq!(usage::reports(&connection, owner)?.len(), 1);
+    assert!(pending_messages::load_for_recipient(&connection, owner.session_id)?.is_empty());
+    let state: i64 = connection.query_row(
+        "SELECT state FROM exchange_text WHERE turn_id = ?1 AND item_id = ?2",
+        rusqlite::params![owner.turn_id, edit.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(state, 2);
     let transaction = connection.transaction()?;
-    let child = fork::advance_waiting(&transaction, &objects, "child", 21)?;
+    let child = fork::advance_waiting(&transaction, "child", 21, false)?;
     let fork = child.fork.context("child lost its durable pin")?;
-    assert_eq!(fork.event_id, Some(cutoff));
+    assert_eq!(fork.source_turn_id, Some(owner.turn_id.parse()?));
     assert!(matches!(fork.state, Some(ForkState::Preparing { point })
         if point.checkpoint_id.as_deref() == Some(checkpoint_id.as_str())));
     transaction.commit()?;

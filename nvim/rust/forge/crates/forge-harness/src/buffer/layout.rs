@@ -3,6 +3,7 @@ use forge_buffer::block::{BufferBlock, GutterPlacement, TextPosition, TextRange}
 use forge_buffer::text::BufferText;
 
 use crate::exchange::{ConversationSection, ExchangeNode};
+use crate::timeline::{SessionEventKind, TimelineEvent};
 use crate::turn::{MessageDelivery, TurnItem};
 
 use super::question::QuestionHistory;
@@ -122,6 +123,16 @@ impl<'exchange> ExchangeLayout<'exchange> {
                     }
                     _ => true,
                 },
+                ExchangeNode::TimelineEvent { event }
+                    if matches!(
+                        event.as_ref(),
+                        TimelineEvent::Session { event }
+                            if matches!(event.detail, SessionEventKind::TaskFinished { .. })
+                    ) =>
+                {
+                    conclusion.push(*node);
+                    false
+                }
                 ExchangeNode::ArtifactChange { .. }
                 | ExchangeNode::ImplementationReport { .. }
                 | ExchangeNode::VerificationResult { .. }
@@ -163,7 +174,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
         let steering = if section.is_finished() {
             let (steering, remaining) = activity.into_iter().partition(|node| {
                 matches!(node, ExchangeNode::ExchangeInput { prompt } if ((prompt.submission_id.is_none()
-                    && prompt.steering_observation_event_id.is_none())
+                    && prompt.saved_steer_id.is_none())
                     || !prompt.consumption.is_consumed()) && matches!(
                     &prompt.intent,
                     crate::exchange::InputIntent::User {

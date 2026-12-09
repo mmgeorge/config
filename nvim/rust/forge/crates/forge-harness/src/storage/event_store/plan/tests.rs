@@ -117,6 +117,7 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
     assert!(store.list_plan_resolution("owner")?.is_empty());
     store.save_plan(&draft("plan", "owner")?)?;
     store.save_plan(&draft("foreign-plan", "foreign")?)?;
+    store.save_plan_execution(&execution("owner", "plan")?)?;
 
     let mut deviation = PlanDeviation {
         id: "first".into(),
@@ -219,12 +220,59 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
         PlanResolutionKind::Completed
     );
     assert!(reopened.list_plan_deviation("foreign")?.is_empty());
-    let event_count: i64 = reopened.connection.query_row(
-        "SELECT count(*) FROM session_event WHERE kind IN ('plan_deviation', 'plan_audit', 'plan_resolution')",
+    let evidence_count: i64 = reopened.connection.query_row(
+        "SELECT count(*) FROM plan_execution, json_each(evidence_json)
+         WHERE plan_execution.id = 'execution'",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(event_count, 5);
+    assert_eq!(evidence_count, 4);
+    Ok(())
+}
+
+#[test]
+fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<()> {
+    use crate::{plan::PlanExecutionState, storage::SqliteStore};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let mut connection = Connection::open_in_memory()?;
+    initialize(&mut connection)?;
+    let transaction = connection.transaction()?;
+    let plan = draft("plan", "session")?;
+    super::record::save(&transaction, &PlanRow::from(&plan), None)?;
+    transaction.commit()?;
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Select => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+
+    let original = execution("session", "plan")?;
+    let mut completed = original.clone();
+    completed.state = PlanExecutionState::Complete;
+    completed.completed_at_ms = Some(4);
+    completed
+        .findings
+        .push("Verified the accepted workflow".into());
+    let transaction = connection.transaction()?;
+    SqliteStore::plan_execution_write(&transaction, &original, None)?;
+    SqliteStore::plan_execution_write(&transaction, &completed, Some(&original))?;
+    transaction.commit()?;
+
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    let saved = super::execution_record::get(&connection, &original.id)?.unwrap();
+    assert_eq!(saved.state, PlanExecutionState::Complete);
+    assert_eq!(saved.completed_at_ms, Some(4));
+    assert_eq!(saved.findings, completed.findings);
+    let duplicated_fields: bool = connection.query_row(
+        "SELECT json_type(record_json, '$.id') IS NOT NULL
+             OR json_type(record_json, '$.state') IS NOT NULL
+             OR json_type(record_json, '$.created_at_ms') IS NOT NULL
+         FROM plan_execution WHERE id = ?1",
+        [&original.id],
+        |row| row.get(0),
+    )?;
+    assert!(!duplicated_fields);
     Ok(())
 }
 
@@ -240,7 +288,7 @@ fn committed_plan_metadata_reopens_and_keeps_accepted_revision_during_review() -
     let unrelated = draft("b-plan", "other")?;
     let transaction = connection.transaction()?;
     for record in [&plan, &other, &unrelated] {
-        write(&transaction, &files, None, record, &[])?;
+        write(&transaction, &files, None, None, record, &[])?;
     }
     transaction.commit()?;
 
@@ -252,7 +300,7 @@ fn committed_plan_metadata_reopens_and_keeps_accepted_revision_during_review() -
     plan.submitted_version = Some(original.version);
     PlanStateMachine::apply(&mut plan, PlanEvent::PlanSubmitted, 2)?;
     let transaction = connection.transaction()?;
-    write(&transaction, &files, Some(&expected), &plan, &[])?;
+    write(&transaction, &files, Some(&expected), None, &plan, &[])?;
     transaction.commit()?;
 
     let expected = PlanRow::from(&plan);
@@ -274,8 +322,15 @@ fn committed_plan_metadata_reopens_and_keeps_accepted_revision_during_review() -
         created_at_ms: 3,
     };
     let transaction = connection.transaction()?;
-    assert!(write(&transaction, &files, Some(&expected), &plan, &[]).is_err());
-    write(&transaction, &files, Some(&expected), &plan, &[accepted])?;
+    assert!(write(&transaction, &files, Some(&expected), None, &plan, &[]).is_err());
+    write(
+        &transaction,
+        &files,
+        Some(&expected),
+        None,
+        &plan,
+        &[accepted],
+    )?;
     transaction.commit()?;
 
     let expected = PlanRow::from(&plan);
@@ -289,7 +344,7 @@ fn committed_plan_metadata_reopens_and_keeps_accepted_revision_during_review() -
     plan.document_version = amendment.version;
     plan.submitted_version = Some(amendment.version);
     let transaction = connection.transaction()?;
-    write(&transaction, &files, Some(&expected), &plan, &[])?;
+    write(&transaction, &files, Some(&expected), None, &plan, &[])?;
     transaction.commit()?;
     drop(connection);
 
@@ -332,7 +387,7 @@ fn frozen_paths_require_a_commit_and_reject_conflicting_contents() -> Result<()>
         files.submit_document_revision(&prior.session_id, &prior.id, 3, amendment.version)?;
     prior.document_version = amendment.version;
     let transaction = connection.transaction()?;
-    write(&transaction, &files, None, &prior, &[])?;
+    write(&transaction, &files, None, None, &prior, &[])?;
     transaction.commit()?;
     let reviewed = files.capture_review_source(&prior.session_id, &prior.id, None, &checksum)?;
     let mut target = prior.clone();
@@ -356,7 +411,7 @@ fn frozen_paths_require_a_commit_and_reject_conflicting_contents() -> Result<()>
     );
     let expected = PlanRow::from(&prior);
     let transaction = connection.transaction()?;
-    write(&transaction, &files, Some(&expected), &target, &[])?;
+    write(&transaction, &files, Some(&expected), None, &target, &[])?;
     transaction.rollback()?;
     assert_eq!(get(&connection, &prior.id)?, Some(expected));
     assert!(read_frozen(&connection, &files, &prior.id, 4)?.is_none());
@@ -392,5 +447,24 @@ fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
         "user_revision": 0,
         "created_at_ms": 1,
         "updated_at_ms": 1
+    }))?)
+}
+
+fn execution(session_id: &str, plan_id: &str) -> Result<crate::plan::PlanExecutionRecord> {
+    Ok(serde_json::from_value(json!({
+        "id": "execution",
+        "session_id": session_id,
+        "plan_id": plan_id,
+        "state": "active",
+        "original_revision": 1,
+        "revision": 1,
+        "generation": 0,
+        "lifecycle": [],
+        "findings": [],
+        "progress": crate::plan::execution::SemanticProgress::default(),
+        "revision_history": [],
+        "resume_after_review": false,
+        "observed_source": {},
+        "created_at_ms": 1
     }))?)
 }

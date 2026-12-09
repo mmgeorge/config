@@ -652,8 +652,17 @@ impl SlowCollectionFixture {
         self.reader.abort();
         drop(self.root);
         if let Err(error) = scenario {
+            let frames: Vec<_> = self
+                .events
+                .lock()
+                .expect("fixture events poisoned")
+                .iter()
+                .map(|(_, frame)| frame)
+                .filter(|frame| frame["error"].is_object() || frame["payload"]["kind"] == "error")
+                .cloned()
+                .collect();
             return Err(error.context(format!(
-                "owner trace tail:\n{}",
+                "owner error frames {frames:?}\nowner trace tail:\n{}",
                 trace_tail.unwrap_or_default()
             )));
         }
@@ -696,10 +705,10 @@ async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
             !saved.name.is_empty(),
             "Stop dropped the name of the accepted conversation"
         );
-        ensure!(
-            saved.context_usage == crate::session::ContextUsage::from_report(&echoed_turn_usage()),
-            "Stop did not preserve context usage: {:?}",
-            saved.context_usage,
+        assert!(saved.context_usage.is_none());
+        assert_eq!(
+            fixture.controller.observer.context_usage()?,
+            crate::session::ContextUsage::from_report(&echoed_turn_usage()),
         );
         fixture.run_prompt(802, "Prompt after Stop").await
     }
@@ -836,11 +845,18 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             &fixture.sink,
         ).await?;
         tokio::time::timeout(Duration::from_secs(3), async {
-            while !fixture.exchanges()?.iter().any(|exchange| {
-                exchange
-                    .awaiting_inputs()
-                    .any(|input| input.id == "opening-steer")
-            }) {
+            while !fixture
+                .controller
+                .presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .unfinished_exchange()
+                .is_some_and(|exchange| {
+                    exchange
+                        .awaiting_inputs()
+                        .any(|input| input.id == "opening-steer")
+                })
+            {
                 tokio::task::yield_now().await;
             }
             Ok::<_, anyhow::Error>(())
@@ -987,10 +1003,12 @@ async fn owner_overdue_reconfiguration_preserves_stopped_clock_and_uncertain_sta
             .pop().context("cleanup lost its exchange")?;
         ensure!(exchange.execution_started_at_ms().is_none(),
             "cleanup timeout left the model execution clock running");
-        let retained = serde_json::to_value(&exchange)?;
-        ensure!(retained["collection"] == "timed_out",
-            "cleanup timeout was not persisted on its original exchange: {retained}");
-        let status = crate::session::state_machine::SessionPhase::resolve_status(None, None, Some(&exchange));
+        assert!(exchange.collection.is_none());
+        let presentation = fixture.controller.broker.lock().await.presentation();
+        let presented = presentation.lock().expect("presentation lock")
+            .resident_exchange(&exchange.id).cloned().context("cleanup lost its live exchange")?;
+        assert_eq!(presented.collection, Some(crate::exchange::ExchangeCollection::TimedOut));
+        let status = crate::session::state_machine::SessionPhase::resolve_status(None, None, Some(&presented));
         ensure!(matches!(status, crate::session::state_machine::SessionPhase::Stopping {
             collection: crate::exchange::ExchangeCollection::TimedOut,
             ..
@@ -1002,8 +1020,8 @@ async fn owner_overdue_reconfiguration_preserves_stopped_clock_and_uncertain_sta
         tokio::time::sleep(Duration::from_secs(20)).await;
         ensure!(fixture.collection_count.load(Ordering::Acquire) == 1,
             "late cleanup was collected more than once");
-        let collected = SqliteStore::open(&fixture.controller.data_root)?
-            .load_exchange(&exchange.id)?.context("late cleanup lost its exchange")?;
+        let collected = presentation.lock().expect("presentation lock")
+            .resident_exchange(&exchange.id).cloned().context("late cleanup lost its exchange")?;
         ensure!(collected.collection.is_none(), "late collection retained cleanup uncertainty");
         fixture.controller.exchange_owner.execute_command(
             crate::exchange::command::Command::CancelExchange(Default::default())
@@ -1333,7 +1351,7 @@ async fn idle_cancel_restores_a_held_follow_up() -> Result<()> {
         .restored_stop_drafts("idle-cancel")
         .next()
         .context("missing held draft")?;
-    assert_eq!(restored.source_prompt(), Some("held"));
+    assert_eq!(restored.id, "stop-draft:11:idle-cancel:held");
     let response = loop {
         let frame = output.recv().await?.context("missing Stop response")?;
         let response: serde_json::Value = serde_json::from_slice(frame.bytes())?;
@@ -1486,18 +1504,15 @@ impl MockOwnerFixture {
                     exchange_summary(exchange)
                 );
             }
-            let parked = self.controller.agent_coordinator.active_count() == 1
-                && exchanges.first().is_some_and(|exchange| {
-                    // The stored child wait is the parked state. A finished turn alone
-                    // precedes it, and a command admitted in between meets a turn that is
-                    // completing, not one that waits for its children.
-                    exchange.metrics.waiting_for_agent()
-                        && exchange.turn.last().is_some_and(|turn| {
-                            matches!(turn.state(), crate::turn::TurnState::Finished { .. })
-                        })
-                });
-            if parked {
-                return Ok(());
+            // The owner publishes this wait while retaining the foreground transaction.
+            if let Some(exchange) = exchanges.first()
+                && self.controller.agent_coordinator.active_count() == 1
+            {
+                let wait = self.controller.broker.lock().await.snapshot()?.active_wait;
+                if wait.is_some_and(|wait| wait.exchange_id == exchange.id && wait.agent_count == 1)
+                {
+                    return Ok(());
+                }
             }
             tokio::task::yield_now().await;
         }
@@ -1902,9 +1917,8 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
     let address = loop {
         if let Some(exchange) = fixture.exchanges()?.first()
             && let Some(turn) = exchange.turn.first()
-            && exchange.tool_history_records().any(|(turn_id, call, _)| {
-                turn_id == turn.id()
-                    && call.id == tool.as_str()
+            && exchange.tools_for_turn(turn.id()).any(|call| {
+                call.id == tool.as_str()
                     && call.started_at_ms.is_some()
                     && call.state() == crate::turn::ToolState::Running
             })
@@ -2012,8 +2026,8 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
     );
     assert!(
         exchange
-            .tool_history_records()
-            .any(|(_, tool, _)| tool.state() == crate::turn::ToolState::Completed)
+            .tools()
+            .any(|(_, tool)| tool.state() == crate::turn::ToolState::Completed)
     );
     assert_eq!(std::fs::read_to_string(written)?, "first");
     let input = fixture
@@ -2138,8 +2152,9 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
         let broker = fixture.controller.broker.lock().await;
         crate::broker::test::execute_owner_fixture_sql(
             &broker,
-            "CREATE TEMP TRIGGER reject_write_scope BEFORE INSERT ON session_event
-             WHEN NEW.kind='configuration_effect_pending'
+            "CREATE TEMP TRIGGER reject_write_scope
+             BEFORE UPDATE OF configuration_operation_json ON session
+             WHEN OLD.configuration_operation_json IS NULL AND NEW.configuration_operation_json IS NOT NULL
              BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
         )?;
     }
@@ -2305,6 +2320,13 @@ async fn stop_during_settings_collection(
 
     let fixture = MockOwnerFixture::start("stop-settings-collection").await?;
     fixture.hold_running_turn().await?;
+    let exchange_id = fixture
+        .exchanges()?
+        .last()
+        .context("active exchange")?
+        .id
+        .clone();
+    let presentation = fixture.controller.broker.lock().await.presentation();
     fixture
         .control()?
         .dispatch(&fixture.session, MockResponseCommand::HoldInterrupt)
@@ -2318,9 +2340,10 @@ async fn stop_during_settings_collection(
             .await
     });
     loop {
-        if fixture
-            .exchanges()?
-            .last()
+        if presentation
+            .lock()
+            .expect("presentation lock")
+            .resident_exchange(&exchange_id)
             .is_some_and(|exchange| exchange.collection.is_some())
         {
             break;
@@ -2364,33 +2387,60 @@ async fn stop_during_settings_collection(
 /// children had settled, recorded the completed result and the exchange read as complete.
 #[tokio::test]
 async fn cancel_while_the_parent_waits_for_children_settles_cancelled() -> Result<()> {
+    use crate::exchange::command::{
+        CancelExchangeRequest, CancellationOutcome, Command, CommandId, CommandOutcome,
+        CommandRequest, InputControl,
+    };
+
     let mut fixture = MockOwnerFixture::start("wait-cancel").await?;
     fixture.park_parent_for_child().await?;
-    tokio::time::timeout(
+    let parent_id = fixture
+        .exchanges()?
+        .first()
+        .context("parked parent")?
+        .id
+        .clone();
+    let cancelled = tokio::time::timeout(
         Duration::from_secs(3),
-        super::super::cancellation::apply(
-            &fixture.controller,
-            &Request {
-                id: 1,
-                method: "session.turn.cancel".into(),
-                params: json!({"operation_id":"wait-cancel"}),
+        fixture.controller.exchange_owner.execute_identified(
+            CommandRequest {
+                id: CommandId::new("wait-cancel")?,
+                command: Command::CancelExchange(CancelExchangeRequest::default()),
+                input_control: InputControl::default(),
             },
-            &fixture.sink,
+            fixture.sink.clone(),
         ),
     )
     .await
     .context("Stop did not acknowledge while the parent was parked")??;
-    let exchanges = fixture.exchanges()?;
-    ensure!(
-        exchanges[0].state() == crate::exchange::ExchangeState::Cancelled,
-        "the interrupted parent settled {}",
-        exchange_summary(&exchanges[0])
+    assert!(
+        matches!(
+            cancelled.outcome,
+            CommandOutcome::Cancelled(CancellationOutcome::Cancelled { ref exchange })
+                if exchange.as_str() == parent_id
+        ),
+        "{:?}",
+        cancelled.outcome
     );
-    // A stop label on a settled exchange outlives the stop: the heading reads `Stopping` forever.
-    ensure!(
-        exchanges[0].collection.is_none(),
-        "the settled parent kept the stop label {:?}",
-        exchanges[0].collection
+    let presentation = fixture.controller.broker.lock().await.presentation();
+    let state = presentation
+        .lock()
+        .expect("presentation lock")
+        .resident_exchange(&parent_id)
+        .map(|exchange| (exchange.state(), exchange.collection));
+    let state = match state {
+        Some(state) => state,
+        None => fixture
+            .exchanges()?
+            .into_iter()
+            .find(|exchange| exchange.id == parent_id && exchange.is_finished())
+            .map(|exchange| (exchange.state(), exchange.collection))
+            .context("acknowledged parent Stop lost its presentation before closing")?,
+    };
+    assert_eq!(state, (crate::exchange::ExchangeState::Cancelled, None));
+    assert_eq!(
+        fixture.controller.observer.client_snapshot()?.status,
+        crate::session::state_machine::SessionPhase::Idle,
     );
     tokio::time::timeout(
         Duration::from_secs(3),
@@ -2403,6 +2453,13 @@ async fn cancel_while_the_parent_waits_for_children_settles_cancelled() -> Resul
         fixture.controller.coordinator.submissions.snapshot(),
         fixture.controller.coordinator.execution.available_permits()
     ))??;
+    let exchanges = fixture.exchanges()?;
+    ensure!(
+        exchanges[0].id == parent_id
+            && exchanges[0].state() == crate::exchange::ExchangeState::Cancelled,
+        "the interrupted parent settled {}",
+        exchange_summary(&exchanges[0])
+    );
     tokio::time::timeout(Duration::from_secs(3), fixture.finish())
         .await
         .context("Host did not close after stopping the parked parent")?
@@ -2495,6 +2552,12 @@ async fn reasoning_change_while_the_parent_waits_for_children_restarts_the_turn(
             && exchanges[0].turn.len() == 2,
         "the parent did not run again with the new setting: {}",
         exchange_summary(&exchanges[0])
+    );
+    let children =
+        SqliteStore::read_only(&fixture.controller.data_root)?.list_agent_task(&fixture.session)?;
+    ensure!(
+        children.len() == 1 && children[0].parent_reported,
+        "the replacement turn did not accept the cancelled child's report"
     );
     ensure!(
         exchanges[0].collection.is_none(),
@@ -2590,14 +2653,11 @@ async fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
     fixture.controller.exchange_owner.close().await;
     let pending = loop {
         let exchange = fixture.exchanges()?.into_iter().next();
-        if let Some(exchange) = exchange.filter(|exchange| {
-            exchange.collection == Some(crate::exchange::ExchangeCollection::Pending)
-        }) {
+        if let Some(exchange) = exchange.filter(|exchange| exchange.cancellation_requested) {
             break exchange;
         }
         tokio::task::yield_now().await;
     };
-    assert!(pending.cancellation_requested);
     let owner = fixture
         .controller
         .exchange_task

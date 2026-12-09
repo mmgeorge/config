@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use super::command::{Command, CommandFailure};
 use super::queue::QueuedCommand;
 use super::services::OwnerServices;
-use crate::agent::{AgentCoordinator, AgentOperation, AgentRequest, AgentSource, AgentTarget};
 use crate::agent::AgentPromptSelection;
+use crate::agent::{AgentCoordinator, AgentOperation, AgentRequest, AgentSource, AgentTarget};
 
 /// Control one child without holding the parent slot for the child's answer.
 #[derive(Clone, Debug, Deserialize, Serialize)]

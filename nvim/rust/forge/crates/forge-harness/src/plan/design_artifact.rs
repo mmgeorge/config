@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use forge_diff::syntax::DeclarationOverview;
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
 use serde_json::value::RawValue;
@@ -84,7 +84,7 @@ impl PlanArtifact {
 }
 
 /// Build one diagnostic at the start of an artifact line.
-pub(crate) fn artifact_diagnostic(
+fn artifact_diagnostic(
     path: &str,
     line: usize,
     kind: DeclarationDiagnosticKind,
@@ -209,7 +209,7 @@ pub(crate) fn revert_authored(artifact: PlanArtifact, design: &mut DeclarationDe
 }
 
 /// Name the authored artifacts whose text or document content differs between two designs.
-pub(crate) fn changed_artifacts(
+pub(super) fn changed_artifacts(
     before_title: &str,
     before: &DeclarationDesign,
     after_title: &str,
@@ -237,7 +237,6 @@ pub(crate) fn changed_artifacts(
                 || old.test_scopes != new.test_scopes
         }
         PlanArtifact::Walkthrough => old.walkthrough != new.walkthrough,
-        _ => false,
     };
     PlanArtifact::AUTHORED
         .into_iter()
@@ -372,79 +371,6 @@ pub(crate) fn parse_authored_with_checks(
         document,
         diagnostic,
     })
-}
-
-/// Parse the authored artifacts without the check configuration or submission rules, for
-/// summaries of a draft that may not be valid yet.
-pub(crate) fn preview_authored(design: &DeclarationDesign) -> DesignDocument {
-    let mut ignored = Vec::new();
-    let mut document = design.document.clone();
-    let parse = |artifact: PlanArtifact| {
-        design
-            .artifact_text
-            .get(artifact.path())
-            .map(|text| (text.clone(), artifact.path()))
-    };
-    if let Some(text) = design.artifact_text.get(PlanArtifact::Overview.path()) {
-        document.manual_checks = manual_checks(text);
-    }
-    if let Some((text, path)) = parse(PlanArtifact::Flows) {
-        document.flows = parse_flows(
-            &text,
-            &mut ArtifactReport {
-                path,
-                diagnostic: &mut ignored,
-            },
-        );
-    }
-    if let Some((text, path)) = parse(PlanArtifact::Tests) {
-        document.tests = parse_tests(
-            &text,
-            None,
-            &mut ArtifactReport {
-                path,
-                diagnostic: &mut ignored,
-            },
-        );
-    }
-    if let Some((text, path)) = parse(PlanArtifact::Checks) {
-        if text.lines().any(|line| line.trim_start().starts_with('{')) {
-            document.check_invocations = text
-                .lines()
-                .filter_map(|line| {
-                    serde_json::from_str::<crate::checks::explicit::Invocation>(line).ok()
-                })
-                .collect();
-            document.checks = document
-                .check_invocations
-                .iter()
-                .map(|request| request.check.clone())
-                .collect();
-        } else {
-            document.check_invocations.clear();
-            document.checks = parse_checks(
-                &text,
-                None,
-                &mut ArtifactReport {
-                    path,
-                    diagnostic: &mut ignored,
-                },
-            );
-        }
-    }
-    if let Some((text, path)) = parse(PlanArtifact::Walkthrough) {
-        document.walkthrough = parse_walkthrough(
-            &text,
-            &mut ArtifactReport {
-                path,
-                diagnostic: &mut ignored,
-            },
-        )
-        .into_iter()
-        .map(|(_, comment)| comment)
-        .collect();
-    }
-    document
 }
 
 /// Keep each entry's source position even when objects span lines or share a line.
@@ -1363,7 +1289,7 @@ mod test {
         let mut diagnostic = Vec::new();
         assert_eq!(parse_flows(text, &mut report(&mut diagnostic)), text);
         assert_eq!(diagnostic, Vec::new());
-        assert_eq!(super::super::design_flows::count(text), 1);
+        assert_eq!(super::super::design_flows::heading_rows(text).count(), 1);
     }
 
     /// Flow parsing reports trailing text, unknown diagram types, misfenced blocks, and missing

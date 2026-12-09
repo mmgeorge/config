@@ -9,6 +9,8 @@ use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 
 mod artifact_recovery;
 mod authoring;
+#[cfg(test)]
+pub(crate) use authoring::capture_fixture_source;
 pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label, is_authoring_path};
 pub(crate) use design::{CapturedSourceChanged, PlanSourceDrift};
 mod audit;
@@ -16,17 +18,13 @@ mod comment_lint;
 pub(crate) mod conformance;
 mod documentation;
 pub(crate) mod implementation_report;
-pub(crate) use design::{patch_single_file, workspace_source};
+pub(crate) use design::workspace_source;
 mod design;
 mod design_artifact;
-pub(crate) use design_artifact::{
-    PlanArtifact, artifact_diagnostic, authored_text as design_artifact_text, changed_artifacts,
-    preview_authored,
-};
+pub(crate) use design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 mod design_document;
 pub use design_document::PlanTestScope;
 mod design_flows;
-pub(crate) use design_flows::count as flow_count;
 mod design_tests;
 pub use design_tests::DesignTestChange;
 pub(crate) use design_tests::DesignTestFile;

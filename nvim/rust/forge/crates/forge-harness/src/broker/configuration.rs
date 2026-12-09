@@ -32,8 +32,6 @@ impl From<&crate::settings::PortableSettings> for ResourceSelection {
 
 /// Resolve a retained configuration intent without launching work or replacing a live child.
 pub(crate) enum PendingConfigurationRetry {
-    /// Preserve the latest intent until independently observed native work is collected.
-    Blocked,
     /// Discard an intent whose newest desired revision is already confirmed applied.
     Obsolete,
     /// Rebuild a fresh owned command from the exact raw patch or newest desired revision.
@@ -527,6 +525,8 @@ impl HarnessBroker {
         selection.apply(&mut selected);
         self.store.save_owned_session(&selected, &self.client_id)?;
         self.session = selected;
+        self.observer
+            .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
         self.context_usage_fresh &= self.session.context_usage.is_some();
         Ok(selection)
     }
@@ -617,6 +617,8 @@ impl HarnessBroker {
             }),
         );
         self.session = selected;
+        self.observer
+            .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
         Ok(Some(self.event(
             "session_configured",
             json!({"session": self.session_view()?,
@@ -628,16 +630,15 @@ impl HarnessBroker {
     pub(crate) fn recover_pending_configuration(&mut self) -> Result<bool> {
         let controller = self.task_controller.clone();
         controller.with_task_snapshot(|_| {
-            if !self
-                .store
-                .recover_configuration_intent(&self.data_root, &self.session.id)?
-            {
+            if !self.store.recover_configuration_intent(&self.session.id)? {
                 return Ok(false);
             }
             self.session = self
                 .store
                 .load_session(&self.session.id)?
                 .context("recovered configuration session is missing")?;
+            self.observer.record_context_usage(&self.session.id, None)?;
+            self.context_usage_fresh = false;
             self.permission_coordinator
                 .configure_timeout(&self.session.id, self.session.approval_timeout)?;
             let snapshot = crate::settings::SettingsStore::read_only(&self.data_root)?.get(
@@ -660,31 +661,11 @@ impl HarnessBroker {
             Ok(true)
         })
     }
-    /// Revalidate a pending native configuration after consuming the original child-terminal prefix.
+    /// Revalidate a retained configuration intent against the current applied revision.
     pub(crate) fn pending_configuration_retry(
         &self,
         captured: &crate::exchange::command::SessionConfigurationPatch,
     ) -> Result<PendingConfigurationRetry> {
-        let observed = self.store.list_observed_agents(&self.session.id)?;
-        let root_bindings: std::collections::HashSet<_> = observed
-            .iter()
-            .filter(|agent| agent.parent_scope().owner().is_root())
-            .map(|agent| agent.key().binding_id().clone())
-            .collect();
-        let blocked = observed.iter().any(|agent| {
-            root_bindings.contains(agent.key().binding_id())
-                && agent.availability() == crate::agent::ObservedAgentAvailability::Available
-                && (matches!(agent.state(), crate::agent::ObservedAgentState::Active(_))
-                    || agent.exchanges().iter().any(|exchange| {
-                        exchange
-                            .turn
-                            .iter()
-                            .any(|turn| matches!(turn.state(), crate::turn::TurnState::Running))
-                    }))
-        });
-        if blocked {
-            return Ok(PendingConfigurationRetry::Blocked);
-        }
         if captured.application_revision().is_none() {
             return Ok(PendingConfigurationRetry::Ready(Box::new(captured.clone())));
         }
@@ -1245,8 +1226,8 @@ impl HarnessBroker {
                 .map(TryInto::try_into)
                 .transpose()?,
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
@@ -1525,6 +1506,7 @@ impl HarnessBroker {
             return Err(error);
         }
         self.session = session;
+        self.observer.record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
         self.session.name = self.store.load_session(&self.session.id)?.context("owned session is missing")?.name;
         if self.session.approval_mode != previous_approval {
             self.permission_coordinator.apply_approval_mode(
@@ -1826,8 +1808,31 @@ impl HarnessBroker {
                 Err(_) => self.configuration_identity = None,
             }
         }
+        let previous = self.session.provider_session_id.as_deref();
+        if previous == Some(identity.as_str()) {
+            return Ok(());
+        }
+        let now_ms = self.clock.now_ms();
+        if previous.is_some() {
+            // A provisional identity can change only until the first native turn establishes it.
+            let mut updated = self.session.clone();
+            updated.provider_session_id = Some(identity.as_str().to_owned());
+            updated.updated_at_ms = now_ms;
+            self.store.save_owned_session(&updated, &self.client_id)?;
+        } else {
+            anyhow::ensure!(
+                self.session.provider_fork_state == crate::session::ProviderForkState::Ready,
+                "fork preparation still owns the native conversation"
+            );
+            self.store.bind_initial_native_session(
+                &self.session.id,
+                &self.client_id,
+                identity,
+                now_ms,
+            )?;
+        }
         self.session.provider_session_id = Some(identity.as_str().to_owned());
-        self.save_session()?;
+        self.session.updated_at_ms = now_ms;
         Ok(())
     }
     /// Capture a permission change without mutating provider or session state.
@@ -2020,8 +2025,7 @@ impl HarnessBroker {
             "selected exchange no longer requires resumption"
         );
         let interaction = self
-            .store
-            .load_exchange(selected.as_str())?
+            .owner_live_exchange(selected.as_str())?
             .context("no Harness interaction is available to resume")?;
         anyhow::ensure!(
             interaction.is_parked(),
@@ -2157,8 +2161,9 @@ mod owned_tests {
         let ExchangeNode::ExchangeInput { prompt } = &mut exchange.node_list[1] else {
             unreachable!()
         };
-        prompt.submission_id = None;
-        prompt.adopted_attachments = Some(files.clone());
+        prompt.submission_id = Some("accepted-second".parse()?);
+        prompt.adopted_attachments = None;
+        prompt.steering_attachments = files.clone();
         let base = ProviderInput::from_user_text("original").with_attachments(files.clone());
         let carried = broker.with_restart_steering(&exchange, base, Some(&selected))?;
         assert_eq!(carried.attachments().len(), 2);

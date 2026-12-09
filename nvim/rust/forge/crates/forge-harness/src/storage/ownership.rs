@@ -1,5 +1,4 @@
 use super::SqliteStore;
-use crate::exchange::Exchange;
 use anyhow::{Context, Result, ensure};
 
 /// Freeze the exact history and replacement session for an atomic rollback commit.
@@ -10,6 +9,26 @@ pub(in crate::storage) struct IndexedRollback {
     pub(in crate::storage) replacement: crate::session::HarnessSession,
     pub(in crate::storage) evidence: String,
     pub(in crate::storage) roots: Vec<String>,
+}
+
+/// Name a pending provider input removed by a committed rollback.
+#[derive(Debug)]
+pub(in crate::storage) struct RemovedRollbackInput {
+    /// Session whose inbox owns the removed input.
+    pub(in crate::storage) recipient_session_id: String,
+    /// Address of the committed queue row.
+    pub(in crate::storage) id: String,
+}
+
+/// Collect the resident updates to publish after rollback commits.
+#[derive(Debug)]
+pub(in crate::storage) struct RollbackPublication {
+    /// Inputs removed from durable inboxes.
+    pub(in crate::storage) removed_inputs: Vec<RemovedRollbackInput>,
+    /// Owners whose stored questions may have changed.
+    pub(in crate::storage) question_sessions: Vec<String>,
+    /// Retired standalone notice row IDs and original operation identities.
+    pub(in crate::storage) retired_notices: Vec<(i64, String)>,
 }
 
 impl PreparedRollback {
@@ -28,7 +47,10 @@ impl PreparedRollback {
         Ok(())
     }
 
-    pub(super) fn apply(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+    pub(super) fn apply(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+    ) -> Result<RollbackPublication> {
         SqliteStore::apply_indexed_rollback(transaction, &self.0)
     }
 }
@@ -75,6 +97,61 @@ pub(crate) struct DescendantUnsettled {
     pub obligation: DescendantObligation,
 }
 
+/// Verify saved descendant settlement from the owned exchange and turn rows.
+pub(in crate::storage) fn require_saved_descendants(
+    connection: &rusqlite::Connection,
+    session_id: &str,
+    parent_id: i64,
+) -> Result<()> {
+    use super::event_store::{admission::read_id, state_code::StateCode};
+    use rusqlite::{OptionalExtension, params};
+
+    let pending = connection
+        .query_row(
+            "WITH RECURSIVE tree(id, session_id, assigning_exchange_id, state) AS (
+             SELECT id, session_id, assigning_exchange_id, state FROM exchange
+             WHERE id = ?1 AND session_id = ?2
+             UNION
+             SELECT child.id, child.session_id, child.assigning_exchange_id, child.state
+             FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
+                  AND child.assigning_session_id = tree.session_id
+         )
+         SELECT child.assigning_exchange_id, child.session_id, child.id, child.state,
+             EXISTS (SELECT 1 FROM turn WHERE turn.exchange_id = child.id AND turn.state IN (0, 1))
+                AS has_open_turn
+         FROM tree AS child
+         WHERE child.id <> ?1 AND (child.state IN (0, 1, 2) OR has_open_turn)
+         ORDER BY child.id LIMIT 1",
+            params![parent_id, session_id],
+            |row| {
+                Ok((
+                    read_id(row, 0)?,
+                    row.get::<_, String>(1)?,
+                    read_id(row, 2)?,
+                    row.get::<_, StateCode<crate::exchange::ExchangeState>>(3)?
+                        .0,
+                    row.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((parent_id, child_session, exchange_id, state, has_open_turn)) = pending {
+        return Err(DescendantUnsettled {
+            parent_exchange_id: Some(parent_id),
+            agent_id: crate::session::HarnessSession::primary_agent_id(&child_session),
+            exchange_id,
+            state: Some(state),
+            obligation: if has_open_turn {
+                DescendantObligation::RunningTurn
+            } else {
+                DescendantObligation::Unfinished
+            },
+        }
+        .into());
+    }
+    Ok(())
+}
+
 impl SqliteStore {
     /// Require every listed exchange and each exchange it delegated to be terminal.
     ///
@@ -85,87 +162,9 @@ impl SqliteStore {
         session_id: &str,
         roots: &[String],
     ) -> Result<()> {
-        return self.read_snapshot(|| {
+        self.read_snapshot(|| {
             Self::indexed_rollback_scope(&self.connection, session_id, roots).map(|_| ())
-        });
-    }
-
-    /// Require every exchange that `parent` delegated, transitively, to be terminal.
-    ///
-    /// The parent itself may still be finalizing; this is the precondition for committing it.
-    pub(crate) fn require_settled_descendants(&self, parent: &Exchange) -> Result<()> {
-        return self.require_event_descendants(&parent.session_id, &parent.id);
-    }
-
-    fn require_event_descendants(&self, session_id: &str, parent_id: &str) -> Result<()> {
-        use super::event_store::{admission::read_id, state_code::StateCode};
-        use rusqlite::{OptionalExtension, params};
-        let pending = self
-            .connection
-            .query_row(
-                "WITH RECURSIVE tree(id, session_id, assigning_exchange_id, state) AS (
-                 SELECT id, session_id, assigning_exchange_id, state FROM exchange
-                 WHERE id = ?1 AND session_id = ?2
-                 UNION
-                 SELECT child.id, child.session_id, child.assigning_exchange_id, child.state
-                 FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
-             )
-             SELECT child.assigning_exchange_id, child.session_id, child.id, child.state,
-                 EXISTS (
-                     SELECT 1 FROM turn WHERE turn.exchange_id = child.id AND turn.state IN (0, 1)
-                 ) AS has_open_turn,
-                 0 AS broken_assignment
-             FROM tree AS child
-             WHERE child.id <> ?1 AND (child.state IN (0, 1, 2) OR has_open_turn)
-             UNION ALL
-             SELECT owner.id, json_extract(admitted.details, '$.child_session_id'),
-                 CAST(admitted.item_id AS INTEGER), child.state, 0, 1
-             FROM tree AS owner
-             JOIN session_event AS admitted ON admitted.session_id = owner.session_id
-                 AND admitted.exchange_id = owner.id AND admitted.kind = 'delegation'
-             LEFT JOIN exchange AS child ON child.id = admitted.item_id
-             WHERE child.id IS NULL OR child.assigning_exchange_id IS NOT owner.id
-                 OR child.session_id IS NOT json_extract(admitted.details, '$.child_session_id')
-             LIMIT 1",
-                params![parent_id, session_id],
-                |row| {
-                    Ok((
-                        read_id(row, 0)?,
-                        row.get::<_, String>(1)?,
-                        read_id(row, 2)?,
-                        row.get::<_, Option<StateCode<crate::exchange::ExchangeState>>>(3)?
-                            .map(|state| state.0),
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, bool>(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((
-            parent_id,
-            child_session,
-            exchange_id,
-            state,
-            has_open_turn,
-            broken_assignment,
-        )) = pending
-        {
-            let obligation = match (state, broken_assignment, has_open_turn) {
-                (None, true, _) => DescendantObligation::Missing,
-                (Some(_), true, _) => DescendantObligation::OwnerMismatch,
-                (_, false, true) => DescendantObligation::RunningTurn,
-                (_, false, false) => DescendantObligation::Unfinished,
-            };
-            return Err(DescendantUnsettled {
-                parent_exchange_id: Some(parent_id),
-                agent_id: crate::session::HarnessSession::primary_agent_id(&child_session),
-                exchange_id,
-                state,
-                obligation,
-            }
-            .into());
-        }
-        Ok(())
+        })
     }
 
     /// Capture rollback evidence without changing task or conversation state.
@@ -182,9 +181,9 @@ impl SqliteStore {
             session.lease_owner.as_deref() == Some(owner.client_id.as_str()),
             "Harness session lease ownership changed"
         );
-        return Ok(PreparedRollback(
+        Ok(PreparedRollback(
             self.prepare_indexed_rollback(session, roots)?,
-        ));
+        ))
     }
 
     /// Commit rollback history and the replacement provider identity together.
@@ -198,14 +197,37 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        prepared.apply(&transaction)?;
+        let publication = prepared.apply(&transaction)?;
+        let question_refreshes = publication
+            .question_sessions
+            .iter()
+            .map(|session| {
+                crate::question::prepare_snapshot_refresh(&self.data_root, session, &transaction)
+            })
+            .collect::<Result<Vec<_>>>()?;
         transaction.commit()?;
+        self.publish_rollback_input_removal(publication.removed_inputs);
+        for refresh in question_refreshes.into_iter().flatten() {
+            refresh.publish();
+        }
         self.refresh_admission_membership(&session.id)
+    }
+
+    /// Remove the committed rollback inputs from any attached recipient inboxes.
+    pub(super) fn publish_rollback_input_removal(&self, removed: Vec<RemovedRollbackInput>) {
+        if removed.is_empty() {
+            return;
+        }
+        if let Some(writer) = super::writer::HistoryWriter::started(&self.data_root) {
+            for input in removed {
+                writer.publish_pending_removed(&input.recipient_session_id, &input.id);
+            }
+        }
     }
 
     /// Resolve a child selection to the primary exchange that owns its checkpoint.
     pub(crate) fn checkpoint_owner(&self, session_id: &str, exchange_id: &str) -> Result<String> {
-        return self.indexed_checkpoint_owner(session_id, exchange_id);
+        self.indexed_checkpoint_owner(session_id, exchange_id)
     }
 }
 
@@ -253,7 +275,7 @@ impl SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{DescendantObligation, DescendantUnsettled};
+    use super::{DescendantObligation, DescendantUnsettled, require_saved_descendants};
     use crate::agent::{Agent, AgentSource, AgentTask};
     use crate::session::SessionStore;
     use anyhow::{Context, Result};
@@ -296,14 +318,12 @@ mod tests {
             "CREATE TEMP TRIGGER forbid_delegation_parent_rewrite BEFORE UPDATE ON exchange
              WHEN OLD.session_id='session'
              BEGIN SELECT RAISE(ABORT,'delegation rewrote the parent'); END;
-             CREATE TEMP TRIGGER refuse_admitted_task BEFORE INSERT ON session_event
-             WHEN NEW.kind='assignment_opened'
+             CREATE TEMP TRIGGER refuse_admitted_task BEFORE INSERT ON exchange
+             WHEN NEW.assigning_exchange_id IS NOT NULL
              BEGIN SELECT RAISE(ABORT,'child task unavailable'); END;"
         };
         store.connection().execute_batch(triggers)?;
-        let failed = store
-            .admit_agent_task(&agent, &task, &parent, None)
-            .unwrap_err();
+        let failed = store.admit_agent_task(&agent, &task, &parent).unwrap_err();
         assert!(format!("{failed:#}").contains("child task unavailable"));
         assert!(store.list_agent_exchange(&agent.id)?.is_empty());
         let before = store.load_exchange(&parent.id)?.context("stored parent")?;
@@ -312,7 +332,7 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER refuse_admitted_task")?;
-        let task = store.admit_agent_task(&agent, &task, &parent, None)?;
+        let task = store.admit_agent_task(&agent, &task, &parent)?;
         parent.append_agent_task(&task)?;
         let saved = store
             .load_exchange(&parent.id)?
@@ -326,7 +346,9 @@ mod tests {
         {
             assert_eq!(child.session_id, agent.id);
         }
-        let error = store.require_settled_descendants(&parent).unwrap_err();
+        let error =
+            require_saved_descendants(store.connection(), &parent.session_id, parent.id.parse()?)
+                .unwrap_err();
         let unsettled = error
             .downcast_ref::<DescendantUnsettled>()
             .context("the guard reports a typed descendant")?;
@@ -343,7 +365,7 @@ mod tests {
         cancelled.state = crate::exchange::ExchangeState::Cancelled;
         cancelled.completed_at_ms = Some(2);
         store.complete_agent_task(&agent, &cancelled, &child)?;
-        store.require_settled_descendants(&parent)?;
+        require_saved_descendants(store.connection(), &parent.session_id, parent.id.parse()?)?;
         Ok(())
     }
 }

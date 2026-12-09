@@ -154,7 +154,6 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "agent_id"
             | "exchange_id"
             | "parent_exchange_id"
-            | "stopped_task_id"
             | "obligation"
             | "thread_id"
             | "turn_id"

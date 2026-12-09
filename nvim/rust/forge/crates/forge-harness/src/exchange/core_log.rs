@@ -5,12 +5,11 @@ use forge_provider_api::{
     ProviderFailure, ProviderFailureKind, ProviderOperation,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
 use super::command::{
     Command, CommandFailure, CommandId, CommandOutcome, CommandResult, ExecuteCommandError,
 };
-use super::journal::{CommandJournal, CommandJournalError};
+use super::journal::CommandJournalError;
 
 /// Describe one observation with its command, invocation, or operation identity.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -398,19 +397,15 @@ pub(crate) enum CoreTransitionKind {
     TaskCommitted,
 }
 
-/// Serialize metadata-only appends from native consumers without owning host lifecycle state.
+/// Trace native operations and retain their original owners.
 pub(crate) struct CoreEventLog {
-    root: PathBuf,
-    sessions: Mutex<HashMap<String, CommandJournal>>,
     operations: std::sync::Arc<crate::provider::operation::OperationRegistry>,
 }
 
 impl CoreEventLog {
-    /// Create lazy connection ownership without opening storage or starting another writer task.
-    pub(crate) fn new(root: PathBuf) -> Self {
+    /// Create the native operation log and its owner registry.
+    pub(crate) fn new() -> Self {
         Self {
-            root,
-            sessions: Mutex::new(HashMap::new()),
             operations: Default::default(),
         }
     }
@@ -422,17 +417,14 @@ impl CoreEventLog {
         self.operations.clone()
     }
 
-    /// Record lifecycle diagnostics through the sink selected by the history format.
-    ///
-    /// Indexed history retains provider execution evidence through its own event writers.
-    /// The legacy sink commits its metadata through SQLite.
+    /// Record lifecycle diagnostics in the trace.
     pub(crate) fn append(
         &self,
         session: &str,
         record: CoreRecord,
     ) -> Result<Option<u64>, CommandJournalError> {
         record.trace(session);
-        return Ok(None);
+        Ok(None)
     }
 }
 

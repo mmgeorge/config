@@ -49,6 +49,7 @@ pub(crate) struct TurnCompletion {
     pub previous_state: TurnState,
     pub started_at_ms: i64,
     pub previous_completed_at_ms: Option<i64>,
+    pub previous_settled_reported_duration_ms: Option<u64>,
     pub completed: forge_provider_api::CompletedTurn,
     pub reported_duration_ms: Option<u64>,
     previous_measured_duration_ms: Option<u128>,
@@ -151,7 +152,7 @@ impl TurnMetadataChange {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "TurnWire")]
 /// Owns the identity and lifecycle of one provider turn within an exchange.
 pub struct Turn {
@@ -160,6 +161,8 @@ pub struct Turn {
     state: TurnState,
     #[serde(default)]
     completed: Option<forge_provider_api::CompletedTurn>,
+    #[serde(skip)]
+    retained_provider_boundary: Option<forge_provider_api::CheckpointId>,
     #[serde(default)]
     resolved_model: Option<forge_provider_api::ResolvedModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +170,9 @@ pub struct Turn {
     started_at_ms: i64,
     completed_at_ms: Option<i64>,
     reported_duration_ms: Option<u64>,
+    /// Measurement retained at settlement, even when later observations amend the live total.
+    #[serde(skip)]
+    settled_reported_duration_ms: Option<u64>,
     #[serde(skip)]
     measured_duration_ms: Option<u128>,
     #[serde(default)]
@@ -225,23 +231,6 @@ struct TurnWire {
     item: Vec<TurnItem>,
 }
 
-/// Serialize turn facts. Message bodies and their metadata have separate records.
-#[derive(Serialize)]
-#[serde(remote = "Turn")]
-pub(crate) struct TurnHeader {
-    id: String,
-    provider: TurnAddress,
-    state: TurnState,
-    completed: Option<forge_provider_api::CompletedTurn>,
-    resolved_model: Option<forge_provider_api::ResolvedModel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    access_label: Option<String>,
-    started_at_ms: i64,
-    completed_at_ms: Option<i64>,
-    reported_duration_ms: Option<u64>,
-    errors: Vec<forge_provider_api::ProviderFailure>,
-}
-
 /// Reject persisted state that contradicts canonical native completion evidence.
 #[derive(Debug, thiserror::Error)]
 enum TurnLoadError {
@@ -268,11 +257,13 @@ impl Turn {
             provider,
             state: TurnState::Running,
             completed: None,
+            retained_provider_boundary: None,
             resolved_model: None,
             access_label: None,
             started_at_ms: now_ms,
             completed_at_ms: None,
             reported_duration_ms: None,
+            settled_reported_duration_ms: None,
             measured_duration_ms: None,
             errors: Vec::new(),
             usage_reports: Default::default(),
@@ -313,18 +304,6 @@ impl Turn {
         self.access_label = label.map(str::to_owned);
     }
 
-    /// Show a changed access policy when a positively started attempt follows an interruption.
-    pub(crate) fn restarted_access_after(&self, previous: &Self) -> Option<&str> {
-        self.access_label().filter(|label| {
-            matches!(
-                previous.state(),
-                TurnState::Finished {
-                    outcome: TurnOutcome::Interrupted
-                }
-            ) && previous.access_label() != Some(*label)
-        })
-    }
-
     /// Return when the turn ended, or `None` while it runs.
     pub fn completed_at_ms(&self) -> Option<i64> {
         self.completed_at_ms
@@ -338,6 +317,13 @@ impl Turn {
     /// Get the immutable native result and its successful provider collection boundary.
     pub fn completed(&self) -> Option<&forge_provider_api::CompletedTurn> {
         self.completed.as_ref()
+    }
+
+    /// Get the native boundary committed for this provider turn.
+    pub(crate) fn provider_boundary(&self) -> Option<&forge_provider_api::CheckpointId> {
+        self.completed()
+            .and_then(|completed| completed.result().checkpoint_id())
+            .or(self.retained_provider_boundary.as_ref())
     }
 
     /// Return only native confirmation for this original turn.
@@ -467,6 +453,7 @@ impl Turn {
             previous_state: self.state,
             started_at_ms: self.started_at_ms,
             previous_completed_at_ms: self.completed_at_ms,
+            previous_settled_reported_duration_ms: self.settled_reported_duration_ms,
             completed: completed.clone(),
             reported_duration_ms,
             previous_measured_duration_ms: self.measured_duration_ms,
@@ -499,6 +486,7 @@ impl Turn {
             && self.state == completion.previous_state
             && self.started_at_ms == completion.started_at_ms
             && self.completed_at_ms == completion.previous_completed_at_ms
+            && self.settled_reported_duration_ms == completion.previous_settled_reported_duration_ms
             && self.measured_duration_ms == completion.previous_measured_duration_ms
             && self.completed.is_none()
             && completion
@@ -536,6 +524,7 @@ impl Turn {
         self.completed_at_ms = Some(result.completed_at_ms());
         self.completed = Some(completion.completed.clone());
         self.reported_duration_ms = completion.reported_duration_ms;
+        self.settled_reported_duration_ms = completion.reported_duration_ms;
     }
 
     /// Get failures natively attributed to this turn without changing its outcome.
@@ -574,22 +563,6 @@ impl Turn {
     /// Return reported native duration without substituting host or collection elapsed time.
     pub fn duration_ms(&self) -> Option<u64> {
         self.reported_duration_ms
-    }
-
-    /// Merge accounting under its original report identity before updating turn timing.
-    pub(crate) fn record_usage_report(
-        &mut self,
-        report: &forge_provider_api::TurnUsageReport,
-        record_accounting: impl FnOnce() -> Result<()>,
-    ) -> Result<bool> {
-        let Some(retained) =
-            Self::merge_report(self.usage_reports.get(report.report_id()), report)?
-        else {
-            return Ok(false);
-        };
-        record_accounting()?;
-        self.project_usage_report(retained);
-        Ok(true)
     }
 
     pub(crate) fn project_usage_report(&mut self, retained: forge_provider_api::TurnUsageReport) {
@@ -643,17 +616,33 @@ impl Turn {
             self.state == TurnState::Running,
             "completed turn rejects tool events"
         );
-        if !self.tool_id.contains(id) {
-            self.tool_id.insert(id.to_owned());
+        self.install_tool_item(id);
+        Ok(())
+    }
+
+    /// Install an item at its saved position, including on a finished turn.
+    pub(crate) fn install_tool_item(&mut self, id: &str) {
+        if self.tool_id.insert(id.to_owned()) {
             self.item.push(TurnItem::Tool { id: id.to_owned() });
         }
-        Ok(())
     }
 
     /// Remove a staged tail admission after its transaction rejects the tool.
     pub(crate) fn restore_tool_admission(&mut self, id: &str) {
         assert!(matches!(self.item.pop(), Some(TurnItem::Tool { id: retained }) if retained == id));
         assert!(self.tool_id.remove(id));
+    }
+
+    /// Remove the last message admission after its owning transaction failed.
+    pub(crate) fn restore_message_admission(&mut self, item: &forge_provider_api::ItemId) {
+        let message = self.message.pop().expect("staged message admission");
+        let index = self.message.len();
+        assert_eq!(message.provider_id(), item);
+        assert!(matches!(self.item.pop(), Some(TurnItem::Message { id }) if id == message.id()));
+        assert_eq!(self.message_by_id.remove(message.id()), Some(index));
+        assert_eq!(self.message_by_provider.remove(item), Some(index));
+        self.streaming_message.remove(&index);
+        self.reasoning_summary.remove(&index);
     }
 
     /// Borrow the ordered content positions owned by this execution.
@@ -713,6 +702,18 @@ impl Turn {
         true
     }
 
+    /// Install the message retained under this turn for explicit saved inspection.
+    pub(crate) fn restore_message(&mut self, message: Message) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.message_by_provider.contains_key(message.provider_id())
+                && !self.message_by_id.contains_key(message.id())
+                && !self.has_tool(message.provider_id().as_str()),
+            "duplicate saved message identity"
+        );
+        self.install_message(message);
+        Ok(())
+    }
+
     /// Apply accepted classification and its check associations to the addressed item.
     pub(crate) fn classify_projected_message(&mut self, source: &Message) {
         let index = self.message_by_provider[source.provider_id()];
@@ -729,7 +730,7 @@ impl Turn {
         let message = &mut self.message[index];
         message.state = source.state;
         if message.text != source.text {
-            message.text.clone_from(&source.text);
+            message.replace_text(&source.text);
         }
         message.append_sequence = source.append_sequence;
         message.has_visible_text = source.has_visible_text;
@@ -754,7 +755,7 @@ impl Turn {
                 self.reasoning_summary.insert(index);
             }
         }
-        message.text.push_str(text);
+        message.push_text(text);
     }
 
     fn install_message(&mut self, message: Message) {
@@ -768,8 +769,10 @@ impl Turn {
         self.item.push(TurnItem::Message {
             id: message.id.clone(),
         });
+        if message.state == MessageState::Streaming {
+            self.streaming_message.insert(index);
+        }
         self.message.push(message);
-        self.streaming_message.insert(index);
     }
 
     /// Resolve an admitted message by its local identity.
@@ -779,50 +782,49 @@ impl Turn {
             .map(|&index| &self.message[index])
     }
 
+    /// Restore an admitted message after its append transaction rolls back.
+    pub(crate) fn restore_message_append(
+        &mut self,
+        id: &str,
+        previous: super::MessageAppendUndo,
+    ) -> bool {
+        let position = self.message_by_id[id];
+        let message = &mut self.message[position];
+        let layout_changed = message.restore_append(previous);
+        if layout_changed && message.kind() == MessageKind::ReasoningSummary {
+            if message.has_visible_text {
+                self.reasoning_summary.insert(position);
+            } else {
+                self.reasoning_summary.remove(&position);
+            }
+        }
+        layout_changed
+    }
+
+    /// Restore a rejected addressed message transition and its turn membership.
+    pub(crate) fn restore_message_lifecycle(
+        &mut self,
+        id: &str,
+        previous: super::MessageLifecycleUndo,
+    ) {
+        let position = self.message_by_id[id];
+        let message = &mut self.message[position];
+        message.restore_lifecycle(previous);
+        if message.state == MessageState::Streaming {
+            self.streaming_message.insert(position);
+        }
+        if message.kind() == MessageKind::ReasoningSummary {
+            if message.has_visible_text {
+                self.reasoning_summary.insert(position);
+            } else {
+                self.reasoning_summary.remove(&position);
+            }
+        }
+    }
+
     /// Check whether this turn admitted the native item as a tool.
     pub(crate) fn has_tool(&self, id: &str) -> bool {
         self.tool_id.contains(id)
-    }
-
-    /// Restrict a history view to the items admitted in one conversational exchange.
-    pub(crate) fn history_section(&self, messages: &HashSet<&str>, tools: &HashSet<&str>) -> Self {
-        let mut section = Self {
-            id: self.id.clone(),
-            provider: self.provider.clone(),
-            state: self.state,
-            completed: self.completed.clone(),
-            resolved_model: self.resolved_model.clone(),
-            access_label: self.access_label.clone(),
-            started_at_ms: self.started_at_ms,
-            completed_at_ms: self.completed_at_ms,
-            reported_duration_ms: self.reported_duration_ms,
-            measured_duration_ms: self.measured_duration_ms,
-            errors: self.errors.clone(),
-            usage_reports: self.usage_reports.clone(),
-            usage: self.usage.clone(),
-            message: self
-                .message
-                .iter()
-                .filter(|message| messages.contains(message.id()))
-                .cloned()
-                .collect(),
-            item: self
-                .item
-                .iter()
-                .filter(|item| match item {
-                    TurnItem::Message { id } => messages.contains(id.as_str()),
-                    TurnItem::Tool { id } => tools.contains(id.as_str()),
-                })
-                .cloned()
-                .collect(),
-            message_by_provider: HashMap::new(),
-            message_by_id: HashMap::new(),
-            tool_id: HashSet::new(),
-            reasoning_summary: BTreeSet::new(),
-            streaming_message: BTreeSet::new(),
-        };
-        section.index_items();
-        section
     }
 
     /// Return the latest readable reasoning summary section for this execution.
@@ -843,6 +845,7 @@ impl Turn {
                 .insert(message.provider_id.clone(), index);
             self.message_by_id.insert(message.id.clone(), index);
             message.has_visible_text = !message.text.trim().is_empty();
+            message.refresh_text_character_count();
             if message.has_visible_text && message.kind() == MessageKind::ReasoningSummary {
                 self.reasoning_summary.insert(index);
             }
@@ -863,6 +866,7 @@ impl Turn {
         item_id: &forge_provider_api::ItemId,
         event: &forge_provider_api::ItemEvent,
         pending_check_results: Vec<String>,
+        observed_at_ms: i64,
     ) -> Result<bool, crate::provider::ProviderError> {
         use forge_provider_api::{ItemEvent, MessageItemEvent};
         let protocol = Message::provider_protocol_error;
@@ -881,6 +885,7 @@ impl Turn {
                 item_id,
                 start,
                 pending_check_results,
+                observed_at_ms,
             )?;
             self.install_message(message);
             return Ok(true);
@@ -957,21 +962,13 @@ impl Turn {
         outcome: TurnOutcome,
         completed_at_ms: i64,
         reported_duration_ms: Option<u64>,
-        collection: Option<forge_provider_api::CompletedTurn>,
+        boundary: Option<forge_provider_api::CheckpointId>,
     ) -> Result<()> {
-        if let Some(collection) = &collection {
-            ensure!(
-                collection.result().outcome() == outcome,
-                "retained collection disagrees with the terminal event"
-            );
-            if let Some(completion) = self.prepare_completion(collection)? {
-                self.apply_completion(&completion);
-            }
-        } else {
-            self.finish(outcome, completed_at_ms)?;
-        }
+        self.finish(outcome, completed_at_ms)?;
         self.completed_at_ms = Some(completed_at_ms);
         self.reported_duration_ms = reported_duration_ms.or(self.reported_duration_ms);
+        self.settled_reported_duration_ms = reported_duration_ms;
+        self.retained_provider_boundary = boundary;
         Ok(())
     }
 
@@ -1014,6 +1011,7 @@ impl Turn {
     pub(crate) fn restore_finish(&mut self, undo: TurnFinishUndo) {
         self.state = TurnState::Running;
         self.completed_at_ms = None;
+        self.settled_reported_duration_ms = None;
         for &index in &undo.streaming {
             self.message[index].state = MessageState::Streaming;
         }
@@ -1034,6 +1032,7 @@ impl Turn {
         }
         self.state = TurnState::Finished { outcome };
         self.completed_at_ms = Some(now_ms.max(self.started_at_ms));
+        self.settled_reported_duration_ms = self.reported_duration_ms;
     }
 }
 
@@ -1194,11 +1193,13 @@ impl TryFrom<TurnWire> for Turn {
             provider,
             state,
             completed,
+            retained_provider_boundary: None,
             resolved_model,
             access_label,
             started_at_ms,
             completed_at_ms,
             reported_duration_ms,
+            settled_reported_duration_ms: completed_at_ms.and(reported_duration_ms),
             measured_duration_ms: usage_reports
                 .values()
                 .filter_map(|report| report.reported_duration_ms().map(u128::from))
@@ -1241,7 +1242,7 @@ mod tests {
         let fixture = || -> Result<Turn> {
             let mut turn = Turn::new("receipt".into(), address.clone(), 10);
             for (id, text) in [(&earlier, "discussion"), (&last, "answer")] {
-                turn.record_item_message(id, &message(text, None), Vec::new())?;
+                turn.record_item_message(id, &message(text, None), Vec::new(), 0)?;
             }
             Ok(turn)
         };
@@ -1287,6 +1288,7 @@ mod tests {
                 )),
             },
             Vec::new(),
+            0,
         )?;
         assert!(!stale.can_apply_completion(&receipt));
         assert!(turn.can_apply_completion(&receipt));
@@ -1353,12 +1355,12 @@ mod tests {
             }))
         };
         assert_eq!(turn.latest_reasoning_summary(), None);
-        turn.record_item_message(&first, &summary("Existing thought"), Vec::new())?;
-        turn.record_item_message(&second, &summary(""), Vec::new())?;
+        turn.record_item_message(&first, &summary("Existing thought"), Vec::new(), 0)?;
+        turn.record_item_message(&second, &summary(""), Vec::new(), 0)?;
         assert_eq!(turn.latest_reasoning_summary(), Some("Existing thought"));
-        turn.record_item_message(&second, &delta(" \n\t"), Vec::new())?;
+        turn.record_item_message(&second, &delta(" \n\t"), Vec::new(), 0)?;
         assert_eq!(turn.latest_reasoning_summary(), Some("Existing thought"));
-        turn.record_item_message(&second, &delta("Next thought"), Vec::new())?;
+        turn.record_item_message(&second, &delta("Next thought"), Vec::new(), 0)?;
         assert_eq!(turn.latest_reasoning_summary(), Some(" \n\tNext thought"));
         Ok(())
     }
@@ -1431,15 +1433,15 @@ mod tests {
         let mut turn = super::Turn::new("local".into(), address(), 0);
         let id = ItemId::new("message")?;
         assert!(
-            turn.record_item_message(&id, &delta("orphan"), Vec::new())
+            turn.record_item_message(&id, &delta("orphan"), Vec::new(), 0)
                 .is_err()
         );
         assert!(turn.messages().is_empty());
         let started = message("first", None);
-        assert!(turn.record_item_message(&id, &started, Vec::new())?);
+        assert!(turn.record_item_message(&id, &started, Vec::new(), 0)?);
         assert_eq!(turn.messages()[0].id(), "local:message:1");
-        turn.record_item_message(&id, &delta(" second"), Vec::new())?;
-        assert!(!turn.record_item_message(&id, &started, Vec::new())?);
+        turn.record_item_message(&id, &delta(" second"), Vec::new(), 0)?;
+        assert!(!turn.record_item_message(&id, &started, Vec::new(), 0)?);
         assert_eq!(turn.messages()[0].text(), "first second");
         turn.record_item_message(
             &id,
@@ -1449,15 +1451,16 @@ mod tests {
                 )),
             },
             Vec::new(),
+            0,
         )?;
         let completed = message_end("authoritative");
-        turn.record_item_message(&id, &completed, Vec::new())?;
-        turn.record_item_message(&id, &completed, Vec::new())?;
+        turn.record_item_message(&id, &completed, Vec::new(), 0)?;
+        turn.record_item_message(&id, &completed, Vec::new(), 0)?;
         let before = serde_json::to_value(&turn)?;
-        assert!(!turn.record_item_message(&id, &started, Vec::new())?);
+        assert!(!turn.record_item_message(&id, &started, Vec::new(), 0)?);
         let conflicting_start = message("different start", None);
         let error = turn
-            .record_item_message(&id, &conflicting_start, Vec::new())
+            .record_item_message(&id, &conflicting_start, Vec::new(), 0)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -1466,7 +1469,7 @@ mod tests {
                     && failure.kind() == forge_provider_api::ProviderFailureKind::Protocol
         ));
         assert!(
-            turn.record_item_message(&id, &message_end("contradictory"), Vec::new())
+            turn.record_item_message(&id, &message_end("contradictory"), Vec::new(), 0)
                 .is_err()
         );
         assert_eq!(serde_json::to_value(&turn)?, before);
@@ -1487,7 +1490,7 @@ mod tests {
     fn settlement_classifies_prose_left_streaming_without_a_role() -> Result<()> {
         let mut turn = super::Turn::new("local".into(), address(), 0);
         let mut event = |id: &str, event: &ItemEvent| -> Result<()> {
-            turn.record_item_message(&ItemId::new(id)?, event, Vec::new())?;
+            turn.record_item_message(&ItemId::new(id)?, event, Vec::new(), 0)?;
             Ok(())
         };
         event("completed", &message("completed without a role", None))?;
@@ -1534,6 +1537,7 @@ mod tests {
                 )),
             },
             Vec::new(),
+            0,
         )?;
         let restored: super::Turn = serde_json::from_value(serde_json::to_value(&turn)?)?;
         assert_eq!(

@@ -123,6 +123,9 @@ pub(crate) fn outcome_line(exchange: &Exchange, call: &ThoughtCall<'_>) -> Optio
     {
         return Some(line);
     }
+    if let Some(diagnostic) = call.tool.saved_diagnostic() {
+        return Some(diagnostic.to_owned());
+    }
     match execution(exchange, call).and_then(|execution| execution.outcome.as_ref()) {
         Some(outcome) => native_outcome_line(outcome),
         None => matches!(
@@ -264,6 +267,7 @@ mod tests {
             item_id: forge_provider_api::ItemId::new("held")?,
             title: wrapper.into(),
             timeout_ms: 15_000,
+            observed_at_ms: 0,
         };
         let (turn, call) = exchange
             .tools()

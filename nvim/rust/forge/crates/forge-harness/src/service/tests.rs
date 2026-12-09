@@ -14,6 +14,7 @@ mod permission_refresh;
 mod plan_questions;
 mod plan_review_workflow;
 mod reconnect_overlap;
+mod resident_history;
 mod rollback;
 mod session_lifecycle;
 mod session_reopen;
@@ -671,11 +672,12 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
         .unwrap();
     let broker = controller.broker.lock().await;
     let (sink, mut output) = forge_protocol::outbound::channel();
-    let mut queries = vec![
+    let queries = [
         (
             "session.prompt.history.record",
             json!({"text":"prompt recorded during execution"}),
         ),
+        ("session.prompt.history.recall", json!({})),
         (
             "session.rename",
             json!({"session_id":session_id,"name":"active rename"}),
@@ -690,9 +692,6 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
         ("permissions.document.open", json!({})),
     ];
 
-    {
-        queries.insert(1, ("session.prompt.history.recall", json!({})));
-    }
     for (method, params) in queries {
         service
             .dispatch(
@@ -711,19 +710,8 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
         assert!(value["error"].is_null(), "{method}: {value}");
         if method == "session.state.get" {
             assert_eq!(value["result"]["session"]["name"], "active rename");
-            {
-                assert_eq!(value["result"]["prompt_recall"], true);
-                assert!(value["result"].get("prompt_history").is_none());
-                continue;
-            }
-            assert_eq!(
-                value["result"]["prompt_history"][0]["text"],
-                "prompt recorded during execution"
-            );
-            assert_eq!(
-                value["result"]["prompt_history"][0]["attachments"],
-                json!([])
-            );
+            assert_eq!(value["result"]["prompt_recall"], true);
+            assert!(value["result"].get("prompt_history").is_none());
         } else if method == "session.prompt.history.recall" {
             assert_eq!(
                 value["result"]["entry"]["draft"],
@@ -895,10 +883,8 @@ async fn context_inspection_reports_fallback_without_submitting_input() -> Resul
     let expected = crate::session::ContextUsage::reported(40_000, 200_000);
     let scenario = tokio::time::timeout(Duration::from_secs(2), async {
         let exchange = loop {
-            let session = history
-                .load_session(&session_id)?
-                .context("session missing")?;
-            if session.context_usage == expected && !history.context_reads(&session_id)?.is_empty()
+            if controller.observer.context_usage()? == expected
+                && !history.context_reads(&session_id)?.is_empty()
             {
                 break history
                     .latest_exchange(&session_id)?
@@ -1165,7 +1151,11 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
         text: "café 東京".to_owned(),
         attachments: vec![selected],
     };
-    SqliteStore::open(data_root)?.record_prompt_history(&other.id, &older, 1)?;
+    SqliteStore::open(data_root)?.record_prompt_history(
+        &other.id,
+        std::path::Path::new(&other.workspace),
+        &older,
+    )?;
     let older = serde_json::to_value(older)?;
     let newer = json!({"text":"/local","attachments":[]});
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -2113,7 +2103,8 @@ async fn goal_continuation_hand_off_never_publishes_idle() -> Result<()> {
         .await?;
     control
         .dispatch(&session_id, MockResponseCommand::Wait { id: first.clone() })
-        .await?;
+        .await
+        .context("initial goal turn did not reach the provider hold")?;
     let second = held_id(&control.dispatch(&session_id, hold()).await?);
     control
         .dispatch(&session_id, MockResponseCommand::Release { id: first })
@@ -2123,7 +2114,8 @@ async fn goal_continuation_hand_off_never_publishes_idle() -> Result<()> {
             &session_id,
             MockResponseCommand::Wait { id: second.clone() },
         )
-        .await?;
+        .await
+        .context("goal successor did not reach the provider hold")?;
     // The continuation's own clock marks the end of the hand-off; the channel is ordered, so
     // every hand-off publication was recorded before it.
     let phases = loop {
@@ -2378,7 +2370,7 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
         },
     })?;
     let store = SqliteStore::read_only(&controller.data_root)?;
-    // Wait for the exchange to record the wait; the outer bound only guards a hung run.
+    // The live owner holds question waits and the clock until the exchange closes.
     let (question, waiting) = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let question = controller
@@ -2387,11 +2379,17 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
                 .questions
                 .into_iter()
                 .find(crate::question::QuestionRecord::pending);
-            let exchange = store.list_exchange(&session_id)?.into_iter().next();
-            if let (Some(question), Some(exchange)) = (question, exchange)
-                && exchange.metrics.awaiting_user()
-            {
-                break Ok::<_, anyhow::Error>((question, exchange));
+            if let Some(question) = question {
+                let waiting = controller
+                    .presentation
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("question fixture presentation unavailable"))?
+                    .live_exchange(&question.exchange_id)
+                    .filter(|exchange| exchange.metrics.awaiting_user())
+                    .cloned();
+                if let Some(exchange) = waiting {
+                    break Ok::<_, anyhow::Error>((question, exchange));
+                }
             }
             tokio::task::yield_now().await;
         }
@@ -2457,9 +2455,9 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
         use forge_buffer::{identity::FoldId, node::NodeKind, width::WidthProfile};
 
         assert!(
-            settled
-                .tool_history_records()
-                .any(|(_, _, execution)| execution.descriptor.name == "question_ask"),
+            settled.tools().any(|(turn, tool)| settled
+                .tool_execution(turn.id(), &tool.id)
+                .is_some_and(|execution| execution.descriptor.name == "question_ask")),
             "the asking tool is absent from the settled exchange"
         );
         // Open saved Thought so the ordering assertion includes the asking tool.
@@ -2508,26 +2506,6 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
             .iter()
             .position(|block| block.text.rows().any(|row| row.contains("Scoped")))
             .context("the response is absent from reopened indexed history")?;
-        if !(tool < question && question < response) {
-            let database = crate::storage::test::raw_connection(&controller.data_root)?;
-            let mut source = database.prepare(
-                "SELECT event_id, kind, turn_id, item_id FROM session_event WHERE exchange_id = ?1
-                 AND kind IN ('tool_opened', 'question_opened', 'message_opened') ORDER BY event_id",
-            )?;
-            let introductions = source
-                .query_map([&settled.id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            anyhow::bail!(
-                "the reopened answer is out of order: call {tool}, question {question}, response {response}. Durable introductions: {introductions:?}"
-            );
-        }
         (tool, question, response)
     };
     assert!(
@@ -2716,8 +2694,9 @@ async fn host_owned_input_steers_and_preserves_edit_and_pause_barriers() -> Resu
         loop {
             let admitted: bool = history.query_row(
                 "SELECT EXISTS (
-                    SELECT 1 FROM session_event WHERE session_id = ?1 AND kind = 'steering_requested'
-                    AND item_id = 'steered'
+                    SELECT 1 FROM pending_messages WHERE recipient_session_id = ?1 AND id = 'steered'
+                    UNION ALL
+                    SELECT 1 FROM steer WHERE session_id = ?1 AND input_id = 'steered'
                 )",
                 [&session_id],
                 |row| row.get(0),

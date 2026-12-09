@@ -276,8 +276,8 @@ impl Fixture {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
-        let admitted = history.admit_agent_task(&child, &assignment, &parent, None)?;
-        history.start_agent_inbox_task(&child, &admitted.id, &[])?;
+        let admitted = history.admit_agent_task(&child, &assignment, &parent)?;
+        history.start_managed_task(&child, &admitted.id)?;
         Ok(admitted.id)
     }
 
@@ -320,8 +320,8 @@ fn request(owner: &ThreadOwner, directory: &std::path::Path) -> ProviderRequest 
         approval_mode: crate::session::ApprovalMode::Ask,
         provider_session_id: None,
         submission: None,
-        acknowledged_child_reports: Vec::new(),
-        child_report_delivery_ids: Vec::new(),
+        pending_inputs: Default::default(),
+        pending_message_ids: Vec::new(),
         recovered_input: Default::default(),
         control_context: None,
         child_agent: None,

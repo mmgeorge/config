@@ -76,6 +76,9 @@ async fn independent_child_keeps_its_assignment_when_native_scope_uses_its_prima
                 return Ok(());
             }
             AgentCommand::Event { owner, .. } => assert_eq!(owner, assignment),
+            AgentCommand::AwaitBackgroundTerminals { .. } => {
+                anyhow::bail!("fixture has no background terminals")
+            }
             AgentCommand::Request { .. } => anyhow::bail!("fixture requested unrelated work"),
         }
     }
@@ -159,6 +162,9 @@ async fn committed_child_file_change_survives_native_error() -> Result<()> {
                 break (output, host_file_changes);
             }
             AgentCommand::Event { .. } => {}
+            AgentCommand::AwaitBackgroundTerminals { .. } => {
+                anyhow::bail!("fixture owns no background terminal")
+            }
             AgentCommand::Request { .. } => anyhow::bail!("fixture requested unrelated work"),
         }
     };
@@ -265,10 +271,9 @@ impl RuntimeFixture {
                 name,
                 &parent.id,
             )?;
-            let task =
-                history.admit_agent_task(&reservation.agent, &reservation.task, &parent, None)?;
+            let task = history.admit_agent_task(&reservation.agent, &reservation.task, &parent)?;
             history.acquire_session_lease(&reservation.agent.id, "fixture")?;
-            history.start_agent_inbox_task(&reservation.agent, &task.id, &[])?;
+            history.start_managed_task(&reservation.agent, &task.id)?;
             let crate::agent::AgentCommit::Admitted(admitted) = reservation.commit(task)? else {
                 anyhow::bail!("new fixture reused an assignment");
             };
@@ -314,8 +319,8 @@ impl RuntimeFixture {
                 approval_mode: ApprovalMode::Ask,
                 provider_session_id: None,
                 submission: None,
-                acknowledged_child_reports: Vec::new(),
-                child_report_delivery_ids: Vec::new(),
+                pending_inputs: Default::default(),
+                pending_message_ids: Vec::new(),
                 recovered_input: Default::default(),
                 control_context: context,
                 child_agent: None,
@@ -351,6 +356,9 @@ fn completion(
                 completed = Some((output, cleanup_error));
             }
             AgentCommand::Event { .. } => {}
+            AgentCommand::AwaitBackgroundTerminals { .. } => {
+                anyhow::bail!("fixture has no background terminals")
+            }
             AgentCommand::Request { .. } => anyhow::bail!("fixture requested unrelated work"),
         }
     }

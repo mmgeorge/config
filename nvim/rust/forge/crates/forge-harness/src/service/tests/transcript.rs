@@ -162,7 +162,11 @@ async fn settled_and_reopened_thought_excludes_reasoning_summaries() -> Result<(
         assert!(!contains(&live, "Status-only reasoning summary"));
         assert!(!contains(&live, "Reasoning-only fixture text"));
         let display_count: usize = crate::storage::test::raw_connection(&controller.data_root)?
-            .query_row("SELECT count(*) FROM exchange_text", [], |row| row.get(0))?;
+            .query_row(
+                "SELECT count(*) FROM exchange_text WHERE kind IS NOT NULL AND text_end_byte > 0",
+                [],
+                |row| row.get(0),
+            )?;
         assert_eq!(
             display_count, 1,
             "only the progress update belongs in saved activity"

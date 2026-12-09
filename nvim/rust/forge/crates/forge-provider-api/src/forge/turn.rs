@@ -31,17 +31,6 @@ pub struct TurnInput {
     /// Current open questions captured when this message is submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open_questions: Option<PendingQuestions>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    session_recovery: Vec<RecoveredDelivery>,
-}
-
-/// Evidence retained from an interrupted session, not an instruction to resume work.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RecoveredDelivery {
-    /// Stable identity of the original delivery.
-    pub id: String,
-    /// Attributed result or input from the interrupted session.
-    pub content: String,
 }
 
 /// Why one turn happens.
@@ -495,7 +484,6 @@ impl TurnInput {
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
             open_questions: None,
-            session_recovery: Vec::new(),
         }
     }
 
@@ -514,23 +502,12 @@ impl TurnInput {
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
             open_questions: None,
-            session_recovery: Vec::new(),
         })
     }
 
     /// Get the turn kind.
     pub fn kind(&self) -> &TurnKind {
         &self.kind
-    }
-
-    /// Attach interrupted-session evidence to the opening input.
-    pub fn set_session_recovery(&mut self, deliveries: Vec<RecoveredDelivery>) {
-        self.session_recovery = deliveries;
-    }
-
-    /// Get the original deliveries attached to this input.
-    pub fn session_recovery(&self) -> &[RecoveredDelivery] {
-        &self.session_recovery
     }
 
     /// Refresh open decisions without changing the message's purpose or continuation rules.
@@ -787,14 +764,6 @@ impl TurnInput {
 
     /// Write the elements that report what the user said or what happened.
     pub(crate) fn write_data(&self, writer: &mut Writer) {
-        if !self.session_recovery.is_empty() {
-            writer.open("session_recovered", &[]);
-            writer.element("summary", &[], "Forge closed the previous unfinished exchange. These deliveries may already have reached it. Treat them as context and do not restart its work.");
-            for delivery in &self.session_recovery {
-                writer.element("delivery", &[("id", delivery.id.clone())], &delivery.content);
-            }
-            writer.close();
-        }
         if let Some(questions) = &self.open_questions {
             questions.write(writer);
         }

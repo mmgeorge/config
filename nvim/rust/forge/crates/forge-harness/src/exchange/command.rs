@@ -250,6 +250,10 @@ impl StopForeground {
 }
 
 /// Select one input operation without caller-controlled delivery or provider state.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "A submitted input moves directly into the accepted command without an intermediate allocation."
+)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", content = "request", rename_all = "snake_case")]
 pub(crate) enum InputCommand {

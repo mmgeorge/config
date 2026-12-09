@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
 use crate::{
@@ -6,12 +6,14 @@ use crate::{
     exchange::{Exchange, ExchangeNode},
 };
 
-use super::{ExchangeOwner, Opening, content};
-use crate::storage::event_store::admission::{read_id, read_optional_id};
+use super::{ExchangeOwner, content};
+use crate::storage::event_store::admission::{read_optional_id, row_id};
 
 pub(in crate::storage::event_store) struct ParentReference {
-    pub(in crate::storage::event_store) position: i64,
-    occurred_at_ms: i64,
+    /// Stable row identity of the child exchange that owns the assignment.
+    pub(in crate::storage::event_store) row_id: i64,
+    /// Original assignment admission time in the parent timeline.
+    pub(in crate::storage::event_store) display_at_ms: i64,
     operation_id: String,
     child_session_id: String,
     child_exchange_id: String,
@@ -19,72 +21,33 @@ pub(in crate::storage::event_store) struct ParentReference {
     local_turn_id: Option<String>,
 }
 
-/// Read assignment introductions owned by this parent through the visible history cutoff.
+/// Read assignment introductions owned by this parent in display order.
 pub(in crate::storage::event_store) fn parent_references(
     connection: &Connection,
     parent: ExchangeOwner<'_>,
-    cutoff: i64,
     read_instruction: bool,
 ) -> Result<Vec<ParentReference>> {
-    parent_references_between(connection, parent, i64::MIN, cutoff, read_instruction)
-}
-
-/// Read assignment introductions within one page's inclusive event range.
-pub(in crate::storage::event_store) fn parent_references_between(
-    connection: &Connection,
-    parent: ExchangeOwner<'_>,
-    first: i64,
-    cutoff: i64,
-    read_instruction: bool,
-) -> Result<Vec<ParentReference>> {
-    // Start at the selected parent's assignments, then seek each shared instruction stream.
     let mut statement = connection.prepare_cached(
-        "SELECT event.event_id, event.occurred_at_ms, event.details, event.stream_id,
-                child.id, child.session_id, (
-                  SELECT requested.turn_id FROM session_event AS requested
-                  WHERE requested.session_id = event.session_id
-                    AND requested.exchange_id = event.exchange_id AND requested.kind = 'turn_requested'
-                    AND requested.event_id < event.event_id AND EXISTS (
-                      SELECT 1 FROM session_event AS timing WHERE timing.turn_id = requested.turn_id
-                        AND timing.kind = 'turn_timing' AND timing.event_id < event.event_id
-                        AND json_extract(timing.details, '$.native_started_at_ms') IS NOT NULL
-                    ) AND NOT EXISTS (
-                      SELECT 1 FROM session_event AS finished WHERE finished.turn_id = requested.turn_id
-                        AND finished.kind = 'turn_finished' AND finished.event_id < event.event_id
-                    )
-                  ORDER BY requested.event_id DESC LIMIT 1
-                )
-         FROM session_event AS event
-         JOIN exchange AS child ON child.id = event.item_id AND child.assigning_exchange_id = event.exchange_id
-         WHERE event.exchange_id = ?1 AND event.session_id = ?2
-           AND event.kind = 'delegation' AND event.event_id BETWEEN ?3 AND ?4
-         ORDER BY event.event_id",
+        "SELECT id, opened_at_ms, assignment_operation_id, opening_stream_id,
+                session_id, assigning_turn_id
+         FROM exchange
+         WHERE assigning_exchange_id = ?1 AND assigning_session_id = ?2
+           AND assignment_operation_id IS NOT NULL ORDER BY opened_at_ms, id",
     )?;
-    let mut rows = statement.query(params![
-        parent.exchange_id,
-        parent.session_id,
-        first,
-        cutoff
-    ])?;
+    let mut rows = statement.query(params![row_id(parent.exchange_id)?, parent.session_id])?;
     let mut references = Vec::new();
     while let Some(row) = rows.next()? {
-        let details: String = row.get(2)?;
-        let opening: Opening<'_> = serde_json::from_str(&details)?;
-        let child_exchange_id = read_id(row, 4)?;
-        let child_session_id: String = row.get(5)?;
-        ensure!(
-            opening.child_exchange_id == child_exchange_id
-                && opening.child_session_id == child_session_id,
-            "delegation source disagrees with its admitted child"
-        );
+        let row_id: i64 = row.get(0)?;
         references.push(ParentReference {
-            position: row.get(0)?,
-            occurred_at_ms: row.get(1)?,
-            operation_id: opening.operation_id.to_owned(),
-            child_session_id,
-            child_exchange_id,
-            instruction_stream: read_instruction.then(|| row.get(3)).transpose()?,
-            local_turn_id: read_optional_id(row, 6)?,
+            row_id,
+            display_at_ms: row.get(1)?,
+            operation_id: row.get(2)?,
+            child_session_id: row.get(4)?,
+            child_exchange_id: row_id.to_string(),
+            instruction_stream: row
+                .get::<_, Option<String>>(3)?
+                .filter(|_| read_instruction),
+            local_turn_id: read_optional_id(row, 5)?,
         });
     }
     Ok(references)
@@ -100,7 +63,7 @@ impl ParentReference {
             child_agent_id: self.child_session_id.clone(),
             child_exchange_id: self.child_exchange_id.clone(),
             task: String::new(),
-            created_at_ms: self.occurred_at_ms,
+            created_at_ms: self.display_at_ms,
         }
     }
 

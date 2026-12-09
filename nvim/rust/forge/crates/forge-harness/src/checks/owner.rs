@@ -5,7 +5,7 @@ use crate::{broker::publication::SessionUpdateSink, provider::InvocationScope};
 use forge_provider_api::control::ToolCallId;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -81,24 +81,13 @@ impl PendingCheckTool {
 }
 
 /// Retain an automatic completion response independently of the transport request's lifetime.
-pub(crate) enum AutomaticCheckRequest {
-    Requested(oneshot::Sender<Result<CheckCompletionOutcome, CheckOwnerFailure>>),
-    Prepared(
-        Box<(
-            crate::broker::AutomaticCheckTransaction,
-            crate::broker::AutomaticCheckAction,
-        )>,
-    ),
+pub(crate) struct AutomaticCheckRequest {
+    pub(crate) reply: oneshot::Sender<Result<CheckCompletionOutcome, CheckOwnerFailure>>,
 }
 
 impl AutomaticCheckRequest {
     pub(crate) fn reject(self) {
-        match self {
-            Self::Requested(reply) => {
-                let _ = reply.send(Err(CheckOwnerFailure::Unavailable));
-            }
-            Self::Prepared(_) => tracing::error!("Automatic check owner closed before admission"),
-        }
+        let _ = self.reply.send(Err(CheckOwnerFailure::Unavailable));
     }
 }
 
@@ -183,9 +172,9 @@ impl CheckOwnerSender {
     /// Ask the owner to drive automatic completion checks and any resulting repair work.
     pub(crate) async fn complete(&self) -> Result<CheckCompletionOutcome, CheckOwnerFailure> {
         let (reply, receiver) = oneshot::channel();
-        self.send(CheckOwnerEvent::CompleteAutomatic(
-            AutomaticCheckRequest::Requested(reply),
-        ))
+        self.send(CheckOwnerEvent::CompleteAutomatic(AutomaticCheckRequest {
+            reply,
+        }))
         .await?;
         receiver.await.map_err(|_| CheckOwnerFailure::Unavailable)?
     }
@@ -199,22 +188,6 @@ impl CheckOwnerSender {
 }
 
 /// Read every tool-run receipt under one check runner root.
-fn receipts(root: &std::path::Path) -> anyhow::Result<Vec<CheckToolReceipt>> {
-    let directory = root.join("owner-receipts");
-    if !directory.try_exists()? {
-        return Ok(Vec::new());
-    }
-    let mut receipts = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        receipts.push(crate::codec::from_slice(&std::fs::read(path)?)?);
-    }
-    Ok(receipts)
-}
-
 /// Preserve native admission evidence across a host restart without replaying a reserved operation.
 #[derive(Deserialize, Serialize)]
 struct CheckToolReceipt {
@@ -223,8 +196,6 @@ struct CheckToolReceipt {
     request: RunRequest,
     run_id: String,
     state: CheckToolReceiptState,
-    #[serde(default)]
-    result_generation: u64,
 }
 
 impl CheckToolReceipt {
@@ -289,19 +260,10 @@ pub(crate) struct CheckOwnerCompletion {
 }
 
 /// Share the current generation of tool admissions between delivery and response presentation.
-#[derive(Default)]
-pub(super) struct CheckResultSources(std::sync::Mutex<Option<CheckResultSourceIndex>>);
-
-struct CheckResultSourceIndex {
-    generation: u64,
-    runs_by_exchange: BTreeMap<String, BTreeSet<String>>,
-}
-
 impl CheckSupervisor {
     /// Capture result dependencies before admitting an assistant message or its final role.
     pub(crate) fn pending_response_checks(
         &self,
-        store: &crate::storage::SqliteStore,
         exchange: &crate::exchange::Exchange,
         event: &forge_provider_api::ProviderEvent,
     ) -> anyhow::Result<Vec<String>> {
@@ -323,76 +285,19 @@ impl CheckSupervisor {
         ) {
             return Ok(Vec::new());
         }
-        self.pending_exchange_checks(store, exchange)
+        self.pending_exchange_checks(exchange)
     }
 
     /// Get admitted checks whose complete results have not reached their exchange.
     pub(crate) fn pending_exchange_checks(
         &self,
-        store: &crate::storage::SqliteStore,
         exchange: &crate::exchange::Exchange,
     ) -> anyhow::Result<Vec<String>> {
-        return store.pending_event_check_results(&exchange.session_id, &exchange.id);
-    }
-
-    fn read_result_sources<T>(
-        &self,
-        read: impl FnOnce(&CheckResultSourceIndex) -> T,
-    ) -> anyhow::Result<T> {
-        let mut sources = self
-            .result_sources
-            .0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("check result sources lock poisoned"))?;
-        if sources.is_none() {
-            let generation = result_generation(&self.root)?;
-            let mut runs_by_exchange = BTreeMap::<String, BTreeSet<String>>::new();
-            for receipt in self.result_receipts()? {
-                if matches!(receipt.state, CheckToolReceiptState::Admitted)
-                    && receipt.result_generation == generation
-                {
-                    runs_by_exchange
-                        .entry(receipt.scope.exchange_id.as_str().to_owned())
-                        .or_default()
-                        .insert(receipt.run_id);
-                }
-            }
-            *sources = Some(CheckResultSourceIndex {
-                generation,
-                runs_by_exchange,
-            });
-        }
-        Ok(read(sources.as_ref().expect("loaded check result sources")))
-    }
-
-    /// List admitted runs whose result authority Stop retired, ordered by run ID.
-    pub(super) fn retired_runs(&self) -> anyhow::Result<Vec<String>> {
-        if crate::storage::state::database(&self.data_root).exists() {
-            return crate::storage::HistoryReader::current(&self.data_root)?
-                .retired_event_check_results(&self.session_id);
-        }
-        let generation = result_generation(&self.root)?;
-        if generation == 0 {
-            return Ok(Vec::new());
-        }
-        let mut retired: Vec<_> = self
-            .result_receipts()?
-            .into_iter()
-            .filter(|receipt| {
-                matches!(receipt.state, CheckToolReceiptState::Admitted)
-                    && receipt.result_generation < generation
-            })
-            .map(|receipt| receipt.run_id)
-            .collect();
-        retired.sort();
-        Ok(retired)
-    }
-
-    fn result_receipts(&self) -> anyhow::Result<Vec<CheckToolReceipt>> {
-        match self.indexed_tool_receipts(None)? {
-            Some(receipts) => Ok(receipts),
-            None => receipts(&self.root),
-        }
+        anyhow::ensure!(
+            exchange.session_id == self.session_id,
+            "check dependency crosses sessions"
+        );
+        self.pending_exchange_check_ids(&exchange.id)
     }
 
     /// Read only committed admissions when the session uses indexed history.
@@ -414,48 +319,11 @@ impl CheckSupervisor {
             })
             .transpose()
     }
-
-    /// Index a newly admitted receipt without rereading previous admissions.
-    fn retain_result_source(&self, receipt: &CheckToolReceipt) {
-        let mut sources = self
-            .result_sources
-            .0
-            .lock()
-            .expect("check result sources lock poisoned");
-        let Some(index) = sources.as_mut() else {
-            return;
-        };
-        if index.generation != receipt.result_generation {
-            *sources = None;
-            return;
-        }
-        index
-            .runs_by_exchange
-            .entry(receipt.scope.exchange_id.as_str().to_owned())
-            .or_default()
-            .insert(receipt.run_id.clone());
-    }
-
-    fn invalidate_result_sources(&self) {
-        *self
-            .result_sources
-            .0
-            .lock()
-            .expect("check result sources lock poisoned") = None;
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-
-    /// Register fixture evidence through the same result-source index as a live admission.
-    pub(crate) fn retain_admission(runner: &CheckSupervisor, payload: &[u8]) -> anyhow::Result<()> {
-        let receipt = crate::codec::from_slice::<CheckToolReceipt>(payload)?;
-        anyhow::ensure!(matches!(receipt.state, CheckToolReceiptState::Admitted));
-        runner.retain_result_source(&receipt);
-        Ok(())
-    }
 
     /// Construct check ownership with an independent worker whose collection the fixture controls.
     pub(crate) fn held_worker(
@@ -480,55 +348,6 @@ pub(crate) mod test_support {
 }
 
 impl CheckOwnerRuns {
-    pub(crate) fn result_sources(&self) -> anyhow::Result<Vec<(String, String)>> {
-        self.runner.read_result_sources(|source| {
-            source
-                .runs_by_exchange
-                .iter()
-                .flat_map(|(exchange, runs)| {
-                    runs.iter().map(move |run| (run.clone(), exchange.clone()))
-                })
-                .collect()
-        })
-    }
-
-    /// Clear an inbox restored after Stop advanced its result generation.
-    pub(crate) fn recover_retired_inputs(
-        &self,
-        inbox: &crate::input::SessionInputQueue,
-    ) -> anyhow::Result<()> {
-        if inbox.snapshot()?.messages.is_empty() {
-            return Ok(());
-        }
-        let retired = self.runner.retired_runs()?.into_iter().collect();
-        inbox.retire_stopped_check_inputs(Some(&retired))
-    }
-
-    /// Retire the result authority of every tool check admitted before an explicit Stop.
-    pub(crate) fn retire_results(&self) -> anyhow::Result<()> {
-        let no_results = {
-            self.runner
-                .read_result_sources(|sources| sources.runs_by_exchange.is_empty())?
-        };
-        if no_results {
-            return Ok(());
-        }
-        let generation = result_generation(&self.runner.root)?
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("check result generation exhausted"))?;
-        write_receipt(
-            &self.runner.root.join("check-result-generation.json"),
-            &generation,
-        )?;
-        self.runner.invalidate_result_sources();
-        Ok(())
-    }
-
-    /// Require observed worker collection before publishing terminal run evidence.
-    pub(crate) fn is_collected(&self, run_id: &str) -> bool {
-        !self.scopes.contains_key(run_id) && !self.queued.iter().any(|check| check.run.id == run_id)
-    }
-
     /// Count accepted checks still waiting for execution.
     pub(crate) fn queued_count(&self) -> usize {
         self.queued.len()
@@ -608,10 +427,18 @@ impl CheckOwnerRuns {
             return Ok(());
         }
         let receipt_path = self.receipt_path(&scope, &call_id)?;
-        let indexed = self
+        let resident = self
             .runner
-            .indexed_tool_receipts(Some(scope.exchange_id.as_str()))
+            .validate_owner(&run.owner)
             .map_err(CheckOwnerFailure::Worker)?;
+        let indexed = if resident {
+            None
+        } else {
+            self.runner
+                .indexed_tool_receipts(Some(scope.exchange_id.as_str()))
+                .map_err(CheckOwnerFailure::Worker)?
+        };
+        let indexed_history = resident || indexed.is_some();
         if let Some(receipt) = indexed.as_ref().and_then(|receipts| {
             receipts
                 .iter()
@@ -626,7 +453,7 @@ impl CheckOwnerRuns {
                     .map_err(|error| CheckOwnerFailure::Worker(error.into()))?,
             )
             .map_err(|error| CheckOwnerFailure::Worker(error.into()))?;
-            let result = if indexed.is_some() {
+            let result = if indexed_history {
                 Err(CheckOwnerFailure::Unavailable)
             } else {
                 receipt.replay(&scope, &call_id, &request)
@@ -653,8 +480,6 @@ impl CheckOwnerRuns {
             request,
             run_id: run.id.clone(),
             state: CheckToolReceiptState::Reserved,
-            result_generation: result_generation(&self.runner.root)
-                .map_err(CheckOwnerFailure::Worker)?,
         };
         write_receipt(&receipt_path, &receipt).map_err(CheckOwnerFailure::Worker)?;
         receipt.state = CheckToolReceiptState::Admitted;
@@ -667,7 +492,7 @@ impl CheckOwnerRuns {
             return Ok(());
         }
         let run_id = run.id.clone();
-        let receipt_commit = if indexed.is_some() {
+        let receipt_commit = if indexed_history {
             if let Err(error) = write_receipt(&receipt_path, &receipt) {
                 tracing::warn!(target: "forge::checks", run_id = %run_id, error = %format!("{error:#}"),
                     "could not refresh check receipt file after indexed admission");
@@ -682,7 +507,6 @@ impl CheckOwnerRuns {
             let _ = reply.send(Err(CheckOwnerFailure::Worker(anyhow::anyhow!(message))));
             return settled.map_err(CheckOwnerFailure::Worker);
         }
-        self.runner.retain_result_source(&receipt);
         self.admitted.insert(key, (fingerprint, run_id.clone()));
         self.queued.push_back(QueuedToolCheck {
             scope,
@@ -830,15 +654,6 @@ impl CheckOwnerRuns {
     }
 }
 
-fn result_generation(root: &std::path::Path) -> anyhow::Result<u64> {
-    match std::fs::read(root.join("check-result-generation.json")) {
-        Ok(bytes) => Ok(crate::codec::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Commit admission evidence before acknowledging a start or allowing it to be replayed.
 fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> anyhow::Result<()> {
     use std::io::Write;
     let directory = path
@@ -866,140 +681,6 @@ mod tests {
     use super::*;
     use anyhow::Context;
 
-    /// A saved terminal result cannot become a notification before its worker is collected.
-    #[test]
-    fn result_sources_wait_for_owner_collection() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        crate::checks::configure_fixture(root.path());
-        let broker = crate::broker::HarnessBroker::initialize(serde_json::from_value(
-            serde_json::json!({
-                "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"collection",
-                "provider":{"kind":"mock","command":[]}
-            }),
-        )?)?;
-        let mut owner = CheckOwnerRuns::new(broker.checks());
-        let thread = crate::provider::ThreadOwner::root(&owner.runner.session_id);
-        let exchange_id = admit_fixture_exchange(&owner)?;
-        let scope = InvocationScope::new(thread.clone(), exchange_id.as_str());
-        let call = ToolCallId::new("call")?;
-        retain_fixture_receipt(
-            &owner,
-            &CheckToolReceipt {
-                scope: scope.clone(),
-                call_id: call,
-                request: RunRequest::default(),
-                run_id: "run".into(),
-                state: CheckToolReceiptState::Admitted,
-                result_generation: 0,
-            },
-        )?;
-        owner
-            .scopes
-            .insert("run".into(), (scope.clone(), CheckPurpose::Verify));
-        assert_eq!(
-            owner.result_sources()?,
-            vec![("run".into(), exchange_id.clone())]
-        );
-        assert!(!owner.is_collected("run"));
-        owner.settle(&CheckOwnerCompletion {
-            scope,
-            run_id: "run".into(),
-            outcome: Ok(()),
-        });
-        assert!(owner.is_collected("run"));
-        assert_eq!(
-            owner.result_sources()?,
-            vec![("run".into(), exchange_id.clone())]
-        );
-        let other_id = admit_fixture_exchange(&owner)?;
-        let other = InvocationScope::new(thread, other_id.as_str());
-        let other_call = ToolCallId::new("other-call")?;
-        let receipt = CheckToolReceipt {
-            scope: other.clone(),
-            call_id: other_call.clone(),
-            request: RunRequest::default(),
-            run_id: "other-run".into(),
-            state: CheckToolReceiptState::Admitted,
-            result_generation: 0,
-        };
-        retain_fixture_receipt(&owner, &receipt)?;
-        owner.runner.retain_result_source(&receipt);
-        owner.runner.retain_result_source(&receipt);
-
-        let receipt_directory = owner.runner.root.join("owner-receipts");
-        let unreadable = receipt_directory.join("unrelated.json");
-        if receipt_directory.is_dir() {
-            std::fs::write(&unreadable, b"invalid receipt")?;
-        }
-        let store = crate::storage::HistoryReader::current(&owner.runner.data_root)?;
-        for (exchange, expected) in [
-            (exchange_id.as_str(), "run"),
-            (other_id.as_str(), "other-run"),
-        ] {
-            let mut exchange = crate::storage::test::running_exchange(exchange);
-            exchange.session_id.clone_from(&owner.runner.session_id);
-            assert_eq!(
-                owner.runner.pending_exchange_checks(&store, &exchange)?,
-                [expected.to_owned()]
-            );
-        }
-        assert_eq!(
-            owner.result_sources()?,
-            [
-                ("run".to_owned(), exchange_id.clone()),
-                ("other-run".to_owned(), other_id.clone()),
-            ]
-        );
-        if unreadable.is_file() {
-            std::fs::remove_file(unreadable)?;
-        }
-        assert!(owner.runner.retired_runs()?.is_empty());
-        {
-            let mut writer = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
-            for exchange in [&exchange_id, &other_id] {
-                let mut exchange = store.load_exchange(exchange)?.context("check owner")?;
-                exchange.cancellation_requested = true;
-                exchange.finish(crate::exchange::ExchangeOutcome::Cancelled, 5)?;
-                writer.save_event_stopped_exchange(&exchange)?;
-            }
-        }
-        // The Stop retired the run, so the check tools can tell the model not to wait for it.
-        assert_eq!(owner.runner.retired_runs()?, ["other-run", "run"]);
-        Ok(())
-    }
-
-    fn admit_fixture_exchange(owner: &CheckOwnerRuns) -> anyhow::Result<String> {
-        let mut store = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
-        let session = &owner.runner.session_id;
-        let mut exchange = crate::storage::test::running_exchange("check-owner");
-        exchange.session_id.clone_from(session);
-        exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session);
-        exchange.ordinal = store.next_exchange_ordinal(session)?;
-        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-        Ok(exchange.id)
-    }
-
-    /// Commit an admission through the active backend without starting a check process.
-    fn retain_fixture_receipt(
-        owner: &CheckOwnerRuns,
-        receipt: &CheckToolReceipt,
-    ) -> anyhow::Result<()> {
-        let mut store = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
-        let session = &owner.runner.session_id;
-        let exchange_id = receipt.scope.exchange_id.as_str();
-        let run: super::super::CheckRun = serde_json::from_value(serde_json::json!({
-            "id": receipt.run_id,
-            "owner": {"kind": "exchange", "session_id": session, "exchange_id": exchange_id, "node_count": 0},
-            "revision": 0, "shell": "system", "executable": null, "workspace": ".",
-            "environment_digest": "test", "started_at_ms": 1, "completed_at_ms": null,
-            "state": "running", "progress": crate::plan::execution::SemanticProgress::default(),
-            "workspace_identity": null, "workspace_digest": {}, "commands": []
-        }))?;
-        assert!(store.event_check_write(&run, Some(&crate::codec::to_vec(receipt)?))?);
-        Ok(())
-    }
-
-    /// A waiting fix has an immediately usable ID and prevents a later reader from passing it.
     #[tokio::test]
     async fn queued_fix_preserves_start_order() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -1108,7 +789,6 @@ mod tests {
             request: request.clone(),
             run_id: "original-run".into(),
             state: CheckToolReceiptState::Reserved,
-            result_generation: 0,
         };
         write_receipt(&path, &receipt)?;
         let reopened: CheckToolReceipt = crate::codec::from_slice(&std::fs::read(&path)?)?;

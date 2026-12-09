@@ -48,10 +48,10 @@ pub(super) fn pending(
         .and_then(|turn| turn.continuation.as_ref().map(|input| (turn, input)))
         .filter(|(_, input)| input.delivery == TaskInputDelivery::Pending)
     {
-        let history = crate::storage::HistoryReader::current(&services.root)
-            .map_err(InputOfferError::Queue)?;
-        if !history
-            .continuation_source_complete(services.observer.session_id(), &turn.id)
+        if !services
+            .observer
+            .admission
+            .task_source_complete(&turn.id)
             .map_err(InputOfferError::Queue)?
         {
             return Ok(None);

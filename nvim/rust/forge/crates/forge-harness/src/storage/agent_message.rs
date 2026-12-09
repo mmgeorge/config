@@ -4,47 +4,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use serde::Serialize;
-
-use crate::agent::{
-    Agent, AgentContinuationPolicy, AgentMessage, AgentSelection, AgentSource, AgentState,
-    MessageDelivery,
-};
+use crate::agent::{Agent, AgentMessage, MessageDelivery};
 
 use super::SqliteStore;
 
-/// Encode the reusable identity independently of its stored inbox.
-pub(super) fn encode_header(agent: &Agent) -> Result<String> {
-    #[derive(Serialize)]
-    #[serde(remote = "Agent")]
-    struct AgentHeader {
-        id: String,
-        session_id: String,
-        provider_thread_id: Option<String>,
-        definition: String,
-        nickname: Option<String>,
-        task_name: String,
-        task_path: String,
-        source: AgentSource,
-        selection: Option<AgentSelection>,
-        state: AgentState,
-        continuation: AgentContinuationPolicy,
-        created_at_ms: i64,
-        updated_at_ms: i64,
-    }
-
-    #[derive(Serialize)]
-    struct Header<'agent>(#[serde(with = "AgentHeader")] &'agent Agent);
-
-    super::encode(&Header(agent))
-}
-
 impl SqliteStore {
-    /// Look up one informational operation without reading its siblings.
-    pub(crate) fn agent_message(&self, agent_id: &str, id: &str) -> Result<Option<AgentMessage>> {
-        return self.event_agent_message(agent_id, id);
-    }
-
     /// Commit the exact informational input and its delivery outcome before publication.
     pub(crate) fn append_agent_message(
         &mut self,
@@ -55,24 +19,21 @@ impl SqliteStore {
         delivery: MessageDelivery,
         created_at_ms: i64,
     ) -> Result<(AgentMessage, bool)> {
-        return self.event_append_agent_message(
-            session_id,
-            agent_id,
-            id,
-            message,
-            delivery,
-            created_at_ms,
-        );
+        self.event_append_agent_message(session_id, agent_id, id, message, delivery, created_at_ms)
     }
 
-    /// Attach only the messages included in this admitted provider task.
-    pub(crate) fn start_agent_inbox_task(
+    /// Start the original child exchange while its provider input is being admitted.
+    pub(crate) fn start_managed_task(&mut self, agent: &Agent, task_id: &str) -> Result<()> {
+        self.event_start_managed_task(agent, task_id)
+    }
+
+    /// Delete a pending managed input after native steering accepts it.
+    pub(crate) fn accept_managed_message(
         &mut self,
-        agent: &Agent,
-        task_id: &str,
-        message_ids: &[String],
+        agent_id: &str,
+        message: &AgentMessage,
     ) -> Result<()> {
-        return self.event_attach_agent_messages(agent, task_id, message_ids);
+        self.event_accept_managed_message(agent_id, message)
     }
 }
 
@@ -80,13 +41,13 @@ impl SqliteStore {
 mod tests {
     use super::*;
     use crate::{
-        agent::AgentTask,
+        agent::{AgentSource, AgentTask},
         exchange::{Exchange, ExchangeState},
         session::SessionStore,
     };
 
     #[test]
-    fn managed_inbox_appends_independently_and_requeues_original_attachments() -> Result<()> {
+    fn managed_inbox_replays_the_original_receipt_after_provider_acceptance() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = SqliteStore::open(directory.path())?;
         let root = super::super::test::session("session", "workspace");
@@ -116,7 +77,7 @@ mod tests {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
-        let task = store.admit_agent_task(&agent, &task, &parent, None)?;
+        let task = store.admit_agent_task(&agent, &task, &parent)?;
         parent.append_agent_task(&task)?;
 
         let reject_header_update = {
@@ -168,16 +129,6 @@ mod tests {
         );
         super::super::test::execute_fixture_sql(&store, "DROP TRIGGER reject_agent_header_update")?;
 
-        agent.updated_at_ms = 4;
-        assert!(
-            store
-                .start_agent_inbox_task(&agent, &task.id, &["z".into(), "missing".into()])
-                .is_err()
-        );
-        assert_eq!(
-            store.agent_message(&agent.id, "z")?.unwrap().delivery,
-            MessageDelivery::Queued
-        );
         let restored = store
             .list_agent_run("session")?
             .into_iter()
@@ -185,20 +136,21 @@ mod tests {
             .unwrap();
         assert_eq!(restored.updated_at_ms, 1);
 
-        store.start_agent_inbox_task(&agent, &task.id, &["z".into()])?;
-        let attachment = store.agent_message(&agent.id, "z")?.unwrap();
-        assert_eq!(attachment.delivery, MessageDelivery::Attached);
-        assert_eq!(attachment.task_id.as_deref(), Some(task.id.as_str()));
-        assert_eq!(
-            store.agent_message(&agent.id, "a")?.unwrap().delivery,
-            MessageDelivery::Queued
-        );
+        store.start_managed_task(&agent, &task.id)?;
+        store.accept_managed_message(&agent.id, &replay)?;
         drop(store);
         let mut store = SqliteStore::open(directory.path())?;
-        {
-            store.acquire_session_lease("session", "replacement")?;
-        }
-        store.interrupt_detached_execution("session")?;
+        let (retained, inserted) = store.append_agent_message(
+            "session",
+            &agent.id,
+            "z".into(),
+            Arc::clone(&text),
+            MessageDelivery::Queued,
+            5,
+        )?;
+        assert!(!inserted);
+        assert_eq!(retained.ordinal, replay.ordinal);
+        assert_eq!(retained.created_at_ms, replay.created_at_ms);
         let restored = store
             .list_agent_run("session")?
             .into_iter()
@@ -210,7 +162,7 @@ mod tests {
                 .iter()
                 .map(|message| message.id.as_str())
                 .collect::<Vec<_>>(),
-            ["z", "a"]
+            ["a"]
         );
         assert_eq!(
             restored
@@ -218,7 +170,7 @@ mod tests {
                 .iter()
                 .map(|message| message.ordinal)
                 .collect::<Vec<_>>(),
-            ordinals
+            [ordinals[1]]
         );
         assert!(
             restored

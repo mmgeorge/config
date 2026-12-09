@@ -151,6 +151,7 @@ impl PlannedInventory {
     }
 
     /// Get a supplementary diagnostic without interpreting it as a resolution failure.
+    #[cfg(test)]
     pub(super) fn diagnostic(&self) -> Option<String> {
         match &self.supplementary {
             SupplementaryResult::Failed { reason } => Some(format!(

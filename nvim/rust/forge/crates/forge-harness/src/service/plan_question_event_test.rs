@@ -169,10 +169,10 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let database = crate::storage::test::raw_connection(&controller.data_root)?;
     let (reject, receipts) = {
         (
-            "CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON session_event
-             WHEN NEW.kind='plan_question_answered' AND NEW.item_id='plan-answer'
+            "CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON command_receipt
+             WHEN NEW.command_id='plan-question-answer:plan-answer'
              BEGIN SELECT RAISE(ABORT,'answer receipt rejected'); END;",
-            "SELECT COUNT(*) FROM session_event WHERE session_id=?1 AND item_id='plan-answer' AND kind='plan_question_answered'",
+            "SELECT COUNT(*) FROM command_receipt WHERE session_id=?1 AND command_id='plan-question-answer:plan-answer'",
         )
     };
     database.execute_batch(reject)?;

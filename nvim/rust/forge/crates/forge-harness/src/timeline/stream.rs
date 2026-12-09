@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::exchange::ExchangeResumePredecessor;
 
-use super::{ExchangeLocation, ExchangeSlot, ObservedAgentLocation, TimelineEntry};
+use super::{ExchangeLocation, ExchangeSlot, TimelineEntry};
 
 /// Represents one atomic change to a session's projected timeline.
 #[derive(Debug, Serialize)]
@@ -106,16 +106,6 @@ pub struct EntryPublication {
     /// Limit host transcript rendering to the standalone provider checklist.
     #[serde(skip)]
     pub(crate) checklist_only: bool,
-    /// Refresh only the observed child summary, leaving root inputs and managed views alone.
-    #[serde(skip)]
-    pub(crate) observed_heading: Option<ObservedHeadingPublication>,
-}
-
-/// Identify the committed native heading and a compatible single-row replacement.
-#[derive(Debug)]
-pub(crate) struct ObservedHeadingPublication {
-    pub(crate) id: String,
-    pub(crate) text: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -179,7 +169,6 @@ impl From<&TimelineEntry> for EntryPublication {
             adopted_inputs: Vec::new(),
             consumed_inputs: None,
             checklist_only: false,
-            observed_heading: None,
         }
     }
 }
@@ -243,7 +232,6 @@ pub struct TimelineStream {
     value_list: Vec<Value>,
     entry_index: HashMap<String, usize>,
     exchange_owner: HashMap<String, ExchangeLocation>,
-    observed_agent_owner: HashMap<String, ObservedAgentLocation>,
     managed_agent_index: HashMap<String, Vec<(u64, String)>>,
     root_exchanges: BTreeSet<usize>,
     latest_completed: Option<crate::exchange::Exchange>,
@@ -558,19 +546,9 @@ impl TimelineStream {
         let Some(turn) = exchange.turn_by_address(address) else {
             return Ok(None);
         };
-        let clock = exchange.tool_clock();
-        let predecessor = exchange
-            .source_node_count()
-            .checked_sub(1)
-            .and_then(|last| exchange.source_node(last))
-            .map(ExchangeNode::id);
         if turn.id() != edit.turn_id
             || (turn.state() != crate::turn::TurnState::Running) != edit.turn_settled
-            || predecessor != edit.predecessor.as_deref()
             || exchange.node_list.len() != exchange.source_node_count()
-            || clock.clock != edit.clock.clock
-            || clock.running != edit.clock.running
-            || clock.completed_at_ms != edit.clock.completed_at_ms
             || edit.rows.iter().any(|node| {
                 !matches!(node, ExchangeNode::InstructionRead { turn_id, .. } | ExchangeNode::SkillRead { turn_id, .. }
                     if turn_id == &edit.turn_id)
@@ -587,7 +565,6 @@ impl TimelineStream {
         for node in edit.rows {
             exchange.append_content_node(node);
         }
-        exchange.metrics.observe_elapsed(edit.elapsed_ms);
         Ok(Some(self.publish_scoped_exchange_change(
             index,
             &edit.exchange_id,
@@ -819,10 +796,9 @@ impl TimelineStream {
         };
         if run.session_id != self.session_id
             || source.session_id != self.session_id
-            || child.session_id != self.session_id
             || agent.parent_exchange_id != source.id
             || agent.child_agent_id != run.id
-            || child.agent_id != run.id
+            || !super::agent_owns_exchange(&run, &child)
             || agent.child_exchange_id != child.id
             || child.state() != ExchangeState::Queued
             || child.disposition() != HistoryDisposition::Current
@@ -1306,20 +1282,6 @@ impl TimelineStream {
         }))
     }
 
-    /// Settle the original projected turn from the receipt committed by its owner.
-    pub(crate) fn prepare_retained_terminal(
-        &self,
-        exchange_id: &str,
-        address: &crate::provider::TurnAddress,
-        completed: &forge_provider_api::CompletedTurn,
-        now_ms: i64,
-    ) -> Result<Option<crate::exchange::TerminalTurn>> {
-        let Some(exchange) = self.retained_exchange(exchange_id) else {
-            return Ok(None);
-        };
-        exchange.prepare_terminal_turn(address, completed, now_ms)
-    }
-
     pub(crate) fn update_terminal_turn(
         &mut self,
         exchange_id: &str,
@@ -1470,40 +1432,6 @@ impl TimelineStream {
         }
         agent.reasoning_summary = summary.map(str::to_owned);
         true
-    }
-
-    /// Prepare usage from the indexed original turn without changing the retained ledger.
-    pub(crate) fn prepare_retained_usage(
-        &self,
-        address: &crate::provider::TurnAddress,
-        report: &forge_provider_api::TurnUsageReport,
-    ) -> Option<crate::exchange::RetainedUsage> {
-        let exchange = self.retained_exchange(address.scope.exchange_id.as_str())?;
-        let turn = exchange.turn_by_address(address)?;
-        if turn.state() == crate::turn::TurnState::Running {
-            return None;
-        }
-        prepare_usage_candidate(exchange, turn, report)
-    }
-
-    /// Prepare one accounting change from the binding-qualified child's retained ledger.
-    pub(crate) fn prepare_observed_usage(
-        &self,
-        key: &crate::agent::ObservedAgentKey,
-        address: &crate::provider::TurnAddress,
-        report: &forge_provider_api::TurnUsageReport,
-    ) -> Option<crate::exchange::RetainedUsage> {
-        let exchange_id = key.exchange_id(&address.turn_id);
-        let owner = self.exchange_owner.get(&exchange_id)?;
-        if !matches!(owner.slot, ExchangeSlot::Observed(_)) {
-            return None;
-        }
-        let exchange = owner.exchange(self.entry_list.get(owner.entry)?, &exchange_id)?;
-        if exchange.turn.len() != 1 {
-            return None;
-        }
-        let turn = exchange.turn_by_address(address)?;
-        prepare_usage_candidate(exchange, turn, report)
     }
 
     pub(crate) fn update_exchange_usage(
@@ -2642,669 +2570,6 @@ impl TimelineStream {
         }))
     }
 
-    /// Advance a native child only from the boundary named by its committed edit.
-    pub(crate) fn update_observed_content(
-        &mut self,
-        previous: &crate::agent::ObservedAgentHead,
-        head: &crate::agent::ObservedAgentHead,
-        change: crate::storage::ObservedAgentContent,
-    ) -> Result<Option<TimelinePatch>> {
-        use crate::storage::ObservedAgentContent;
-
-        let (history, change) = match change {
-            ObservedAgentContent::Host { history, effect } => (Some(history), *effect),
-            change => (None, change),
-        };
-        let change = match change {
-            ObservedAgentContent::Thread(event) => {
-                ensure!(
-                    history.is_none(),
-                    "observed thread receipt cannot replace host history"
-                );
-                return self.update_observed_thread(previous, head, event);
-            }
-            change => change,
-        };
-        let exchange_id = match &change {
-            ObservedAgentContent::Boundary { exchange_id }
-            | ObservedAgentContent::Message { exchange_id, .. }
-            | ObservedAgentContent::MessageAdmission { exchange_id, .. }
-            | ObservedAgentContent::ToolAdmission { exchange_id, .. }
-            | ObservedAgentContent::ToolChange { exchange_id, .. }
-            | ObservedAgentContent::ToolOutput { exchange_id, .. }
-            | ObservedAgentContent::Terminal { exchange_id, .. }
-            | ObservedAgentContent::Usage { exchange_id, .. }
-            | ObservedAgentContent::TurnMetadata { exchange_id, .. }
-            | ObservedAgentContent::Approval { exchange_id, .. }
-            | ObservedAgentContent::Elapsed { exchange_id, .. }
-            | ObservedAgentContent::Retry { exchange_id, .. }
-            | ObservedAgentContent::FileChanges { exchange_id, .. }
-            | ObservedAgentContent::ToolReplacement { exchange_id, .. } => exchange_id.clone(),
-            ObservedAgentContent::UserMessage(receipt) => receipt.exchange_id.clone(),
-            ObservedAgentContent::Read { edit, .. } => edit.exchange_id.clone(),
-            ObservedAgentContent::Exchange(exchange) => exchange.id.clone(),
-            ObservedAgentContent::Heading => {
-                return self.update_observed_heading(previous, head, history);
-            }
-            ObservedAgentContent::Thread(_) => unreachable!("observed thread has its own owner"),
-            ObservedAgentContent::Host { .. } => {
-                anyhow::bail!("observed host receipts cannot contain another host receipt")
-            }
-        };
-        let Some(owner) = self.exchange_owner.get(&exchange_id) else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let identity = head.storage_id();
-        let Some(agent) = owner.observed_agent_mut(&mut self.entry_list[index], &identity) else {
-            return Ok(None);
-        };
-        if !agent.projected_boundary_matches(previous) {
-            return Ok(None);
-        }
-        if let Some(history) = &history
-            && !history.can_project(agent)
-        {
-            return Ok(None);
-        }
-        let patch = match change {
-            ObservedAgentContent::Boundary { .. } => Some(TimelinePatch {
-                session_id: self.session_id.clone(),
-                base_revision: self.revision,
-                revision: self.revision,
-                operation: Vec::new(),
-            }),
-            ObservedAgentContent::Message {
-                elapsed_ms,
-                update,
-                message,
-                ..
-            } => {
-                if matches!(
-                    &update,
-                    crate::exchange::MessageUpdate::Classified(_)
-                        | crate::exchange::MessageUpdate::Completed(_)
-                ) {
-                    let Some(predecessor) = update.durable_predecessor() else {
-                        return Ok(None);
-                    };
-                    let (turn, item) = update.address();
-                    if message.provider_id() != item
-                        || self
-                            .projected_message(index, &exchange_id, turn, item)
-                            .is_none_or(|retained| {
-                                retained.text().len() != predecessor.bytes
-                                    || retained.append_sequence != predecessor.sequence
-                                    || retained.state() != predecessor.state
-                            })
-                    {
-                        return Ok(None);
-                    }
-                }
-                self.update_owned_message(&exchange_id, elapsed_ms, &update, &message)?
-            }
-            ObservedAgentContent::MessageAdmission {
-                elapsed_ms,
-                source_predecessor,
-                source_count,
-                item_count,
-                update,
-                message,
-                ..
-            } => {
-                let (address, item) = update.address();
-                if !matches!(&update, crate::exchange::MessageUpdate::Started(_))
-                    || message.provider_id() != item
-                    || self
-                        .projected_exchange(index, &exchange_id)
-                        .is_none_or(|exchange| {
-                            observed_turn_at_predecessor(
-                                exchange,
-                                address,
-                                source_count,
-                                source_predecessor.as_deref(),
-                                item_count,
-                            )
-                            .is_none_or(|turn| turn.state() != crate::turn::TurnState::Running)
-                        })
-                {
-                    return Ok(None);
-                }
-                self.update_owned_message(&exchange_id, elapsed_ms, &update, &message)?
-            }
-            ObservedAgentContent::UserMessage(receipt) => {
-                self.update_observed_user_message(index, &receipt)?
-            }
-            ObservedAgentContent::ToolAdmission {
-                elapsed_ms,
-                source_predecessor,
-                source_count,
-                item_count,
-                call,
-                turn_id,
-                commentary_anchor,
-                tool,
-                ..
-            } => {
-                let Some(exchange) = self.exchange_owner[&exchange_id]
-                    .exchange_mut(&mut self.entry_list[index], &exchange_id)
-                else {
-                    return Ok(None);
-                };
-                if observed_turn_at_predecessor(
-                    exchange,
-                    &call.turn,
-                    source_count,
-                    source_predecessor.as_deref(),
-                    item_count,
-                )
-                .is_none_or(|turn| turn.state() != crate::turn::TurnState::Running)
-                {
-                    return Ok(None);
-                }
-                ensure!(
-                    self.revision < forge_buffer::MAX_COUNTER,
-                    "timeline revision exhausted"
-                );
-                if !exchange.project_tool_admission(
-                    &call,
-                    &turn_id,
-                    commentary_anchor.as_deref(),
-                    tool,
-                    elapsed_ms,
-                )? {
-                    return Ok(None);
-                }
-                let base_revision = self.revision;
-                self.revision += 1;
-                Some(TimelinePatch {
-                    session_id: self.session_id.clone(),
-                    base_revision,
-                    revision: self.revision,
-                    operation: vec![TimelineOperation::ToolLifecycle {
-                        index,
-                        entry: (&self.entry_list[index]).into(),
-                        exchange_id: exchange_id.clone(),
-                        call,
-                    }],
-                })
-            }
-            ObservedAgentContent::ToolOutput {
-                elapsed_ms, output, ..
-            } => {
-                if self
-                    .projected_exchange(index, &exchange_id)
-                    .and_then(|exchange| exchange.tool_history_record(&output.call))
-                    .is_none_or(|(_, tool, _)| tool.kind == "file_change")
-                {
-                    return Ok(None);
-                }
-                self.append_owned_tool_output(&exchange_id, output, Some(elapsed_ms))?
-            }
-            ObservedAgentContent::ToolChange {
-                record,
-                visible,
-                unrelated_diff,
-                ..
-            } => {
-                let Some(exchange) = self.exchange_owner[&exchange_id]
-                    .exchange_mut(&mut self.entry_list[index], &exchange_id)
-                else {
-                    return Ok(None);
-                };
-                if visible {
-                    ensure!(
-                        self.revision < forge_buffer::MAX_COUNTER,
-                        "timeline revision exhausted"
-                    );
-                }
-                let call = record.call.clone();
-                if !exchange.project_committed_observed_tool(*record)? {
-                    return Ok(None);
-                }
-
-                let base_revision = self.revision;
-                let mut operation = Vec::new();
-                if visible {
-                    let mut entry = EntryPublication::from(&self.entry_list[index]);
-                    if unrelated_diff {
-                        entry.changed_exchange = Some(exchange_id.clone());
-                        operation.push(TimelineOperation::Replace { index, entry });
-                    } else {
-                        operation.push(TimelineOperation::ToolLifecycle {
-                            index,
-                            entry,
-                            exchange_id: exchange_id.clone(),
-                            call,
-                        });
-                    }
-                    self.revision += 1;
-                }
-                Some(TimelinePatch {
-                    session_id: self.session_id.clone(),
-                    base_revision,
-                    revision: self.revision,
-                    operation,
-                })
-            }
-            ObservedAgentContent::ToolReplacement {
-                elapsed_ms,
-                call,
-                previous_bytes,
-                previous_digest,
-                output,
-                ..
-            } => {
-                if self
-                    .projected_exchange(index, &exchange_id)
-                    .and_then(|exchange| exchange.tool_history_record(&call))
-                    .is_none_or(|(_, tool, _)| tool.kind == "file_change")
-                {
-                    return Ok(None);
-                }
-                let replacement = crate::exchange::ToolOutputReplacement {
-                    call: call.clone(),
-                    preceding_bytes: previous_bytes,
-                    preceding_digest: previous_digest,
-                };
-                self.replace_owned_tool_output(
-                    &exchange_id,
-                    call,
-                    output,
-                    Some((&replacement, elapsed_ms)),
-                )?
-            }
-            ObservedAgentContent::Terminal {
-                terminal,
-                item_count,
-                prior_elapsed_ms,
-                ..
-            } => {
-                use crate::exchange::ExchangeOutcome;
-
-                let Some(exchange) = self.exchange_owner[&exchange_id]
-                    .exchange_mut(&mut self.entry_list[index], &exchange_id)
-                else {
-                    return Ok(None);
-                };
-                let result = terminal.turn.completed.result();
-                let outcome = ExchangeOutcome::for_native_turn_outcome(result.outcome());
-                if exchange.turn.len() != 1
-                    || exchange.metrics.observed_elapsed_ms != prior_elapsed_ms
-                    || (exchange.is_finished() && exchange.state() != outcome.state())
-                    || exchange
-                        .turn_by_address(&terminal.turn.address)
-                        .is_none_or(|turn| turn.items().len() != item_count)
-                    || !exchange.can_apply_terminal_turn(&terminal)
-                {
-                    return Ok(None);
-                }
-                ensure!(
-                    self.revision < forge_buffer::MAX_COUNTER,
-                    "timeline revision exhausted"
-                );
-                exchange.apply_terminal_turn(&terminal);
-                exchange.finish(outcome, result.completed_at_ms())?;
-                let mut entry = self.entry_change(index);
-                entry.changed_exchange = Some(exchange_id.clone());
-                let base_revision = self.revision;
-                self.revision += 1;
-                Some(TimelinePatch {
-                    session_id: self.session_id.clone(),
-                    base_revision,
-                    revision: self.revision,
-                    operation: vec![TimelineOperation::Replace { index, entry }],
-                })
-            }
-            ObservedAgentContent::Exchange(exchange) => {
-                self.replace_observed_exchange(index, &exchange_id, *exchange)?
-            }
-            ObservedAgentContent::Usage {
-                elapsed_ms,
-                mutation,
-                ..
-            } => self.update_exchange_usage(&exchange_id, 1, elapsed_ms, *mutation)?,
-            ObservedAgentContent::TurnMetadata { edit, .. } => {
-                self.update_turn_metadata(&exchange_id, &edit)?
-            }
-            ObservedAgentContent::Read { address, edit } => {
-                self.append_owned_read_rows(&address, edit)?
-            }
-            ObservedAgentContent::Approval { edit, .. } => {
-                let Some(exchange) = self.exchange_owner[&exchange_id]
-                    .exchange_mut(&mut self.entry_list[index], &exchange_id)
-                else {
-                    return Ok(None);
-                };
-                let visible = edit.previous.clock != edit.clock
-                    || edit.previous.wait.waiting != edit.wait.waiting
-                    || edit.terminal.is_some();
-                if visible {
-                    ensure!(
-                        self.revision < forge_buffer::MAX_COUNTER,
-                        "timeline revision exhausted"
-                    );
-                }
-                if !exchange.project_observed_approval(*edit) {
-                    return Ok(None);
-                }
-                Some(self.publish_scoped_exchange_change(index, &exchange_id, visible, None))
-            }
-            ObservedAgentContent::Retry {
-                address,
-                previous,
-                retry,
-                elapsed_ms,
-                ..
-            } => {
-                let Some(exchange) = self.exchange_owner[&exchange_id]
-                    .exchange_mut(&mut self.entry_list[index], &exchange_id)
-                else {
-                    return Ok(None);
-                };
-                if !exchange.has_turn(&address)
-                    || exchange.state() != crate::exchange::ExchangeState::Running
-                    || exchange.provider_retry != previous
-                {
-                    return Ok(None);
-                }
-                exchange.provider_retry = retry;
-                exchange.metrics.observe_elapsed(elapsed_ms);
-                Some(self.publish_scoped_exchange_change(index, &exchange_id, false, None))
-            }
-            ObservedAgentContent::Elapsed { elapsed_ms, .. } => {
-                let Some(exchange) = self.exchange_owner[&exchange_id]
-                    .exchange_mut(&mut self.entry_list[index], &exchange_id)
-                else {
-                    return Ok(None);
-                };
-                exchange.metrics.observe_elapsed(elapsed_ms);
-                Some(self.publish_scoped_exchange_change(index, &exchange_id, false, None))
-            }
-            ObservedAgentContent::FileChanges {
-                prior_count,
-                changes,
-                ..
-            } => {
-                let Some(exchange) = self.exchange_owner[&exchange_id]
-                    .exchange_mut(&mut self.entry_list[index], &exchange_id)
-                else {
-                    return Ok(None);
-                };
-                ensure!(
-                    self.revision < forge_buffer::MAX_COUNTER,
-                    "timeline revision exhausted"
-                );
-                if !exchange.project_observed_file_changes(prior_count, &changes)? {
-                    return Ok(None);
-                }
-                Some(self.publish_scoped_exchange_change(index, &exchange_id, true, None))
-            }
-            ObservedAgentContent::Heading => unreachable!("observed headings have their own route"),
-            ObservedAgentContent::Host { .. } => {
-                unreachable!("observed host receipts were unwrapped")
-            }
-            ObservedAgentContent::Thread(_) => unreachable!("observed thread has its own owner"),
-        };
-        if patch.is_some() {
-            let agent = self.exchange_owner[&exchange_id]
-                .observed_agent_mut(&mut self.entry_list[index], &identity)
-                .expect("observed content retains its original owner");
-            agent.update_projected_head(head);
-            if let Some(history) = history {
-                history.project(agent);
-            }
-            self.value_list[index] = Value::Null;
-        }
-        Ok(patch)
-    }
-
-    fn update_observed_user_message(
-        &mut self,
-        index: usize,
-        receipt: &crate::storage::ObservedUserMessage,
-    ) -> Result<Option<TimelinePatch>> {
-        use crate::exchange::{ExchangeNode, MessageUpdate};
-        use crate::storage::ObservedUserSource;
-        use crate::turn::{MessageKind, TurnItem, TurnState};
-
-        let exchange_id = &receipt.exchange_id;
-        let entry_id = self.entry_list[index].id();
-        let Some(exchange) =
-            self.exchange_owner[exchange_id].exchange_mut(&mut self.entry_list[index], exchange_id)
-        else {
-            return Ok(None);
-        };
-        let (address, item) = receipt.update.address();
-        let Some(turn) = observed_turn_at_predecessor(
-            exchange,
-            address,
-            receipt.source_count,
-            receipt.source_predecessor.as_deref(),
-            receipt.item_count,
-        ) else {
-            return Ok(None);
-        };
-        let message = &receipt.message;
-        let previous = turn.provider_message(item);
-        let turn_id = turn.id().to_owned();
-        let block_id = format!("{turn_id}:content:{}", message.id());
-        if turn.state() != TurnState::Running
-            || message.kind() != MessageKind::User
-            || message.provider_id() != item
-            || exchange.has_content_node(&block_id)
-                != matches!(receipt.source, ObservedUserSource::Retained)
-            || match &receipt.update {
-                MessageUpdate::Started(_) => previous.is_some(),
-                _ => previous.is_none_or(|previous| {
-                    previous.id() != message.id()
-                        || previous.kind() != MessageKind::User
-                        || previous.submission_id() != message.submission_id()
-                }),
-            }
-            || receipt
-                .update
-                .durable_predecessor()
-                .is_some_and(|predecessor| {
-                    previous.is_none_or(|previous| {
-                        previous.text().len() != predecessor.bytes
-                            || previous.append_sequence != predecessor.sequence
-                            || previous.state() != predecessor.state
-                    })
-                })
-        {
-            return Ok(None);
-        }
-        let visible = message.submission_id().is_none()
-            && match receipt.source {
-                ObservedUserSource::Absent => false,
-                ObservedUserSource::Append => true,
-                ObservedUserSource::Retained => previous.is_some_and(|previous| {
-                    (previous.has_visible_text || message.has_visible_text)
-                        && (receipt.update.append().is_some() || previous.text() != message.text())
-                }),
-            };
-        let retains_visible_block = matches!(receipt.source, ObservedUserSource::Retained)
-            && previous
-                .is_some_and(|previous| previous.has_visible_text && message.has_visible_text);
-        if visible {
-            ensure!(
-                self.revision < forge_buffer::MAX_COUNTER,
-                "timeline revision exhausted"
-            );
-        }
-        if !exchange.project_message(&receipt.update, message) {
-            return Ok(None);
-        }
-        if let ObservedUserSource::Append = receipt.source {
-            exchange.append_content_node(ExchangeNode::TurnContent {
-                id: block_id.clone(),
-                turn_id,
-                item: TurnItem::Message {
-                    id: message.id().to_owned(),
-                },
-            });
-        }
-        exchange.metrics.observe_elapsed(receipt.elapsed_ms);
-        let base_revision = self.revision;
-        let operation = if visible {
-            self.revision += 1;
-            if retains_visible_block {
-                vec![TimelineOperation::Message {
-                    index,
-                    entry_id,
-                    exchange_id: exchange_id.clone(),
-                    turn: address.clone(),
-                    item: item.clone(),
-                    block_id,
-                    message_kind: MessageKind::User,
-                    layout_changed: false,
-                    append: None,
-                }]
-            } else {
-                let mut entry = self.entry_change(index);
-                entry.changed_exchange = Some(exchange_id.clone());
-                vec![TimelineOperation::Replace { index, entry }]
-            }
-        } else {
-            Vec::new()
-        };
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-        }))
-    }
-
-    fn update_observed_thread(
-        &mut self,
-        previous: &crate::agent::ObservedAgentHead,
-        head: &crate::agent::ObservedAgentHead,
-        event: crate::agent::ObservedThreadEvent,
-    ) -> Result<Option<TimelinePatch>> {
-        let id = head.storage_id();
-        let Some(owner) = self.observed_agent_owner.get(&id) else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let Some(agent) = owner.agent_mut(&mut self.entry_list[index], &id) else {
-            return Ok(None);
-        };
-        if !agent.can_project_thread_event(head, &event) {
-            return Ok(None);
-        }
-        let patch = self.update_observed_heading(previous, head, None)?;
-        if patch.is_some() {
-            self.observed_agent_owner[&id]
-                .agent_mut(&mut self.entry_list[index], &id)
-                .expect("observed heading retains its original owner")
-                .project_thread_event(event);
-        }
-        Ok(patch)
-    }
-
-    fn update_observed_heading(
-        &mut self,
-        previous: &crate::agent::ObservedAgentHead,
-        head: &crate::agent::ObservedAgentHead,
-        history: Option<crate::storage::ObservedHostHistoryEdit>,
-    ) -> Result<Option<TimelinePatch>> {
-        let id = head.storage_id();
-        let Some(owner) = self.observed_agent_owner.get(&id) else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let Some(agent) = owner.agent_mut(&mut self.entry_list[index], &id) else {
-            return Ok(None);
-        };
-        if !agent.projected_boundary_matches(previous)
-            || previous.availability() != head.availability()
-        {
-            return Ok(None);
-        }
-        if let Some(history) = &history
-            && !history.can_project(agent)
-        {
-            return Ok(None);
-        }
-        let pending_files_changed = history
-            .as_ref()
-            .is_some_and(crate::storage::ObservedHostHistoryEdit::pending_files_changed);
-        let text = if pending_files_changed {
-            None
-        } else {
-            crate::buffer::projection::observed_heading_text_change(previous, head)
-        };
-        let visible = pending_files_changed
-            || (head.presentation_changed_from(previous)
-                && text
-                    .as_ref()
-                    .is_none_or(|(previous, current)| previous != current));
-        if visible {
-            ensure!(
-                self.revision < forge_buffer::MAX_COUNTER,
-                "timeline revision exhausted"
-            );
-        }
-        agent.update_projected_head(head);
-        if let Some(history) = history {
-            history.project(agent);
-        }
-        self.value_list[index] = Value::Null;
-        let base_revision = self.revision;
-        let operation = if visible {
-            let mut entry = EntryPublication::from(&self.entry_list[index]);
-            entry.observed_heading = Some(ObservedHeadingPublication { id, text });
-            self.revision += 1;
-            vec![TimelineOperation::Replace { index, entry }]
-        } else {
-            Vec::new()
-        };
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-        }))
-    }
-
-    fn replace_observed_exchange(
-        &mut self,
-        index: usize,
-        exchange_id: &str,
-        exchange: crate::exchange::Exchange,
-    ) -> Result<Option<TimelinePatch>> {
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        let Some(changed) = self.exchange_owner[exchange_id].replace_exchange(
-            &mut self.entry_list[index],
-            exchange,
-            &mut None,
-        )?
-        else {
-            return Ok(None);
-        };
-        let base_revision = self.revision;
-        let operation = if changed {
-            self.refresh_response_membership(exchange_id);
-            let mut entry = self.entry_change(index);
-            entry.changed_exchange = Some(exchange_id.to_owned());
-            self.revision += 1;
-            vec![TimelineOperation::Replace { index, entry }]
-        } else {
-            Vec::new()
-        };
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-        }))
-    }
-
     pub(crate) fn update_message(
         &mut self,
         exchange: &crate::exchange::Exchange,
@@ -3679,7 +2944,6 @@ impl TimelineStream {
             value_list: Vec::new(),
             entry_index: HashMap::new(),
             exchange_owner: HashMap::new(),
-            observed_agent_owner: HashMap::new(),
             managed_agent_index: HashMap::new(),
             root_exchanges: BTreeSet::new(),
             latest_completed: None,
@@ -3728,6 +2992,29 @@ impl TimelineStream {
             .or(self.latest_completed.as_ref())
     }
 
+    pub(crate) fn latest_executed_root_exchange(&self) -> Option<&crate::exchange::Exchange> {
+        self.root_exchanges()
+            .rev()
+            .find(|exchange| !exchange.turn.is_empty())
+            .or(self
+                .latest_completed
+                .as_ref()
+                .filter(|exchange| !exchange.turn.is_empty()))
+    }
+
+    /// Get whether the timeline still owns the exchange's active presentation.
+    pub(crate) fn owns_live_exchange(&self, exchange_id: &str) -> bool {
+        self.live_exchange(exchange_id).is_some()
+    }
+
+    /// Borrow a live exchange by its owner key.
+    pub(crate) fn live_exchange(&self, exchange_id: &str) -> Option<&crate::exchange::Exchange> {
+        let owner = self.exchange_owner.get(exchange_id)?;
+        owner
+            .exchange(self.entry_list.get(owner.entry)?, exchange_id)
+            .filter(|exchange| !exchange.is_finished())
+    }
+
     pub(crate) fn latest_completed_exchange(&self, id: &str) -> Option<&crate::exchange::Exchange> {
         self.latest_completed
             .as_ref()
@@ -3735,12 +3022,22 @@ impl TimelineStream {
     }
 
     pub(crate) fn discard_completed_exchange(&mut self, id: &str) {
+        drop(self.take_completed_exchange(id));
+    }
+
+    pub(crate) fn take_completed_exchange(
+        &mut self,
+        id: &str,
+    ) -> Option<crate::exchange::Exchange> {
         if self.latest_completed_exchange(id).is_some() {
-            self.latest_completed = None;
+            self.latest_completed.take()
+        } else {
+            None
         }
     }
 
-    fn retained_exchange(&self, id: &str) -> Option<&crate::exchange::Exchange> {
+    /// Borrow the exchange already held by this timeline, including a settled child.
+    pub(crate) fn retained_exchange(&self, id: &str) -> Option<&crate::exchange::Exchange> {
         if let Some(owner) = self.exchange_owner.get(id) {
             return owner.exchange(self.entry_list.get(owner.entry)?, id);
         }
@@ -4010,35 +3307,249 @@ impl TimelineStream {
         }))
     }
 
-    /// Replace an exchange this timeline already holds, such as a settled child inside its
-    /// parent's entry, and refresh the running-agent rows under the current session status.
-    ///
-    /// An exchange the timeline does not hold changes nothing, because the next full reconcile
-    /// places it; inserting it here would draw a child as a top-level entry.
-    pub(crate) fn settle_owned_exchange(
+    /// Rebuild managed routes from committed owner records when an incremental patch misses.
+    pub(crate) fn reconcile_managed_agents(
         &mut self,
-        exchange: crate::exchange::Exchange,
+        runs: Vec<crate::agent::Agent>,
+        updates: Vec<crate::exchange::Exchange>,
+        parent: Option<&crate::exchange::Exchange>,
+        status: crate::session::state_machine::SessionPhase,
         status_thoughts: bool,
     ) -> Result<TimelinePatch> {
-        let status_id = format!("{}:status", self.session_id);
-        let status =
-            self.entry_index
-                .get(&status_id)
-                .and_then(|index| match &self.entry_list[*index] {
-                    TimelineEntry::Status { status, .. } => Some(status.clone()),
-                    _ => None,
-                });
-        match status {
-            Some(status) if self.exchange_owner.contains_key(&exchange.id) => {
-                self.update_live(Some(exchange), status, status_thoughts)
+        let mut children = self
+            .managed_agent_index
+            .keys()
+            .filter_map(|run| self.agent_exchanges(run))
+            .flatten()
+            .map(|exchange| (exchange.id.clone(), exchange.clone()))
+            .collect::<HashMap<_, _>>();
+        children.extend(
+            updates
+                .into_iter()
+                .map(|exchange| (exchange.id.clone(), exchange)),
+        );
+        let mut entries = Vec::with_capacity(self.entry_list.len());
+        let mut active_checks = None;
+        let mut parent_present = false;
+        for entry in &self.entry_list {
+            match entry {
+                TimelineEntry::AgentLifecycle { .. } => {}
+                TimelineEntry::Status { checks, .. } => active_checks = checks.clone(),
+                TimelineEntry::Exchange {
+                    id,
+                    created_at_ms,
+                    exchange,
+                    agent_by_id,
+                } => {
+                    let selected = parent.filter(|parent| parent.id == exchange.id);
+                    parent_present |= selected.is_some();
+                    entries.push(TimelineEntry::Exchange {
+                        id: id.clone(),
+                        created_at_ms: *created_at_ms,
+                        exchange: Box::new(selected.unwrap_or(exchange.as_ref()).clone()),
+                        agent_by_id: agent_by_id
+                            .iter()
+                            .filter(|(_, entry)| {
+                                !matches!(entry, TimelineEntry::AgentLifecycle { .. })
+                            })
+                            .map(|(id, entry)| (id.clone(), entry.clone()))
+                            .collect(),
+                    });
+                }
+                _ => entries.push(entry.clone()),
             }
-            _ => Ok(TimelinePatch {
-                session_id: self.session_id.clone(),
-                base_revision: self.revision,
-                revision: self.revision,
-                operation: Vec::new(),
-            }),
         }
+        if !parent_present && let Some(parent) = parent.filter(|parent| !parent.is_finished()) {
+            entries.push(TimelineEntry::Exchange {
+                id: parent.id.clone(),
+                created_at_ms: parent.created_at_ms,
+                exchange: Box::new(parent.clone()),
+                agent_by_id: HashMap::new(),
+            });
+        }
+        let mut children = children.into_values().collect::<Vec<_>>();
+        children.sort_by(|left, right| {
+            (left.created_at_ms, left.ordinal, &left.id).cmp(&(
+                right.created_at_ms,
+                right.ordinal,
+                &right.id,
+            ))
+        });
+        super::project_agent_tree(&mut entries, runs, children);
+        let agents = super::running_agents(&entries, status_thoughts);
+        entries.push(TimelineEntry::Status {
+            id: format!("{}:status", self.session_id),
+            created_at_ms: 0,
+            checks: active_checks,
+            agents,
+            status,
+            status_thoughts,
+        });
+        self.reconcile(entries)
+    }
+
+    /// Apply committed workflow notices to the attached exchanges and session status.
+    pub(crate) fn reconcile_resident_tasks(
+        &mut self,
+        admission: &crate::storage::admission::SessionAdmission,
+        status: crate::session::state_machine::SessionPhase,
+        checks: Option<crate::checks::CheckStatus>,
+        status_thoughts: bool,
+        document_changed: bool,
+    ) -> Result<TimelinePatch> {
+        let owner_ids = self
+            .root_exchanges()
+            .map(|exchange| exchange.id.as_str())
+            .collect();
+        let mut owned: HashMap<String, Vec<_>> = HashMap::new();
+        let mut entries: Vec<_> = self
+            .entry_list
+            .iter()
+            .filter(|entry| {
+                !matches!(
+                    entry,
+                    TimelineEntry::Status { .. }
+                        | TimelineEntry::SessionEvent {
+                            event: super::SessionEventRecord {
+                                detail: super::SessionEventKind::TaskFinished {
+                                    outcome: crate::task::TaskOutcome {
+                                        state: crate::task::TaskOutcomeState::Cancelled,
+                                        ..
+                                    }
+                                },
+                                ..
+                            },
+                            ..
+                        }
+                )
+            })
+            .cloned()
+            .collect();
+        for event in admission.task_notices(&owner_ids)? {
+            if let Some(exchange_id) = event.owner.exchange_id() {
+                owned.entry(exchange_id.to_owned()).or_default().push(event);
+            } else {
+                entries.push(TimelineEntry::SessionEvent {
+                    id: event.id.clone(),
+                    created_at_ms: event.created_at_ms,
+                    event,
+                });
+            }
+        }
+        let terminal_prefix = format!("{}:terminal:", self.session_id);
+        for entry in &mut entries {
+            let TimelineEntry::Exchange { exchange, .. } = entry else {
+                continue;
+            };
+            if exchange.is_finished() {
+                continue;
+            }
+            let notices = owned.remove(&exchange.id).unwrap_or_default();
+            let previous_len = exchange.node_list.len();
+            exchange.node_list.retain(|node| match node {
+                crate::exchange::ExchangeNode::TimelineEvent { event }
+                    if event.id().starts_with(&terminal_prefix) =>
+                {
+                    notices.iter().any(|notice| notice.id == event.id())
+                }
+                _ => true,
+            });
+            if exchange.node_list.len() != previous_len {
+                exchange.reanchor_content();
+            }
+            super::ownership::insert_session_events(
+                exchange,
+                notices.into_iter().map(|event| {
+                    std::sync::Arc::new(super::TimelineEvent::Session {
+                        event: Box::new(event),
+                    })
+                }),
+            )?;
+        }
+        entries.sort_by_key(TimelineEntry::order_key);
+        let agents = super::running_agents(&entries, status_thoughts);
+        entries.push(TimelineEntry::Status {
+            id: format!("{}:status", self.session_id),
+            created_at_ms: 0,
+            status,
+            status_thoughts,
+            agents,
+            checks,
+        });
+        self.reconcile_presentation(entries, document_changed)
+    }
+
+    /// Apply committed task notices to addressed completed exchanges still on the live timeline.
+    pub(crate) fn refresh_settled_task_notices(
+        &mut self,
+        resident: Vec<(&str, Vec<super::SessionEventRecord>)>,
+        indexed_changed: bool,
+    ) -> Result<TimelinePatch> {
+        let base_revision = self.revision;
+        let terminal_prefix = format!("{}:terminal:", self.session_id);
+        let mut operation = Vec::new();
+        for (id, notices) in resident {
+            let Some(index) = self.entry_position(id) else {
+                continue;
+            };
+            let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
+                continue;
+            };
+            ensure!(
+                exchange.is_finished(),
+                "task notice refresh belongs to a settled exchange"
+            );
+            let tail = super::TimelineOwner::exchange(exchange);
+            let mut notices = notices
+                .into_iter()
+                .filter(|event| {
+                    !matches!(event.detail, super::SessionEventKind::TaskStarted { .. })
+                })
+                .map(|mut event| {
+                    event.owner = tail.clone();
+                    (event.id.clone(), event)
+                })
+                .collect::<HashMap<_, _>>();
+            let previous_len = exchange.node_list.len();
+            exchange.node_list.retain(|node| {
+                let crate::exchange::ExchangeNode::TimelineEvent { event } = node else {
+                    return true;
+                };
+                if let Some(updated) = notices.get_mut(event.id()) {
+                    updated.owner = event.owner().clone();
+                    return true;
+                }
+                !event.id().starts_with(&terminal_prefix)
+            });
+            let removed = previous_len != exchange.node_list.len();
+            if removed {
+                exchange.reanchor_content();
+            }
+            if removed || !notices.is_empty() {
+                super::ownership::insert_session_events(
+                    exchange,
+                    notices.into_values().map(|event| {
+                        std::sync::Arc::new(super::TimelineEvent::Session {
+                            event: Box::new(event),
+                        })
+                    }),
+                )?;
+                self.publish_entry_change(index, &mut operation);
+            }
+        }
+        if indexed_changed || !operation.is_empty() {
+            ensure!(
+                self.revision < forge_buffer::MAX_COUNTER,
+                "timeline revision exhausted"
+            );
+            self.revision += 1;
+        }
+        Ok(TimelinePatch {
+            session_id: self.session_id.clone(),
+            base_revision,
+            revision: self.revision,
+            operation,
+        })
     }
 
     /// Publish a committed question change without replacing its exchange or session status.
@@ -4299,9 +3810,6 @@ impl TimelineStream {
                         );
                     }
                 });
-                self.entry_list[index].visit_observed_paths(&mut Vec::new(), &mut |id, _| {
-                    self.observed_agent_owner.remove(id);
-                });
                 self.entry_list[index] = entry;
                 self.value_list[index] = value;
                 operation.push(TimelineOperation::Replace {
@@ -4309,7 +3817,6 @@ impl TimelineStream {
                     entry: publication,
                 });
                 self.entry_list[index].index_exchanges(index, &mut self.exchange_owner);
-                self.entry_list[index].index_observed_agents(index, &mut self.observed_agent_owner);
                 self.index_entry_responses(index);
                 if ticking(&self.entry_list[index]) {
                     self.ticking.insert(index);
@@ -4344,7 +3851,6 @@ impl TimelineStream {
                 let index = insertion + offset;
                 self.entry_index.insert(entry.id(), index);
                 entry.index_exchanges(index, &mut self.exchange_owner);
-                entry.index_observed_agents(index, &mut self.observed_agent_owner);
             }
             self.index_entry_responses(insertion);
         }
@@ -4373,7 +3879,6 @@ impl TimelineStream {
             .map(|(index, entry)| (entry.id(), index))
             .collect();
         self.exchange_owner.clear();
-        self.observed_agent_owner.clear();
         self.managed_agent_index.clear();
         self.root_exchanges.clear();
         self.root_responses.clear();
@@ -4381,7 +3886,6 @@ impl TimelineStream {
         self.ticking.clear();
         for (index, entry) in self.entry_list.iter().enumerate() {
             entry.index_exchanges(index, &mut self.exchange_owner);
-            entry.index_observed_agents(index, &mut self.observed_agent_owner);
             entry.index_managed_agents(&mut self.managed_agent_index);
             if matches!(entry, TimelineEntry::Exchange { .. }) {
                 self.root_exchanges.insert(index);
@@ -4702,45 +4206,6 @@ impl TimelineStream {
             operation,
         })
     }
-}
-
-fn prepare_usage_candidate(
-    exchange: &crate::exchange::Exchange,
-    turn: &crate::turn::Turn,
-    report: &forge_provider_api::TurnUsageReport,
-) -> Option<crate::exchange::RetainedUsage> {
-    let mutation = exchange
-        .metrics
-        .prepare_usage_report(turn.provider(), report)
-        .ok()?;
-    Some(crate::exchange::RetainedUsage {
-        exchange_id: exchange.id.clone(),
-        turn_id: turn.id().to_owned(),
-        turn_count: exchange.turn.len(),
-        fingerprint: exchange.metrics.accounting_fingerprint(),
-        mutation,
-    })
-}
-
-fn observed_turn_at_predecessor<'exchange>(
-    exchange: &'exchange crate::exchange::Exchange,
-    address: &crate::provider::TurnAddress,
-    source_count: usize,
-    source_predecessor: Option<&str>,
-    item_count: usize,
-) -> Option<&'exchange crate::turn::Turn> {
-    if exchange.source_node_count() != source_count
-        || source_count
-            .checked_sub(1)
-            .and_then(|position| exchange.source_node(position))
-            .map(crate::exchange::ExchangeNode::id)
-            != source_predecessor
-    {
-        return None;
-    }
-    exchange
-        .turn_by_address(address)
-        .filter(|turn| turn.items().len() == item_count)
 }
 
 fn ticking(entry: &TimelineEntry) -> bool {
@@ -6204,7 +5669,7 @@ mod test {
         );
         assert_eq!(
             crate::codec::to_value(agents)?,
-            crate::codec::to_value(&super::super::running_agents(stream.entry_list(), false))?
+            crate::codec::to_value(super::super::running_agents(stream.entry_list(), false))?
         );
         Ok(())
     }
@@ -7295,6 +6760,7 @@ mod test {
                     call: output.call.clone(),
                     turn_id: output.turn_id.clone(),
                     offset: 0,
+                    preceding_digest: output.preceding_digest.clone(),
                     delta: "stale".into(),
                     bytes: 0,
                     characters: 0,

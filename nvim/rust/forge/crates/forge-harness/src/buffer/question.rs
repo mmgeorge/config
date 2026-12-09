@@ -1,4 +1,6 @@
-use crate::exchange::{ConversationSection, Exchange, ExchangeInput, ExchangeNode, InputIntent};
+#[cfg(test)]
+use crate::exchange::Exchange;
+use crate::exchange::{ConversationSection, ExchangeInput, ExchangeNode, InputIntent};
 use crate::plan::{
     PlanEventContent, PlanLifecycleKind, PlanQuestion, PlanQuestionResponse, PlanQuestionSet,
 };
@@ -36,6 +38,7 @@ pub(super) struct Clarification<'exchange> {
 }
 
 impl<'exchange> QuestionHistory<'exchange> {
+    #[cfg(test)]
     pub fn new(exchange: &'exchange Exchange) -> Self {
         let section = ConversationSection::whole(exchange);
         Self::scoped(section, &section.nodes().collect::<Vec<_>>())
@@ -444,8 +447,9 @@ mod tests {
             if identity == "color" {
                 exchange.node_list.push(ExchangeNode::ExchangeInput {
                     prompt: ExchangeInput {
-                        steering_observation_event_id: None,
+                        saved_steer_id: None,
                         adopted_attachments: None,
+                        steering_attachments: Vec::new(),
                         id: "intervening-input".into(),
                         question: None,
                         intent: InputIntent::user_text("Keep researching".into()),

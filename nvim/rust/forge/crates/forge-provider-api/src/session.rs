@@ -279,9 +279,9 @@ pub struct InvocationConfiguration {
 /// Retain one definitely-undelivered input without flattening its selected skill or question action.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveredInput {
-    /// Original logical input and delivery attempt accepted with this grouped prompt.
-    pub covered_input: crate::CoveredInput,
-    /// Earlier host input backed by positive proof that its prior attempt was not consumed.
+    /// Earlier native send covered by this prompt, when there was an independent attempt.
+    pub covered_input: Option<crate::CoveredInput>,
+    /// Earlier prepared input carried ahead of the current instruction.
     pub input: crate::forge::TurnInput,
     /// Files admitted with that exact earlier input.
     pub attachments: Arc<[crate::input::FileAttachment]>,
@@ -547,7 +547,7 @@ impl PromptRequest {
     pub fn input_coverage(&self) -> Vec<crate::CoveredInput> {
         self.recovered_inputs
             .iter()
-            .map(|input| input.covered_input.clone())
+            .filter_map(|input| input.covered_input.clone())
             .chain(std::iter::once(crate::CoveredInput::new(
                 self.submission_id.clone(),
                 self.attempt_id.clone(),

@@ -217,6 +217,7 @@ impl CommandQueue {
                     request,
                     sequence,
                     state,
+                    question_continuation: None,
                 };
                 let id = &record.request.id;
                 let response_log = CommandResponseLog {
@@ -699,7 +700,7 @@ impl CommandResponseLog<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::command::{CancelExchangeRequest, Command, CommandFailure, InputControl};
+    use super::super::command::{CancelExchangeRequest, Command, InputControl};
     use super::*;
 
     /// Create captured cancellation intent without any caller payload or native work.

@@ -95,11 +95,10 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-The v109 host opens a fresh `state/v109/` directory. It does not migrate or
-open v108 sessions, transcripts, or plans. Editors still running the old host
-can finish using their own store. `:ForgeHistoryClear` is optional and deletes
-history in unlocked versions. Persistent preferences and permissions stay
-outside the versioned store.
+The v110 host opens only `state/v110/`. v109 sessions, transcripts, and plans remain
+in `state/v109/`, which editors still running the v109 host can continue to use.
+`:ForgeHistoryClear` is optional and deletes history in unlocked versions.
+Persistent preferences and permissions stay outside the versioned store.
 
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 
@@ -829,6 +828,8 @@ A child's transcript names the child in its winbar: the child's own provider, mo
 
 The agents picker (`og` or `/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its task ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. A message sent with `Ctrl-G` waits in the child's inbox until its next task, because a running child cannot take it into its current turn. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
 
+After you stop the parent, Forge cancels its queued child assignments and collects its running children. Once collection finishes, the parent can assign new work to the same child conversations.
+
 Press `.` or `Enter` on a linked subagent row to open its timeline. Press `,` in the child timeline to return to the parent timeline at the position you left.
 
 `/agents on` and `/agents off` take effect at once: the picker's title shows the new setting, and a model that tries to start a child after `/agents off` is refused. Changing the setting while children run stops nothing; the children finish and report to the parent, and the model's own tool list changes when its next turn starts.
@@ -898,8 +899,7 @@ files containing NUL in their first 8 KiB are excluded from comparison and file
 restoration. The binary check runs during the existing read, without a separate
 file scan.
 
-`/fork [name]` opens a child timeline with a **Forked from …** row linking to the
-source. The child's own exchanges appear below that row. The provider continues
+`/fork [name]` opens a child with an empty Forge timeline. Its provider continues
 from the source conversation through the selected checkpoint. The child starts
 with its own task, question, and agent state. `/fork` and `/btw` require native
 fork support, which Antigravity lacks.
@@ -1045,8 +1045,9 @@ The latest exchange is available for browsing. **Before first exchange** rolls b
 whole conversation when the provider supports it.
 
 Choose **Conversation only** to keep current files or **Conversation and files** to restore
-the checkpoint from before the first removed exchange. Conversation-only
-rollback works without a file checkpoint. A steer the provider reads after a completed
+the closing checkpoint of the last exchange you keep. **Before first exchange**
+uses the first exchange's opening checkpoint. Conversation-only rollback works
+without a file checkpoint. A steer the provider reads after a completed
 answer opens a new exchange without resending the prompt. If the provider did not
 record a rewind point between the two exchanges, `/undo` marks that boundary
 unavailable. The list also includes the exchange of a
@@ -1153,7 +1154,9 @@ Reopen the command to refresh.
 Claude can report loaded and deferred MCP tools and the cost of skill listing
 entries. Copilot can report attributed skills and MCP servers. An observed
 instruction load or skill read identifies its original exchange. Codex and
-Antigravity show their last reported window usage when available. Codex MCP
+Antigravity show their last reported window usage when available. After reopening
+a session, the usage from the new host's provider binding appears once the
+provider reports it. Codex MCP
 schema estimates appear on the server row with a blank Share. Antigravity
 lists the selections Forge applied to the conversation.
 

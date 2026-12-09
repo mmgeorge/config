@@ -15,6 +15,7 @@ pub(crate) struct QuestionToolCall {
     scope: crate::provider::InvocationScope,
     call_id: forge_provider_api::control::ToolCallId,
     item_id: Option<forge_provider_api::ItemId>,
+    saved_tool_id: Option<i64>,
 }
 
 impl QuestionToolCall {
@@ -28,6 +29,7 @@ impl QuestionToolCall {
             scope,
             call_id,
             item_id,
+            saved_tool_id: None,
         }
     }
     /// Get the invocation whose current admission gate must authorize new effects.
@@ -41,6 +43,10 @@ impl QuestionToolCall {
     /// Identify the published tool independently of the callback receipt.
     pub(crate) fn item_id(&self) -> Option<&forge_provider_api::ItemId> {
         self.item_id.as_ref()
+    }
+    /// Get the committed tool row if its native observation has already reached the owner.
+    pub(crate) fn saved_tool_id(&self) -> Option<i64> {
+        self.saved_tool_id
     }
     /// Derive one durable operation identity across replay without trusting provider payload fields.
     pub(crate) fn operation_id(&self) -> QuestionOperationId {
@@ -381,14 +387,11 @@ impl QuestionCreation {
 
     /// Publish asynchronous questions only while the captured task/permission authority remains current.
     pub(super) fn publish(
-        self,
+        mut self,
         controller: &QuestionController,
         services: &super::services::OwnerServices,
     ) -> Result<Vec<QuestionId>, QuestionEventError> {
-        if let Some(ids) = self.replay(controller)? {
-            return Ok(ids);
-        }
-        self.validate_scope(services)?;
+        self.prepare_source(services)?;
         self.authority
             .commit(|| {
                 Ok(controller.ask_with_tool(
@@ -425,7 +428,7 @@ impl QuestionCreation {
                 .replay_tool_wait(ids)
                 .map_err(QuestionEventError::State);
         }
-        self.validate_scope(services)?;
+        self.prepare_source(services)?;
         if matches!(self.origin, QuestionCreationOrigin::Workflow)
             && controller
                 .snapshot()
@@ -450,8 +453,8 @@ impl QuestionCreation {
     }
 
     /// Reject foreign or completed source exchanges before any waiting destination or question is created.
-    fn validate_scope(
-        &self,
+    fn prepare_source(
+        &mut self,
         services: &super::services::OwnerServices,
     ) -> Result<(), QuestionEventError> {
         if !self.authority.belongs_to(&services.tasks) {
@@ -460,16 +463,24 @@ impl QuestionCreation {
         self.authority
             .validate_scope()
             .map_err(QuestionEventError::Authority)?;
-        let source = crate::storage::HistoryReader::current(&services.root)
-            .map_err(QuestionEventError::State)?
-            .load_exchange(self.exchange.as_str())
-            .map_err(QuestionEventError::State)?
+        let presentation = services.presentation.lock().map_err(|_| {
+            QuestionEventError::State(anyhow::anyhow!("session presentation lock poisoned"))
+        })?;
+        let source = presentation
+            .resident_exchange(self.exchange.as_str())
             .ok_or(QuestionEventError::TargetMissing)?;
         if source.session_id != services.observer.session_id() {
             return Err(QuestionEventError::ForeignScope);
         }
         if source.is_finished() {
             return Err(QuestionEventError::SourceFinished);
+        }
+        if let Some(call) = &mut self.call {
+            call.saved_tool_id = call.item_id().and_then(|item| {
+                source
+                    .tool_execution(call.scope().turn_id.as_str(), item.as_str())?
+                    .saved_tool_id()
+            });
         }
         Ok(())
     }

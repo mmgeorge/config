@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use rusqlite::{Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::{SqliteStore, event_store::question};
@@ -49,11 +49,11 @@ impl SqliteStore {
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         question::link_status_question(&transaction, session, &link, now_ms)?;
         transaction.commit()?;
-        return Ok(());
+        Ok(())
     }
 
     /// List links scoped to one session, worktree and base, in submission order.
     pub(crate) fn status_question_list(&self, session: &str, scope: Scope) -> Result<Vec<Link>> {
-        return question::status_links(&self.connection, session, &scope);
+        question::status_links(&self.connection, session, &scope)
     }
 }

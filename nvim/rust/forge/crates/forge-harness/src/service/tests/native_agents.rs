@@ -2,9 +2,8 @@
 
 use super::bootstrap::{initialize, service};
 use super::owner_transition::{settle_exchanges, submit_input};
-use crate::exchange::ExchangeOutcome;
+use crate::exchange::ExchangeState;
 use crate::provider::mock_response::MockResponseCommand;
-use crate::timeline::TimelineEntry;
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::time::Duration;
@@ -63,12 +62,15 @@ async fn native_subagent_does_not_admit_a_child_or_fail_the_root_turn() -> Resul
         let store = crate::storage::SqliteStore::open(&controller.data_root)?;
         let exchanges = store.list_exchange(&session_id)?;
         assert_eq!(
-            exchanges[0].finalization_outcome(),
-            Some(ExchangeOutcome::Complete),
+            exchanges[0].state(),
+            ExchangeState::Complete,
             "a native subagent failed its delegating turn"
         );
-        let agents = store.list_observed_agents(&session_id)?;
-        assert!(agents.is_empty(), "native subagent gained a stored agent");
+        let agents = controller.observer.snapshot()?.observed_agents;
+        assert!(
+            agents.is_empty(),
+            "native subagent became visible in the session snapshot"
+        );
         assert!(
             store.list_agent_task(&session_id)?.is_empty(),
             "native subagent gained an assignment"

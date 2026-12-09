@@ -116,12 +116,16 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     let mut projected: ExchangeMetrics = serde_json::from_value(before)?;
     let result = completion(Some(23), vec![invalid_alone, reset])?;
     let receipt = batch.prepare_usage_completion(&middle, &result)?;
+    let totals = batch.completion_measurements(&receipt);
     assert_eq!(receipt.records().count(), 2);
     assert_eq!(receipt.duration(), Some((0, Some(23))));
     assert!(batch.turn_usage(&middle).is_none());
     assert!(projected.project_usage_completion(&receipt).is_some());
     assert!(projected.project_usage_completion(&receipt).is_none());
     assert!(batch.project_usage_completion(&receipt).is_some());
+    assert_eq!(totals.tokens, batch.usage());
+    assert_eq!(totals.response_tokens, batch.reported_output_tokens);
+    assert_eq!(totals.response_duration_ms, batch.reported_response_ms);
     assert_eq!(
         serde_json::to_value(&projected)?,
         serde_json::to_value(&batch)?

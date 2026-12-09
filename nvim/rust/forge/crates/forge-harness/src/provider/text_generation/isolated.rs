@@ -391,6 +391,10 @@ impl api::ProviderHostEffects for IsolatedCallbacks {
 }
 
 /// Open temporary history, collect normalized final text, validate it, and always close.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the entry point takes separate provider, cancellation, and delivery capabilities"
+)]
 async fn generate(
     provider: Arc<dyn api::provider::Provider>,
     trace: Arc<dyn api::trace::ProviderTrace>,
@@ -599,6 +603,10 @@ async fn wait_for_input(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the invocation borrows its active operation, event stream, and validator independently"
+)]
 async fn invoke(
     provider: &dyn api::provider::Provider,
     operation: &OperationControl,

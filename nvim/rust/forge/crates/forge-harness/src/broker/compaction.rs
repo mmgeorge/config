@@ -8,6 +8,19 @@ pub(crate) enum CompactionProvenance {
     Automatic { turn_id: String },
 }
 
+/// Keep the latest standalone root compaction while it can affect live status.
+pub(super) struct StandaloneCompaction {
+    pub(super) id: String,
+    started_at_ms: Option<i64>,
+    display_at_ms: i64,
+}
+
+/// Keep committed notifications for the current owned native attempt.
+pub(super) struct ResidentOwnedCompaction {
+    record: CompactionRecord,
+    compaction: crate::provider::Compaction,
+}
+
 #[derive(Clone)]
 pub(crate) struct OwnedCompaction {
     provenance: CompactionProvenance,
@@ -22,7 +35,10 @@ pub(crate) struct OwnedCompaction {
 #[derive(Clone)]
 enum CompactionRecord {
     /// A session-wide row for compaction between turns.
-    Session(SessionEventRecord),
+    Session {
+        row_id: i64,
+        record: SessionEventRecord,
+    },
     /// A row inside the exchange the compaction stopped, which runs again afterwards.
     ///
     /// The row then sits where the turn stopped: above the output of the turn that runs again
@@ -125,13 +141,26 @@ impl HarnessBroker {
     fn settle_running_root_compactions(&mut self) -> Result<()> {
         let root_thread = crate::provider::ThreadOwner::root(&self.session.id).thread_id();
         let now_ms = self.clock.now_ms();
+        self.store.unconfirm_indexed_root_compactions(
+            &self.session.id,
+            root_thread.as_str(),
+            now_ms,
+        )?;
+        if self
+            .resident_owned_compaction
+            .as_ref()
+            .is_some_and(|resident| {
+                resident.compaction.thread_id == root_thread.as_str()
+                    && resident.compaction.state == crate::provider::CompactionState::Running
+            })
         {
-            return self.store.unconfirm_indexed_root_compactions(
-                &self.session.id,
-                root_thread.as_str(),
-                now_ms,
-            );
+            self.resident_owned_compaction = None;
         }
+        if let Some(compaction) = self.latest_standalone_compaction.as_mut() {
+            compaction.started_at_ms = None;
+        }
+        self.observer
+            .record_compaction_start(&self.session.id, None)
     }
 
     /// Validate native compaction prerequisites before interrupting current exchange work.
@@ -169,11 +198,7 @@ impl HarnessBroker {
             "This provider does not support automatic compaction"
         );
         policy.validate(self.session.context_usage.as_ref())?;
-        if self
-            .store
-            .latest_session_compaction_start(&self.session.id)?
-            .is_some()
-        {
+        if self.standalone_compaction_start().is_some() {
             return Ok(None);
         }
         if !policy.due(
@@ -182,19 +207,76 @@ impl HarnessBroker {
         ) {
             return Ok(None);
         }
-        let source = {
-            self.store
-                .indexed_automatic_compaction_source(&self.session.id)?
-        };
-        let Some((turn_id, native_compacted)) = source else {
+        let Some(source) = self.automatic_compaction_source.as_ref() else {
             return Ok(None);
         };
+        let turn_id = source.turn_id.clone();
+        let native_compacted = source.native_compacted;
         if self.session.last_compaction_turn.as_deref() == Some(turn_id.as_str()) {
             return Ok(None);
         }
+        self.store
+            .save_auto_compaction_attempt(&self.session.id, &self.client_id, &turn_id)?;
         self.session.last_compaction_turn = Some(turn_id.clone());
-        self.save_session()?;
         Ok((!native_compacted).then_some(turn_id))
+    }
+
+    /// Save the live turn and compaction facts that authorize later maintenance.
+    pub(super) fn record_automatic_compaction_source(&mut self, exchange: &Exchange) {
+        if exchange.session_id == self.session.id
+            && let Some(turn) = exchange.turn.last()
+        {
+            self.automatic_compaction_source = Some(crate::storage::AutomaticCompactionSource {
+                exchange_id: exchange.id.clone(),
+                turn_id: turn.provider().scope.turn_id.as_str().to_owned(),
+                native_compacted: exchange.compactions().any(|compaction| {
+                    matches!(
+                        compaction.state,
+                        crate::provider::CompactionState::Running
+                            | crate::provider::CompactionState::Completed
+                    )
+                }),
+            });
+        }
+    }
+
+    /// Update live root status after a standalone row commits.
+    pub(super) fn record_standalone_compaction(
+        &mut self,
+        record: &SessionEventRecord,
+    ) -> Result<()> {
+        let SessionEventKind::Compaction { compaction } = &record.detail else {
+            return Ok(());
+        };
+        if compaction.thread_id
+            == crate::provider::ThreadOwner::root(&self.session.id)
+                .thread_id()
+                .as_str()
+            && self
+                .latest_standalone_compaction
+                .as_ref()
+                .is_none_or(|latest| {
+                    latest.id == compaction.id || record.created_at_ms >= latest.display_at_ms
+                })
+        {
+            let started_at_ms = (compaction.state == crate::provider::CompactionState::Running)
+                .then_some(compaction.started_at_ms.unwrap_or(record.created_at_ms));
+            self.observer
+                .record_compaction_start(&self.session.id, started_at_ms)?;
+            self.latest_standalone_compaction = Some(StandaloneCompaction {
+                id: compaction.id.clone(),
+                started_at_ms,
+                display_at_ms: record.created_at_ms,
+            });
+        }
+        Ok(())
+    }
+
+    /// Read the standalone root compaction's clock without querying saved history.
+    pub(super) fn standalone_compaction_start(&self) -> Option<i64> {
+        self.latest_standalone_compaction
+            .as_ref()
+            .and_then(|compaction| compaction.started_at_ms)
     }
 
     /// Capture a compaction start and its provider job under the session owner.
@@ -249,19 +331,26 @@ impl HarnessBroker {
                 "threshold_tokens":self.session.auto_compaction.threshold_tokens,
             }),
         );
-        let interrupted = match interrupted {
-            Some(id) => self
-                .store
-                .load_exchange_metadata(id.as_str())?
-                .filter(|exchange| exchange.state() == crate::exchange::ExchangeState::Running),
-            None => None,
+        let interrupted = if let Some(id) = interrupted {
+            let presentation = self
+                .presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            if let Some(exchange) = presentation.unfinished_exchange().filter(|exchange| {
+                exchange.id == id.as_str()
+                    && exchange.state() == crate::exchange::ExchangeState::Running
+            }) {
+                self.store
+                    .open_indexed_restart_compaction(exchange, &compaction, now)?;
+                Some(id.clone())
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let record = match interrupted {
-            Some(exchange) => {
-                self.store
-                    .open_indexed_restart_compaction(&exchange, &compaction, now)?;
-                CompactionRecord::Exchange(exchange.id.into())
-            }
+            Some(exchange) => CompactionRecord::Exchange(exchange),
             None => {
                 let record = SessionEventRecord {
                     id: format!("{}:compaction:{}", self.session.id, compaction.id),
@@ -272,11 +361,18 @@ impl HarnessBroker {
                         compaction: compaction.clone().into(),
                     },
                 };
-                self.store.save_session_event(&record)?;
-                CompactionRecord::Session(record)
+                let row_id = self
+                    .store
+                    .open_resident_session_compaction(&record, &compaction)?;
+                self.record_standalone_compaction(&record)?;
+                CompactionRecord::Session { row_id, record }
             }
         };
         let task = self.task_controller.current()?.map(|task| task.permit());
+        self.resident_owned_compaction = Some(ResidentOwnedCompaction {
+            record: record.clone(),
+            compaction: compaction.clone(),
+        });
         let mut state = OwnedCompaction {
             provenance,
             provider_session_id,
@@ -334,12 +430,19 @@ impl HarnessBroker {
         &self,
         state: &OwnedCompaction,
     ) -> Result<Option<crate::provider::Compaction>> {
+        if let Some(resident) = self
+            .resident_owned_compaction
+            .as_ref()
+            .filter(|resident| resident.matches(&state.compaction))
+        {
+            return Ok(Some(resident.compaction.clone()));
+        }
         let matches = |compaction: &crate::provider::Compaction| {
             compaction.id == state.compaction.id
                 && compaction.thread_id == state.compaction.thread_id
         };
         Ok(match &state.record {
-            CompactionRecord::Session(record) => self
+            CompactionRecord::Session { record, .. } => self
                 .store
                 .load_session_event(&self.session.id, &record.id)?
                 .and_then(|event| match event.detail {
@@ -359,40 +462,181 @@ impl HarnessBroker {
 
     /// Write the attempt's current state to its row, replacing what notifications recorded.
     fn save_owned_compaction(&mut self, state: &mut OwnedCompaction) -> Result<()> {
+        if self
+            .retain_owned_compaction_progress(&state.compaction, self.clock.now_ms())?
+            .is_some()
+        {
+            return Ok(());
+        }
         match &mut state.record {
-            CompactionRecord::Session(record) => {
+            CompactionRecord::Session { record, .. } => {
                 record.detail = SessionEventKind::Compaction {
                     compaction: state.compaction.clone().into(),
                 };
-                self.store.save_session_event(record)
+                self.store.save_session_event(record)?;
+                self.record_standalone_compaction(record)?;
+                Ok(())
             }
-            CompactionRecord::Exchange(id) => {
-                return self
-                    .store
-                    .merge_indexed_restart_compaction(
-                        &self.session.id,
-                        id.as_str(),
-                        &state.compaction,
-                        self.clock.now_ms(),
-                    )
-                    .and_then(|retained| {
-                        anyhow::ensure!(
-                            retained,
-                            "the retained compaction attempt is missing from its exchange"
-                        );
-                        Ok(())
-                    });
-            }
+            CompactionRecord::Exchange(id) => self
+                .store
+                .merge_indexed_restart_compaction(
+                    &self.session.id,
+                    id.as_str(),
+                    &state.compaction,
+                    self.clock.now_ms(),
+                )
+                .and_then(|retained| {
+                    anyhow::ensure!(
+                        retained,
+                        "the retained compaction attempt is missing from its exchange"
+                    );
+                    Ok(())
+                }),
         }
+    }
+
+    /// Check whether a native observation targets the resident owned attempt.
+    pub(super) fn owns_resident_compaction(
+        &self,
+        observation: &crate::provider::Compaction,
+    ) -> bool {
+        self.resident_owned_compaction
+            .as_ref()
+            .is_some_and(|resident| resident.matches(observation))
+    }
+
+    /// Commit one observation against the resident attempt before publishing it.
+    pub(super) fn retain_owned_compaction_progress(
+        &mut self,
+        observation: &crate::provider::Compaction,
+        now: i64,
+    ) -> Result<Option<ExternalCompaction>> {
+        let Some(resident) = self
+            .resident_owned_compaction
+            .as_mut()
+            .filter(|resident| resident.matches(observation))
+        else {
+            return Ok(None);
+        };
+        let exchange_id = match &resident.record {
+            CompactionRecord::Session { .. } => None,
+            CompactionRecord::Exchange(id) => Some(id.as_str()),
+        };
+        resident.compaction = self.store.update_resident_compaction(
+            &self.session.id,
+            exchange_id,
+            &resident.compaction,
+            observation,
+            now,
+        )?;
+        match &mut resident.record {
+            CompactionRecord::Session { record, .. } => {
+                record.detail = SessionEventKind::Compaction {
+                    compaction: resident.compaction.clone().into(),
+                };
+                let record = record.clone();
+                self.record_standalone_compaction(&record)?;
+                Ok(Some(ExternalCompaction::Session {
+                    thread_id: observation.thread_id.clone(),
+                    operation_id: observation.id.clone(),
+                }))
+            }
+            CompactionRecord::Exchange(exchange) => Ok(Some(
+                ExternalCompaction::RestartedExchange(exchange.as_str().to_owned()),
+            )),
+        }
+    }
+
+    pub(super) fn publish_standalone_compaction(
+        &self,
+        thread_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<(BrokerSnapshot, TimelinePatch)>> {
+        let Some(resident) = self.resident_owned_compaction.as_ref().filter(|resident| {
+            resident.compaction.thread_id == thread_id && resident.compaction.id == operation_id
+        }) else {
+            return Ok(None);
+        };
+        let CompactionRecord::Session { row_id, .. } = &resident.record else {
+            return Ok(None);
+        };
+        let snapshot = self.observer.publish_resident(self)?;
+        let patch = self
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .publish_resident_compaction(
+                *row_id,
+                &resident.compaction,
+                snapshot.status.clone(),
+                self.observer.status_thoughts.load(Ordering::Relaxed),
+            )?;
+        Ok(Some((snapshot, patch)))
     }
 
     fn reconcile_owned_compaction(&mut self, state: &OwnedCompaction) -> Result<TimelinePatch> {
         match &state.record {
-            CompactionRecord::Session(_) => {
+            CompactionRecord::Session { .. } => {
                 self.reconcile_session_compaction(&state.compaction.thread_id, &state.compaction.id)
             }
-            CompactionRecord::Exchange(_) => self.reconcile_timeline(),
+            CompactionRecord::Exchange(id) => {
+                match self.publish_restart_compaction(id.as_str(), None)? {
+                    Some(patch) => Ok(patch),
+                    None => self.reconcile_timeline(),
+                }
+            }
         }
+    }
+
+    /// Publish a committed restart attempt from its owning exchange.
+    pub(super) fn publish_restart_compaction(
+        &mut self,
+        exchange_id: &str,
+        foreground: Option<&mut Exchange>,
+    ) -> Result<Option<TimelinePatch>> {
+        let Some(compaction) = self
+            .resident_owned_compaction
+            .as_ref()
+            .and_then(|resident| match &resident.record {
+                CompactionRecord::Exchange(id) if id.as_str() == exchange_id => {
+                    Some(resident.compaction.clone())
+                }
+                CompactionRecord::Exchange(_) | CompactionRecord::Session { .. } => None,
+            })
+        else {
+            return Ok(None);
+        };
+        if let Some(exchange) = foreground.filter(|exchange| exchange.id == exchange_id) {
+            let position = exchange.observe_compaction(compaction, self.clock.now_ms());
+            return self
+                .publish_exchange_compaction(exchange, position)
+                .map(Some);
+        }
+        let parked = self.exchange_runtime.as_mut().and_then(|runtime| {
+            if runtime
+                .parked
+                .as_ref()
+                .is_some_and(|exchange| exchange.id == exchange_id)
+            {
+                runtime.parked.take()
+            } else {
+                None
+            }
+        });
+        let Some(mut exchange) = parked else {
+            return Ok(None);
+        };
+        let position = exchange.observe_compaction(compaction, self.clock.now_ms());
+        let publication = if exchange.collection.take().is_some() {
+            self.present_admitted_interaction((*exchange).clone())
+        } else {
+            self.publish_exchange_compaction(&exchange, position)
+        };
+        self.exchange_runtime
+            .as_mut()
+            .expect("parked compaction retains its runtime")
+            .parked = Some(exchange);
+        publication.map(Some)
     }
 
     /// Save terminal evidence and apply metadata only while the owner remains current.
@@ -464,10 +708,16 @@ impl HarnessBroker {
                 state.provenance,
             ));
         }
-        self.apply_compaction_context(&state.compaction);
-        self.save_session()?;
-        let snapshot = self.snapshot()?;
-        let patch = self.reconcile_owned_compaction(&state)?;
+        self.apply_compaction_context(&state.compaction)?;
+        let (snapshot, patch) = match self
+            .publish_standalone_compaction(&state.compaction.thread_id, &state.compaction.id)?
+        {
+            Some(publication) => publication,
+            None => {
+                let patch = self.reconcile_owned_compaction(&state)?;
+                (self.observer.publish_resident(self)?, patch)
+            }
+        };
         let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Effects(vec![
             AppliedProviderEvent::Timeline(patch),
             AppliedProviderEvent::Update(SessionUpdate::ContextCompacted {
@@ -475,6 +725,12 @@ impl HarnessBroker {
             }),
         ]))?;
         Ok((delivery, None, state.provenance))
+    }
+}
+
+impl ResidentOwnedCompaction {
+    fn matches(&self, observation: &crate::provider::Compaction) -> bool {
+        self.compaction.id == observation.id && self.compaction.thread_id == observation.thread_id
     }
 }
 
@@ -573,12 +829,15 @@ pub(super) fn apply_compaction_evidence(
 
 impl HarnessBroker {
     /// Apply reported total context usage without replacing unrelated capability or runtime state.
-    pub(super) fn apply_compaction_context(&mut self, compaction: &crate::provider::Compaction) {
+    pub(super) fn apply_compaction_context(
+        &mut self,
+        compaction: &crate::provider::Compaction,
+    ) -> Result<()> {
         if compaction.state != crate::provider::CompactionState::Completed {
-            return;
+            return Ok(());
         }
         let Some(used) = compaction.result.context_tokens_after else {
-            return;
+            return Ok(());
         };
         let size = compaction
             .result
@@ -594,8 +853,11 @@ impl HarnessBroker {
         if let Some(size) = size
             && let Some(context) = ContextUsage::reported(used, size)
         {
+            self.observer
+                .record_context_usage(&self.session.id, Some(&context))?;
             self.session.context_usage = Some(context);
         }
+        Ok(())
     }
 }
 
@@ -610,6 +872,7 @@ mod tests {
             identity::{DocumentId, ViewId},
             width::WidthProfile,
         };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
@@ -630,15 +893,41 @@ mod tests {
                 WidthProfile::default(),
             )?;
         }
-        let (job, _started) =
-            broker.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
-        let mut completed = job.state.compaction.clone();
-        completed.state = crate::provider::CompactionState::Completed;
-        completed.result.context_tokens_after = Some(100);
-        let (_terminal, failure, _) = broker.commit_owned_compaction(CompactionResult {
-            state: job.state,
-            output: Ok(completed),
-        })?;
+        let writer = crate::storage::writer::HistoryWriter::for_root(data.path())?;
+        let reader = crate::storage::HistoryReader::current(data.path())?;
+        let install = |connection: &rusqlite::Connection| -> Result<()> {
+            connection.flush_prepared_statement_cache();
+            connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Select => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+            Ok(())
+        };
+        install(crate::storage::test::fixture_connection(&broker.store))?;
+        install(crate::storage::test::fixture_connection(&reader))?;
+        {
+            let connection = writer.connection()?;
+            install(&connection)?;
+        }
+        let settlement = (|| -> Result<_> {
+            let (job, _started) =
+                broker.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
+            let mut completed = job.state.compaction.clone();
+            completed.state = crate::provider::CompactionState::Completed;
+            completed.result.context_tokens_after = Some(100);
+            broker.commit_owned_compaction(CompactionResult {
+                state: job.state,
+                output: Ok(completed),
+            })
+        })();
+        crate::storage::test::fixture_connection(&broker.store)
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        crate::storage::test::fixture_connection(&reader)
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        writer
+            .connection()?
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        let (_terminal, failure, _) = settlement?;
         assert!(failure.is_none());
         assert_eq!(serde_json::to_value(&broker.capability)?, capability);
         assert!(broker.session.native_compact);

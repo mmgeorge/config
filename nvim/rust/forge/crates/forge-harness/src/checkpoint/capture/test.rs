@@ -293,8 +293,7 @@ fn repository() -> tempfile::TempDir {
 
 /// Compare submodule commit pointers without requiring their objects in the parent repository.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn check_identity_preserves_gitlinks_without_loading_submodule_commits() -> anyhow::Result<()>
-{
+async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> anyhow::Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
     let objects = ObjectStore::open(data.path())?;
@@ -314,12 +313,10 @@ async fn check_identity_preserves_gitlinks_without_loading_submodule_commits() -
         forge_git::checkpoint::tree_file(repository.path(), initial.tree.as_deref(), "submodule")?
             .unwrap();
     assert_eq!(baseline.mode, 0o160000);
-    let identity = initial.check_identity(&objects, None, &[])?;
-    assert!(initial.equivalent(&initial, &objects)?);
     let unchanged = checkpoint
         .capture(&objects, &repositories, "gitlink", 2)
         .await?;
-    assert_eq!(identity, unchanged.check_identity(&objects, None, &[])?);
+    assert!(initial.equivalent(&unchanged, &objects)?);
     forge_git::test_support::stage_gitlink(
         repository.path(),
         "submodule",
@@ -329,7 +326,6 @@ async fn check_identity_preserves_gitlinks_without_loading_submodule_commits() -
     let changed = checkpoint
         .capture(&objects, &repositories, "gitlink", 2)
         .await?;
-    assert_ne!(identity, changed.check_identity(&objects, None, &[])?);
     assert!(!initial.equivalent(&changed, &objects)?);
     assert_eq!(initial.changed_paths(&changed)?, vec!["submodule"]);
     let diff = checkpoint_diff(
@@ -379,9 +375,9 @@ fn check_identity_rejects_missing_file_blobs() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Committing verified bytes must not invalidate their check identity.
+/// Compare the same bytes across a checkpoint and its committed baseline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn check_identity_survives_committing_unchanged_worktree() -> anyhow::Result<()> {
+async fn checkpoint_equivalence_survives_committing_unchanged_worktree() -> anyhow::Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
     let objects = ObjectStore::open(data.path())?;
@@ -391,11 +387,10 @@ async fn check_identity_survives_committing_unchanged_worktree() -> anyhow::Resu
     let dirty = checkpoint
         .capture(&objects, &repositories, "checks", 1)
         .await?;
-    let identity = dirty.check_identity(&objects, None, &[])?;
     let repeated = checkpoint
         .capture(&objects, &repositories, "checks", 2)
         .await?;
-    assert_eq!(identity, repeated.check_identity(&objects, None, &[])?);
+    assert!(dirty.equivalent(&repeated, &objects)?);
     forge_git::test_support::stage_and_commit(
         repository.path(),
         &["tracked.txt"],
@@ -405,11 +400,6 @@ async fn check_identity_survives_committing_unchanged_worktree() -> anyhow::Resu
         .capture(&objects, &repositories, "checks", 3)
         .await?;
     assert!(dirty.equivalent(&committed, &objects)?);
-    assert_eq!(
-        identity,
-        committed.check_identity(&objects, None, &[])?,
-        "committing identical content invalidated verification"
-    );
     let engine = DiffEngine::new(Default::default(), 1);
     assert_eq!(
         checkpoint_diff(&objects, &repositories.reads, &engine, &dirty, &committed).await?,
@@ -420,7 +410,7 @@ async fn check_identity_survives_committing_unchanged_worktree() -> anyhow::Resu
     let changed = checkpoint
         .capture(&objects, &repositories, "checks", 4)
         .await?;
-    assert_ne!(identity, changed.check_identity(&objects, None, &[])?);
+    assert!(!committed.equivalent(&changed, &objects)?);
     Ok(())
 }
 

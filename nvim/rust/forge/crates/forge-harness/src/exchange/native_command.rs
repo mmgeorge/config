@@ -383,7 +383,7 @@ impl NativeCommandRun {
                         self.write_scope_change = true;
                         self.policy_baseline
                             .get_or_insert_with(|| broker.owner_policy_baseline());
-                        self.begin_write_scope(foreground, broker, services)
+                        self.begin_write_scope(foreground, services)
                     }
                     SettingsProgress::Committed { updates } => {
                         self.prepare_completion(broker, updates)
@@ -392,7 +392,7 @@ impl NativeCommandRun {
             }
             NativeCommandEvent::WriteScopeDrained(result) => {
                 result.map_err(OperationFailure::Domain)?;
-                self.begin_write_scope(foreground, broker, services)
+                self.begin_write_scope(foreground, services)
             }
             NativeCommandEvent::Compaction(event) => {
                 let NativeWork::Compaction(compaction) = &mut self.work else {
@@ -767,7 +767,6 @@ impl NativeCommandRun {
     fn begin_write_scope(
         &mut self,
         foreground: TurnStatus,
-        broker: &HarnessBroker,
         services: &OwnerServices,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         let wait = match &foreground {

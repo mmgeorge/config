@@ -80,19 +80,6 @@ impl ProviderTestSession {
         Self::with_permissions(registration, permissions, directory)
     }
 
-    /// Wrap a native provider around a session's own permission coordinator, as production does,
-    /// so approval timeouts leave their continuation feedback where the session reads it.
-    pub fn from_native_with_permissions(
-        native: Arc<super::fixture::EventFixtureProvider>,
-        permissions: Arc<harness::provider::approval::PermissionCoordinator>,
-    ) -> anyhow::Result<Self> {
-        Self::with_permissions(
-            native.registration(),
-            permissions,
-            Arc::new(tempfile::tempdir()?),
-        )
-    }
-
     fn with_permissions(
         registration: forge_providers::registry::RegisteredProvider,
         permissions: Arc<harness::provider::approval::PermissionCoordinator>,
@@ -217,32 +204,6 @@ impl ProviderTestSession {
                 }
             }
         }
-    }
-
-    /// Replace a failed owner through the production recovery path before another test request.
-    pub async fn recover(&self, owner: ThreadOwner) -> anyhow::Result<()> {
-        self.registry.owner(owner.clone()).await?.close().await?;
-        let inbox = self.registry.observer(owner.clone())?;
-        // This fixture replaces inbox delivery with its separately joined stream.
-        inbox.close();
-        loop {
-            match inbox.drain() {
-                Ok(events) if events.is_empty() => break,
-                Ok(_) => {}
-                Err(ProviderError::Observation(_)) => {
-                    break;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        self.registry.replace(owner.clone()).await?;
-        if let Some(previous) = self.owners.lock().await.remove(&owner)
-            && let Some(observer) = previous.observer.lock().await.take()
-        {
-            observer.await?;
-        }
-        self.owner(owner).await?;
-        Ok(())
     }
 
     /// Keep the engine and its idle observer alive independently of result waiters.

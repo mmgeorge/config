@@ -27,23 +27,35 @@ impl ExchangeDriver {
     ) -> Result<()> {
         use crate::exchange::check_result::DeliveryDeferral;
         let services = &env.services;
-        let Some(message) = services
-            .check_inbox
-            .snapshot()?
-            .messages
-            .into_iter()
-            .find(|message| {
-                !matches!(
-                    message.delivery(),
-                    crate::input::InputDelivery::Delivering | crate::input::InputDelivery::Accepted
-                )
-            })
+        if services.pending.is_empty() {
+            return Ok(());
+        }
+        let active_scope = match &state.foreground {
+            Some(foreground) => foreground.transaction.invocation_scope()?,
+            None => None,
+        };
+        let exchange_id = if let Some(scope) = &active_scope {
+            Some(scope.exchange_id.as_str().to_owned())
+        } else {
+            env.broker
+                .lock()
+                .await
+                .parked_exchange_id()
+                .map(str::to_owned)
+        };
+        let Some(exchange_id) = exchange_id else {
+            return Ok(());
+        };
+        let Some(message) = crate::exchange::check_result::pending(
+            services,
+            &exchange_id,
+            active_scope.as_ref(),
+            |id| self.steering.keys().any(|input| input.as_str() == id),
+        )?
         else {
             return Ok(());
         };
-        let reason = if message.delivery() != crate::input::InputDelivery::Queued {
-            Some(DeliveryDeferral::DeliveryUnresolved)
-        } else if closed
+        let reason = if closed
             || self.commands.has_pending()
             || self.commands.storage_unavailable()
             || state.command.is_some()
@@ -85,7 +97,7 @@ impl ExchangeDriver {
         let event = match services.execution.clone().try_acquire_owned() {
             Ok(execution) => OwnerEvent::InputOffer {
                 offer: InputDeliveryOffer {
-                    direct: None,
+                    direct: Some(Box::new(message)),
                     input,
                     execution,
                     control,
@@ -114,7 +126,7 @@ impl ExchangeDriver {
                 };
                 OwnerEvent::SteeringOffer {
                     offer: SteeringDeliveryOffer {
-                        direct: None,
+                        direct: Some(Box::new(message)),
                         input,
                         control,
                         order,
@@ -168,7 +180,6 @@ impl ExchangeDriver {
         } = state;
         match wake {
             Ok(Some(update)) => {
-                self.check_results.request();
                 publish_updates(
                     deferred_publications,
                     &mut self.commands,
@@ -407,7 +418,6 @@ impl ExchangeDriver {
                 tracing::info!(target: "forge::harness", event_name = "check_result.collected",
                     session_id, run_id = completion.run_id, succeeded = completion.outcome.is_ok(),
                     "Collected check run for result delivery");
-                self.check_results.request();
                 if check_scope.as_ref() != Some(&completion.scope) {
                     let _ = check_runs.retire_scope(&completion.scope);
                 }

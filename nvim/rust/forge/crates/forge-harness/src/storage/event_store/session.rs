@@ -5,19 +5,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     provider::ServiceTier,
     session::{
-        AccessPolicy, ApprovalMode, AutoCompaction, CheckShell, ContextUsage, HarnessSession,
-        InputTimeout, PlanExecutor, ProviderForkPoint, ProviderForkState, SessionPurpose,
+        AccessPolicy, ApprovalMode, AutoCompaction, CheckShell, HarnessSession, InputTimeout,
+        PlanExecutor, ProviderForkPoint, ProviderForkState, SessionPurpose,
     },
     settings::{PortableSettings, SettingsApplication},
     task::Task,
 };
 
-use super::{lineage, turn};
-
 pub(in crate::storage) mod observation;
 pub(super) mod record;
 mod repository;
-pub(crate) use repository::InheritedForkCheckpoint;
 pub(in crate::storage) use repository::{list_unowned, load as load_projection};
 
 const COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
@@ -45,11 +42,12 @@ pub(super) enum ForkState {
     },
 }
 
-/// Retain the immediate parent, inclusive history cutoff, and preparation independently.
+/// Retain the immediate parent, native turn pin, and preparation state.
 #[derive(Clone, Debug)]
 pub(super) struct ForkLineage {
     pub(super) parent_id: String,
-    pub(super) event_id: Option<i64>,
+    pub(super) source_turn_id: Option<i64>,
+    pub(super) copied_native_history: bool,
     pub(super) state: Option<ForkState>,
 }
 
@@ -141,7 +139,6 @@ pub(super) struct SessionRow {
 pub(super) struct SessionObservations {
     pub(super) lease_owner: Option<String>,
     pub(super) provider_checkpoint_id: Option<String>,
-    pub(super) context_usage: Option<ContextUsage>,
     pub(super) last_compaction_turn: Option<String>,
 }
 
@@ -172,7 +169,7 @@ impl SessionRow {
         settings.applied.resolved_model = None;
         settings.applied.effort = selection.reasoning_effort.clone();
         settings.applied.context_window = selection.context_window.clone();
-        settings.applied.service_tier = selection.service_tier.clone();
+        settings.applied.service_tier = selection.service_tier;
         settings.applied.access = selection.access.clone();
         settings.applied.approval_mode = selection.approval_mode;
         Ok(Self {
@@ -238,7 +235,8 @@ impl SessionRow {
             Some(ForkLineage {
                 parent_id,
                 state: Some(state),
-                event_id: _,
+                source_turn_id: _,
+                copied_native_history: _,
             }) => state.into_projection(parent_id),
             _ => ProviderForkState::Ready,
         };
@@ -265,7 +263,6 @@ impl SessionRow {
         let SessionObservations {
             lease_owner,
             provider_checkpoint_id,
-            context_usage,
             last_compaction_turn,
         } = observations;
         HarnessSession {
@@ -302,7 +299,7 @@ impl SessionRow {
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
             lease_owner,
-            context_usage,
+            context_usage: None,
             last_compaction_turn,
         }
     }
@@ -366,30 +363,26 @@ pub(super) fn create(transaction: &Connection, session: &SessionRow) -> Result<(
         );
         settings.overrides = settings_overrides(transaction, &fork.parent_id)?;
         settings.application = None;
-        Some(match (&fork.state, fork.event_id) {
-            (Some(ForkState::WaitingForTurn { turn_id }), None) => {
-                let requested = requested_turn(transaction, turn_id)?;
-                validate_visible_event(transaction, &fork.parent_id, &requested.0, requested.1)?;
-                ForkRecord::WaitingForTurn {
-                    source_turn_id: super::admission::row_id(turn_id)?,
-                }
+        Some(match (&fork.state, fork.source_turn_id) {
+            (Some(ForkState::WaitingForTurn { turn_id }), Some(source_turn_id)) => {
+                ensure!(
+                    super::admission::row_id(turn_id)? == source_turn_id,
+                    "waiting fork has mismatched turn identities"
+                );
+                validate_turn_owner(transaction, &fork.parent_id, source_turn_id)?;
+                ForkRecord::WaitingForTurn { source_turn_id }
             }
-            (Some(ForkState::Preparing { point }), Some(event_id)) => {
+            (Some(ForkState::Preparing { point }), source_turn_id) => {
                 validate_native_point(point)?;
-                let (owner, source_turn_id): (String, i64) = transaction.query_row(
-                    "SELECT session_id, turn_id FROM session_event WHERE event_id = ?1 AND kind = 'turn_finished'",
-                    [event_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                ).context("fork cutoff must name a turn finish")?;
-                validate_visible_event(transaction, &fork.parent_id, &owner, event_id)?;
+                if let Some(source_turn_id) = source_turn_id {
+                    validate_turn_owner(transaction, &fork.parent_id, source_turn_id)?;
+                }
                 ForkRecord::Preparing {
                     source_turn_id,
                     point: point.clone(),
                 }
             }
-            (None, None) => ForkRecord::Ready {
-                source_turn_id: None,
-            },
+            (None, None) => ForkRecord::Ready,
             _ => anyhow::bail!("invalid initial fork boundary"),
         })
     } else {
@@ -486,8 +479,8 @@ pub(super) fn set_task(
 
 /// Publish applied settings after provider reconfiguration, preserving an established conversation.
 ///
-/// Before native turn resolution, a provisional conversation can be replaced. A fork with an
-/// inherited cutoff already has established history.
+/// Before native turn resolution, a provisional conversation can be replaced. A fork with a
+/// selected source turn or copied native history already has established history.
 pub(super) fn set_settings(
     connection: &Connection,
     id: &str,
@@ -507,20 +500,20 @@ pub(super) fn set_settings(
          WHERE id = ?1 AND deleted = 0
            AND (provider_thread_id IS ?3 OR NOT EXISTS (SELECT 1 FROM fork WHERE session_id = ?1 AND state <> 0))
            AND (provider_thread_id IS ?3 OR provider_thread_id IS NULL OR (
-               NOT EXISTS (SELECT 1 FROM fork WHERE session_id = ?1 AND source_turn_id IS NOT NULL) AND NOT EXISTS (
-                   SELECT 1 FROM session_event WHERE session_id = ?1 AND kind = 'turn_resolved'
-               ) AND NOT EXISTS (
-                   SELECT 1 FROM session_event WHERE session_id = ?1 AND (
-                       (kind = 'turn_finished' AND json_extract(details, '$.checkpoint_id') IS NOT NULL)
-                       OR (kind = 'turn_collected' AND json_extract(details, '$.result.checkpoint_id') IS NOT NULL)
-                   )
+               NOT EXISTS (SELECT 1 FROM fork WHERE session_id = ?1
+                   AND (source_turn_id IS NOT NULL OR state = ?5))
+               AND NOT EXISTS (
+                   SELECT 1 FROM exchange JOIN turn ON turn.exchange_id = exchange.id
+                   WHERE exchange.session_id = ?1
+                     AND (turn.native_turn_id IS NOT NULL OR turn.provider_boundary_id IS NOT NULL)
                )
            ))",
         params![
             id,
             serde_json::to_string(&settings.applied)?,
             provider_thread_id,
-            now_ms
+            now_ms,
+            super::state_code::StateCode(record::ForkState::ReadyCopied),
         ],
     )?;
     ensure!(
@@ -610,63 +603,36 @@ pub(super) fn mark_deleted(connection: &Connection, id: &str, now_ms: i64) -> Re
     )? == 1)
 }
 
-/// Pin the exact selected finish and its recovered native checkpoint in one update.
-///
-/// The provider must supply the source native conversation. A missing finish, mismatched or
-/// invisible finish, or missing checkpoint leaves the child preparing for the same turn.
-pub(super) fn publish_fork_cutoff(
+/// Publish the native point read from the child's pinned turn in this transaction.
+pub(super) fn publish_fork_boundary(
     transaction: &Connection,
     id: &str,
-    turn_id: &str,
-    source_thread_id: &str,
+    source_turn_id: i64,
+    point: ProviderForkPoint,
     now_ms: i64,
-) -> Result<i64> {
+) -> Result<()> {
     ensure!(
         !transaction.is_autocommit(),
         "fork publication requires a write transaction"
     );
-    let fork = waiting_fork(transaction, id, turn_id)?;
-    let (owner, request_event_id, exchange_id) = requested_turn(transaction, turn_id)?;
-    let finish = lineage::turn_finish(transaction, turn_id)?
-        .with_context(|| format!("turn {turn_id} has no finish"))?;
-    ensure!(
-        finish.session_id == owner
-            && finish.exchange_id == exchange_id
-            && finish.event_id > request_event_id,
-        "finish {} does not match pinned turn {turn_id}",
-        finish.event_id,
-    );
-    validate_visible_event(
-        transaction,
-        &fork.parent_id,
-        &finish.session_id,
-        finish.event_id,
-    )?;
-    let checkpoint = finish
-        .native_checkpoint(transaction)?
-        .context("pinned turn has no usable checkpoint")?;
-    let point = ProviderForkPoint {
-        provider_session_id: Some(source_thread_id.to_owned()),
-        checkpoint_id: Some(checkpoint.into()),
-    };
+    waiting_fork(transaction, id, source_turn_id)?;
     validate_native_point(&point)?;
     record::update_fork(
         transaction,
         id,
         &ForkRecord::Preparing {
-            source_turn_id: super::admission::row_id(turn_id)?,
+            source_turn_id: Some(source_turn_id),
             point,
         },
     )?;
-    touch_fork(transaction, id, now_ms)?;
-    Ok(finish.event_id)
+    touch_fork(transaction, id, now_ms)
 }
 
 /// Record why a pinned turn could not supply a native boundary, preserving its selection.
 pub(super) fn fail_pending_fork(
     transaction: &Connection,
     id: &str,
-    turn_id: &str,
+    source_turn_id: i64,
     message: String,
     now_ms: i64,
 ) -> Result<()> {
@@ -674,12 +640,12 @@ pub(super) fn fail_pending_fork(
         !transaction.is_autocommit(),
         "fork failure requires a write transaction"
     );
-    waiting_fork(transaction, id, turn_id)?;
+    waiting_fork(transaction, id, source_turn_id)?;
     record::update_fork(
         transaction,
         id,
         &ForkRecord::TurnUnavailable {
-            source_turn_id: super::admission::row_id(turn_id)?,
+            source_turn_id,
             error: message,
         },
     )?;
@@ -720,12 +686,7 @@ pub(super) fn settle_native_fork(
                 !provider_thread_id.trim().is_empty(),
                 "native conversation identity is empty"
             );
-            (
-                Some(provider_thread_id),
-                ForkRecord::Ready {
-                    source_turn_id: Some(source_turn_id),
-                },
-            )
+            (Some(provider_thread_id), ForkRecord::ReadyCopied)
         }
         NativeForkOutcome::Failed { message } => (
             None,
@@ -754,45 +715,34 @@ fn touch_fork(transaction: &Connection, id: &str, now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-fn waiting_fork(transaction: &Connection, id: &str, turn_id: &str) -> Result<ForkLineage> {
-    let fork = get(transaction, id)?
-        .and_then(|session| session.fork)
-        .with_context(|| format!("session {id} has no active fork lineage"))?;
+fn waiting_fork(transaction: &Connection, id: &str, source_turn_id: i64) -> Result<()> {
+    let record = record::fork(transaction, id)?.context("session has no fork preparation")?;
+    let pinned = match record {
+        ForkRecord::WaitingForTurn { source_turn_id }
+        | ForkRecord::TurnUnavailable { source_turn_id, .. } => Some(source_turn_id),
+        ForkRecord::Ready
+        | ForkRecord::ReadyCopied
+        | ForkRecord::Preparing { .. }
+        | ForkRecord::Failed { .. } => None,
+    };
     ensure!(
-        fork.event_id.is_none()
-            && matches!(
-                fork.state.as_ref(),
-                Some(ForkState::WaitingForTurn { turn_id: pinned }
-                    | ForkState::TurnUnavailable { turn_id: pinned, .. }) if pinned == turn_id
-            ),
-        "session {id} is not waiting for pinned turn {turn_id}",
+        pinned == Some(source_turn_id),
+        "session {id} is not waiting for pinned turn {source_turn_id}",
     );
-    Ok(fork)
+    Ok(())
 }
 
-fn requested_turn(connection: &Connection, turn_id: &str) -> Result<(String, i64, String)> {
-    connection
-        .query_row(
-            "SELECT session_id, event_id, exchange_id FROM session_event
-         WHERE turn_id = ?1 AND kind = 'turn_requested'
-             AND kind IN ('turn_requested', 'turn_resolved', 'turn_finished')",
-            [super::admission::row_id(turn_id)?],
-            |row| Ok((row.get(0)?, row.get(1)?, super::admission::read_id(row, 2)?)),
-        )
-        .with_context(|| format!("find request for pinned turn {turn_id}"))
-}
-
-fn validate_visible_event(
-    connection: &Connection,
-    parent: &str,
-    owner: &str,
-    event_id: i64,
-) -> Result<()> {
+fn validate_turn_owner(connection: &Connection, session: &str, turn_id: i64) -> Result<()> {
+    let owned = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+         WHERE turn.id = ?1 AND exchange.session_id = ?2
+           AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL)",
+        params![turn_id, session],
+        |row| row.get::<_, bool>(0),
+    )?;
     ensure!(
-        lineage::visible_ranges(connection, parent)?
-            .iter()
-            .any(|range| { range.session_id == owner && event_id <= range.through_event_id }),
-        "fork boundary {event_id} is outside the visible history of session {parent}",
+        owned,
+        "turn {turn_id} is outside session {session}'s visible history"
     );
     Ok(())
 }
@@ -835,16 +785,10 @@ fn with_fork(connection: &Connection, mut session: SessionRow) -> Result<Session
     };
     let fork =
         record::fork(connection, &session.id)?.context("session has no required fork record")?;
-    let event_id = fork
-        .inherited_turn()
-        .map(|turn_id| {
-            lineage::turn_finish(connection, &turn_id.to_string())?
-                .map(|finish| finish.event_id)
-                .context("fork source turn has no retained finish")
-        })
-        .transpose()?;
+    let source_turn_id = fork.source_turn();
+    let copied_native_history = fork == ForkRecord::ReadyCopied;
     let state = match fork {
-        ForkRecord::Ready { .. } => None,
+        ForkRecord::Ready | ForkRecord::ReadyCopied => None,
         ForkRecord::WaitingForTurn { source_turn_id } => Some(ForkState::WaitingForTurn {
             turn_id: source_turn_id.to_string(),
         }),
@@ -863,7 +807,8 @@ fn with_fork(connection: &Connection, mut session: SessionRow) -> Result<Session
     };
     session.fork = Some(ForkLineage {
         parent_id: parent_id.to_owned(),
-        event_id,
+        source_turn_id,
+        copied_native_history,
         state,
     });
     Ok(session)

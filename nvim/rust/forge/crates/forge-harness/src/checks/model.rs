@@ -734,6 +734,7 @@ impl PreparedCheckRun {
     }
 }
 
+#[cfg(test)]
 impl CommandCheck<CheckCommand> {
     pub(crate) fn into_record(self) -> CommandCheck {
         self.map_context(Some)

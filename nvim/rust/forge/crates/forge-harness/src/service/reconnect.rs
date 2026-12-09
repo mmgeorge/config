@@ -1,9 +1,8 @@
-//! Return a coherent owner snapshot and acknowledge its retained publication page only after output admission.
+//! Return a coherent owner snapshot before releasing its output lease.
 
 use super::*;
-use std::num::NonZeroU16;
 
-/// Send one bounded retained page without allowing partial output to acknowledge unseen events.
+/// Send the current state before attaching the reconnecting transport to live notifications.
 pub(super) async fn respond(
     controller: &SessionController,
     request: Request,
@@ -24,12 +23,7 @@ pub(super) async fn respond(
             }
         },
     };
-    let limit = NonZeroU16::new(128).expect("reconnect page limit is positive");
-    let snapshot = match controller
-        .exchange_owner
-        .reconnect_snapshot(cursor, limit)
-        .await
-    {
+    let snapshot = match controller.exchange_owner.reconnect_snapshot(cursor).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             sink.send_response(Response::failure(

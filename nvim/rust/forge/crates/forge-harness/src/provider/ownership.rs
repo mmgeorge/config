@@ -12,41 +12,16 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub(crate) struct ObservedAgentAssociation {
     binding_id: BindingId,
-    agent_id: AgentId,
-    parent_agent_id: Option<AgentId>,
-    parent: InvocationScope,
-    thread_id: Option<ThreadId>,
-    owner: Option<ThreadOwner>,
-    turn: Option<InvocationScope>,
+    turn: InvocationScope,
 }
 impl ObservedAgentAssociation {
     /// Get the exact original native binding generation.
     pub(crate) fn binding_id(&self) -> &BindingId {
         &self.binding_id
     }
-    /// Get the registered observed agent identity.
-    pub(crate) fn agent_id(&self) -> &AgentId {
-        &self.agent_id
-    }
-    /// Get a positively observed parent agent relationship without inferring it from a turn owner.
-    pub(crate) fn parent_agent_id(&self) -> Option<&AgentId> {
-        self.parent_agent_id.as_ref()
-    }
-    /// Get the original trusted delegating invocation.
-    pub(crate) fn parent(&self) -> &InvocationScope {
-        &self.parent
-    }
-    /// Get the positively associated child conversation when it has been learned.
-    pub(crate) fn thread_id(&self) -> Option<&ThreadId> {
-        self.thread_id.as_ref()
-    }
-    /// Get the positively registered child owner without selecting any response cycle.
-    pub(crate) fn owner(&self) -> Option<&ThreadOwner> {
-        self.owner.as_ref()
-    }
     /// Get only the explicitly requested registered child invocation; never select current work.
-    pub(crate) fn turn(&self) -> Option<&InvocationScope> {
-        self.turn.as_ref()
+    pub(crate) fn turn(&self) -> &InvocationScope {
+        &self.turn
     }
 }
 
@@ -113,43 +88,6 @@ impl OwnershipRegistry {
             super::bridge::NativeBindingStatus::Active
         })
     }
-    /// Capture immutable registered child metadata for a later host consumer.
-    pub(super) fn observed_agent(
-        &self,
-        agent_id: &AgentId,
-        turn_id: Option<&TurnId>,
-    ) -> Result<ObservedAgentAssociation, EventDeliveryError> {
-        let parent = self
-            .agents
-            .get(agent_id)
-            .and_then(EventScope::invocation)
-            .cloned()
-            .ok_or_else(|| conflict())?;
-        let thread_id = self.agent_threads.get(agent_id).cloned();
-        let turn = match turn_id {
-            Some(turn_id) => {
-                let original = self.turns.get(turn_id).ok_or_else(|| conflict())?;
-                if thread_id.as_ref() != Some(&original.thread_id) {
-                    return Err(conflict());
-                }
-                Some(original.scope.clone())
-            }
-            None => None,
-        };
-        Ok(ObservedAgentAssociation {
-            binding_id: self.binding.clone(),
-            agent_id: agent_id.clone(),
-            parent_agent_id: self.parent_agents.get(agent_id).cloned(),
-            parent,
-            owner: thread_id
-                .as_ref()
-                .and_then(|thread| self.child_owners.get(thread))
-                .cloned(),
-            thread_id,
-            turn,
-        })
-    }
-
     /// Resolve one child by its exact registered thread and original turn.
     pub(super) fn observed_child(
         &self,
@@ -161,33 +99,18 @@ impl OwnershipRegistry {
             .iter()
             .find_map(|(agent, original)| (original == thread).then_some(agent))
             .ok_or_else(|| conflict())?;
-        self.observed_agent(agent, Some(turn))
-    }
-
-    /// Validate one child scope against its positively known original delegating invocation.
-    pub(super) fn validate_child(
-        &self,
-        parent: &InvocationScope,
-        address: &forge_provider_api::TurnAddress,
-    ) -> Result<ObservedAgentAssociation, EventDeliveryError> {
-        let agent = self
-            .agent_threads
-            .iter()
-            .find_map(|(agent, thread)| (thread == &address.thread_id).then_some(agent))
+        self.agents
+            .get(agent)
+            .and_then(EventScope::invocation)
             .ok_or_else(|| conflict())?;
-        if self.retired_agents.contains(agent)
-            || self
-                .turns
-                .get(&address.turn_id)
-                .is_none_or(|turn| turn.completed)
-        {
+        let original = self.turns.get(turn).ok_or_else(|| conflict())?;
+        if thread != &original.thread_id {
             return Err(conflict());
         }
-        let proof = self.observed_agent(agent, Some(&address.turn_id))?;
-        if proof.parent() != parent || proof.turn() != Some(&address.scope) {
-            return Err(conflict());
-        }
-        Ok(proof)
+        Ok(ObservedAgentAssociation {
+            binding_id: self.binding.clone(),
+            turn: original.scope.clone(),
+        })
     }
 
     /// Retain a preparing invocation before the adapter may dispatch native work.
@@ -682,39 +605,4 @@ fn item_kind(event: &forge_provider_api::message::ItemEvent) -> Option<ItemKind>
 #[track_caller]
 fn conflict() -> EventDeliveryError {
     EventDeliveryError::Observation(forge_provider_api::ObservationFailure::ownership_conflict())
-}
-/// Build native-child test proofs through actual parent, thread, and turn registration.
-#[cfg(test)]
-pub(crate) fn observed_agent_fixture(
-    binding: BindingId,
-    root: InvocationScope,
-    registrations: Vec<(
-        AgentId,
-        forge_provider_api::agent::AgentDescription,
-        Option<forge_provider_api::TurnAddress>,
-    )>,
-    target: AgentId,
-    turn: Option<TurnId>,
-) -> Result<ObservedAgentAssociation, EventDeliveryError> {
-    let mut registry =
-        OwnershipRegistry::new(binding.clone(), root.owner().clone(), Default::default());
-    registry.prepare(root)?;
-    for (agent_id, description, address) in registrations {
-        registry.resolve(
-            &binding,
-            &ProviderEvent::Agent {
-                agent_id,
-                event: AgentEvent::Lifecycle {
-                    event: AgentLifecycleEvent::Started {
-                        agent: description.into(),
-                        state: forge_provider_api::agent::AgentActiveState::Starting,
-                    },
-                },
-            },
-        )?;
-        if let Some(address) = address {
-            registry.admit_observed(address)?;
-        }
-    }
-    registry.observed_agent(&target, turn.as_ref())
 }

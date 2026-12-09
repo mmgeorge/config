@@ -14,11 +14,9 @@ use crate::provider::HarnessEvent;
 pub(crate) enum ObservationEnd {
     Collected {
         reason: super::OwnerCloseReason,
-        retired_binding: Option<forge_provider_api::BindingId>,
     },
     Lost {
         failure: forge_provider_api::lifecycle::ObservationFailure,
-        retired_binding: Option<forge_provider_api::BindingId>,
     },
 }
 
@@ -87,29 +85,18 @@ impl SessionObservationInbox {
         if !self.is_closed() {
             return None;
         }
-        let retired_binding = self
-            .retired_binding
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         if let Some(failure) = self
             .failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
         {
-            return Some(ObservationEnd::Lost {
-                failure,
-                retired_binding,
-            });
+            return Some(ObservationEnd::Lost { failure });
         }
         self.collected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map(|reason| ObservationEnd::Collected {
-                reason,
-                retired_binding,
-            })
+            .map(|reason| ObservationEnd::Collected { reason })
     }
 
     /// Get the last accepted native availability boundary, without treating it as collection proof.
@@ -908,8 +895,8 @@ mod tests {
                 approval_mode: crate::session::ApprovalMode::Ask,
                 provider_session_id: None,
                 submission: None,
-                acknowledged_child_reports: Vec::new(),
-                child_report_delivery_ids: Vec::new(),
+                pending_inputs: Default::default(),
+                pending_message_ids: Vec::new(),
                 recovered_input: Default::default(),
                 control_context: None,
                 child_agent: None,

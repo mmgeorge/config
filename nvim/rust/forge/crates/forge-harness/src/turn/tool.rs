@@ -1,3 +1,4 @@
+use super::ToolOutputText;
 use crate::provider::ScopeOwner;
 use crate::provider::{ProviderChangeSet, ToolOutcome, TurnAddress};
 use forge_provider_api::{
@@ -5,8 +6,8 @@ use forge_provider_api::{
     ToolInputUpdate, ToolItemEvent,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 /// Preserve native tool lifecycle independently of display text.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -62,6 +63,8 @@ pub struct ToolCall {
     pub failed: bool,
     pub change: ProviderChangeSet,
     state: ToolState,
+    #[serde(skip)]
+    saved_diagnostic: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,46 +136,20 @@ impl TryFrom<ToolCallWire> for ToolCall {
             failed,
             change,
             state,
+            saved_diagnostic: None,
         })
     }
 }
 
 impl ToolCall {
-    /// Borrow the stored tool projection. The output body belongs to its chunk stream.
-    pub(crate) fn history_metadata(&self) -> impl Serialize + '_ {
-        #[derive(Serialize)]
-        struct Projection<'a> {
-            started_at_ms: Option<i64>,
-            completed_at_ms: Option<i64>,
-            started_active_ms: Option<u64>,
-            completed_active_ms: Option<u64>,
-            checklist_item_id: Option<&'a str>,
-            id: &'a str,
-            kind: &'a str,
-            title: &'a str,
-            command_shell: Option<&'a str>,
-            output: &'static str,
-            status: &'a str,
-            failed: bool,
-            change: &'a ProviderChangeSet,
-            state: ToolState,
-        }
-        Projection {
-            started_at_ms: self.started_at_ms,
-            completed_at_ms: self.completed_at_ms,
-            started_active_ms: self.started_active_ms,
-            completed_active_ms: self.completed_active_ms,
-            checklist_item_id: self.checklist_item_id.as_deref(),
-            id: &self.id,
-            kind: &self.kind,
-            title: &self.title,
-            command_shell: self.command_shell.as_deref(),
-            output: "",
-            status: &self.status,
-            failed: self.failed,
-            change: &self.change,
-            state: self.state,
-        }
+    /// Get the diagnostic persisted with historical tool display facts.
+    pub(crate) fn saved_diagnostic(&self) -> Option<&str> {
+        self.saved_diagnostic.as_deref()
+    }
+
+    /// Restore the saved display diagnostic independently of the native result.
+    pub(crate) fn set_saved_diagnostic(&mut self, diagnostic: Option<String>) {
+        self.saved_diagnostic = diagnostic;
     }
 
     /// Create a host-generated tool display record from an explicit typed lifecycle.
@@ -199,6 +176,7 @@ impl ToolCall {
             failed: state == ToolState::Failed,
             change: Default::default(),
             state,
+            saved_diagnostic: None,
         }
     }
     /// Copy heading metadata without retaining output or file-change payloads.
@@ -218,6 +196,7 @@ impl ToolCall {
             failed: self.failed,
             change: Default::default(),
             state: self.state,
+            saved_diagnostic: self.saved_diagnostic.clone(),
         }
     }
     /// Get observed execution time, frozen at the first terminal observation.
@@ -252,7 +231,7 @@ impl ToolCall {
 }
 
 /// Store tool items in admission order under checked normalized identities.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(try_from = "ToolStoreWire")]
 pub struct ToolStore {
     order: Vec<ItemId>,
@@ -282,9 +261,10 @@ pub(crate) enum ToolMetadataChange {
         descriptor: Arc<ToolDescriptor>,
     },
     InputAppended {
-        bytes: usize,
+        prefix: ToolOutputText,
+        delta: String,
     },
-    InputReplaced(String),
+    InputReplaced(ToolOutputText),
     Arguments(Arc<ToolDescriptor>),
     Changes(ProviderChangeSet),
 }
@@ -305,9 +285,10 @@ impl ToolMetadataChange {
                 title: tool.title.clone(),
                 descriptor: Arc::clone(&execution.descriptor),
             },
-            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(_))) => {
+            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(delta))) => {
                 Self::InputAppended {
-                    bytes: execution.input.len(),
+                    prefix: execution.input.clone(),
+                    delta: delta.clone(),
                 }
             }
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Replace(_))) => {
@@ -346,8 +327,12 @@ impl ToolMetadataChange {
             Self::Title { title, descriptor } => {
                 tool.title == *title && execution.descriptor.title == descriptor.title
             }
-            Self::InputAppended { bytes } => execution.input.len() == *bytes,
-            Self::InputReplaced(input) => execution.input == *input,
+            Self::InputAppended { prefix, .. } => {
+                execution.input.len() == prefix.len() && execution.input.digest() == prefix.digest()
+            }
+            Self::InputReplaced(input) => {
+                execution.input.len() == input.len() && execution.input.digest() == input.digest()
+            }
             Self::Arguments(descriptor) => execution.descriptor.arguments == descriptor.arguments,
             Self::Changes(changes) => tool.change == *changes,
         }
@@ -493,12 +478,14 @@ pub struct ToolExecution {
     pub address: TurnAddress,
     pub item_id: ItemId,
     pub descriptor: Arc<ToolDescriptor>,
-    pub input: String,
+    pub input: ToolOutputText,
     pub outcome: Option<ToolOutcome>,
     kind: ToolKind,
     initial_descriptor: Arc<ToolDescriptor>,
     final_snapshot: Option<Arc<ToolCompletionEvidence>>,
     lifetime: ToolExecutionLifetime,
+    #[serde(skip)]
+    saved_tool_id: OnceLock<i64>,
 }
 
 /// Preserve exact native completion identity without duplicating its saved output bytes.
@@ -524,71 +511,6 @@ impl From<&ToolCompletion> for ToolCompletionEvidence {
     }
 }
 
-/// Certify the indexed tool fields consumed or replaced by a native transition.
-#[derive(Debug)]
-pub(crate) struct ToolTransitionPredecessor {
-    state: ToolState,
-    started_at_ms: Option<i64>,
-    started_active_ms: Option<u64>,
-    completed_at_ms: Option<i64>,
-    completed_active_ms: Option<u64>,
-    lifetime: ToolExecutionLifetime,
-    outcome: Option<ToolOutcome>,
-    has_final_snapshot: bool,
-    metadata: Option<ToolMetadataChange>,
-    completion_changes: Option<ProviderChangeSet>,
-}
-
-impl ToolTransitionPredecessor {
-    /// Capture the retained lifecycle and the exact metadata that evidence can replace.
-    pub(crate) fn capture(tool: &ToolCall, execution: &ToolExecution, event: &ItemEvent) -> Self {
-        let (metadata, completion_changes) = if let ItemEvent::Completed(completion) = event {
-            let completion = finish_tool(completion).map(|(_, completion)| completion);
-            let metadata = completion
-                .filter(|completion| completion.descriptor.is_some())
-                .map(|_| ToolMetadataChange::descriptor(tool, execution));
-            let changes = completion
-                .filter(|completion| !completion.changes.is_empty())
-                .map(|_| tool.change.clone());
-            (metadata, changes)
-        } else {
-            (ToolMetadataChange::prepare(tool, execution, event), None)
-        };
-        Self {
-            state: tool.state,
-            started_at_ms: tool.started_at_ms,
-            started_active_ms: tool.started_active_ms,
-            completed_at_ms: tool.completed_at_ms,
-            completed_active_ms: tool.completed_active_ms,
-            lifetime: execution.lifetime,
-            outcome: execution.outcome.clone(),
-            has_final_snapshot: execution.final_snapshot.is_some(),
-            metadata,
-            completion_changes,
-        }
-    }
-
-    /// Check whether the projected tool retains the committed transition's predecessor.
-    pub(crate) fn matches(&self, tool: &ToolCall, execution: &ToolExecution) -> bool {
-        tool.state == self.state
-            && tool.started_at_ms == self.started_at_ms
-            && tool.started_active_ms == self.started_active_ms
-            && tool.completed_at_ms == self.completed_at_ms
-            && tool.completed_active_ms == self.completed_active_ms
-            && execution.lifetime == self.lifetime
-            && execution.outcome == self.outcome
-            && execution.final_snapshot.is_some() == self.has_final_snapshot
-            && self
-                .metadata
-                .as_ref()
-                .is_none_or(|metadata| metadata.matches(tool, execution))
-            && self
-                .completion_changes
-                .as_ref()
-                .is_none_or(|changes| tool.change == *changes)
-    }
-}
-
 /// Restore one tool's projected and native lifecycle after a failed commit.
 pub(crate) struct ToolFinishUndo {
     completed_at_ms: Option<i64>,
@@ -599,8 +521,10 @@ pub(crate) struct ToolFinishUndo {
 }
 
 /// Keep the prior fields changed by a staged checklist tool event.
+#[derive(Debug)]
 pub(crate) struct ChecklistToolEventUndo(ChecklistToolEventFields);
 
+#[derive(Debug)]
 enum ChecklistToolEventFields {
     Output(super::ToolOutputText),
     Started {
@@ -690,7 +614,7 @@ struct ToolExecutionWire {
     address: TurnAddress,
     item_id: ItemId,
     descriptor: Arc<ToolDescriptor>,
-    input: String,
+    input: ToolOutputText,
     outcome: Option<ToolOutcome>,
     kind: ToolKind,
     initial_descriptor: Arc<ToolDescriptor>,
@@ -742,11 +666,27 @@ impl TryFrom<ToolExecutionWire> for ToolExecution {
             initial_descriptor,
             final_snapshot,
             lifetime,
+            saved_tool_id: OnceLock::new(),
         })
     }
 }
 
 impl ToolStore {
+    /// Restore the original stream after a rejected output write.
+    pub(crate) fn restore_output(&mut self, item: &ItemId, output: ToolOutputText) {
+        self.item.get_mut(item).expect("staged tool output").output = output;
+    }
+
+    /// Reconstruct one saved tool group from its committed projection and execution facts.
+    pub(crate) fn from_saved(tool: ToolCall, execution: ToolExecution) -> anyhow::Result<Self> {
+        let item_id = execution.item_id.clone();
+        Ok(Self::try_from(ToolStoreWire {
+            order: vec![item_id.clone()],
+            item: HashMap::from([(item_id.clone(), tool)]),
+            execution: HashMap::from([(item_id, execution)]),
+        })?)
+    }
+
     /// Retain the previous stream or execution fields that this event can change.
     pub(crate) fn stage_checklist_event(
         &self,
@@ -828,9 +768,7 @@ impl ToolStore {
                         .clone_from(&evidence.descriptor.title);
                 }
             }
-            ToolMetadataChange::InputAppended { bytes } => {
-                execution.input.push_str(&evidence.input[*bytes..])
-            }
+            ToolMetadataChange::InputAppended { delta, .. } => execution.input.push_str(delta),
             ToolMetadataChange::InputReplaced(_) => execution.input.clone_from(&evidence.input),
             ToolMetadataChange::Arguments(descriptor) => {
                 if Arc::ptr_eq(&execution.descriptor, descriptor) {
@@ -867,7 +805,7 @@ impl ToolStore {
                 tool.title.clone_from(title);
                 execution.descriptor.clone_from(descriptor);
             }
-            ToolMetadataChange::InputAppended { bytes } => execution.input.truncate(*bytes),
+            ToolMetadataChange::InputAppended { prefix, .. } => execution.input.clone_from(prefix),
             ToolMetadataChange::InputReplaced(input) => execution.input.clone_from(input),
             ToolMetadataChange::Arguments(descriptor) => {
                 execution.descriptor.clone_from(descriptor)
@@ -955,13 +893,6 @@ impl ToolStore {
         self.execution.extend(admitted.execution);
     }
 
-    /// Visit the projection and native evidence for each owned tool.
-    pub(crate) fn history_records(&self) -> impl Iterator<Item = (&ToolCall, &ToolExecution)> {
-        self.order
-            .iter()
-            .map(|id| (&self.item[id], &self.execution[id]))
-    }
-
     /// Verify every admitted item retains the original turn selected by its containing exchange entry.
     pub(crate) fn belongs_to(&self, address: &TurnAddress) -> bool {
         self.execution
@@ -974,18 +905,6 @@ impl ToolStore {
         self.order.iter().filter_map(|id| self.item.get(id))
     }
 
-    /// Restrict a history view to the tools requested in one conversational exchange.
-    pub(crate) fn history_section(&self, items: &HashSet<&str>) -> Self {
-        let mut section = Self::default();
-        for id in self.order.iter().filter(|id| items.contains(id.as_str())) {
-            section.order.push(id.clone());
-            section.item.insert(id.clone(), self.item[id].clone());
-            section
-                .execution
-                .insert(id.clone(), self.execution[id].clone());
-        }
-        section
-    }
     /// Close one running tool unless normal completion leaves it in the background.
     pub(crate) fn stage_finish(
         &mut self,
@@ -1029,26 +948,6 @@ impl ToolStore {
             .expect("staged tool execution")
             .outcome = undo.outcome;
     }
-    /// Interrupt proven background work when exclusive recovery finds no native runtime owner.
-    pub(crate) fn interrupt_detached_background(
-        &mut self,
-        observed_at: ToolInstant,
-    ) -> Result<bool, crate::provider::ProviderError> {
-        let mut changed = false;
-        for (id, execution) in &mut self.execution {
-            let tool = self
-                .item
-                .get_mut(id)
-                .expect("each admitted execution owns a projection");
-            if execution.lifetime == ToolExecutionLifetime::Background
-                && tool.state == ToolState::Running
-            {
-                settle(tool, execution, ToolOutcome::Interrupted, observed_at);
-                changed = true;
-            }
-        }
-        Ok(changed)
-    }
     /// Attribute a call once without moving historical ownership.
     pub(crate) fn attribute(&mut self, id: &ItemId, checklist_item_id: &str) -> bool {
         let Some(tool) = self.item.get_mut(id) else {
@@ -1061,12 +960,6 @@ impl ToolStore {
         true
     }
 
-    /// Restore an attribution staged by a rejected structural history write.
-    pub(crate) fn restore_attribution(&mut self, id: &ItemId, checklist_item_id: &str) {
-        let tool = self.item.get_mut(id).expect("staged tool attribution");
-        assert_eq!(tool.checklist_item_id.as_deref(), Some(checklist_item_id));
-        tool.checklist_item_id = None;
-    }
     /// Apply one typed item event atomically under its original turn and immutable item type.
     pub(crate) fn record_item(
         &mut self,
@@ -1093,12 +986,13 @@ impl ToolStore {
                     address: address.clone(),
                     item_id: item_id.clone(),
                     descriptor: Arc::clone(&descriptor),
-                    input: String::new(),
+                    input: ToolOutputText::default(),
                     outcome: None,
                     kind,
                     initial_descriptor: Arc::clone(&descriptor),
                     final_snapshot: None,
                     lifetime: ToolExecutionLifetime::Foreground,
+                    saved_tool_id: OnceLock::new(),
                 };
                 let tool = ToolCall {
                     started_at_ms: None,
@@ -1115,6 +1009,7 @@ impl ToolStore {
                     failed: false,
                     change: Default::default(),
                     state: ToolState::Running,
+                    saved_diagnostic: None,
                 };
                 self.order.push(item_id.clone());
                 self.execution.insert(item_id.clone(), execution);
@@ -1199,6 +1094,33 @@ impl ToolStore {
 }
 
 impl ToolExecution {
+    /// Get the committed row for writes whose foreign key points to this tool.
+    pub(crate) fn saved_tool_id(&self) -> Option<i64> {
+        self.saved_tool_id.get().copied()
+    }
+
+    /// Attach the exact row identity acknowledged by the admission transaction.
+    pub(crate) fn retain_saved_tool_id(&self, id: i64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            *self.saved_tool_id.get_or_init(|| id) == id,
+            "tool admission changed its committed row ID"
+        );
+        Ok(())
+    }
+
+    /// Apply terminal facts committed after this tool's last execution snapshot.
+    pub(crate) fn restore_committed_finish(
+        &mut self,
+        tool: &mut ToolCall,
+        outcome: ToolOutcome,
+        completed_at_ms: i64,
+        completed_active_ms: Option<u64>,
+    ) {
+        tool.completed_at_ms = Some(completed_at_ms);
+        tool.completed_active_ms = completed_active_ms;
+        retain_outcome(tool, self, outcome);
+    }
+
     /// Validate a repeated start against the tool's original family and descriptor.
     pub(crate) fn replay_provider_start(
         &self,
@@ -1209,28 +1131,6 @@ impl ToolExecution {
             return Err(protocol());
         }
         Ok(())
-    }
-
-    /// Apply native evidence to one retained item under the normal turn reducer's policy.
-    pub(crate) fn record_existing(
-        &mut self,
-        tool: &mut ToolCall,
-        call: &super::ToolAddress,
-        event: &ItemEvent,
-        now: ToolInstant,
-        turn_running: bool,
-    ) -> anyhow::Result<bool> {
-        if self.address != call.turn
-            || self.item_id != call.item_id
-            || tool.id != call.item_id.as_str()
-        {
-            return Err(protocol().into());
-        }
-        anyhow::ensure!(
-            turn_running || self.accepts_event_after_turn(tool, event),
-            "completed turn rejects tool events"
-        );
-        Ok(self.record(tool, event, now)?)
     }
 
     /// Admit late native updates only while certified background work still runs.
@@ -1291,8 +1191,18 @@ impl ToolExecution {
                     }
                 }
                 ToolItemEvent::Input(update) => match update {
-                    ToolInputUpdate::Text(TextUpdate::Append(text)) => self.input.push_str(text),
-                    ToolInputUpdate::Text(TextUpdate::Replace(text)) => self.input.clone_from(text),
+                    ToolInputUpdate::Text(TextUpdate::Append(text)) => {
+                        if text.is_empty() {
+                            return Ok(false);
+                        }
+                        self.input.push_str(text);
+                    }
+                    ToolInputUpdate::Text(TextUpdate::Replace(text)) => {
+                        if self.input == text.as_str() {
+                            return Ok(false);
+                        }
+                        self.input = ToolOutputText::from(text.as_str());
+                    }
                     ToolInputUpdate::Arguments(arguments) => {
                         if self.descriptor.arguments != *arguments {
                             Arc::make_mut(&mut self.descriptor).arguments = arguments.clone();

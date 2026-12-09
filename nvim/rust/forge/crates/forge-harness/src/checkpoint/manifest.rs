@@ -71,20 +71,29 @@ pub(super) struct ResolvedFile {
 
 impl CheckpointRecord {
     /// Find live source candidates without retaining new objects or reading clean blobs.
-    pub(crate) fn worktree_candidates(&self, workspace: &Path, data_root: &Path) -> Result<BTreeSet<String>> {
+    pub(crate) fn worktree_candidates(
+        &self,
+        workspace: &Path,
+        data_root: &Path,
+    ) -> Result<BTreeSet<String>> {
         let mut paths: BTreeSet<_> = self.file.iter().map(|file| file.path.clone()).collect();
         paths.extend(self.deleted.iter().cloned());
         if let Some(retained) = &self.retained {
             paths.extend(retained.files.keys().cloned());
             let signature = forge_git::checkpoint::signature(workspace, &mut || Ok(()))?;
-            let inventory = forge_git::checkpoint::inventory(workspace, &signature, &mut || Ok(()))?;
+            let inventory =
+                forge_git::checkpoint::inventory(workspace, &signature, &mut || Ok(()))?;
             paths.extend(inventory.candidate);
             paths.extend(inventory.missing);
             if self.tree != inventory.tree {
-                let previous = forge_git::checkpoint::tree_files(self.git_root(), self.tree.as_deref())?;
+                let previous =
+                    forge_git::checkpoint::tree_files(self.git_root(), self.tree.as_deref())?;
                 for path in previous.keys().chain(inventory.base.keys()) {
                     if previous.get(path).map(|file| (&file.object_id, file.mode))
-                        != inventory.base.get(path).map(|file| (&file.object_id, file.mode))
+                        != inventory
+                            .base
+                            .get(path)
+                            .map(|file| (&file.object_id, file.mode))
                     {
                         paths.insert(path.clone());
                     }
@@ -124,37 +133,6 @@ impl CheckpointRecord {
             .map_or_else(|| Path::new(&self.workspace), |r| r.repository.as_path())
     }
 
-    /// Identify selected working contents independently of Git and snapshot storage.
-    pub(crate) fn check_identity(
-        &self,
-        objects: &ObjectStore,
-        directory: Option<&str>,
-        extra: &[String],
-    ) -> Result<String> {
-        let files = self
-            .resolved()?
-            .into_iter()
-            .filter(|(path, _)| {
-                directory.is_none_or(|directory| {
-                    directory == "."
-                        || path == directory
-                        || path.starts_with(&format!("{directory}/"))
-                        || extra.contains(path)
-                })
-            })
-            .map(|(path, file)| {
-                let identity = match file.source {
-                    Content::Stored(identity) => identity,
-                    Content::Git(baseline) => {
-                        objects.baseline_identity(self.git_root(), &baseline)?
-                    }
-                };
-                Ok((path, (identity, file.mode)))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok(crate::plan::digest(&serde_json::to_vec(&files)?))
-    }
-
     /// Select changed paths using content identities without loading whole file contents.
     pub fn changed_paths(&self, other: &Self) -> Result<Vec<String>> {
         let (before, after) = self.resolve_pair(other)?;
@@ -174,15 +152,6 @@ impl CheckpointRecord {
             changed.push(path.clone());
         }
         Ok(changed)
-    }
-
-    /// Resolves metadata without loading any file contents.
-    pub(super) fn resolved(&self) -> Result<BTreeMap<String, ResolvedFile>> {
-        let mut files = self.resolved_metadata()?;
-        let paths = files.keys().cloned().collect();
-        let current_lfs = forge_git::checkpoint::lfs_paths(Path::new(&self.workspace), &paths)?;
-        files.retain(|path, _| !current_lfs.contains(path));
-        Ok(files)
     }
 
     pub(super) fn resolve_pair(&self, other: &Self) -> Result<(ResolvedFileMap, ResolvedFileMap)> {

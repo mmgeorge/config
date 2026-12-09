@@ -58,17 +58,17 @@ impl<T: StoredState> FromSql for StateCode<T> {
 
 macro_rules! stored_state {
     ($state:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
-        impl StoredState for $state {
+        impl $crate::storage::event_store::state_code::StoredState for $state {
             fn storage_code(self) -> i64 {
                 match self {
                     $(Self::$variant => $code),+
                 }
             }
 
-            fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode> {
+            fn decode_storage_code(code: i64) -> Result<Self, $crate::storage::event_store::state_code::UnknownStateCode> {
                 match code {
                     $($code => Ok(Self::$variant),)+
-                    _ => Err(UnknownStateCode::new(stringify!($state), code)),
+                    _ => Err($crate::storage::event_store::state_code::UnknownStateCode::new(stringify!($state), code)),
                 }
             }
         }

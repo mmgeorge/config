@@ -179,7 +179,6 @@ impl Staging {
                 TimelineOperation::Insert { entry, .. }
                 | TimelineOperation::Replace { entry, .. }
                     if entry.changed_exchange.is_none()
-                        && entry.observed_heading.is_none()
                         && (matches!(entry.detail, EntryDetail::Exchange { .. })
                             || self.inputs_by_exchange.contains_key(&entry.id)
                             || self.waiting_by_exchange.contains_key(&entry.id)) =>

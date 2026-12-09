@@ -1,10 +1,8 @@
 use anyhow::Result;
-use forge_provider_api::agent::{AgentActiveState, AgentOutcome};
 use forge_provider_api::context::ContextUsage;
 use forge_provider_api::{
-    ChecklistStatus, FailureDisposition, ProviderChangeKind, ProviderChangeSet,
-    ProviderChecklistEntry, ProviderChecklistUpdate, ProviderFailure, ProviderFailureKind,
-    ProviderFileChange, ProviderOperation, ProviderPhase,
+    ChecklistStatus, ProviderChangeKind, ProviderChangeSet, ProviderChecklistEntry,
+    ProviderChecklistUpdate, ProviderFileChange,
 };
 use serde_json::{Value, json};
 use std::{borrow::Cow, path::Path, time::Duration};
@@ -160,7 +158,8 @@ enum CollaborationItem {
         status: CollabAgentToolCallStatus,
         sender_thread_id: String,
         receiver_thread_ids: Vec<String>,
-        prompt: Option<String>,
+        #[serde(rename = "prompt")]
+        _prompt: Option<String>,
         #[serde(default)]
         agents_states: std::collections::HashMap<String, CollabAgentState>,
     },
@@ -175,15 +174,15 @@ enum CollaborationItem {
 #[derive(Clone, Debug)]
 pub enum NativeAgentStatus {
     /// The child still has live work or a resumable wait.
-    Active(AgentActiveState),
+    Active,
     /// The child reported a terminal outcome.
-    Finished(AgentOutcome),
+    Finished,
 }
 
 impl NativeAgentStatus {
     /// Report whether the child can still receive input or interruption.
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Active(_))
+        matches!(self, Self::Active)
     }
 }
 
@@ -195,24 +194,18 @@ pub struct NativeAgentLifecycle {
     pub starts_child: bool,
     pub parent_thread_id: Option<String>,
     pub provider_thread_id: Option<String>,
-    pub task: Option<String>,
     pub status: NativeAgentStatus,
 }
 
 /// Translate the pinned last-known child status into the normalized lifecycle vocabulary.
 fn agent_status(status: CollabAgentStatus) -> NativeAgentStatus {
     match status {
-        CollabAgentStatus::PendingInit => NativeAgentStatus::Active(AgentActiveState::Starting),
-        CollabAgentStatus::Running => NativeAgentStatus::Active(AgentActiveState::Running),
-        CollabAgentStatus::Interrupted => NativeAgentStatus::Finished(AgentOutcome::Interrupted),
-        CollabAgentStatus::Completed => NativeAgentStatus::Finished(AgentOutcome::Completed),
-        CollabAgentStatus::Errored => NativeAgentStatus::Finished(AgentOutcome::Failed(
-            ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
-                .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
-        )),
-        CollabAgentStatus::Shutdown | CollabAgentStatus::NotFound => {
-            NativeAgentStatus::Finished(AgentOutcome::Closed)
-        }
+        CollabAgentStatus::PendingInit | CollabAgentStatus::Running => NativeAgentStatus::Active,
+        CollabAgentStatus::Interrupted
+        | CollabAgentStatus::Completed
+        | CollabAgentStatus::Errored
+        | CollabAgentStatus::Shutdown
+        | CollabAgentStatus::NotFound => NativeAgentStatus::Finished,
     }
 }
 
@@ -245,16 +238,11 @@ pub fn normalize_agent_lifecycle(
             agent_thread_id,
         } => {
             let status = match kind {
-                SubAgentActivityKind::Started => {
-                    NativeAgentStatus::Active(AgentActiveState::Running)
-                }
+                SubAgentActivityKind::Started => NativeAgentStatus::Active,
                 // An interaction reports no child state, so it changes no lifecycle.
                 SubAgentActivityKind::Interacted => return Ok(Vec::new()),
-                SubAgentActivityKind::Interrupted => {
-                    NativeAgentStatus::Finished(AgentOutcome::Interrupted)
-                }
-                SubAgentActivityKind::Completed => {
-                    NativeAgentStatus::Finished(AgentOutcome::Completed)
+                SubAgentActivityKind::Interrupted | SubAgentActivityKind::Completed => {
+                    NativeAgentStatus::Finished
                 }
             };
             Ok(vec![NativeAgentLifecycle {
@@ -262,7 +250,6 @@ pub fn normalize_agent_lifecycle(
                 starts_child: kind == SubAgentActivityKind::Started,
                 parent_thread_id: pointer_string(params, &["/threadId"]),
                 provider_thread_id: Some(agent_thread_id),
-                task: None,
                 status,
             }])
         }
@@ -271,7 +258,7 @@ pub fn normalize_agent_lifecycle(
             status,
             sender_thread_id,
             receiver_thread_ids,
-            prompt,
+            _prompt: _,
             agents_states,
         } => {
             let spawn = tool == CollabAgentTool::SpawnAgent;
@@ -279,12 +266,12 @@ pub fn normalize_agent_lifecycle(
             for receiver_thread_id in receiver_thread_ids {
                 let status = match agents_states.get(&receiver_thread_id) {
                     Some(state) => agent_status(state.status),
-                    None if spawn => NativeAgentStatus::Active(AgentActiveState::Running),
+                    None if spawn => NativeAgentStatus::Active,
                     None if tool == CollabAgentTool::CloseAgent
                         && method == "item/completed"
                         && status == CollabAgentToolCallStatus::Completed =>
                     {
-                        NativeAgentStatus::Finished(AgentOutcome::Closed)
+                        NativeAgentStatus::Finished
                     }
                     None => continue,
                 };
@@ -293,7 +280,6 @@ pub fn normalize_agent_lifecycle(
                     starts_child: spawn,
                     parent_thread_id: Some(sender_thread_id.clone()),
                     provider_thread_id: Some(receiver_thread_id),
-                    task: prompt.clone(),
                     status,
                 });
             }
@@ -303,14 +289,7 @@ pub fn normalize_agent_lifecycle(
                     starts_child: true,
                     parent_thread_id: Some(sender_thread_id),
                     provider_thread_id: None,
-                    task: prompt,
-                    status: NativeAgentStatus::Active(
-                        if status == CollabAgentToolCallStatus::InProgress {
-                            AgentActiveState::Starting
-                        } else {
-                            AgentActiveState::Running
-                        },
-                    ),
+                    status: NativeAgentStatus::Active,
                 });
             }
             Ok(lifecycle_list)

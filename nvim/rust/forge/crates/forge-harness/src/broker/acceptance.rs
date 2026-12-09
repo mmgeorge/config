@@ -46,7 +46,7 @@ impl ValidatedPlanExecution {
 
 /// Separate a frozen executable request from a durable request for reviewer input.
 pub(crate) enum PlanExecutionPreparation {
-    Ready(ValidatedPlanExecution),
+    Ready(Box<ValidatedPlanExecution>),
     AwaitingInput {
         change: Box<super::plan_entry::PreparedTaskChange>,
         question_set: crate::exchange::command::PlanQuestionSetSelection,
@@ -426,7 +426,8 @@ impl BrokerObserver {
                 review.comment.as_deref(),
                 review.attachments.clone(),
             )?;
-            let mut feedback = crate::plan::render_review_feedback(&reviewed.document, &annotation)?;
+            let mut feedback =
+                crate::plan::render_review_feedback(&reviewed.document, &annotation)?;
             {
                 self.prepare_review_revision(
                     &mut plan,
@@ -769,7 +770,10 @@ impl BrokerObserver {
             if validated.request.comment.is_none() {
                 validated.request.comment = review.overall_comment.clone();
                 if let Some(frozen) = &review.execution_request {
-                    validated.request.attachments.clone_from(&frozen.attachments);
+                    validated
+                        .request
+                        .attachments
+                        .clone_from(&frozen.attachments);
                 }
             }
             if validated.request.annotations.is_empty() {
@@ -810,7 +814,7 @@ impl BrokerObserver {
                 if active.artifact.id == plan.id && active.paused)
         });
         if validated.request.approval_mode.is_some() && !paused {
-            return Ok(PlanExecutionPreparation::Ready(validated));
+            return Ok(PlanExecutionPreparation::Ready(Box::new(validated)));
         }
         let mut review = match matching_review {
             Some(review) => review.clone(),
@@ -1043,8 +1047,15 @@ impl BrokerObserver {
         let prepared_comment = prepare_overall_comment(
             &self.data_root,
             &session,
-            feedback.as_ref().map_or(selection.comment.as_deref(), |feedback| feedback.comment.as_deref()),
-            feedback.as_ref().map_or_else(|| selection.attachments.clone(), |feedback| feedback.attachments.clone()),
+            feedback
+                .as_ref()
+                .map_or(selection.comment.as_deref(), |feedback| {
+                    feedback.comment.as_deref()
+                }),
+            feedback.as_ref().map_or_else(
+                || selection.attachments.clone(),
+                |feedback| feedback.attachments.clone(),
+            ),
         )?;
         // Preserve the execution identity when a manual approval resumes implementation.
         if feedback.is_none()
@@ -1102,7 +1113,12 @@ impl BrokerObserver {
             return Ok((crate::task::Task::try_from(task)?, effects));
         }
         // Prepare captured feedback before admitting implementation work.
-        if let Some(ExecutionFeedback { annotations, comment, attachments }) = feedback {
+        if let Some(ExecutionFeedback {
+            annotations,
+            comment,
+            attachments,
+        }) = feedback
+        {
             let prepared = self.prepare_review_change(
                 &crate::task::command::SessionAction::RequestChanges {
                     review: crate::task::command::PlanReviewRequest {
@@ -1514,7 +1530,7 @@ mod tests {
             )?
             .turn_start
             .context("fixture native turn was not admitted")?;
-        assert!(broker.store.save_native_turn_start(exchange, &start)?);
+        assert!(broker.store.save_native_turn_start(exchange, &start, &[])?);
         Ok(address)
     }
 
@@ -1540,7 +1556,7 @@ mod tests {
         let terminal = exchange
             .prepare_terminal_turn(address, &completed, now)?
             .context("fixture native turn was not available for collection")?;
-        broker.store.save_terminal_turn(exchange, &terminal)?;
+        broker.store.save_terminal_turn(exchange, &terminal, &[])?;
         exchange.apply_terminal_turn(&terminal);
         Ok(())
     }
@@ -1690,14 +1706,13 @@ mod tests {
         let current = broker.current_execution()?.unwrap();
         assert_eq!(current.state, PlanExecutionState::Active);
         assert_eq!(current.generation, execution.generation);
-        let workspace = broker.prepare_plan_completion_workspace(&pending)?.run().await?;
+        let workspace = broker
+            .prepare_plan_completion_workspace(&pending)?
+            .run()
+            .await?;
         assert!(
             broker
-                .settle_execution_phase(
-                    (*pending).clone(),
-                    &workspace,
-                    &mut fixture.exchange
-                )
+                .settle_execution_phase((*pending).clone(), &workspace, &mut fixture.exchange)
                 .is_err()
         );
         drop(workspace);
@@ -1717,10 +1732,22 @@ mod tests {
                 "late writer",
             )?;
         }
-        let reservation = broker.prepare_plan_completion_workspace(&pending)?.run().await;
+        let reservation = broker
+            .prepare_plan_completion_workspace(&pending)?
+            .run()
+            .await;
         if changed {
-            assert!(reservation.err().context("changed workspace passed validation")?.to_string().contains("Workspace changed"));
-            assert_eq!(broker.current_execution()?.unwrap().state, PlanExecutionState::Active);
+            assert!(
+                reservation
+                    .err()
+                    .context("changed workspace passed validation")?
+                    .to_string()
+                    .contains("Workspace changed")
+            );
+            assert_eq!(
+                broker.current_execution()?.unwrap().state,
+                PlanExecutionState::Active
+            );
             return Ok(());
         }
         let reservation = reservation?;
@@ -1732,8 +1759,11 @@ mod tests {
             )
             .is_err()
         );
-        let committed =
-            broker.settle_execution_phase((*pending).clone(), &reservation, &mut fixture.exchange)?;
+        let committed = broker.settle_execution_phase(
+            (*pending).clone(),
+            &reservation,
+            &mut fixture.exchange,
+        )?;
         assert_eq!(committed["status"], "complete");
         let replay =
             broker.settle_execution_phase(*pending, &reservation, &mut fixture.exchange)?;
@@ -1799,7 +1829,6 @@ mod tests {
         close_indexed_review_source(&mut execution_fixture)?;
         let ResolvingExecution {
             broker,
-            plan,
             _workspace: workspace,
             ..
         } = &mut { execution_fixture };
@@ -1867,12 +1896,7 @@ pub fn owner() {}
                 .save_allocated_exchange_opening(&mut execution_fixture.exchange, None, None)?;
         }
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
-        let ResolvingExecution {
-            broker,
-            plan,
-            exchange,
-            ..
-        } = &mut execution_fixture;
+        let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
         let before = broker.task_controller.current()?.unwrap();
         broker.dispatch_session_command(
             "session.plan.accept",

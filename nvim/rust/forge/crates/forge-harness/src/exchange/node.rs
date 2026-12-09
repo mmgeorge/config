@@ -299,10 +299,13 @@ impl InputIntent {
 pub struct ExchangeInput {
     /// Durable observation that owns a hydrated provider steer.
     #[serde(skip)]
-    pub(crate) steering_observation_event_id: Option<i64>,
+    pub(crate) saved_steer_id: Option<i64>,
     /// Retained attachments of a queue-only steer adopted before native dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopted_attachments: Option<Vec<crate::attachment::InputAttachment>>,
+    /// Files carried by the provider-accepted live steering attempt.
+    #[serde(skip)]
+    pub(crate) steering_attachments: Vec<crate::attachment::InputAttachment>,
     #[serde(default)]
     pub question: Option<QuestionInput>,
     pub intent: InputIntent,
@@ -321,6 +324,13 @@ pub struct ExchangeInput {
 }
 
 impl ExchangeInput {
+    /// Get the files owned by this input before a native continuation.
+    pub(crate) fn restart_attachments(&self) -> &[crate::attachment::InputAttachment] {
+        self.adopted_attachments
+            .as_deref()
+            .unwrap_or(&self.steering_attachments)
+    }
+
     pub(crate) fn is_check_result(&self) -> bool {
         matches!(
             &self.intent,

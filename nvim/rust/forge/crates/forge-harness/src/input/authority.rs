@@ -18,11 +18,8 @@ pub(crate) fn input_purpose_is_current(
                 .map(|snapshot| !snapshot.required_pending())
                 .map_err(InputAuthorityError::Questions);
         }
-        InputPurpose::CheckResult { exchange_id, .. } => {
-            return crate::storage::HistoryReader::current(root)
-                .and_then(|reader| reader.accepts_check_result(session, exchange_id))
-                .map_err(InputAuthorityError::Questions);
-        }
+        // The active owner's pending inbox authorizes check results before dispatch.
+        InputPurpose::CheckResult { .. } => return Ok(false),
         InputPurpose::Clarification { target } => {
             return crate::exchange::input_target::is_current(root, session, target, true)
                 .map_err(InputAuthorityError::Questions);

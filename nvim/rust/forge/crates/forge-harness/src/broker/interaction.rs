@@ -452,16 +452,23 @@ impl HarnessBroker {
     pub(crate) fn exchange_waiting_for_check_results(
         &self,
     ) -> Result<Option<crate::provider::ExchangeId>> {
-        let current = self.store.current_exchange_state(&self.session.id)?;
-        let Some(exchange) = &current.latest else {
+        let exchange_id = match self.parked_exchange_id() {
+            Some(id) => Some(id.to_owned()),
+            None => self
+                .presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+                .running_root_exchange_id()
+                .map(str::to_owned),
+        };
+        let Some(exchange_id) = exchange_id else {
             return Ok(None);
         };
-        Ok((exchange.state == ExchangeState::Running
-            && !self
-                .store
-                .pending_event_check_results(&self.session.id, &exchange.id)?
-                .is_empty())
-        .then(|| crate::provider::ExchangeId::from(exchange.id.as_str())))
+        Ok((!self
+            .check_runner
+            .pending_exchange_check_ids(&exchange_id)?
+            .is_empty())
+        .then(|| crate::provider::ExchangeId::from(exchange_id.as_str())))
     }
 
     /// Apply interaction admission and retain all presentation for ordered delivery.
@@ -489,28 +496,43 @@ impl HarnessBroker {
             Some(crate::exchange::ExchangeOpening::TaskStarted { start }) => start.title.as_str(),
             _ => admitted_prompt,
         };
-        let (mut interaction, new_interaction, events, mut effects) = self
-            .stage_interaction_for_turn(
-                admitted_prompt,
-                session_title,
-                admission.is_some() && !automatic_repair,
-                now_ms,
-                selected,
-            )?;
-        let continuing = !new_interaction;
         let delivers_result = matches!(
             input.turn().kind(),
             forge_provider_api::forge::TurnKind::CheckResult { .. }
                 | forge_provider_api::forge::TurnKind::ChildResults
         );
-        let question_discussion = selected.is_some()
+        let (mut interaction, new_interaction, events, mut effects) = if delivers_result {
+            let exchange = self
+                .exchange_runtime
+                .as_ref()
+                .and_then(|runtime| runtime.parked.as_deref())
+                .filter(|exchange| selected.is_some_and(|id| id.as_str() == exchange.id))
+                .context("result delivery lost its resident exchange")?;
+            (exchange.clone(), false, Vec::new(), Vec::new())
+        } else {
+            self.stage_interaction_for_turn(
+                admitted_prompt,
+                session_title,
+                admission.is_some() && !automatic_repair,
+                now_ms,
+                selected,
+            )?
+        };
+        let continuing = !new_interaction;
+        let selected_question_discussion = selected.is_some()
             && matches!(
                 input.turn().kind(),
                 forge_provider_api::forge::TurnKind::PendingQuestions {
                     scope: forge_provider_api::forge::PendingScope::Conversation,
                     ..
                 }
-            )
+            );
+        if selected_question_discussion
+            && let Some(questions) = self.questions.interaction(&interaction.id)
+        {
+            interaction.set_elicitation(Some(questions));
+        }
+        let question_discussion = selected_question_discussion
             && interaction
                 .elicitation()
                 .is_some_and(|question| question.clarification_active);
@@ -596,14 +618,20 @@ impl HarnessBroker {
         if new_interaction
             && let Some(task) = self.task_controller.current()?
             && matches!(&task.workflow, crate::task::WorkflowSnapshot::Implement { execution } if execution.record.baseline_checkpoint.is_none())
-            && let Some(checkpoint) = interaction.checkpoint_before.clone()
+            && let Some(checkpoint_id) = interaction.checkpoint_before.clone()
         {
+            let checkpoint = self
+                .resident_workspace_baseline
+                .as_ref()
+                .filter(|checkpoint| checkpoint.id == checkpoint_id)
+                .context("opening workspace checkpoint is not resident")?;
             self.task_controller.apply(
                 &mut self.store,
                 &task.permit(),
-                crate::task::TaskEvent::ExecutionBaselineCaptured(checkpoint),
+                crate::task::TaskEvent::ExecutionBaselineCaptured(checkpoint_id),
                 now_ms,
             )?;
+            self.resident_task_checkpoint = Some(Arc::clone(checkpoint));
         }
         for input_id in input.turn().restarted_steering_ids() {
             interaction.bind_restarted_steering(input_id, submission.receipt_id().clone())?;
@@ -685,13 +713,11 @@ impl HarnessBroker {
         } else {
             None
         };
-        let retained_admission = retained.is_some();
         effects.push(match retained {
             Some(patch) => AppliedProviderEvent::Timeline(patch),
-            None if new_interaction => {
-                let admitted = self.load_committed_live_interaction(&interaction)?;
-                AppliedProviderEvent::Timeline(self.present_admitted_interaction(admitted)?)
-            }
+            None if new_interaction => AppliedProviderEvent::Timeline(
+                self.present_admitted_interaction(interaction.clone())?,
+            ),
             None => AppliedProviderEvent::Timeline(
                 self.reconcile_committed_live_interaction(&interaction)?,
             ),
@@ -709,11 +735,7 @@ impl HarnessBroker {
             effects.push(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
         }
         self.session.active_task = self.task_controller.current()?;
-        let snapshot = if retained_admission {
-            self.observer.publish_opening_state(self, &interaction)?
-        } else {
-            self.snapshot()?
-        };
+        let snapshot = self.observer.publish_opening_state(self, &interaction)?;
         effects.push(AppliedProviderEvent::Update(
             SessionUpdate::ExecutionState {
                 snapshot: Box::new(snapshot),
@@ -739,17 +761,12 @@ impl HarnessBroker {
 
     /// Give the live timeline its own addressed record of a committed fresh opening.
     fn prepare_root_opening(&self, source: &Exchange) -> Result<Option<TimelinePatch>> {
-        let mut exchange = self
-            .store
-            .load_exchange_metadata(&source.id)?
-            .context("committed root opening is missing")?;
-        exchange.output_store = Some(self.data_root.clone());
         let status = self.live_interaction_status(Some(source))?;
         self.presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .admit_root_exchange(
-                exchange,
+                source.clone(),
                 &status,
                 self.observer.status_thoughts.load(Ordering::Relaxed),
             )
@@ -822,7 +839,7 @@ impl HarnessBroker {
             if let Some(guard) = &mut guard {
                 guard.begin_mutation();
             }
-            self.record_observed_host_file_change(None, change)?;
+            anyhow::bail!("native child file effect has no managed assignment");
         }
         if let Some(guard) = guard {
             guard.commit_output(HostEffectOutput {
@@ -882,8 +899,7 @@ impl HarnessBroker {
             .as_ref()
             .and_then(crate::session::ContextUsage::from_report)
         {
-            self.session.context_usage = Some(context_usage);
-            self.context_usage_fresh = true;
+            self.record_context_usage(Some(context_usage))?;
         }
         if let Some(identity) = &output.provider_session_id {
             self.retain_session_identity(
@@ -988,7 +1004,11 @@ mod receipt_tests {
                 .observe_provider_evidence(&scope.into(), &event, 100, Vec::new())?
                 .turn_start
                 .context("fixture turn did not start")?;
-            assert!(broker.store.save_native_turn_start(&exchange, &start)?);
+            assert!(
+                broker
+                    .store
+                    .save_native_turn_start(&exchange, &start, &[])?
+            );
         }
         Ok((exchange, address))
     }
@@ -1028,7 +1048,7 @@ mod receipt_tests {
                 },
             );
             assert!(matches!(
-                broker.commit_terminal_evidence(&mut exchange, &observation)?,
+                broker.commit_terminal_evidence(&mut exchange, &observation, &[])?,
                 Some(super::super::AddressedTerminal::Committed(_))
             ));
         }
@@ -1049,8 +1069,8 @@ mod receipt_tests {
         };
         let database = crate::storage::test::raw_connection(data.path())?;
         database.execute_batch({
-            "CREATE TRIGGER refuse_file_change BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'host_file_recorded'
+            "CREATE TRIGGER refuse_file_change BEFORE INSERT ON artifact_reference
+             WHEN NEW.owner_kind = 'exchange' AND NEW.role = 'host_file_change'
              BEGIN SELECT RAISE(ABORT,'file change refused'); END;"
         })?;
         let completion = || ProviderCompletion {
@@ -1085,8 +1105,11 @@ mod receipt_tests {
         );
         database.execute_batch({
             "DROP TRIGGER refuse_file_change;
-             CREATE TRIGGER protect_tool_timing BEFORE INSERT ON session_event
-             WHEN NEW.kind IN ('exchange_clock_changed', 'turn_timing', 'tool_state_changed')
+             CREATE TRIGGER protect_exchange_timing BEFORE UPDATE OF observed_elapsed_ms ON exchange
+             BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;
+             CREATE TRIGGER protect_turn_timing BEFORE UPDATE OF observed_duration_ms ON turn
+             BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;
+             CREATE TRIGGER protect_tool_timing BEFORE UPDATE OF duration_ms ON tool_call
              BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;"
         })?;
         broker.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
@@ -1098,10 +1121,7 @@ mod receipt_tests {
             .context("recorded exchange disappeared")?;
         assert_eq!(retained.host_file_changes, vec![change]);
         assert_eq!(retained.clock, retained_clock);
-        assert_eq!(
-            retained.provider_checkpoint_id.as_deref(),
-            Some("committed-checkpoint")
-        );
+        assert_eq!(retained.native_checkpoint(), Some("committed-checkpoint"));
         let _verification = crate::checks::CheckReservation::acquire(
             &(workspace.path()).join("harness-state"),
             workspace.path(),

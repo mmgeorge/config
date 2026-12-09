@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 #[derive(Clone)]
 pub struct ObjectStore {
     _lease: super::state::StateLease,
-    state_directory: Arc<PathBuf>,
     root: Arc<PathBuf>,
     cache: Arc<std::sync::Mutex<std::collections::HashMap<(PathBuf, String), SourceCapture>>>,
     baseline: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
@@ -57,7 +56,6 @@ impl ObjectStore {
             .with_context(|| format!("create Harness object directory {}", root.display()))?;
         Ok(Self {
             _lease: lease,
-            state_directory: Arc::new(state_directory),
             root: Arc::new(root),
             cache: Arc::default(),
             baseline: Arc::default(),

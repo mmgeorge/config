@@ -147,11 +147,17 @@ pub(super) async fn start_controller(
     start_recording_controller(root, native, Arc::default()).await
 }
 
+#[derive(Default)]
+struct RecordedFrames {
+    values: std::sync::Mutex<Vec<serde_json::Value>>,
+    changed: tokio::sync::Notify,
+}
+
 /// Start a controller like [`start_controller`], keeping every event frame sent to the editor.
 async fn start_recording_controller(
     root: &tempfile::TempDir,
     native: Arc<crate::provider::test_support::EventFixtureProvider>,
-    frames: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    frames: Arc<RecordedFrames>,
 ) -> Result<(
     Arc<SessionController>,
     Arc<crate::provider::Provider>,
@@ -175,7 +181,8 @@ async fn start_recording_controller(
     let reader = tokio::spawn(async move {
         while let Some(frame) = output.recv().await? {
             if let Ok(event) = serde_json::from_slice(frame.bytes()) {
-                frames.lock().expect("frame lock").push(event);
+                frames.values.lock().expect("frame lock").push(event);
+                frames.changed.notify_one();
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -1027,10 +1034,25 @@ async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Re
             )
         },
     );
-    let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let interrupted = Arc::new(tokio::sync::Notify::new());
+    native.with_interrupt_settlement({
+        let interrupted = interrupted.clone();
+        move |_| {
+            let interrupted = interrupted.clone();
+            async move {
+                interrupted.notify_one();
+                Ok(())
+            }
+        }
+    });
+    let frames = Arc::new(RecordedFrames::default());
     let (controller, provider, sink, reader) =
         start_recording_controller(&root, native, frames.clone()).await?;
     let scenario = async {
+        let writer = crate::storage::writer::HistoryWriter::for_root(&controller.data_root)?;
+        let mut commits = writer.commits();
+        let store = SqliteStore::read_only(&controller.data_root)?;
+        let session_id = controller.observer.session_id();
         prompt::apply(
             &controller,
             Request {
@@ -1040,16 +1062,37 @@ async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Re
             },
             &sink,
         )
-        .await?;
-        // Pass the ten-minute default deadline in one step of the paused clock; polling the
-        // store each simulated second until then costs seconds of real time.
-        tokio::time::sleep(Duration::from_secs(11 * 60)).await;
-        require_settled_history(&controller, &[], crate::exchange::ExchangeState::Failed).await?;
-        let exchange = SqliteStore::open(&controller.data_root)?
-            .list_exchange(controller.observer.session_id())?
-            .into_iter()
-            .find(|exchange| exchange.ordinal == 1)
-            .context("the held command lost its exchange")?;
+        .await
+        .context("submit watchdog fixture input")?;
+        // Wait for the owner to retain the execution start before expiring it.
+        wait_for_watchdog_exchange(&store, session_id, &mut commits, |exchange| {
+            exchange.tools().any(|(_, call)| {
+                call.id == "held-command"
+                    && call.started_at_ms.is_some()
+                    && call.state() == crate::turn::ToolState::Running
+            })
+        })
+        .await
+        .context("the held command never committed its execution start")?;
+        tokio::time::advance(Duration::from_secs(11 * 60)).await;
+        tokio::time::timeout(Duration::from_secs(30), interrupted.notified())
+            .await
+            .context("the tool watchdog never collected the native interrupt")?;
+        let exchange = wait_for_watchdog_exchange(&store, session_id, &mut commits, |exchange| {
+            matches!(
+                exchange.state(),
+                crate::exchange::ExchangeState::Complete
+                    | crate::exchange::ExchangeState::Cancelled
+                    | crate::exchange::ExchangeState::Failed
+            )
+        })
+        .await
+        .context("the held command's exchange never closed after native interruption")?;
+        ensure!(
+            exchange.state() == crate::exchange::ExchangeState::Failed,
+            "the watchdog should fail the interrupted exchange: {:?}",
+            settlement_diagnostics(std::slice::from_ref(&exchange))
+        );
         ensure!(
             exchange.tool_timeout.len() == 1
                 && exchange.tool_timeout[0].item_id.as_str() == "held-command"
@@ -1072,27 +1115,85 @@ async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Re
                 .any(|row| row.contains("Failed: timed out after 10m; execution stopped.")),
             "the tool row did not record its timeout: {rows:#?}"
         );
+        let is_timeout = |frame: &serde_json::Value| {
+            frame["event"] == "provider_event"
+                && frame["payload"]["kind"] == "error"
+                && frame["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("exceeded its"))
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let idle_after_timeout = frames
+                    .values
+                    .lock()
+                    .expect("frame lock")
+                    .iter()
+                    .skip_while(|frame| !is_timeout(frame))
+                    .any(|frame| {
+                        frame["event"] == "activity_changed"
+                            && frame["payload"]["activity"]["phase"] == "idle"
+                    });
+                if idle_after_timeout {
+                    break;
+                }
+                frames.changed.notified().await;
+            }
+        })
+        .await
+        .with_context(|| {
+            let values = frames.values.lock().expect("frame lock");
+            let notices = values
+                .iter()
+                .filter(|frame| {
+                    frame["event"] == "provider_event"
+                        || frame["event"] == "activity_changed"
+                        || frame.get("error").is_some()
+                })
+                .collect::<Vec<_>>();
+            format!("the owner did not return to idle after announcing the expiry: {notices:#?}")
+        })?;
         // The editor shows each provider error as a notice, and the expiry used to arrive twice.
         let notices = frames
+            .values
             .lock()
             .expect("frame lock")
             .iter()
-            .filter(|frame| {
-                frame["event"] == "provider_event"
-                    && frame["payload"]["kind"] == "error"
-                    && frame["payload"]["text"]
-                        .as_str()
-                        .is_some_and(|text| text.contains("exceeded its"))
-            })
+            .filter(|frame| is_timeout(frame))
             .count();
         ensure!(notices == 1, "the expiry was announced {notices} times");
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    if let Err(error) = &scenario {
+        eprintln!("watchdog fixture failed before teardown: {error:#}");
+    }
     let teardown = stop_controller(controller, provider, reader).await;
     drop(root);
     scenario?;
     teardown
+}
+
+async fn wait_for_watchdog_exchange(
+    store: &SqliteStore,
+    session_id: &str,
+    commits: &mut tokio::sync::watch::Receiver<u64>,
+    ready: impl Fn(&crate::exchange::Exchange) -> bool,
+) -> Result<crate::exchange::Exchange> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            commits.borrow_and_update();
+            if let Some(exchange) = store
+                .list_exchange(session_id)?
+                .into_iter()
+                .find(|exchange| exchange.ordinal == 1 && ready(exchange))
+            {
+                return Ok(exchange);
+            }
+            commits.changed().await?;
+        }
+    })
+    .await?
 }
 
 /// A command Harness refuses before asking anyone shows Harness's reason on its tool row.

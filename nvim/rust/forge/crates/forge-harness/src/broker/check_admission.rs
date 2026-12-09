@@ -20,6 +20,7 @@ pub(crate) struct AutomaticCheckRefresh {
     supervisor: Arc<CheckSupervisor>,
     owner: crate::timeline::TimelineOwner,
     exchange_id: String,
+    change_owner: Option<String>,
     scope: Option<InvocationScope>,
     foreground_finalizing: bool,
     shell: crate::session::CheckShell,
@@ -54,7 +55,8 @@ pub(crate) enum AutomaticCheckAdmission {
 
 /// Own automatic validation state while refresh and check processes run independently.
 pub(crate) struct AutomaticCheckTransaction {
-    interaction: Exchange,
+    exchange_id: String,
+    foreground_finalizing: bool,
     automatic: AutomaticChecks,
     change_owner: String,
     result: (Value, Vec<SessionEvent>),
@@ -79,6 +81,14 @@ pub(crate) enum AutomaticCheckAction {
 }
 
 impl HarnessBroker {
+    /// Load the explicitly selected saved exchange for standalone check completion.
+    pub(super) fn saved_automatic_check_exchange(
+        &self,
+        tx: &AutomaticCheckTransaction,
+    ) -> Result<Option<Exchange>> {
+        self.store.load_exchange(&tx.exchange_id)
+    }
+
     /// Retain response events while an invalidated check revalidates host prerequisites.
     pub(crate) fn take_automatic_check_result(
         &self,
@@ -109,7 +119,11 @@ impl HarnessBroker {
         mode: crate::provider::PromptMode,
         exchange_id: Option<&str>,
     ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
-        self.begin_automatic_checks_for(result, mode, exchange_id, false)
+        let exchange = match exchange_id {
+            Some(id) => self.store.load_exchange(id)?,
+            None => self.store.latest_exchange(&self.session.id)?,
+        };
+        self.begin_automatic_checks_for(result, mode, exchange.as_ref(), false)
     }
 
     /// Reserve checks inside the foreground settlement while its exchange remains finalizing.
@@ -117,16 +131,16 @@ impl HarnessBroker {
         &mut self,
         result: (Value, Vec<SessionEvent>),
         mode: crate::provider::PromptMode,
-        exchange_id: &str,
+        exchange: &Exchange,
     ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
-        self.begin_automatic_checks_for(result, mode, Some(exchange_id), true)
+        self.begin_automatic_checks_for(result, mode, Some(exchange), true)
     }
 
     fn begin_automatic_checks_for(
         &mut self,
         mut result: (Value, Vec<SessionEvent>),
         mode: crate::provider::PromptMode,
-        exchange_id: Option<&str>,
+        interaction: Option<&Exchange>,
         foreground_finalizing: bool,
     ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
         if !matches!(
@@ -136,32 +150,21 @@ impl HarnessBroker {
                 | crate::provider::PromptMode::GoalContinuation
         ) || self.check_setup
             || self.agent_coordinator.active_count() != 0
-            || self.find_active_interaction_elicitation()?.is_some()
+            || self.questions.snapshot()?.required_pending()
             || self.task_controller.current()?.is_some()
         {
             return Ok((None, AutomaticCheckAction::Finish(result)));
         }
-        let interaction = match exchange_id {
-            Some(id) => self.store.load_exchange(id)?,
-            None => self.store.latest_exchange(&self.session.id)?,
-        };
         let Some(interaction) = interaction else {
             return Ok((None, AutomaticCheckAction::Finish(result)));
         };
-        if !self.check_exchange_ready(&interaction, foreground_finalizing)
+        if !self.check_exchange_ready(interaction, foreground_finalizing)
             || interaction.awaiting_input()
             || interaction.check_setup.is_some()
         {
             return Ok((None, AutomaticCheckAction::Finish(result)));
         }
-        let settings = self.store.open_settings_for_history()?;
-        let desired = settings
-            .get(
-                &self.session.workspace,
-                &self.session.id,
-                &self.session.provider,
-            )?
-            .desired;
+        let desired = self.automatic_check_settings(foreground_finalizing)?;
         if !desired.automatic_checks_enabled() {
             self.observer.completion_queue.finish()?;
             return Ok((None, AutomaticCheckAction::Finish(result)));
@@ -192,10 +195,11 @@ impl HarnessBroker {
             result.0["checks_deferred"] = json!(true);
             return Ok((None, AutomaticCheckAction::Finish(result)));
         }
-        let refresh = self.capture_automatic_check(&interaction)?;
+        let refresh = self.capture_automatic_check(interaction)?;
         Ok((
             Some(AutomaticCheckTransaction {
-                interaction,
+                exchange_id: interaction.id.clone(),
+                foreground_finalizing,
                 automatic,
                 change_owner,
                 result,
@@ -208,23 +212,16 @@ impl HarnessBroker {
     pub(crate) fn apply_automatic_check_refresh(
         &mut self,
         tx: &mut AutomaticCheckTransaction,
+        interaction: &Exchange,
         refresh: AutomaticCheckRefreshResult,
     ) -> Result<AutomaticCheckAction> {
         if self.task_controller.current()?.is_some()
             || self.agent_coordinator.active_count() != 0
-            || self.find_active_interaction_elicitation()?.is_some()
+            || self.questions.snapshot()?.required_pending()
         {
             return Ok(AutomaticCheckAction::Revalidate);
         }
-        let desired = self
-            .store
-            .open_settings_for_history()?
-            .get(
-                &self.session.workspace,
-                &self.session.id,
-                &self.session.provider,
-            )?
-            .desired;
+        let desired = self.automatic_check_settings(tx.foreground_finalizing)?;
         if !desired.automatic_checks_enabled() {
             tx.automatic.pending = false;
             tx.automatic.blocked = None;
@@ -238,7 +235,7 @@ impl HarnessBroker {
         let capture = match refresh {
             AutomaticCheckRefreshResult::Running(capture) => {
                 return Ok(
-                    if self.automatic_check_current(&tx.interaction, &capture, true)? {
+                    if self.automatic_check_current(interaction, &capture, true) {
                         AutomaticCheckAction::Refresh(capture)
                     } else {
                         AutomaticCheckAction::Revalidate
@@ -247,7 +244,7 @@ impl HarnessBroker {
             }
             AutomaticCheckRefreshResult::Ready(capture) => capture,
         };
-        match self.admit_automatic_check(&tx.interaction, capture)? {
+        match self.admit_automatic_check(interaction, capture)? {
             AutomaticCheckAdmission::Stale => Ok(AutomaticCheckAction::Revalidate),
             AutomaticCheckAdmission::Empty => {
                 self.observer.completion_queue.finish()?;
@@ -271,29 +268,22 @@ impl HarnessBroker {
     pub(crate) fn apply_automatic_check_result(
         &mut self,
         tx: &mut AutomaticCheckTransaction,
+        interaction: &Exchange,
         result: AutomaticCheckResult,
     ) -> Result<AutomaticCheckAction> {
         if self.task_controller.current()?.is_some()
             || self.agent_coordinator.active_count() != 0
-            || self.find_active_interaction_elicitation()?.is_some()
+            || self.questions.snapshot()?.required_pending()
         {
             return Ok(AutomaticCheckAction::Revalidate);
         }
-        let Some(run) = self.commit_automatic_check(&tx.interaction, result)? else {
+        let Some(run) = self.commit_automatic_check(interaction, result)? else {
             return Ok(AutomaticCheckAction::Revalidate);
         };
         if run.state == CheckState::Interrupted {
             return Err(TurnCancelled.into());
         }
-        let desired = self
-            .store
-            .open_settings_for_history()?
-            .get(
-                &self.session.workspace,
-                &self.session.id,
-                &self.session.provider,
-            )?
-            .desired;
+        let desired = self.automatic_check_settings(tx.foreground_finalizing)?;
         if !desired.automatic_checks_enabled() {
             tx.automatic.pending = false;
             tx.automatic.blocked = None;
@@ -306,7 +296,7 @@ impl HarnessBroker {
         }
         if run.state == CheckState::Stale {
             return Ok(AutomaticCheckAction::Refresh(
-                self.capture_automatic_check(&tx.interaction)?,
+                self.capture_automatic_check(interaction)?,
             ));
         }
         let repair = tx.automatic.observe(&run)?;
@@ -357,34 +347,31 @@ impl HarnessBroker {
     pub(crate) fn apply_automatic_check_repair(
         &mut self,
         tx: &mut AutomaticCheckTransaction,
+        latest: &Exchange,
         repaired: (Value, Vec<SessionEvent>),
     ) -> Result<AutomaticCheckAction> {
         let repair_id = repaired.0["exchange"]["id"]
             .as_str()
             .context("automatic repair response is missing its exchange")?;
-        let latest = self
-            .store
-            .load_exchange(repair_id)?
-            .context("repair exchange disappeared")?;
         ensure!(
-            latest.check_owner.as_deref() == Some(&tx.change_owner),
+            latest.id == repair_id && latest.check_owner.as_deref() == Some(&tx.change_owner),
             "automatic repair owner changed"
         );
         tx.result.0 = repaired.0;
         tx.result.1.extend(repaired.1);
         tx.automatic.repair_exchange = Some(latest.id.clone());
         tx.automatic.save()?;
-        if !self.check_exchange_ready(&latest, tx.interaction.state() == ExchangeState::Finalizing)
+        if !self.check_exchange_ready(latest, tx.foreground_finalizing)
             || latest.awaiting_input()
-            || self.find_active_interaction_elicitation()?.is_some()
+            || self.questions.snapshot()?.required_pending()
             || self.agent_coordinator.active_count() != 0
             || self.task_controller.current()?.is_some()
         {
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         }
-        tx.interaction = latest;
+        tx.exchange_id.clone_from(&latest.id);
         Ok(AutomaticCheckAction::Refresh(
-            self.capture_automatic_check(&tx.interaction)?,
+            self.capture_automatic_check(latest)?,
         ))
     }
 
@@ -393,15 +380,7 @@ impl HarnessBroker {
         &self,
         tx: &mut AutomaticCheckTransaction,
     ) -> Result<AutomaticCheckAction> {
-        let desired = self
-            .store
-            .open_settings_for_history()?
-            .get(
-                &self.session.workspace,
-                &self.session.id,
-                &self.session.provider,
-            )?
-            .desired;
+        let desired = self.automatic_check_settings(false)?;
         if !desired.automatic_checks_enabled() {
             tx.automatic.pending = false;
             tx.automatic.blocked = None;
@@ -414,9 +393,9 @@ impl HarnessBroker {
         }
         let interaction = self
             .store
-            .load_exchange(&tx.interaction.id)?
+            .load_exchange(&tx.exchange_id)?
             .ok_or_else(|| anyhow::anyhow!("automatic check exchange disappeared"))?;
-        let foreground_finalizing = tx.interaction.state() == ExchangeState::Finalizing;
+        let foreground_finalizing = tx.foreground_finalizing;
         if !foreground_finalizing
             && interaction
                 .turn
@@ -428,15 +407,14 @@ impl HarnessBroker {
         if !self.check_exchange_ready(&interaction, foreground_finalizing)
             || interaction.awaiting_input()
             || interaction.check_owner.as_deref() != Some(tx.change_owner.as_str())
-            || self.find_active_interaction_elicitation()?.is_some()
+            || self.questions.snapshot()?.required_pending()
             || self.agent_coordinator.active_count() != 0
             || self.task_controller.current()?.is_some()
         {
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         }
-        tx.interaction = interaction;
         Ok(AutomaticCheckAction::Refresh(
-            self.capture_automatic_check(&tx.interaction)?,
+            self.capture_automatic_check(&interaction)?,
         ))
     }
     /// Capture the exchange and execution revision before starting check discovery.
@@ -451,10 +429,9 @@ impl HarnessBroker {
 
         Ok(AutomaticCheckRefresh {
             supervisor: self.check_runner.clone(),
-            owner: self
-                .store
-                .capture_timeline_owner(&self.session.id, &interaction.id)?,
+            owner: crate::timeline::TimelineOwner::exchange(interaction),
             exchange_id: interaction.id.clone(),
+            change_owner: interaction.check_owner.clone(),
             scope,
             foreground_finalizing: interaction.state() == ExchangeState::Finalizing,
             shell: self.session.shell,
@@ -469,21 +446,13 @@ impl HarnessBroker {
         interaction: &Exchange,
         capture: AutomaticCheckRefresh,
     ) -> Result<AutomaticCheckAdmission> {
-        if !self.automatic_check_current(interaction, &capture, true)? {
+        if !self.automatic_check_current(interaction, &capture, true) {
             return Ok(AutomaticCheckAdmission::Stale);
         }
         if capture.cancelled.requested.load(Ordering::Acquire) {
             return Err(TurnCancelled.into());
         }
-        let desired = self
-            .store
-            .open_settings_for_history()?
-            .get(
-                &self.session.workspace,
-                &self.session.id,
-                &self.session.provider,
-            )?
-            .desired;
+        let desired = self.automatic_check_settings(capture.foreground_finalizing)?;
         if !desired.automatic_checks_enabled() {
             return Ok(AutomaticCheckAdmission::Empty);
         }
@@ -514,7 +483,7 @@ impl HarnessBroker {
         interaction: &Exchange,
         result: AutomaticCheckResult,
     ) -> Result<Option<CheckRun>> {
-        if !self.automatic_check_current(interaction, &result.capture, false)? {
+        if !self.automatic_check_current(interaction, &result.capture, false) {
             return Ok(None);
         }
         ensure!(
@@ -529,25 +498,36 @@ impl HarnessBroker {
         interaction: &Exchange,
         capture: &AutomaticCheckRefresh,
         check_timeline: bool,
-    ) -> Result<bool> {
-        let Some(current) = self.store.load_exchange(&interaction.id)? else {
-            return Ok(false);
-        };
-        Ok(current.id == capture.exchange_id
-            && (!capture.foreground_finalizing
-                || (self.check_exchange_ready(&current, true)
-                    && current.check_owner == interaction.check_owner))
+    ) -> bool {
+        interaction.session_id == self.session.id
+            && interaction.id == capture.exchange_id
+            && interaction.check_owner == capture.change_owner
+            && (!capture.foreground_finalizing || self.check_exchange_ready(interaction, true))
             && (!check_timeline
-                || self
-                    .store
-                    .capture_timeline_owner(&self.session.id, &interaction.id)?
-                    == capture.owner)
-            && current.turn.last().map(|turn| &turn.provider().scope) == capture.scope.as_ref()
+                || crate::timeline::TimelineOwner::exchange(interaction) == capture.owner)
+            && interaction.turn.last().map(|turn| &turn.provider().scope) == capture.scope.as_ref()
             && (capture.foreground_finalizing
                 || capture
                     .scope
                     .as_ref()
-                    .is_none_or(|scope| !self.host_settlement.is_settling(scope))))
+                    .is_none_or(|scope| !self.host_settlement.is_settling(scope)))
+    }
+
+    fn automatic_check_settings(
+        &self,
+        foreground_finalizing: bool,
+    ) -> Result<crate::settings::PortableSettings> {
+        if foreground_finalizing {
+            return self.observer.resident_settings();
+        }
+        let settings = self.store.open_settings_for_history()?;
+        Ok(settings
+            .get(
+                &self.session.workspace,
+                &self.session.id,
+                &self.session.provider,
+            )?
+            .desired)
     }
 
     fn check_exchange_ready(&self, interaction: &Exchange, foreground_finalizing: bool) -> bool {
@@ -751,6 +731,82 @@ mod tests {
         Ok(())
     }
 
+    /// Match foreground check observations to the resident exchange and its check owner.
+    #[test]
+    fn foreground_checks_use_resident_state_with_history_reads_denied() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let (_workspace, _data, mut broker, mut exchange) = pending_format_fixture()?;
+        exchange.phase =
+            crate::exchange::ExchangePhase::Finalizing(crate::exchange::ExchangeOutcome::Complete);
+        let writer = broker.history_writer.clone();
+        let deny_reads = |request: AuthContext<'_>| match request.action {
+            AuthAction::Select => Authorization::Deny,
+            _ => Authorization::Allow,
+        };
+        {
+            let source = crate::broker::test::owner_fixture_connection(&broker);
+            source.flush_prepared_statement_cache();
+            source.authorizer(Some(deny_reads))?;
+            let connection = writer.connection()?;
+            connection.flush_prepared_statement_cache();
+            connection.authorizer(Some(deny_reads))?;
+        }
+        let verified = (|| -> Result<()> {
+            let (transaction, action) = broker.begin_foreground_automatic_checks(
+                (json!({}), Vec::new()),
+                crate::provider::PromptMode::Chat,
+                &exchange,
+            )?;
+            assert!(transaction.is_none());
+            assert!(matches!(action, AutomaticCheckAction::Finish(_)));
+            let capture = broker.capture_automatic_check(&exchange)?;
+            assert!(matches!(
+                broker
+                    .admit_automatic_check(&exchange, broker.capture_automatic_check(&exchange)?)?,
+                AutomaticCheckAdmission::Empty,
+            ));
+            let mut run = broker
+                .check_runner
+                .prepare_request(
+                    capture.owner.clone(),
+                    RunRequest::default(),
+                    None,
+                    broker.session.shell,
+                    "Fixture check completion".into(),
+                )?
+                .into_record();
+            run.state = CheckState::Passed;
+            run.completed_at_ms = Some(run.started_at_ms.saturating_add(1));
+            assert!(
+                broker
+                    .commit_automatic_check(
+                        &exchange,
+                        AutomaticCheckResult {
+                            capture,
+                            run: run.clone()
+                        },
+                    )?
+                    .is_some()
+            );
+
+            let capture = broker.capture_automatic_check(&exchange)?;
+            exchange.check_owner = Some("different-check-owner".into());
+            assert!(
+                broker
+                    .commit_automatic_check(&exchange, AutomaticCheckResult { capture, run },)?
+                    .is_none()
+            );
+            Ok(())
+        })();
+        crate::broker::test::owner_fixture_connection(&broker)
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        writer
+            .connection()?
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        verified
+    }
+
     /// A read-only mock-provider turn finishes without running a saved format obligation.
     #[tokio::test]
     async fn read_only_mock_turn_does_not_schedule_format_verification() -> Result<()> {
@@ -785,11 +841,13 @@ mod tests {
         let mut transaction = AutomaticCheckTransaction {
             automatic: AutomaticChecks::open(&broker.check_runner.root, &exchange.id)?,
             change_owner: exchange.id.clone(),
-            interaction: exchange,
+            exchange_id: exchange.id.clone(),
+            foreground_finalizing: false,
             result: (json!({}), Vec::new()),
         };
         let action = broker.apply_automatic_check_refresh(
             &mut transaction,
+            &exchange,
             AutomaticCheckRefreshResult::Ready(capture),
         )?;
         assert!(matches!(action, AutomaticCheckAction::Finish(_)));
@@ -819,10 +877,11 @@ mod tests {
         let mut transaction = AutomaticCheckTransaction {
             automatic: AutomaticChecks::open(&broker.check_runner.root, &exchange.id)?,
             change_owner: exchange.id.clone(),
-            interaction: exchange,
+            exchange_id: exchange.id.clone(),
+            foreground_finalizing: false,
             result: (json!({}), Vec::new()),
         };
-        let action = broker.apply_automatic_check_result(&mut transaction, result)?;
+        let action = broker.apply_automatic_check_result(&mut transaction, &exchange, result)?;
         assert!(matches!(action, AutomaticCheckAction::Finish(_)));
         assert!(broker.check_runner.history()?.is_empty());
         Ok(())

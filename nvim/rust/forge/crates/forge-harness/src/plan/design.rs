@@ -1252,33 +1252,6 @@ impl DeclarationDesign {
     }
 }
 
-/// Apply a patch that may touch only `path` to that file's current text.
-///
-/// Verify edits exactly one execution artifact, so this rejects any other file, a move, a delete,
-/// or a revert instead of silently dropping it.
-pub(crate) fn patch_single_file(patch: &str, path: &str, original: &str) -> Result<String> {
-    let lines = patch.lines().collect::<Vec<_>>();
-    ensure!(
-        lines.len() >= 3
-            && lines.first() == Some(&"*** Begin Patch")
-            && lines.last() == Some(&"*** End Patch"),
-        "patch must start with *** Begin Patch and end with *** End Patch"
-    );
-    let body = &lines[2..lines.len() - 1];
-    ensure!(
-        body.iter()
-            .all(|line| !line.starts_with("*** ") || *line == "*** End of File"),
-        "this patch may contain only one Update File or Add File section for {path}"
-    );
-    if lines[1] == format!("*** Update File: {path}") {
-        patch_file(path, original, body)
-    } else if lines[1] == format!("*** Add File: {path}") {
-        added_text(body)
-    } else {
-        bail!("this patch may edit only {path}, with *** Update File or *** Add File")
-    }
-}
-
 /// Report whether `path` holds configuration, whose complete contents are parsed on every edit.
 fn is_configuration(path: &str) -> bool {
     forge_diff::syntax::ConfigurationFormat::for_path(path).is_some()

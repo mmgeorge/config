@@ -258,7 +258,7 @@ enum AdmissionBaseline {
 }
 
 enum AdmissionBaselineResult {
-    Captured(Option<Result<crate::checkpoint::CheckpointRecord>>),
+    Captured(Option<Result<Box<crate::checkpoint::CheckpointRecord>>>),
     Aborted(std::result::Result<(), crate::checkpoint::CheckpointFailure>),
 }
 
@@ -276,7 +276,9 @@ impl AdmissionCleanupJob {
                             (&mut task.0)
                                 .await
                                 .context("admission checkpoint worker failed")
-                                .and_then(|result| result.map_err(anyhow::Error::new)),
+                                .and_then(|result| {
+                                    result.map(Box::new).map_err(anyhow::Error::new)
+                                }),
                         ),
                         None => None,
                     })
@@ -336,7 +338,9 @@ impl std::error::Error for ForegroundFailureContext {}
 
 impl HarnessBroker {
     fn commit_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
-        self.store.save_event_foreground_failure(exchange, now_ms)
+        self.store.save_event_foreground_failure(exchange, now_ms)?;
+        self.remember_following_usage(exchange);
+        Ok(())
     }
 
     fn persist_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
@@ -368,7 +372,8 @@ impl HarnessBroker {
                 else if error.is::<TurnCancelled>() { "turn_cancelled" }
                 else if error.downcast_ref::<ProviderError>().is_some_and(ProviderError::is_clean_cancellation) { "provider_cancelled" }
                 else { "foreground_failure" },
-            "reason": format!("{error:#}"),
+            "storage_cause": crate::storage::database::storage_cause(&error),
+            "error": format!("{error:#}"),
         }));
         // Cancellation revokes the old task authority before its final worker results drain.
         // Preserve scoped cancellation instead of closing the binding for that expected revocation.
@@ -384,7 +389,6 @@ impl HarnessBroker {
         } else {
             error
         };
-        if error.is::<TurnCancelled>() {}
         if error.is::<TurnCancelled>() && transaction.collection.is_none() {
             transaction.collection = Some(ForegroundCollection::Cancel(
                 crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed,
@@ -617,7 +621,7 @@ impl HarnessBroker {
         // The provider reports the stopped invocation only as interrupted, so the exchange keeps
         // the deadline as the reason its tool failed and its execution stopped. The exchange's
         // failure is the one notice; the transcript row keeps the reason after it fades.
-        let record = expired.record();
+        let record = expired.record(self.clock.now_ms());
         if !transaction.state.interaction.tool_timeout.contains(&record) {
             transaction.state.interaction.tool_timeout.push(record);
         }
@@ -804,7 +808,9 @@ impl HarnessBroker {
             failure.cleanup = Some(error);
         }
         let checkpoint = match result.baseline {
-            AdmissionBaselineResult::Captured(checkpoint) => checkpoint,
+            AdmissionBaselineResult::Captured(checkpoint) => {
+                checkpoint.map(|result| result.map(|checkpoint| *checkpoint))
+            }
             AdmissionBaselineResult::Aborted(collected) => {
                 let staged = admission
                     .staged_interaction
@@ -884,8 +890,9 @@ impl HarnessBroker {
             )
         {
             staged.submission.cancel()?;
-            self.store.delete_exchange(&staged.exchange.id)?;
-            self.release_automatic_session_name(&staged.exchange.prompt)?;
+            self.store
+                .retract_resident_exchange(&mut staged.exchange, self.clock.now_ms(), &[])?;
+            self.release_retracted_prompt_name(&staged.exchange)?;
             if self
                 .exchange_runtime
                 .as_ref()
@@ -893,8 +900,9 @@ impl HarnessBroker {
             {
                 self.exchange_runtime = None;
             }
-            failure.admission_effects =
-                Some(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
+            failure.admission_effects = Some(AppliedProviderEvent::Timeline(
+                self.present_live_retraction(staged.exchange.clone())?,
+            ));
             admission.staged_interaction = None;
             return self.prepare_foreground_failure_publication(admission);
         }
@@ -939,7 +947,7 @@ impl HarnessBroker {
                 self.persist_failed_exchange(&staged.exchange, now_ms)?;
                 if self.checkpoint.is_none() {
                     let mut changes = crate::exchange::ProviderDiffBuilder::default();
-                    self.visit_provider_exchanges(&staged.exchange, |exchange| {
+                    self.visit_provider_exchanges(&staged.exchange, |_, exchange| {
                         changes.record(exchange)
                     })?;
                     staged.exchange.attributed_diff_text = changes.finish();
@@ -989,18 +997,7 @@ impl HarnessBroker {
             .take()
             .expect("staged failure owner")
             .exchange;
-        let patch = if exchange.is_finished() {
-            match self
-                .store
-                .has_exchange_summary(&self.session.id, &exchange.id)
-            {
-                Ok(true) => self.present_indexed_settlement(exchange),
-                Ok(false) => self.present_admitted_interaction(exchange),
-                Err(error) => Err(error),
-            }
-        } else {
-            self.present_admitted_interaction(exchange)
-        };
+        let patch = self.present_admitted_interaction(exchange);
         match patch {
             Ok(patch) => failure.admission_effects = Some(AppliedProviderEvent::Timeline(patch)),
             Err(error) => failure
@@ -1035,18 +1032,19 @@ impl HarnessBroker {
         match result.and_then(|result| self.commit_final_checkpoint(&mut staged.exchange, result)) {
             Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {}
             Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
-                match self.store.load_exchange(&staged.exchange.id) {
-                    Ok(Some(exchange)) => staged.exchange = exchange,
-                    Ok(None) => {
-                        failure
-                            .secondary
-                            .push("staged exchange disappeared during checkpoint".into());
-                        failure.admission_baseline_failed = true;
+                match self.retained_settlement_exchange(&staged.exchange.id) {
+                    Ok(Some(mut exchange)) => {
+                        super::host_settlement::preserve_local_settlement(
+                            &staged.exchange,
+                            &mut exchange,
+                        );
+                        staged.exchange = exchange;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         failure
                             .secondary
-                            .push(format!("reload staged exchange: {error:#}"));
+                            .push(format!("inspect staged exchange: {error:#}"));
                         failure.admission_baseline_failed = true;
                     }
                 }
@@ -1422,7 +1420,7 @@ impl HarnessBroker {
                     }
                     if self.checkpoint.is_none() {
                         let mut changes = crate::exchange::ProviderDiffBuilder::default();
-                        self.visit_provider_exchanges(interaction, |exchange| {
+                        self.visit_provider_exchanges(interaction, |_, exchange| {
                             changes.record(exchange)
                         })?;
                         interaction.attributed_diff_text = changes.finish();
@@ -1488,16 +1486,11 @@ impl HarnessBroker {
             if failure.original.downcast_ref::<TurnRetracted>().is_none() {
                 let interaction = &transaction.state.interaction;
                 let patch = (|| {
-                    if interaction.is_finished()
-                        && self
-                            .store
-                            .has_exchange_summary(&self.session.id, &interaction.id)?
-                    {
-                        let exchange = self.load_committed_live_interaction(interaction)?;
-                        self.present_indexed_settlement(exchange)
-                    } else {
-                        self.reconcile_timeline()
-                    }
+                    let exchange = self
+                        .retained_settlement_exchange(&interaction.id)?
+                        .filter(|exchange| exchange.is_finished() && !interaction.is_finished())
+                        .unwrap_or_else(|| (**interaction).clone());
+                    self.present_admitted_interaction(exchange)
                 })();
                 match patch {
                     Ok(timeline) => {
@@ -1612,16 +1605,21 @@ impl HarnessBroker {
         failure.baseline_cleanup = FailureBaselinePhase::Complete;
         match result.outcome {
             Ok(BaselineDisposition::Retracted) => {
-                self.store.delete_exchange(&result.exchange_id)?;
-                self.release_automatic_session_name(&transaction.state.interaction.prompt)?;
+                self.store.retract_resident_exchange(
+                    &mut transaction.state.interaction,
+                    self.clock.now_ms(),
+                    &[],
+                )?;
+                self.release_retracted_prompt_name(&transaction.state.interaction)?;
                 self.retracted_exchange_id = Some(result.exchange_id.clone());
                 transaction.state.runtime.take();
                 failure.original = TurnRetracted {
                     prompt: transaction.state.interaction.prompt.clone(),
                 }
                 .into();
-                failure.admission_effects =
-                    Some(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
+                failure.admission_effects = Some(AppliedProviderEvent::Timeline(
+                    self.present_live_retraction((*transaction.state.interaction).clone())?,
+                ));
             }
             Ok(BaselineDisposition::Retained) => {}
             Err(error) => failure.secondary.push(format!(
@@ -1663,18 +1661,19 @@ impl HarnessBroker {
                         .secondary
                         .push(format!("drain stale checkpoint observations: {error:#}")),
                 }
-                match self.store.load_exchange(&transaction.state.interaction.id) {
-                    Ok(Some(exchange)) => *transaction.state.interaction = exchange,
-                    Ok(None) => {
-                        failure
-                            .secondary
-                            .push("failure exchange disappeared during checkpoint".into());
-                        failure.checkpoint_done = true;
+                match self.retained_settlement_exchange(&transaction.state.interaction.id) {
+                    Ok(Some(mut exchange)) => {
+                        super::host_settlement::preserve_local_settlement(
+                            &transaction.state.interaction,
+                            &mut exchange,
+                        );
+                        *transaction.state.interaction = exchange;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         failure
                             .secondary
-                            .push(format!("reload failure exchange: {error:#}"));
+                            .push(format!("inspect failure exchange: {error:#}"));
                         failure.checkpoint_done = true;
                     }
                 }

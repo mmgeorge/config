@@ -157,6 +157,7 @@ pub(super) struct InputDeliveryRun {
     pub(super) input: InputRevision,
     pub(super) messages: Option<MessageSender>,
     message: InputMessage,
+    pending: Option<Arc<crate::storage::pending_messages::PendingMessage>>,
     kind: DeliveryKind,
     work: PreparationWork,
     stage: DeliveryStage,
@@ -182,7 +183,8 @@ impl InputDeliveryRun {
     }
 
     fn direct_source(&self) -> bool {
-        self.direct_task()
+        self.pending.is_some()
+            || self.direct_task()
             || self.message.route().is_none()
                 && matches!(
                     self.message.purpose,
@@ -261,7 +263,14 @@ impl InputDeliveryRun {
             id: InputId::new(message.id.clone()).expect("accepted input identities are nonempty"),
             revision: message.revision,
         };
-        let kind = if message.text.trim().is_empty() && message.attachments.is_empty() {
+        let pending = if message.route().is_none() {
+            services.pending.get(&message.id)
+        } else {
+            None
+        };
+        let kind = if pending.is_some() {
+            DeliveryKind::Prompt
+        } else if message.text.trim().is_empty() && message.attachments.is_empty() {
             DeliveryKind::ConfigurationOnly
         } else if message.text == "/compact" {
             DeliveryKind::Compact
@@ -301,6 +310,7 @@ impl InputDeliveryRun {
             input,
             messages,
             message,
+            pending,
             kind,
             work,
             stage,
@@ -659,26 +669,45 @@ impl InputDeliveryRun {
                     .descriptor()
                     .kind
                     .clone();
-                let input = match &self.message.purpose {
-                    crate::input::InputPurpose::Question {
-                        reply,
-                        additional_replies,
-                        ..
-                    } => {
-                        crate::provider::ProviderInput::question_replies(reply, additional_replies)
-                            .with_attachments(attachments.clone())
+                let (input, attachments) = if let Some(pending) = &self.pending {
+                    if !services.pending.contains(&pending.id) {
+                        return self.finish_interrupted(
+                            InputAbandonment::Superseded,
+                            None,
+                            receipts,
+                            services,
+                        );
                     }
-                    crate::input::InputPurpose::Clarification { .. }
-                    | crate::input::InputPurpose::User
-                    | crate::input::InputPurpose::CheckResult { .. }
-                    | crate::input::InputPurpose::ChildResults { .. }
-                    | crate::input::InputPurpose::QuestionContinuation { .. }
-                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
-                    | crate::input::InputPurpose::TaskEntry { .. }
-                    | crate::input::InputPurpose::TaskContinuation { .. } => {
-                        crate::provider::ProviderInput::from_message(&self.message)
-                            .with_attachments(attachments.clone())
-                    }
+                    let (input, _) = pending
+                        .decode()
+                        .and_then(|payload| payload.into_input_and_source())
+                        .map_err(OperationFailure::Domain)?;
+                    let attachments = input.attachments().to_vec();
+                    (input, attachments)
+                } else {
+                    let input = match &self.message.purpose {
+                        crate::input::InputPurpose::Question {
+                            reply,
+                            additional_replies,
+                            ..
+                        } => crate::provider::ProviderInput::question_replies(
+                            reply,
+                            additional_replies,
+                        )
+                        .with_attachments(attachments.clone()),
+                        crate::input::InputPurpose::Clarification { .. }
+                        | crate::input::InputPurpose::User
+                        | crate::input::InputPurpose::CheckResult { .. }
+                        | crate::input::InputPurpose::ChildResults { .. }
+                        | crate::input::InputPurpose::QuestionContinuation { .. }
+                        | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
+                        | crate::input::InputPurpose::TaskEntry { .. }
+                        | crate::input::InputPurpose::TaskContinuation { .. } => {
+                            crate::provider::ProviderInput::from_message(&self.message)
+                                .with_attachments(attachments.clone())
+                        }
+                    };
+                    (input, attachments)
                 };
                 let request = broker
                     .input_submission_request(input, crate::provider::PromptMode::Chat)
@@ -1144,7 +1173,7 @@ impl InputDeliveryRun {
                         payload: serde_json::json!({"snapshot":
                             services
                                 .observer
-                                .snapshot()
+                                .publish_resident(broker)
                                 .map_err(OperationFailure::Domain)?
                         }),
                     });
@@ -1174,8 +1203,7 @@ impl InputDeliveryRun {
                         confirmed: true, ..
                     } => {
                         let input = services
-                            .input_store(self.input.id.as_str())
-                            .map_err(OperationFailure::Domain)?
+                            .input
                             .delivery_if_current(
                                 self.input.id.as_str(),
                                 InputDeliveryGuard::Claimed(self.input.revision),
@@ -1345,8 +1373,8 @@ impl InputDeliveryRun {
         let suspended = !self.direct_source()
             && !self.message.purpose.runs_while_queue_paused()
             && services
-                .input_store(self.input.id.as_str())
-                .and_then(crate::input::SessionInputQueue::snapshot)
+                .input
+                .snapshot()
                 .map_err(OperationFailure::Domain)?
                 .suspended;
         Ok((suspended
@@ -1373,8 +1401,7 @@ impl InputDeliveryRun {
             None
         } else {
             services
-                .input_store(self.input.id.as_str())
-                .map_err(OperationFailure::Domain)?
+                .input
                 .delivery_if_current(
                     self.input.id.as_str(),
                     InputDeliveryGuard::Claimed(self.input.revision),
@@ -1413,9 +1440,7 @@ impl InputDeliveryRun {
         } else if self.direct_source() {
             None
         } else {
-            let store = services
-                .input_store(self.input.id.as_str())
-                .map_err(OperationFailure::Domain)?;
+            let store = &services.input;
             let guard = InputDeliveryGuard::Claimed(self.input.revision);
             match reason {
                 InputAbandonment::Cancelled | InputAbandonment::Retracted => {
@@ -1455,11 +1480,7 @@ impl InputDeliveryRun {
         owner_closed: bool,
     ) -> Result<Option<InputAbandonment>, OperationFailure> {
         let snapshot = (!self.direct_source())
-            .then(|| {
-                services
-                    .input_store(self.input.id.as_str())
-                    .and_then(crate::input::SessionInputQueue::snapshot)
-            })
+            .then(|| services.input.snapshot())
             .transpose()
             .map_err(OperationFailure::Domain)?;
         if snapshot.as_ref().is_some_and(|snapshot| {
@@ -1525,8 +1546,7 @@ impl InputDeliveryRun {
                     self.collect(ChildCollectionPolicy::Preserve, services);
                     return;
                 }
-                let history = services.history.clone();
-                let session_id = services.observer.session_id().to_owned();
+                let workspace = services.input.workspace().to_owned();
                 let attachments = self.message.attachments.clone();
                 self.stage = DeliveryStage::Attachments {
                     task: tokio::spawn(async move {
@@ -1534,12 +1554,7 @@ impl InputDeliveryRun {
                             .into_iter()
                             .map(serde_json::from_value)
                             .collect::<serde_json::Result<_>>()?;
-                        crate::attachment::resolve_history_selections(
-                            &history,
-                            &session_id,
-                            selections,
-                        )
-                        .await
+                        crate::attachment::resolve_selections(&workspace, selections)
                     }),
                 };
             }

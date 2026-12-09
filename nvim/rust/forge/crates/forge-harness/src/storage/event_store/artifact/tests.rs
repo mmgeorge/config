@@ -1,7 +1,9 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-use super::{CheckpointRecord, ObjectStore, checkpoint_get, checkpoint_manifest, checkpoint_put};
+use super::{
+    CheckpointRecord, ObjectStore, checkpoint_get, checkpoint_put, record::checkpoint_manifest,
+};
 
 #[test]
 fn checkpoints_share_matching_snapshots_and_keep_the_first_manifest() -> Result<()> {
@@ -13,7 +15,7 @@ fn checkpoints_share_matching_snapshots_and_keep_the_first_manifest() -> Result<
     )]
     let mut connection = Connection::open_in_memory()?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.execute_batch(include_str!("../schema_v109.sql"))?;
+    connection.execute_batch(include_str!("../schema_v110.sql"))?;
     let mut manifest = CheckpointRecord {
         id: "capture".into(),
         session_id: "first-session".into(),

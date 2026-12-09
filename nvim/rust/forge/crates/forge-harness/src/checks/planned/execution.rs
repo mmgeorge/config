@@ -80,17 +80,13 @@ impl PlannedTestExecution {
     }
 
     /// Reject prior evidence from another authored inventory or reviewer coverage choice.
-    pub(crate) fn matches_request(
+    #[cfg(test)]
+    fn matches_request(
         &self,
         requested: &[DesignTestFile],
         scopes: &BTreeMap<String, crate::plan::PlanTestScope>,
     ) -> bool {
         self.requested == requested && &self.test_scopes == scopes
-    }
-
-    /// Compare the immutable request shared by an admitted and a recovered attempt.
-    pub(in crate::checks) fn same_request(&self, other: &Self) -> bool {
-        self.matches_request(&other.requested, &other.test_scopes)
     }
 
     /// Resolve all entries against one complete, exact cross-check inventory.
@@ -302,7 +298,8 @@ impl PlannedTestExecution {
     }
 
     /// Get supplementary discovery diagnostics without treating them as failed obligations.
-    pub(crate) fn diagnostics(&self) -> Vec<String> {
+    #[cfg(test)]
+    fn diagnostics(&self) -> Vec<String> {
         self.inventories()
             .iter()
             .filter_map(PlannedInventory::diagnostic)
@@ -310,7 +307,8 @@ impl PlannedTestExecution {
     }
 
     /// Describe retained ownership, source provenance, and outcomes for plan review.
-    pub(crate) fn review_lines(&self) -> Vec<String> {
+    #[cfg(test)]
+    fn review_lines(&self) -> Vec<String> {
         let mut lines = match &self.state {
             ResolutionState::Pending => vec!["Planned tests have not been resolved.".into()],
             ResolutionState::Invalidated { reason, .. } => {
@@ -622,6 +620,7 @@ where
 }
 
 /// Format a retained source path without inventing a line when discovery omitted it.
+#[cfg(test)]
 fn source_location(path: &str, line: Option<u32>) -> String {
     line.map_or_else(|| path.into(), |line| format!("{path}:{line}"))
 }

@@ -142,8 +142,14 @@ async fn verify_cross_provider_root_open() -> Result<()> {
             dispatch.await?;
             let response = response_for(&mut output, id).await?;
             assert_eq!(response["result"]["session"]["id"], saved.id, "{response}");
-            assert_eq!(response["result"]["session"]["provider"], alternate.as_str());
-            assert!(opening.try_acquire().is_err(), "reopen started the provider");
+            assert_eq!(
+                response["result"]["session"]["provider"],
+                alternate.as_str()
+            );
+            assert!(
+                opening.try_acquire().is_err(),
+                "reopen started the provider"
+            );
             assert!(owner.active_invocation_snapshot()?.is_some());
             continue;
         }

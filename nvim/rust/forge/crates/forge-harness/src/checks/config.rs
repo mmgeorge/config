@@ -568,7 +568,9 @@ pub(super) fn helper_destination(directory: &Path, name: &str) -> Result<PathBuf
     let relative = relative_path(name)?;
     ensure!(
         name.starts_with(".forge/checks/")
-            && relative.extension().is_some_and(|extension| extension == "nu"),
+            && relative
+                .extension()
+                .is_some_and(|extension| extension == "nu"),
         "helpers must be Nushell files under .forge/checks/"
     );
     let destination = directory.join(relative.strip_prefix(".forge")?);

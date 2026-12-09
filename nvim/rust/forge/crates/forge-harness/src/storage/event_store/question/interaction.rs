@@ -1,133 +1,63 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 
 use crate::{
-    plan::{PlanElicitation, PlanLifecycleKind, PlanLifecycleRecord, PlanQuestionResponse},
+    plan::{
+        PlanElicitation, PlanLifecycleKind, PlanLifecycleRecord, PlanQuestionAnswer,
+        PlanQuestionResponse,
+    },
     question::{
-        QuestionAnswer, QuestionContent, QuestionDelivery, QuestionId, QuestionMessageKind,
-        QuestionOption, QuestionRequirement, QuestionResolution,
+        QuestionAnswer, QuestionContent, QuestionId, QuestionMessageKind, QuestionOption,
+        QuestionRequirement,
     },
     storage::SqliteStore,
-    task::Task,
 };
 
-use super::super::{admission::row_id, exchange, transcript::SourcePosition};
-use super::{
-    CurrentQuestion, Decision, KINDS, Opening, answers, append, display, get, require_transaction,
-    withdraw,
-};
-
-#[derive(Deserialize, Serialize)]
-struct Introduced {
-    #[serde(flatten)]
-    question: Opening,
-    elicitation: PlanElicitation,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Revised {
-    #[serde(flatten)]
-    question: QuestionContent,
-    elicitation: PlanElicitation,
-}
+use super::super::{admission::row_id, exchange::ExchangeOwner};
+use super::{display, require_transaction};
 
 impl SqliteStore {
-    /// Read the active local interaction decision set without reading its exchange content.
+    /// Read the latest active local interaction decision set.
     pub(in crate::storage) fn event_latest_interaction_elicitation(
         &self,
         session: &str,
     ) -> Result<Option<(String, PlanElicitation)>> {
         self.read_snapshot(|| {
-            let close = exchange::latest_local_close(&self.connection, session)?;
-            for pending in super::recover(&self.connection, session, close.as_ref())?
-                .into_iter()
-                .rev()
-            {
-                if let Some(elicitation) =
-                    visible(&self.connection, session, &pending.id, i64::MAX)?
-                {
-                    return Ok(Some((pending.exchange_id, elicitation)));
-                }
-            }
-            Ok(None)
+            let row: Option<(i64, String)> = self
+                .connection
+                .query_row(
+                    "SELECT id, question_elicitation_json FROM exchange
+                 WHERE session_id = ?1 AND question_elicitation_json IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                    [session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(id, encoded)| Ok((id.to_string(), serde_json::from_str(&encoded)?)))
+                .transpose()
         })
     }
 }
 
-/// Restore the addressed interaction gate, including answers that still await continuation.
+/// Read the addressed interaction gate, including answers awaiting continuation.
 pub(in crate::storage::event_store) fn active(
     connection: &Connection,
     session: &str,
     exchange: &str,
-) -> Result<Option<(CurrentQuestion, PlanElicitation)>> {
-    active_through(connection, session, exchange, i64::MAX)
-}
-
-/// Restore the addressed interaction gate visible at the inclusive history boundary.
-pub(in crate::storage::event_store) fn active_through(
-    connection: &Connection,
-    session: &str,
-    exchange: &str,
-    cutoff: i64,
-) -> Result<Option<(CurrentQuestion, PlanElicitation)>> {
-    Ok(latest(connection, session, exchange, cutoff)?
-        .filter(|(current, _)| matches!(current.resolution, QuestionResolution::Pending)))
-}
-
-fn latest(
-    connection: &Connection,
-    session: &str,
-    exchange: &str,
-    cutoff: i64,
-) -> Result<Option<(CurrentQuestion, PlanElicitation)>> {
-    let id: Option<String> = connection.query_row(
-        &format!("SELECT item_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-         AND kind IN ({KINDS}) AND kind = 'question_opened' AND json_type(details, '$.elicitation') = 'object'
-         AND event_id <= ?3
-         ORDER BY event_id DESC LIMIT 1"),
-        params![session, exchange, cutoff],
-        |row| row.get(0),
-    ).optional()?;
-    let Some(id) = id else {
-        return Ok(None);
-    };
-    let id = QuestionId::try_from(id)?;
-    let current =
-        get(connection, session, &id, cutoff)?.context("elicitation opening is missing")?;
-    let elicitation =
-        visible(connection, session, &id, cutoff)?.context("elicitation state is missing")?;
-    Ok(Some((current, elicitation)))
-}
-
-/// Read the exact interaction question set as seen by a transcript or current-state reader.
-pub(in crate::storage::event_store) fn visible(
-    connection: &Connection,
-    session: &str,
-    id: &QuestionId,
-    cutoff: i64,
-) -> Result<Option<PlanElicitation>> {
-    let details: Option<String> = connection
+) -> Result<Option<(i64, PlanElicitation)>> {
+    let row: Option<(i64, String)> = connection
         .query_row(
-            &format!(
-                "SELECT json_extract(details, '$.elicitation') FROM session_event
-         WHERE session_id = ?1 AND item_id = ?2 AND event_id <= ?3
-           AND kind IN ({KINDS}) AND kind IN ('question_opened', 'question_revised')
-           AND json_type(details, '$.elicitation') = 'object'
-         ORDER BY event_id DESC LIMIT 1"
-            ),
-            params![session, id.as_str(), cutoff],
-            |row| row.get(0),
+            "SELECT opened_at_ms, question_elicitation_json FROM exchange
+         WHERE session_id = ?1 AND id = ?2 AND question_elicitation_json IS NOT NULL",
+            params![session, row_id(exchange)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    details
-        .as_deref()
-        .map(serde_json::from_str)
+    row.map(|(introduced, encoded)| Ok((introduced, serde_json::from_str(&encoded)?)))
         .transpose()
-        .map_err(Into::into)
 }
 
-/// Open or update a required interaction gate while retaining its native question identity.
+/// Save a validated interaction gate and its displayed question set.
 pub(in crate::storage) fn save(
     connection: &Connection,
     session: &str,
@@ -136,232 +66,159 @@ pub(in crate::storage) fn save(
     now: i64,
 ) -> Result<()> {
     require_transaction(connection)?;
-    if let Some((current, previous)) = latest(connection, session, exchange_id, i64::MAX)? {
-        if matches!(current.resolution, QuestionResolution::Pending) {
-            if &previous == elicitation {
-                return Ok(());
-            }
-            ensure!(
-                elicitation.revision > previous.revision
-                    || elicitation.revision == previous.revision
-                        && elicitation.question_set == previous.question_set
-                        && (elicitation.answer_revision > previous.answer_revision
-                            || elicitation.answer_revision == previous.answer_revision
-                                && elicitation.answer == previous.answer
-                                && elicitation.answer_order == previous.answer_order),
-                "interaction question revision changed before its update"
-            );
-            let revision = current
-                .content
-                .revision
-                .checked_add(1)
-                .context("interaction question revision exhausted")?;
-            let record = Revised {
-                question: gate_content(elicitation, revision)?,
-                elicitation: elicitation.clone(),
-            };
-            append(
-                connection,
-                session,
-                exchange_id,
-                &current.id,
-                "question_revised",
-                now,
-                &record,
-            )?;
-            if previous.question_set.id != elicitation.question_set.id {
-                display::remove_set(
-                    connection,
-                    session,
-                    row_id(exchange_id)?,
-                    &previous.question_set.id,
-                )?;
-            }
-            save_display(
-                connection,
-                session,
-                exchange_id,
-                elicitation,
-                revision,
-                current.opening_event_id,
-                now,
-            )?;
+    let exchange = row_id(exchange_id)?;
+    if let Some((_, previous)) = active(connection, session, exchange_id)? {
+        if &previous == elicitation {
             return Ok(());
         }
         ensure!(
-            elicitation.question_set.id != previous.question_set.id
-                || elicitation.revision > previous.revision,
-            "interaction question was already settled"
+            elicitation.revision > previous.revision
+                || elicitation.revision == previous.revision
+                    && elicitation.question_set == previous.question_set
+                    && (elicitation.answer_revision > previous.answer_revision
+                        || elicitation.answer_revision == previous.answer_revision
+                            && elicitation.answer == previous.answer
+                            && elicitation.answer_order == previous.answer_order),
+            "interaction question revision changed before its update"
         );
+        if previous.question_set.id != elicitation.question_set.id {
+            display::remove_set(connection, session, exchange, &previous.question_set.id)?;
+        }
     }
-    let task: Option<String> = connection.query_row(
-        "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
-        [session],
-        |row| row.get(0),
-    )?;
-    let task: Option<Task> = task.as_deref().map(serde_json::from_str).transpose()?;
-    let id = QuestionId::try_from(format!(
-        "elicitation:{}:{}",
-        exchange_id,
-        uuid::Uuid::new_v4()
-    ))?;
-    let opening = Introduced {
-        question: Opening {
-            task_id: task.as_ref().map(|task| task.id.as_str().to_owned()),
-            phase: task.as_ref().map(Task::phase),
-            requirement: QuestionRequirement::Required,
-            delivery: QuestionDelivery::Message,
-            content: gate_content(elicitation, 1)?,
-        },
-        elicitation: elicitation.clone(),
-    };
-    let opening_event = append(
+    let (revision, introduced) = display_revision(
         connection,
         session,
-        exchange_id,
-        &id,
-        "question_opened",
+        exchange,
+        &elicitation.question_set.id,
         now,
-        &opening,
     )?;
+    let updated = connection.execute(
+        "UPDATE exchange SET question_elicitation_json = ?3,
+                question_elicitation_task_id = (SELECT json_extract(task, '$.id') FROM session WHERE id = ?1)
+         WHERE session_id = ?1 AND id = ?2",
+        params![session, exchange, serde_json::to_string(elicitation)?],
+    )?;
+    ensure!(updated == 1, "interaction question has no owning exchange");
     save_display(
         connection,
-        session,
-        exchange_id,
+        ExchangeOwner {
+            session_id: session,
+            exchange_id,
+        },
         elicitation,
-        1,
-        opening_event,
+        revision,
+        introduced,
         now,
-    )?;
-    Ok(())
+        None,
+    )
 }
 
-/// Withdraw a required interaction gate without authorizing provider continuation.
+/// Withdraw a required interaction gate while preserving already recorded decisions.
 pub(in crate::storage) fn retire(
     connection: &Connection,
     session: &str,
     exchange_id: &str,
     reason: &str,
-    now: i64,
+    _now: i64,
 ) -> Result<()> {
-    if let Some((current, _)) = active(connection, session, exchange_id)? {
-        withdraw(
+    require_transaction(connection)?;
+    let exchange = row_id(exchange_id)?;
+    if clear_gate(connection, session, exchange)? != 0 {
+        display::retire_interaction_for_exchange(
             connection,
-            session,
-            &current.id,
-            current.content.revision,
-            QuestionResolution::Withdrawn {
-                reason: reason.to_owned(),
-            },
-            now,
+            exchange,
+            &display::Resolution::Withdrawn(reason.to_owned()),
         )?;
     }
     Ok(())
 }
 
-/// Release interaction gates owned by a workflow when its task is replaced.
+/// Release interaction gates owned by the retired task.
 pub(in crate::storage) fn retire_task(
     connection: &Connection,
     session: &str,
     task_id: &str,
-    now: i64,
-) -> Result<()> {
-    let close = exchange::latest_local_close(connection, session)?;
-    for question in super::recover(connection, session, close.as_ref())? {
-        if question.opening.task_id.as_deref() == Some(task_id)
-            && visible(connection, session, &question.id, i64::MAX)?.is_some()
-        {
-            withdraw(
-                connection,
-                session,
-                &question.id,
-                question.content.revision,
-                QuestionResolution::Retired {
-                    reason: "The owning task was cancelled, cleared, or replaced".to_owned(),
-                },
-                now,
-            )?;
-        }
+    _now: i64,
+) -> Result<std::collections::BTreeSet<String>> {
+    require_transaction(connection)?;
+    let mut statement = connection.prepare_cached(
+        "UPDATE exchange SET question_elicitation_json = NULL, question_elicitation_task_id = NULL
+         WHERE session_id = ?1 AND question_elicitation_task_id = ?2 AND question_elicitation_json IS NOT NULL
+         RETURNING id",
+    )?;
+    let gates = statement
+        .query_map(params![session, task_id], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let reason = display::Resolution::Retired(
+        "The owning task was cancelled, cleared, or replaced".to_owned(),
+    );
+    for &exchange in &gates {
+        display::retire_interaction_for_exchange(connection, exchange, &reason)?;
     }
-    Ok(())
+    Ok(gates.into_iter().map(|id| id.to_string()).collect())
 }
 
-/// Consume the answered gate in the transaction reserving the continuation's dispatch intent.
+/// Consume the answered gate inside the continuation's admission transaction.
 pub(in crate::storage) fn consume(
     connection: &Connection,
     session: &str,
     exchange_id: &str,
-    now: i64,
+    _now: i64,
 ) -> Result<bool> {
-    let Some((current, elicitation)) = active(connection, session, exchange_id)? else {
+    require_transaction(connection)?;
+    let Some((_, elicitation)) = active(connection, session, exchange_id)? else {
         return Ok(false);
     };
     ensure!(
         !elicitation.has_pending_decisions(),
         "interaction still requires an answer"
     );
-    let id = format!("{}:continuation", current.id.as_str());
-    let resolution = QuestionResolution::Answered {
-        answer: QuestionAnswer::Other {
-            text: elicitation.feedback(),
-        },
-        message_id: id.clone(),
-    };
-    answers(
-        connection,
-        session,
-        &id,
-        &[Decision {
-            question_id: &current.id,
-            revision: current.content.revision,
-            resolution: &resolution,
-        }],
-        now,
-    )?;
+    clear_gate(connection, session, row_id(exchange_id)?)?;
     Ok(true)
 }
 
-fn gate_content(elicitation: &PlanElicitation, revision: u64) -> Result<QuestionContent> {
-    let first = elicitation
-        .question_set
-        .questions
+fn clear_gate(connection: &Connection, session: &str, exchange: i64) -> Result<usize> {
+    Ok(connection.execute(
+        "UPDATE exchange SET question_elicitation_json = NULL, question_elicitation_task_id = NULL
+         WHERE session_id = ?1 AND id = ?2 AND question_elicitation_json IS NOT NULL",
+        params![session, exchange],
+    )?)
+}
+
+fn display_revision(
+    connection: &Connection,
+    session: &str,
+    exchange: i64,
+    set_id: &str,
+    now: i64,
+) -> Result<(u64, i64)> {
+    let previous = display::set(connection, session, exchange, set_id)?;
+    let revision = previous
+        .iter()
+        .map(|question| question.revision)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .context("question display revision exhausted")?;
+    let introduced = previous
         .first()
-        .context("interaction question set is empty")?;
-    Ok(QuestionContent {
-        revision,
-        header: first.header.clone(),
-        question: first.question.clone(),
-        options: first
-            .options
-            .iter()
-            .enumerate()
-            .map(|(index, option)| QuestionOption {
-                id: format!("{revision}:{index}"),
-                label: option.label.clone(),
-                description: option.description.clone(),
-                recommended: option.recommended,
-            })
-            .collect(),
-    })
+        .map_or(now, |question| question.display_at_ms);
+    Ok((revision, introduced))
 }
 
 fn save_display(
     connection: &Connection,
-    session: &str,
-    exchange: &str,
+    owner: ExchangeOwner<'_>,
     elicitation: &PlanElicitation,
     revision: u64,
-    opening_event: i64,
+    introduced_at: i64,
     observed_at: i64,
+    plan_id: Option<&str>,
 ) -> Result<()> {
     // The workflow owns answers and can rebuild an uncommitted presentation on revision.
-    let exchange = row_id(exchange)?;
+    let session = owner.session_id;
+    let exchange = row_id(owner.exchange_id)?;
     let set_id = &elicitation.question_set.id;
-    let introduced_at = connection.query_row(
-        "SELECT occurred_at_ms FROM session_event WHERE event_id = ?1",
-        [opening_event],
-        |row| row.get(0),
-    )?;
     let mut previous_answers = std::collections::HashMap::new();
     for question in display::set(connection, session, exchange, set_id)? {
         if let display::Resolution::Answered {
@@ -379,7 +236,7 @@ fn save_display(
     }
     display::remove_set(connection, session, exchange, set_id)?;
     for (ordinal, question) in elicitation.question_set.questions.iter().enumerate() {
-        let id = display::interaction_id(opening_event, &question.id)?;
+        let id = display::interaction_id(exchange, set_id, &question.id)?;
         let content = QuestionContent {
             revision,
             header: question.header.clone(),
@@ -405,12 +262,17 @@ fn save_display(
                 question_set_id: set_id,
                 ordinal,
                 display_at_ms: introduced_at,
-                position: SourcePosition::at(opening_event),
                 requirement: QuestionRequirement::Required,
                 allow_freeform: question.allow_freeform,
                 content: &content,
             },
         )?;
+        if let Some(plan_id) = plan_id {
+            connection.execute(
+                "UPDATE question SET plan_id = ?2 WHERE id = ?1",
+                params![display::stored_id(session, &id), plan_id],
+            )?;
+        }
         if let Some(answer) = elicitation
             .answer
             .iter()
@@ -418,16 +280,17 @@ fn save_display(
         {
             let resolution = match &answer.response {
                 PlanQuestionResponse::Skipped => display::Resolution::Skipped(answer.source),
-                response => save_display_answer(
-                    connection,
-                    session,
-                    &id,
-                    &content,
-                    response,
-                    answer.source,
-                    observed_at,
-                    previous_answers.get(&question.id),
-                )?,
+                PlanQuestionResponse::Selected { .. } | PlanQuestionResponse::Other { .. } => {
+                    save_display_answer(
+                        connection,
+                        session,
+                        &id,
+                        &content,
+                        answer,
+                        observed_at,
+                        previous_answers.get(&question.id),
+                    )?
+                }
             };
             display::resolve(connection, session, &id, revision, &resolution)?;
         }
@@ -440,12 +303,11 @@ fn save_display_answer(
     session: &str,
     id: &QuestionId,
     content: &QuestionContent,
-    response: &PlanQuestionResponse,
-    source: display::ResolutionSource,
+    decision: &PlanQuestionAnswer,
     observed_at: i64,
     previous: Option<&display::SavedQuestionMessage>,
 ) -> Result<display::Resolution> {
-    let answer = match response {
+    let answer = match &decision.response {
         PlanQuestionResponse::Selected { option, feedback } => {
             let selected = content
                 .options
@@ -463,7 +325,7 @@ fn save_display_answer(
     let text = crate::question::answer_text(content, &answer)?;
     let message_id = match previous {
         Some(previous) if previous.text.read(connection)? == text => {
-            display::discuss(connection, session, id, previous)?;
+            display::discuss(connection, session, id, previous, content.revision)?;
             previous.id.clone()
         }
         _ => {
@@ -478,6 +340,7 @@ fn save_display_answer(
                     text,
                     reply_to: None,
                 },
+                content.revision,
                 observed_at,
             )?;
             message_id
@@ -488,43 +351,17 @@ fn save_display_answer(
         QuestionAnswer::Other { .. } => None,
     };
     Ok(display::Resolution::Answered {
-        source,
+        source: decision.source,
         selected_option_id,
         answer_message_id: message_id,
         opening_exchange_id: None,
     })
 }
 
-pub(super) fn retire_display(
-    connection: &Connection,
-    session: &str,
-    current: &CurrentQuestion,
-    outcome: &QuestionResolution,
-) -> Result<()> {
-    let elicitation = visible(connection, session, &current.id, i64::MAX)?
-        .context("interaction display has no owning question set")?;
-    let resolution = match outcome {
-        QuestionResolution::Withdrawn { reason } => display::Resolution::Withdrawn(reason.clone()),
-        QuestionResolution::Retired { reason } => display::Resolution::Retired(reason.clone()),
-        _ => anyhow::bail!("interaction retirement requires a terminal reason"),
-    };
-    let exchange = row_id(&current.exchange_id)?;
-    let set_id = &elicitation.question_set.id;
-    retire_saved_set(
-        connection,
-        session,
-        exchange,
-        set_id,
-        current.opening_event_id,
-        &resolution,
-    )
-}
-
-/// Publish an anchored planning workflow's question presentation with its lifecycle evidence.
+/// Store a planning workflow question set with the exchange that presented it.
 pub(in crate::storage::event_store) fn plan_lifecycle_display(
     connection: &Connection,
     event: &PlanLifecycleRecord,
-    event_id: i64,
 ) -> Result<()> {
     let Some(set) = &event.question else {
         return Ok(());
@@ -532,19 +369,29 @@ pub(in crate::storage::event_store) fn plan_lifecycle_display(
     match event.kind {
         PlanLifecycleKind::QuestionAsked => {
             if let Some(anchor) = &event.anchor {
-                save_display(
+                let (revision, introduced) = display_revision(
                     connection,
                     &event.session_id,
-                    &anchor.exchange_id,
-                    &PlanElicitation::new(set.clone()),
-                    1,
-                    event_id,
+                    row_id(&anchor.exchange_id)?,
+                    &set.id,
                     event.created_at_ms,
+                )?;
+                save_display(
+                    connection,
+                    ExchangeOwner {
+                        session_id: &event.session_id,
+                        exchange_id: &anchor.exchange_id,
+                    },
+                    &PlanElicitation::new(set.clone()),
+                    revision,
+                    introduced,
+                    event.created_at_ms,
+                    Some(&event.plan_id),
                 )?;
             }
         }
         PlanLifecycleKind::QuestionWithdrawn => {
-            if let Some((exchange, introduced)) =
+            if let Some((exchange, _)) =
                 plan_question_opening(connection, &event.session_id, &event.plan_id, &set.id)?
             {
                 let reason = event
@@ -556,7 +403,6 @@ pub(in crate::storage::event_store) fn plan_lifecycle_display(
                     &event.session_id,
                     exchange,
                     &set.id,
-                    introduced,
                     &display::Resolution::Withdrawn(reason),
                 )?;
             }
@@ -572,7 +418,7 @@ pub(in crate::storage::event_store) fn plan_lifecycle_display(
     Ok(())
 }
 
-/// Publish the exact confirmed plan answers on their original displayed question set.
+/// Publish the confirmed plan answers on their original displayed question set.
 pub(super) fn plan_answer_display(
     connection: &Connection,
     session: &str,
@@ -585,21 +431,18 @@ pub(super) fn plan_answer_display(
     else {
         return Ok(());
     };
-    let revision = display::set(connection, session, exchange, set_id)?
-        .into_iter()
-        .map(|question| question.revision)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .context("plan display revision exhausted")?;
+    let (revision, _) = display_revision(connection, session, exchange, set_id, now)?;
     save_display(
         connection,
-        session,
-        &exchange.to_string(),
+        ExchangeOwner {
+            session_id: session,
+            exchange_id: &exchange.to_string(),
+        },
         elicitation,
         revision,
         introduced,
         now,
+        Some(plan_id),
     )
 }
 
@@ -611,10 +454,10 @@ fn plan_question_opening(
 ) -> Result<Option<(i64, i64)>> {
     Ok(connection
         .query_row(
-            "SELECT exchange_id, event_id FROM session_event
-         WHERE session_id = ?1 AND item_id = ?2 AND kind = 'plan_lifecycle'
-           AND exchange_id IS NOT NULL AND json_extract(details, '$.kind') = 'question_asked'
-           AND json_extract(details, '$.question.id') = ?3 ORDER BY event_id DESC LIMIT 1",
+            "SELECT question.exchange_id, question.display_at_ms FROM question
+         JOIN exchange ON exchange.id = question.exchange_id
+         WHERE exchange.session_id = ?1 AND question.plan_id = ?2 AND question.question_set_id = ?3
+         ORDER BY question.exchange_id DESC, question.ordinal LIMIT 1",
             params![session, plan_id, set_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -626,12 +469,11 @@ fn retire_saved_set(
     session: &str,
     exchange: i64,
     set_id: &str,
-    opening_event: i64,
     resolution: &display::Resolution,
 ) -> Result<()> {
     for question in display::set(connection, session, exchange, set_id)? {
         if question.resolution == display::Resolution::Pending {
-            let id = display::interaction_id(opening_event, question.id.as_str())?;
+            let id = display::interaction_id(exchange, set_id, question.id.as_str())?;
             display::resolve(connection, session, &id, question.revision, resolution)?;
         }
     }

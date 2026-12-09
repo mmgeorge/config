@@ -344,13 +344,7 @@ impl ExchangeDriver {
                     // continuation; a held native turn may not settle for a long
                     // time, so clients must see the accepted task state now.
                     if carries_task_input {
-                        publish_task_snapshot(
-                            command_messages.as_ref(),
-                            services,
-                            trace,
-                            session_id,
-                            step,
-                        );
+                        publish_task_snapshot(env, step).await;
                     }
                 }
             }

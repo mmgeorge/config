@@ -193,9 +193,12 @@ pub(super) fn capture_steering_interrupt(
     }
     let mut steering = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-    let exchange = store.load_exchange(exchange_id.as_str())?;
-    if let Some(exchange) = &exchange {
+    let presentation = controller
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+    let exchange = presentation.live_exchange(exchange_id.as_str());
+    if let Some(exchange) = exchange {
         for prompt in exchange.awaiting_inputs() {
             if matches!(
                 &prompt.intent,
@@ -216,7 +219,6 @@ pub(super) fn capture_steering_interrupt(
     for prompt in admitted {
         if prompt.can_steer
             && !exchange
-                .as_ref()
                 .and_then(|exchange| exchange.input_node(&prompt.id))
                 .is_some_and(|input| input.consumption.is_consumed())
             && seen.insert(prompt.id.clone())
@@ -298,11 +300,17 @@ mod tests {
         assert_eq!(
             snapshot
                 .restored_stop_drafts("cancel-unclaimed")
-                .map(|message| (message.source_prompt(), message.text.as_str()))
+                .map(|message| (message.id.as_str(), message.text.as_str()))
                 .collect::<Vec<_>>(),
             [
-                (Some("unclaimed"), "Write a long story"),
-                (Some("follow-up"), "Then summarize it")
+                (
+                    "stop-draft:16:cancel-unclaimed:unclaimed",
+                    "Write a long story"
+                ),
+                (
+                    "stop-draft:16:cancel-unclaimed:follow-up",
+                    "Then summarize it"
+                )
             ]
         );
         Ok(())

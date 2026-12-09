@@ -279,14 +279,15 @@ impl ExchangeDriver {
                     if unavailable {
                         return Ok(false);
                     }
-                    let store = services.input_store(input.id.as_str()).map_err(InputOfferError::Queue)?;
+                    let store = &services.input;
                     let snapshot = store.snapshot().map_err(InputOfferError::Queue)?;
                     let outbox_reply = direct.is_some();
                     let Some(message) = direct.map(|message| *message).or_else(|| {
                         snapshot.messages.iter().find(|message| message.id == input.id.as_str() && message.revision == input.revision).cloned()
                     }) else { return Ok(false); };
                     if !steering_input_eligible(&message, services, outbox_reply, steering_admission)?
-                        || snapshot.suspended && !matches!(message.purpose, crate::input::InputPurpose::Question { .. } | crate::input::InputPurpose::Clarification { .. })
+                        || snapshot.suspended && !outbox_reply
+                            && !matches!(message.purpose, crate::input::InputPurpose::Question { .. } | crate::input::InputPurpose::Clarification { .. })
                         || *services.cancellation.subscribe().borrow() {
                         return Ok(false);
                     }
@@ -306,6 +307,7 @@ impl ExchangeDriver {
                     publish_input_events(view.events, Some(&output), services, trace, session, &input, step);
                     let target = SteeringDispatchTarget::parent(parent, broker.execution_registry(), crate::provider::ThreadOwner::root(session));
                     if outbox_reply {
+                        self.check_results.dispatched(session, &message, crate::input::InputRoute::Steering);
                         self.steering.insert(input.id.clone(), InputDeliveryRun::start_steering(message, control, order, target, output.clone(), services));
                         return Ok(true);
                     }
@@ -359,9 +361,10 @@ impl ExchangeDriver {
                             .owner_control_view()
                             .map_err(InputOfferError::Queue)?;
                         let open = view.selection.is_some();
-                        let child_results = matches!(
+                        let result_delivery = matches!(
                             selected.purpose,
                             crate::input::InputPurpose::ChildResults { .. }
+                                | crate::input::InputPurpose::CheckResult { .. }
                         );
                         publish_input_events(
                             view.events,
@@ -372,7 +375,7 @@ impl ExchangeDriver {
                             &input,
                             step,
                         );
-                        if !child_results
+                        if !result_delivery
                             && (checks_pending
                                 || open
                                     && !matches!(
@@ -385,12 +388,20 @@ impl ExchangeDriver {
                         }
                         let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
                         let current = match &selected.purpose {
+                            crate::input::InputPurpose::CheckResult { exchange_id, .. } => {
+                                if broker.parked_exchange_id() != Some(exchange_id.as_str()) {
+                                    return Ok(false);
+                                }
+                                crate::exchange::check_result::pending(
+                                    services,
+                                    exchange_id,
+                                    None,
+                                    |_| false,
+                                )
+                                .map_err(InputOfferError::Queue)?
+                            }
                             crate::input::InputPurpose::ChildResults { exchange_id } => {
-                                if !view
-                                    .selection
-                                    .as_ref()
-                                    .is_some_and(|owner| owner.id().as_str() == exchange_id)
-                                {
+                                if broker.parked_exchange_id() != Some(exchange_id.as_str()) {
                                     return Ok(false);
                                 }
                                 broker
@@ -437,6 +448,11 @@ impl ExchangeDriver {
                         {
                             return Ok(false);
                         }
+                        self.check_results.dispatched(
+                            session,
+                            &current,
+                            crate::input::InputRoute::Turn,
+                        );
                         services.cancellation.arm();
                         self.input_delivery = Some(InputDeliveryRun::start(
                             current,
@@ -454,11 +470,7 @@ impl ExchangeDriver {
                 }
                 let selected =
                     (|| -> Result<Option<crate::input::InputMessage>, InputOfferError> {
-                        let snapshot = services
-                            .input_store(input.id.as_str())
-                            .map_err(InputOfferError::Queue)?
-                            .snapshot()
-                            .map_err(InputOfferError::Queue)?;
+                        let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
                         let Some(message) = snapshot.messages.iter().find(|message| {
                             message.id == input.id.as_str() && message.revision == input.revision
                         }) else {
@@ -537,20 +549,7 @@ impl ExchangeDriver {
                                 }
                             }
                         }
-                        let store = match services.input_store(input.id.as_str()) {
-                            Ok(store) => store,
-                            Err(error) => {
-                                notify_input_offer(
-                                    reply,
-                                    Err(InputOfferError::Queue(error)),
-                                    trace,
-                                    session,
-                                    &input,
-                                    step,
-                                );
-                                return;
-                            }
-                        };
+                        let store = &services.input;
                         let claim = if check_owner.is_some() {
                             store.claim_steering_turn(input.id.as_str(), input.revision)
                         } else {
@@ -923,19 +922,12 @@ impl ExchangeDriver {
                 }
                 let _ = reply.send(observed);
             }
-            OwnerEvent::ReconnectSnapshot {
-                cursor,
-                limit,
-                reply,
-            } => {
+            OwnerEvent::ReconnectSnapshot { reply } => {
                 if self.reconnect_requests.len() >= OWNER_QUEUE_CAPACITY {
                     let _ = reply.send(Err(crate::exchange::ReconnectError::QueueFull));
                 } else {
-                    self.reconnect_requests.push_back(PendingReconnect {
-                        cursor,
-                        limit,
-                        reply,
-                    });
+                    self.reconnect_requests
+                        .push_back(PendingReconnect { reply });
                 }
             }
             OwnerEvent::ReconnectConfirmed {

@@ -61,7 +61,9 @@ impl AgentProviderFactory {
         mut selection: AgentSelection,
         prompt: Option<&super::AgentPromptSelection>,
     ) -> Result<AgentSelection> {
-        let Some(prompt) = prompt else { return Ok(selection) };
+        let Some(prompt) = prompt else {
+            return Ok(selection);
+        };
         let catalog = self.catalog(selection.provider.clone(), root).await?;
         fn explicit(value: Option<&String>) -> Option<&String> {
             value.filter(|value| value.as_str() != "inherit")
@@ -74,7 +76,10 @@ impl AgentProviderFactory {
                 catalog.capability.model_selection || *model == selection.model,
                 "this child provider does not support model selection"
             );
-            catalog.models.iter().find(|candidate| candidate.id == *model)
+            catalog
+                .models
+                .iter()
+                .find(|candidate| candidate.id == *model)
         }
         .context("the selected child model is unavailable")?;
         let changed = model.id != selection.model;
@@ -83,7 +88,11 @@ impl AgentProviderFactory {
             .or_else(|| (!changed).then_some(selection.reasoning_effort.as_str()))
             .unwrap_or("default");
         let context = explicit(prompt.context_window.as_ref())
-            .or_else(|| (!changed).then_some(selection.context_window.as_ref()).flatten())
+            .or_else(|| {
+                (!changed)
+                    .then_some(selection.context_window.as_ref())
+                    .flatten()
+            })
             .filter(|value| value.as_str() != "default");
         let tier = explicit(prompt.service_tier.as_ref())
             .map(|tier| serde_json::from_value(serde_json::json!(tier)))
@@ -96,15 +105,21 @@ impl AgentProviderFactory {
             "the selected thinking level is unavailable for this child model"
         );
         ensure!(
-            context.is_none_or(|context| model.context_window.iter().any(|tier| &tier.id == context)),
+            context
+                .is_none_or(|context| model.context_window.iter().any(|tier| &tier.id == context)),
             "the selected context window is unavailable for this child model"
         );
         selection.reasoning_effort = if effort == "default" {
-            model.default_reasoning.clone().unwrap_or_else(|| effort.to_owned())
+            model
+                .default_reasoning
+                .clone()
+                .unwrap_or_else(|| effort.to_owned())
         } else {
             effort.to_owned()
         };
-        selection.context_window = context.cloned().or_else(|| model.default_context_window.clone());
+        selection.context_window = context
+            .cloned()
+            .or_else(|| model.default_context_window.clone());
         selection.model.clone_from(&model.id);
         selection.service_tier = tier;
         Ok(selection)
@@ -326,7 +341,9 @@ impl AgentProviderFactory {
         prompt: Option<&super::AgentPromptSelection>,
     ) -> Result<PreparedAgentSpawn> {
         let selection = self.resolve(&root, root_provider, spawn).await?;
-        let selection = self.resolve_prompt_selection(root.clone(), selection, prompt).await?;
+        let selection = self
+            .resolve_prompt_selection(root.clone(), selection, prompt)
+            .await?;
         if !spawn.fork {
             return Ok(PreparedAgentSpawn::fresh(selection));
         }
@@ -355,7 +372,6 @@ impl AgentProviderFactory {
                 source: root,
                 target: point.target,
                 checkpoint_id: Some(point.checkpoint_id),
-                checkpoint_binding: None,
                 attempt_id: uuid::Uuid::new_v4().to_string(),
             })
             .await
@@ -413,8 +429,8 @@ impl AgentProviderFactory {
                 .map(TryInto::try_into)
                 .transpose()?,
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: Some(forge_provider_api::forge::ChildAgent {

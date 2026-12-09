@@ -18,22 +18,14 @@ impl HarnessBroker {
                 if self.active_plan_has_review_questions()? || self.active_plan_awaits_input()? {
                     return Ok(None);
                 }
-                let Some(mut candidate) = self.find_active_interaction_elicitation()? else {
+                let Some(elicitation) = self.questions.interaction(&interaction.id) else {
                     return Ok(None);
                 };
-                anyhow::ensure!(
-                    candidate.id == interaction.id,
-                    "clarification exchange changed"
-                );
-                if candidate
-                    .elicitation()
-                    .is_none_or(|elicitation| elicitation.current_question().is_some())
-                {
+                if elicitation.current_question().is_some() {
                     return Ok(None);
                 }
-                let elicitation = candidate
-                    .take_elicitation()
-                    .context("active interaction has no elicitation state")?;
+                let mut candidate = interaction.clone();
+                candidate.set_elicitation(None);
                 let feedback = elicitation.feedback();
                 if candidate.check_setup.is_some()
                     && elicitation.answer.iter().any(|answer| {
@@ -84,21 +76,21 @@ impl HarnessBroker {
                 )
             }
             foreground_dispatch::ClarificationContext::Plan { plan_id } => {
-                let mut plan = self
-                    .store
-                    .load_plan(plan_id)?
-                    .context("active plan record is missing after clarification")?;
+                let mut plan = self.resident_foreground_plan()?;
+                anyhow::ensure!(
+                    plan.id == *plan_id,
+                    "active plan changed after clarification"
+                );
                 if plan.elicitation.is_none()
                     && matches!(plan.state, PlanState::Generating | PlanState::Revising)
                 {
-                    let withdrawal = self
-                        .store
-                        .list_plan_lifecycle(&self.session.id)?
-                        .into_iter()
-                        .rev()
-                        .find(|item| {
-                            item.plan_id == *plan_id
-                                && item.kind == PlanLifecycleKind::QuestionWithdrawn
+                    let runtime = self.observer.admission.runtime()?;
+                    let withdrawal = runtime
+                        .plan_lifecycle
+                        .question_withdrawal
+                        .as_deref()
+                        .filter(|item| {
+                            item.plan_id == *plan_id && item.model_revision == plan.model_revision
                         })
                         .context("withdrawn planning question has no lifecycle record")?;
                     (
@@ -240,6 +232,8 @@ impl HarnessBroker {
             .or(request.provider_session_id);
         request.submission = None;
         request.recovered_input = Default::default();
+        request.pending_inputs = Default::default();
+        request.pending_message_ids.clear();
         Ok(request)
     }
 
@@ -305,7 +299,6 @@ impl HarnessBroker {
         else {
             anyhow::bail!("native completion has no running owner");
         };
-        self.acknowledge_user_child_reports(&transaction.state.scope)?;
         if let Some(timeout) = transaction.native.watchdog.timeout()? {
             if transaction.collection.is_none() {
                 return self.handle_foreground_timeout(transaction, timeout);
@@ -424,14 +417,6 @@ impl HarnessBroker {
         output.dispatched_task_permit = transaction.dispatched_task_permit.clone();
         output.dispatched_execution_id = transaction.dispatched_execution_id.clone();
         output.dispatched_entry_id = transaction.dispatched_entry_id.clone();
-        for task in &transaction.attached_results {
-            self.acknowledge_agent_result(task)?;
-        }
-        transaction.attached_results.clear();
-        // Native readiness follows the drained observations. Those reductions have already
-        // persisted the exchange, and acknowledging child reports updates only their tasks.
-        self.store
-            .verify_committed_exchange(&transaction.state.interaction)?;
         let stopped_child = self.requires_explicit_continuation(&transaction.state.interaction)?;
         let user_decision = question_override.is_some()
             || output.plan_question.is_some()
@@ -488,17 +473,14 @@ impl HarnessBroker {
             let ready_reports = if stopped_child {
                 Vec::new()
             } else {
-                self.store
-                    .ready_child_reports(&exchange.session_id, &exchange.id)?
+                self.pending_child_reports(&exchange.id)?
             };
-            let waiting_for_children = if stopped_child {
-                self.agent_coordinator.has_active_task(&exchange.id)
-            } else {
-                self.store
-                    .has_open_child_work(&exchange.session_id, &exchange.id)?
-            };
+            let waiting_for_children = self.agent_coordinator.has_active_task(&exchange.id);
             let resume_input = !stopped_child && !transaction.steering.deferred.is_empty();
-            let child_continuation = !resume_input && !ready_reports.is_empty();
+            let child_continuation = !resume_input
+                && ready_reports
+                    .iter()
+                    .any(|(_, input)| self.child_report_wakes_parent(input));
             if (resume_input || child_continuation || !waiting_for_children)
                 && self
                     .active_wait_projection
@@ -515,14 +497,7 @@ impl HarnessBroker {
             if resume_input || child_continuation {
                 let reports = ready_reports
                     .iter()
-                    .map(|(child_exchange_id, _)| {
-                        let task = self
-                            .agent_coordinator
-                            .task_handle(child_exchange_id.as_str())
-                            .context("ready child report has no restored assignment")?;
-                        self.agent_result(&task)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                    .flat_map(|(_, input)| input.turn().child_results().iter().cloned());
                 if child_continuation {
                     anyhow::ensure!(
                         transaction.continuation_count < self.goal_max_turns,
@@ -545,8 +520,10 @@ impl HarnessBroker {
                 } else {
                     (
                         ProviderInput::new(
-                            forge_provider_api::forge::TurnInput::child_continuation(reports)
-                                .context("child continuation has no settled results")?,
+                            forge_provider_api::forge::TurnInput::child_continuation(
+                                reports.collect(),
+                            )
+                            .context("child continuation has no settled results")?,
                         ),
                         None,
                     )
@@ -554,11 +531,15 @@ impl HarnessBroker {
                 transaction.request.input = input;
                 transaction.request.submission = submission;
                 transaction.request.recovered_input = Default::default();
-                transaction.request.acknowledged_child_reports.clear();
-                transaction.request.child_report_delivery_ids = ready_reports
-                    .into_iter()
-                    .map(|(_, delivery_id)| delivery_id)
-                    .collect();
+                transaction.request.pending_inputs = Default::default();
+                transaction.request.pending_message_ids =
+                    ready_reports.into_iter().map(|(id, _)| id).collect();
+                if let Some(submission) = &transaction.request.submission
+                    && let Some(id) = submission.record()?.input_message_id
+                    && self.pending.contains(&id)
+                {
+                    transaction.request.pending_message_ids.push(id);
+                }
                 let provider = ProviderSubmission {
                     request: transaction.request.clone(),
                     engine: transaction.engine.clone(),

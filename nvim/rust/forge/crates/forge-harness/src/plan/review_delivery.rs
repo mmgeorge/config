@@ -131,7 +131,8 @@ impl PlanFileStore {
             .into_iter()
             .filter(|annotation| {
                 annotation.kind == ReviewAnnotationKind::Comment
-                    && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
+                    && (!annotation.source.body.trim().is_empty()
+                        || !annotation.attachments.is_empty())
                     && !delivery.comment_ids.contains(&annotation.id)
             })
             .collect::<Vec<_>>();
@@ -315,11 +316,14 @@ mod tests {
             "## tests.rs\n- new `checks_state`: State stays independent.\n",
         )
         .await?;
-        let unplaced =
-            files.carry_review_comments(
-                "session", &plan_id, snapshot, &delivery, &rendered,
-                |body, _| Ok(body.to_owned()),
-            )?;
+        let unplaced = files.carry_review_comments(
+            "session",
+            &plan_id,
+            snapshot,
+            &delivery,
+            &rendered,
+            |body, _| Ok(body.to_owned()),
+        )?;
         assert_eq!(unplaced, ["Order by what?"]);
         let carried = ReviewAnnotationStore::open(working.clone(), digest(&fs::read(&working)?))?
             .annotation()

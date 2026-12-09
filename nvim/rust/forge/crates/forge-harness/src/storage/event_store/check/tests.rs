@@ -1,5 +1,6 @@
+use super::record::{SavedCheck as CheckRecord, outstanding, runs_in_order};
 use super::*;
-use crate::exchange::ExchangeOutcome;
+use anyhow::Context;
 
 const EXCHANGE: ExchangeOwner<'static> = ExchangeOwner {
     session_id: "root",
@@ -7,7 +8,97 @@ const EXCHANGE: ExchangeOwner<'static> = ExchangeOwner {
 };
 
 #[test]
-fn collected_tool_check_blocks_close_until_delivery_or_stop() -> Result<()> {
+fn recovered_check_setup_can_carry_into_a_new_exchange() -> Result<()> {
+    use crate::{checks::CheckSetupState, session::SessionStore};
+
+    let directory = tempfile::tempdir()?;
+    let mut store = crate::storage::test::event_history(directory.path())?;
+    let mut exchange = crate::storage::test::running_exchange("check-setup");
+    store.save_session(&crate::storage::test::session(&exchange.session_id, "."))?;
+    exchange.check_setup = Some(CheckSetupState::Discovery);
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+    assert_eq!(
+        store
+            .load_exchange(&exchange.id)?
+            .context("fixture exchange")?
+            .check_setup,
+        Some(CheckSetupState::Discovery),
+    );
+
+    exchange.check_setup = Some(CheckSetupState::Reviewed);
+    let transaction = store.connection.transaction()?;
+    crate::storage::SqliteStore::write_event_check_setup(&transaction, &exchange)?;
+    transaction.commit()?;
+    store.lock_session(&exchange.session_id, "replacement")?;
+    store.interrupt_detached_execution(&exchange.session_id)?;
+    let state = store.current_exchange_state(&exchange.session_id)?;
+    assert_eq!(
+        state.follow_up_check_setup(),
+        Some((CheckSetupState::Reviewed, exchange.created_at_ms))
+    );
+    assert!(
+        store
+            .load_exchange(&exchange.id)?
+            .context("recovered exchange")?
+            .is_finished()
+    );
+    Ok(())
+}
+
+#[test]
+fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
+    use crate::session::SessionStore;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use serde_json::json;
+
+    let directory = tempfile::tempdir()?;
+    let mut store = crate::storage::test::event_history(directory.path())?;
+    store.save_session(&crate::storage::test::session("session", "."))?;
+    let mut exchange = crate::storage::test::running_exchange("check-owner");
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+    let mut run: crate::checks::CheckRun = serde_json::from_value(json!({
+        "id":"collected-check", "owner":{"kind":"exchange", "session_id":exchange.session_id,
+            "exchange_id":exchange.id, "node_count":0},
+        "revision":0, "shell":"system", "workspace":".", "environment_digest":"fixture",
+        "started_at_ms":30, "state":"pending", "workspace_digest":{},
+        "commands":[], "progress":crate::plan::execution::SemanticProgress::default()
+    }))?;
+    store.connection.flush_prepared_statement_cache();
+    store
+        .connection
+        .authorizer(Some(|context: AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Select) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))?;
+    store.admit_live_check(&run, Some(b"admitted tool"))?;
+    run.state = CheckState::Running;
+    store.start_live_check(&run)?;
+    run.state = CheckState::Passed;
+    run.completed_at_ms = Some(50);
+    let pending = store.finish_live_check(&run, true)?;
+    assert_eq!(pending.len(), 1);
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    let history = store
+        .event_check_history(&exchange.session_id)?
+        .context("missing check history")?;
+    assert_eq!(history[0].state, CheckState::Passed);
+    assert_eq!(
+        crate::storage::pending_messages::load_for_recipient(
+            &store.connection,
+            &exchange.session_id
+        )?,
+        pending
+    );
+    Ok(())
+}
+
+#[test]
+fn stop_cancels_the_owed_result_and_preserves_collected_evidence() -> Result<()> {
     use crate::session::SessionStore;
     use serde_json::json;
 
@@ -31,23 +122,22 @@ fn collected_tool_check_blocks_close_until_delivery_or_stop() -> Result<()> {
         "scope":scope, "call_id":"tool", "request":crate::checks::RunRequest::default(),
         "run_id":run.id, "state":"admitted"
     }))?;
-    assert!(store.event_check_write(&run, Some(&receipt))?);
-    let owner = ExchangeOwner {
-        session_id: &exchange.session_id,
-        exchange_id: &exchange.id,
-    };
-    assert!(outstanding(&store.connection, owner)?.is_empty());
-
-    let error = exchange
-        .commit_finish(ExchangeOutcome::Complete, 50, |closed, _| {
-            store.save_event_exchange_close(closed)
-        })
-        .expect_err("a collected check still owes a result to its exchange");
-    assert!(format!("{error:#}").contains("outstanding check results"));
-    assert_eq!(exchange.state(), ExchangeState::Running);
+    let pending = store
+        .event_check_write(&run, Some(&receipt))?
+        .context("pending check")?;
+    let result_ids: Vec<_> = pending.into_iter().map(|message| message.id).collect();
+    assert_eq!(result_ids.len(), 1);
     exchange.cancellation_requested = true;
-    exchange.finish(ExchangeOutcome::Cancelled, 60)?;
-    store.save_event_stopped_exchange(&exchange)?;
+    exchange.commit_stop(60, |stopped, edits| {
+        store.save_event_stopped_exchange(stopped, edits, &result_ids, false)
+    })?;
+    assert!(
+        crate::storage::pending_messages::load_for_recipient(
+            &store.connection,
+            &exchange.session_id
+        )?
+        .is_empty()
+    );
     let history = store
         .event_check_history(&exchange.session_id)?
         .context("indexed check history")?;
@@ -86,11 +176,12 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             "output":original_log, "output_bytes":log.len(), "preview":""}],
         "progress":crate::plan::execution::SemanticProgress::default()
     }))?;
-    assert!(store.event_check_write(&run, None)?);
+    assert!(store.event_check_write(&run, None)?.is_some());
 
     exchange.cancellation_requested = true;
-    exchange.finish(ExchangeOutcome::Cancelled, 40)?;
-    store.save_event_stopped_exchange(&exchange)?;
+    exchange.commit_stop(40, |stopped, edits| {
+        store.save_event_stopped_exchange(stopped, edits, &[], false)
+    })?;
     assert_eq!(
         store
             .load_exchange(&exchange.id)?
@@ -114,8 +205,8 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     run.commands[0].state = CheckState::Passed;
     run.commands[0].completed_at_ms = Some(50);
     run.commands[0].exit_code = Some(0);
-    assert!(store.event_check_write(&run, None)?);
-    assert!(store.event_check_write(&run, None)?);
+    assert!(store.event_check_write(&run, None)?.is_some());
+    assert!(store.event_check_write(&run, None)?.is_some());
     std::fs::remove_file(&original_log)?;
     let after = store
         .indexed_transcript_summary(&exchange.session_id, &exchange.id, &width)?
@@ -169,90 +260,6 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .state(),
         ExchangeState::Cancelled
     );
-    Ok(())
-}
-
-#[test]
-fn automatic_check_collection_and_repair_keep_the_exchange_finalizing() -> Result<()> {
-    use super::super::{
-        exchange::PendingWork,
-        exchange_summary,
-        turn::{TurnFinish, TurnOwner},
-    };
-    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-
-    let mut connection = fixture()?;
-    let transaction = connection.transaction()?;
-    EXCHANGE.begin_finalization(&transaction, 1, ExchangeOutcome::Complete)?;
-    let check = CheckOwner {
-        exchange: EXCHANGE,
-        check_id: "automatic-run",
-    };
-    assert!(check.admit(&transaction, 2, "lint").is_err());
-    check.admit_with_policy(&transaction, 2, "lint", true)?;
-    check.start(&transaction, 3)?;
-    check.collect(&transaction, 4, Some(1))?;
-    assert!(
-        EXCHANGE
-            .close(
-                &transaction,
-                4,
-                ExchangeOutcome::Complete,
-                None,
-                PendingWork::default()
-            )
-            .is_err()
-    );
-    assert_eq!(EXCHANGE.state(&transaction)?, ExchangeState::Finalizing);
-    let artifact = result_artifact(&transaction)?;
-    let finished = check.finish(&transaction, 5, finish_with_exit_code(1), artifact)?;
-    transaction.commit()?;
-
-    assert_eq!(EXCHANGE.state(&connection)?, ExchangeState::Finalizing);
-    assert!(
-        super::super::exchange::latest_local_close(&connection, EXCHANGE.session_id)?.is_none()
-    );
-    let transaction = connection.transaction()?;
-    let repair = TurnOwner {
-        session_id: EXCHANGE.session_id,
-        exchange_id: EXCHANGE.exchange_id,
-        turn_id: "1",
-    };
-    assert!(repair.request(&transaction, 6)? > finished);
-    repair.finish(
-        &transaction,
-        7,
-        &TurnFinish {
-            outcome: TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            },
-            checkpoint_id: None,
-            observed_duration_ms: None,
-            reported_duration_ms: None,
-            cause: None,
-        },
-    )?;
-    EXCHANGE.close(
-        &transaction,
-        8,
-        ExchangeOutcome::Complete,
-        None,
-        PendingWork::default(),
-    )?;
-    assert!(
-        TurnOwner {
-            turn_id: "2",
-            ..repair
-        }
-        .request(&transaction, 9)
-        .is_err()
-    );
-    transaction.commit()?;
-    assert_eq!(EXCHANGE.state(&connection)?, ExchangeState::Complete);
-    let summary =
-        exchange_summary::read_one(&connection, EXCHANGE.session_id, EXCHANGE.exchange_id)?
-            .context("settled repair exchange has no summary")?;
-    assert_eq!(summary.exchange_outcome, ExchangeOutcome::Complete);
     Ok(())
 }
 
@@ -321,9 +328,9 @@ fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
         exchange: EXCHANGE,
         check_id: "run",
     };
-    let admitted = check.admit(&transaction, 1, "lint")?;
-    let started = check.start(&transaction, 2)?;
-    let collected = check.collect(&transaction, 3, Some(1))?;
+    check.admit(&transaction, 1, "lint")?;
+    check.start(&transaction, 2)?;
+    check.collect(&transaction, 3, Some(1))?;
     assert_eq!(
         outstanding(&transaction, EXCHANGE)?,
         [CheckRecord {
@@ -331,6 +338,9 @@ fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
             name: "lint".into(),
             state: CheckRunState::Collecting,
             admitted_at_ms: 1,
+            started_at_ms: Some(2),
+            collected_at_ms: Some(3),
+            exit_code: Some(1),
             result: None,
         }]
     );
@@ -338,53 +348,33 @@ fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
     let artifact = result_artifact(&transaction)?;
     assert!(
         check
-            .finish(&transaction, 4, finish_with_exit_code(0), artifact)
+            .finish(&transaction, 4, CheckState::Failed, Some(0), None, artifact)
             .is_err()
     );
-    let finished = check.finish(&transaction, 5, finish_with_exit_code(1), artifact)?;
+    check.finish(&transaction, 5, CheckState::Failed, Some(1), None, artifact)?;
     assert!(outstanding(&transaction, EXCHANGE)?.is_empty());
-    assert_eq!(
-        check.finish(&transaction, 6, finish_with_exit_code(1), artifact)?,
-        finished
-    );
-    assert_eq!(check.admit(&transaction, 7, "lint")?, admitted);
-    assert_eq!(check.start(&transaction, 7)?, started);
-    assert_eq!(check.collect(&transaction, 7, Some(1))?, collected);
+    check.finish(&transaction, 6, CheckState::Failed, Some(1), None, artifact)?;
+    check.admit(&transaction, 7, "lint")?;
+    check.start(&transaction, 7)?;
+    check.collect(&transaction, 7, Some(1))?;
     transaction.commit()?;
 
     assert_eq!(
-        check.history(&connection)?,
-        [
-            CheckHistoryEntry {
-                event_id: admitted,
-                occurred_at_ms: 1,
-                event: CheckEvent::Admitted {
-                    name: "lint".into()
-                }
-            },
-            CheckHistoryEntry {
-                event_id: started,
-                occurred_at_ms: 2,
-                event: CheckEvent::Started
-            },
-            CheckHistoryEntry {
-                event_id: collected,
-                occurred_at_ms: 3,
-                event: CheckEvent::Collecting { exit_code: Some(1) }
-            },
-            CheckHistoryEntry {
-                event_id: finished,
-                occurred_at_ms: 5,
-                event: CheckEvent::Finished(finish_with_exit_code(1))
-            },
-        ]
+        check.current(&connection)?,
+        Some(CheckRecord {
+            id: "run".into(),
+            name: "lint".into(),
+            state: CheckRunState::Command(CheckState::Failed),
+            admitted_at_ms: 1,
+            started_at_ms: Some(2),
+            collected_at_ms: Some(3),
+            exit_code: Some(1),
+            result: Some(record::FinishedCheck {
+                finished_at_ms: 5,
+                artifact_id: artifact
+            }),
+        })
     );
-    let turn_attributions: i64 = connection.query_row(
-        "SELECT count(*) FROM session_event WHERE item_id = 'run' AND turn_id IS NOT NULL",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(turn_attributions, 0);
     Ok(())
 }
 
@@ -423,7 +413,7 @@ fn retries_and_history_preserve_exchange_ownership_and_run_identity() -> Result<
     assert!(other.admit(&transaction, 3, "lint").is_err());
     assert!(other.start(&transaction, 3).is_err());
     assert!(wrong_session.current(&transaction)?.is_none());
-    assert!(other.history(&transaction)?.is_empty());
+    assert!(other.current(&transaction)?.is_none());
     assert!(outstanding(&transaction, other_exchange)?.is_empty());
     assert_eq!(
         runs_in_order(&transaction, EXCHANGE)?
@@ -435,16 +425,6 @@ fn retries_and_history_preserve_exchange_ownership_and_run_identity() -> Result<
     Ok(())
 }
 
-fn finish_with_exit_code(exit_code: i32) -> CheckFinish {
-    CheckFinish {
-        outcome: CheckState::Failed,
-        exit_code: Some(exit_code),
-        diagnostic: Some("lint failed".into()),
-        facts: None,
-        origin: CheckFinishOrigin::Collected,
-    }
-}
-
 fn fixture() -> Result<Connection> {
     let mut connection = Connection::open_in_memory()?;
     super::super::schema::initialize_current(&mut connection)?;
@@ -453,14 +433,10 @@ fn fixture() -> Result<Connection> {
          VALUES ('root', '/workspace', 'Root', 0, 'mock', '{}', 0, 0, 0),
                 ('other', '/other', 'Other', 0, 'mock', '{}', 0, 0, 0);",
     )?;
-    let transaction = connection.transaction()?;
-    EXCHANGE.open(&transaction, 0, ExchangeState::Running)?;
-    ExchangeOwner {
-        session_id: "other",
-        exchange_id: "2",
-    }
-    .open(&transaction, 0, ExchangeState::Running)?;
-    transaction.commit()?;
+    connection.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (1, 'root', 1, 0, 0), (2, 'other', 1, 0, 0);",
+    )?;
     Ok(connection)
 }
 

@@ -29,7 +29,7 @@ fn save_completed(
 ) -> Result<()> {
     store.save_allocated_exchange_opening(exchange, None, None)?;
     exchange.finish(ExchangeOutcome::Complete, completed_at_ms)?;
-    { store.save_event_exchange_close(exchange) }
+    store.save_event_exchange_close(exchange)
 }
 
 struct Fixture {
@@ -249,7 +249,7 @@ fn search_respects_workspace_read_boundary_and_explicit_denials() -> Result<()> 
 /// Report an unfinished exchange's commentary, the only account of a turn that is still running.
 #[test]
 fn unfinished_exchange_reports_its_commentary() -> Result<()> {
-    use crate::turn::test_support::{TestTurn, message};
+    use crate::turn::test_support::message;
     let fixture = Fixture::new()?;
     let mut store = SqliteStore::open(fixture.root.path())?;
     let mut running = exchange(&fixture.scope.session, "running", "Fix the build");
@@ -284,7 +284,7 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
             )?
             .turn_start
             .context("missing native start")?;
-        assert!(store.save_native_turn_start(&running, &start)?);
+        assert!(store.save_native_turn_start(&running, &start, &[])?);
         let commentary = running
             .observe_provider_evidence(&scope, event, 3, Vec::new())?
             .message
@@ -371,12 +371,7 @@ fn exchange_list_reads_current_history() -> Result<()> {
 async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Result<()> {
     use crate::exchange::TaskStart;
     use crate::provider::TurnAddress;
-    use crate::turn::TurnOutcome;
-    use forge_provider_api::turn::TurnCompletionReason;
-    use forge_provider_api::{
-        AgentMessageRole, InspectableArguments, ItemEvent, ItemStart, SubmissionId, TextUpdate,
-        ToolDescriptor, ToolItemEvent,
-    };
+    use forge_provider_api::{InspectableArguments, ItemStart, ToolDescriptor};
 
     let fixture = Fixture::new()?;
     let mut store = SqliteStore::open(fixture.root.path())?;
@@ -407,11 +402,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
             arguments: InspectableArguments::new(json!({})),
         });
         let reply = format!("{name} parity answer");
-        {
-            return record_indexed_inspection_turn(
-                store, source, address, command, &output, &reply, at,
-            );
-        }
+        { record_indexed_inspection_turn(store, source, address, command, &output, &reply, at) }
     };
     record_turn(&mut store, &mut source, &initial, "First", 5)?;
     let follow_up = admit_indexed_inspection_steer(&fixture, &mut store, &mut source)?;
@@ -514,7 +505,7 @@ fn start_inspection_turn(
         .observe_provider_evidence(&address.scope.clone().into(), &event, at, Vec::new())?
         .turn_start
         .context("missing native inspection turn start")?;
-    assert!(store.save_native_turn_start(source, &start)?);
+    assert!(store.save_native_turn_start(source, &start, &[])?);
     Ok(())
 }
 
@@ -537,8 +528,7 @@ fn admit_indexed_inspection_steer(
     let id = "next";
     let text = "Next parity prompt";
     let submissions = SubmissionStore::open(root, fixture.scope.trace.clone())?;
-    let queue =
-        SessionInputQueue::open(root, &source.session_id, &submissions, &Default::default())?;
+    let queue = SessionInputQueue::open(root, &source.session_id, &submissions, root)?;
     let admitted = queue.apply(InputOperation {
         id: "admit-follow-up".into(),
         control_revision: queue.snapshot()?.control_revision,
@@ -555,6 +545,13 @@ fn admit_indexed_inspection_steer(
         },
     })?;
     assert!(admitted.error.is_none(), "{:?}", admitted.error);
+    let message = queue
+        .snapshot()?
+        .messages
+        .into_iter()
+        .find(|message| message.id == id)
+        .context("admitted steering prompt is missing")?;
+    assert!(message.prompt_id().is_some());
     let receipt = submissions.prepare_input(
         &ProviderCatalogRequest {
             execution_owner: None,
@@ -564,7 +561,7 @@ fn admit_indexed_inspection_steer(
             access: Default::default(),
             approval_mode: crate::session::ApprovalMode::Ask,
         },
-        ProviderInput::from_message(&admitted.upsert[0]),
+        ProviderInput::from_message(&message),
         forge_providers::registry::nonselectable_id().context("missing test provider")?,
         Some(id.into()),
     )?;
@@ -660,7 +657,7 @@ fn record_indexed_inspection_turn(
         at,
         Vec::new(),
     )?;
-    store.save_tool_output_delta_behind(
+    store.save_tool_output_delta(
         source,
         &output
             .tool_output
@@ -701,7 +698,7 @@ fn record_indexed_inspection_turn(
     let terminal = source
         .prepare_terminal_turn(address, &receipt, at + 2)?
         .context("missing inspection turn result")?;
-    store.save_terminal_turn(source, &terminal)?;
+    store.save_terminal_turn(source, &terminal, &[])?;
     source.apply_terminal_turn(&terminal);
     Ok(())
 }

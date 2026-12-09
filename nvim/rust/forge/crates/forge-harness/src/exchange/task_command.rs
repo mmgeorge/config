@@ -149,11 +149,11 @@ impl TaskCommandRun {
         } else {
             None
         };
-        store.record_task_terminal_request(
+        store.record_plan_acceptance_request(
             session,
             &id,
-            selection.prior().map(|task| task.id()),
-            &(selection, validated.request()),
+            selection,
+            validated.request(),
             event,
         )?;
         drop(store);
@@ -1243,12 +1243,12 @@ impl TaskCommandRun {
                     if matches!(foreground, TurnStatus::Idle) {
                         self.record_acceptance(&selection, &validated, None, services)
                             .map_err(OperationFailure::Domain)?;
-                        self.prepare_execution(selection, validated, prior, services)?;
+                        self.prepare_execution(selection, *validated, prior, services)?;
                         return Ok(TaskCommandProgress::waiting());
                     }
                     self.stage = TaskStage::AwaitingPlanning(TaskCollection::Execution {
                         selection: Box::new(selection),
-                        validated: Box::new(validated),
+                        validated,
                         prior,
                     });
                     self.control.take();

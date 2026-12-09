@@ -149,6 +149,8 @@ pub enum TestPromptStep {
     Checklist {
         update: crate::ProviderChecklistUpdate,
     },
+    /// Report independently observed native accounting for the current turn.
+    Usage { report: crate::TurnUsageReport },
     /// Announce provider-initiated compaction within the scripted turn.
     CompactionStarted { id: String },
     /// Run one native subagent the provider delegates to on its own, as Copilot runs a built-in
@@ -178,6 +180,8 @@ pub enum TestToolEvent {
     },
     /// Report positive evidence that the announced tool started executing.
     ExecutionStarted,
+    /// Append native tool output to a previously announced item.
+    OutputDelta { text: String },
     /// Settle the announced tool with its actual outcome.
     Completed {
         /// Preserve success, failure, denial, or interruption.

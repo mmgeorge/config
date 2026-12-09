@@ -210,7 +210,10 @@ impl ReviewAnnotationStore {
     }
 
     /// Capture planner feedback without prefixing generated context to an authored skill selector.
-    pub(crate) fn feedback_input(&self, annotation: &ReviewAnnotation) -> Result<PlanAnnotationInput> {
+    pub(crate) fn feedback_input(
+        &self,
+        annotation: &ReviewAnnotation,
+    ) -> Result<PlanAnnotationInput> {
         let mut input = annotation.source.clone();
         input.attachments.clone_from(&annotation.attachments);
         if input.body.trim().is_empty() && !input.attachments.is_empty() {
@@ -219,9 +222,15 @@ impl ReviewAnnotationStore {
         if annotation.parent_id.is_some() {
             let (_, thread) = self.thread_context(annotation)?;
             if input.attachments.is_empty()
-                && matches!(crate::provider::parse_user_input(&input.body), forge_provider_api::PromptInput::Text(_))
+                && matches!(
+                    crate::provider::parse_user_input(&input.body),
+                    forge_provider_api::PromptInput::Text(_)
+                )
             {
-                input.body = format!("Conversation context:\n{thread}Requested change:\n{}", input.body);
+                input.body = format!(
+                    "Conversation context:\n{thread}Requested change:\n{}",
+                    input.body
+                );
             } else {
                 input.thread_context = Some(thread);
             }
@@ -493,7 +502,14 @@ mod tests {
         });
         let mut annotation: ReviewAnnotation = serde_json::from_value(original.clone()).unwrap();
         assert!(annotation.attachments.is_empty());
-        assert!(annotation.reply.as_ref().unwrap().question_attachments.is_empty());
+        assert!(
+            annotation
+                .reply
+                .as_ref()
+                .unwrap()
+                .question_attachments
+                .is_empty()
+        );
         assert_eq!(serde_json::to_value(&annotation).unwrap(), original);
 
         annotation.attachments = vec!["second.txt".into(), "first.txt".into()];

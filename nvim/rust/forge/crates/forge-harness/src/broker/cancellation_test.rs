@@ -39,12 +39,7 @@ async fn reopening_keeps_an_opening_retracted_after_a_committed_stop() -> Result
     let mut broker = HarnessBroker::initialize(request.clone())?;
     let session_id = broker.session.id.clone();
     request.session_id = Some(session_id.clone());
-    let queue = SessionInputQueue::open(
-        &data,
-        &session_id,
-        &broker.submission_store,
-        &Default::default(),
-    )?;
+    let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, root.path())?;
     let input_id = "unsent";
     let text = "Restore this draft";
     let queued = queue.apply(InputOperation {
@@ -95,12 +90,7 @@ async fn reopening_keeps_an_opening_retracted_after_a_committed_stop() -> Result
 
     let broker = HarnessBroker::initialize(request)?;
     assert!(broker.store.load_exchange(&exchange_id)?.is_none());
-    let queue = SessionInputQueue::open(
-        &data,
-        &session_id,
-        &broker.submission_store,
-        &Default::default(),
-    )?;
+    let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, root.path())?;
     assert!(queue.snapshot()?.messages.is_empty());
     assert!(broker.observer().client_snapshot()?.prompt_recall);
     Ok(())
@@ -146,7 +136,7 @@ async fn prepared_foreground_collection_prevents_native_submission() -> Result<(
     );
     assert!(
         broker
-            .begin_owned_foreground(&mut staged, wrong_scope)
+            .begin_owned_foreground(&mut staged, wrong_scope, Arc::from([]))
             .is_err()
     );
     assert!(staged.is_some());
@@ -261,15 +251,14 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         .await?;
     let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
     transaction.state.interaction.cancellation_requested = true;
-    transaction.state.interaction.finish(
-        crate::exchange::ExchangeOutcome::Cancelled,
-        broker.clock.now_ms(),
-    )?;
-    {
-        broker
-            .store
-            .save_event_stopped_exchange(&transaction.state.interaction)?;
-    }
+    transaction
+        .state
+        .interaction
+        .commit_stop(broker.clock.now_ms(), |stopped, edits| {
+            broker
+                .store
+                .save_event_stopped_exchange(stopped, edits, &[], false)
+        })?;
     let exchange_id = transaction.state.interaction.id.clone();
     let mut dispatch = TurnTransaction::Running {
         transaction: Box::new(transaction),

@@ -14,9 +14,11 @@ Executor and Background admission retain a catalog-validated model selection bef
 
 Direct field edits merge into the latest settings layer inside an immediate SQLite transaction. They do not reuse a revision read before another request can commit. Whole-layer replacement retains its expected-revision check. Timeout edits serialize persistence and runtime publication per session without acquiring the active task or broker lock.
 
-The history transaction encodes pending configuration from the borrowed
-intent and preference. Recovery decodes the same record into owned settings
-before applying the captured write.
+The history transaction commits applied provider settings and the unresolved
+settings effect together on the session row. The recovery owner applies that
+effect through the settings writer and clears the session slot after the
+persistent writes succeed. The settings receipt verifies the original request
+when recovery repeats a previously committed operation.
 When a configuration preserves the workspace's model choice, preference
 construction moves the prior model and tuning map into the successor.
 

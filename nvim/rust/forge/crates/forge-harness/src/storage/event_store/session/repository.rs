@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::CheckpointId;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     session::{ForkCreation, HarnessPreference, HarnessSession, ProviderForkPoint},
@@ -10,13 +9,6 @@ use crate::{
 
 use super::super::{configuration, fork, session};
 use super::{NativeForkOutcome, SessionParent, SessionRow, SessionSettings, observation, record};
-
-/// Carry a provider translation for an older inherited fork boundary.
-pub(crate) struct InheritedForkCheckpoint<'checkpoint> {
-    pub(crate) event_id: i64,
-    pub(crate) thread_id: &'checkpoint str,
-    pub(crate) checkpoint_id: &'checkpoint CheckpointId,
-}
 
 impl SqliteStore {
     /// Load the event-store runtime view in one read snapshot.
@@ -100,7 +92,7 @@ impl SqliteStore {
                         last_activity_at_ms: last_exchange_closed_at_ms.unwrap_or(row.created_at_ms),
                         artifact_count: counts.get(&row.id).copied().unwrap_or_default(),
                         has_conversation: has_conversation
-                            || row.fork.as_ref().is_some_and(|fork| fork.event_id.is_some()),
+                            || row.fork.as_ref().is_some_and(|fork| fork.source_turn_id.is_some() || fork.copied_native_history),
                         pinned: pins.contains(&row.id),
                         archived: archives.contains(&row.id),
                         session: project(&self.connection, row, owner)?,
@@ -110,21 +102,15 @@ impl SqliteStore {
         })
     }
 
-    /// Identify a still-retained fork edge without walking its history.
-    pub(in crate::storage) fn event_session_has_lineage(&self, id: &str) -> Result<bool> {
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session JOIN fork ON fork.session_id = session.id WHERE session.id = ?1 AND session.deleted = 0)",
-            [id],
-            |row| row.get(0),
-        )?)
-    }
-
     /// Detect a completed native fork that inherited a provider turn.
     pub(crate) fn event_session_inherited_history(&self, id: &str) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session JOIN fork ON fork.session_id = session.id
-                WHERE session.id = ?1 AND session.deleted = 0 AND fork.source_turn_id IS NOT NULL AND fork.state = 0)",
-            [id],
+                WHERE session.id = ?1 AND session.deleted = 0 AND fork.state = ?2)",
+            rusqlite::params![
+                id,
+                super::super::state_code::StateCode(record::ForkState::ReadyCopied)
+            ],
             |row| row.get(0),
         )?)
     }
@@ -169,6 +155,8 @@ impl SqliteStore {
             self.session_lock
                 .insert(id.to_owned(), std::sync::Arc::new(owner));
         }
+        self.session_owner(id, client_id)?
+            .initialize_name(&session.name);
         Ok(session)
     }
 
@@ -197,12 +185,17 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if owner_holds_lock && let Some(row) = session::get(&transaction, &view.id)? {
+        let created = if owner_holds_lock && let Some(row) = session::get(&transaction, &view.id)? {
             save_owned(&transaction, &row, view)?;
+            false
         } else {
             admit_session(&transaction, view)?;
-        }
+            true
+        };
         transaction.commit()?;
+        if created && let Some(owner) = self.session_lock.get(&view.id) {
+            owner.initialize_name(&view.name);
+        }
         Ok(())
     }
 
@@ -231,107 +224,178 @@ impl SqliteStore {
         expected_name: Option<&str>,
         now_ms: i64,
     ) -> Result<HarnessSession> {
-        self.session_owner(id, client_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut row = session::get(&transaction, id)?.context("session is unavailable")?;
-        ensure!(
-            !matches!(&row.parent, SessionParent::Subagent(_)),
-            "subagent task names are fixed at admission"
-        );
-        ensure!(
-            expected_name.is_none_or(|expected| expected == row.name),
-            "Session name changed during generation"
-        );
-        session::rename(&transaction, id, name, now_ms)?;
-        row.name = name.to_owned();
-        row.updated_at_ms = row.updated_at_ms.max(now_ms);
-        let view = project(&transaction, row, Some(client_id.to_owned()))?;
-        transaction.commit()?;
-        Ok(view)
+        let owner = self.session_owner(id, client_id)?;
+        self.connection
+            .writer(&self.data_root)?
+            .commit_borrowed_then(
+                None,
+                |transaction| {
+                    let mut row =
+                        session::get(transaction, id)?.context("session is unavailable")?;
+                    ensure!(
+                        !matches!(&row.parent, SessionParent::Subagent(_)),
+                        "subagent task names are fixed at admission"
+                    );
+                    ensure!(
+                        expected_name.is_none_or(|expected| expected == row.name),
+                        "Session name changed during generation"
+                    );
+                    session::rename(transaction, id, name, now_ms)?;
+                    row.name = name.to_owned();
+                    row.updated_at_ms = row.updated_at_ms.max(now_ms);
+                    project(transaction, row, Some(client_id.to_owned()))
+                },
+                |view| owner.publish_name(&view.name),
+            )
     }
 
     /// Update an automatically derived name only while its previous value is still eligible.
-    pub(in crate::storage) fn event_session_change_automatic_name(
-        &mut self,
+    pub(crate) fn change_automatic_session_name(
+        &self,
         id: &str,
         client_id: &str,
+        expected_name: &str,
         name: &str,
-        can_change: impl FnOnce(&str) -> bool,
-    ) -> Result<HarnessSession> {
-        self.session_owner(id, client_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut row = session::get(&transaction, id)?.context("session is unavailable")?;
-        if !matches!(&row.parent, SessionParent::Subagent(_)) && can_change(&row.name) {
-            session::rename(&transaction, id, name, row.updated_at_ms)?;
-            row.name = name.to_owned();
-        }
-        let view = project(&transaction, row, Some(client_id.to_owned()))?;
-        transaction.commit()?;
-        Ok(view)
+        now_ms: i64,
+    ) -> Result<(String, i64)> {
+        let owner = self.session_owner(id, client_id)?;
+        self.connection
+            .writer(&self.data_root)?
+            .commit_borrowed_then(
+                Some(crate::storage::writer::WriteScope::Session(id.to_owned())),
+                |transaction| {
+                    record::change_automatic_name(transaction, id, expected_name, name, now_ms)
+                },
+                |(stored_name, _)| owner.publish_name(stored_name),
+            )
     }
 
-    /// Save or clear the current owner's workflow.
-    pub(in crate::storage) fn event_session_task(
+    /// Commit this session's once-per-turn automatic compaction guard before dispatch.
+    pub(crate) fn save_auto_compaction_attempt(
         &mut self,
         id: &str,
         client_id: &str,
-        task: Option<&Task>,
-        now_ms: i64,
+        turn_id: &str,
     ) -> Result<()> {
         self.session_owner(id, client_id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(task) = task {
-            validate_task(&transaction, id, task)?;
-        }
-        session::set_task(&transaction, id, task, now_ms)?;
+        observation::set_compaction_attempt(&transaction, id, Some(turn_id))?;
         transaction.commit()?;
         Ok(())
     }
 
-    /// Hide a session before cleanup while keeping the runtime lock across both operations.
-    pub(in crate::storage) fn event_session_delete(
-        &mut self,
-        id: &str,
-        now_ms: i64,
-        cleanup: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        ensure!(
-            !self.session_lock.contains_key(id),
-            "cannot delete an owned session"
-        );
-        let _lock = self.acquire_runtime_lock(id)?;
-        session::mark_deleted(&self.connection, id, now_ms)?;
-        let has_descendant: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session WHERE parent_id = ?1)",
-            [id],
-            |row| row.get(0),
-        )?;
-        if has_descendant {
-            return Ok(());
-        }
-        cleanup().with_context(|| format!("clean up deleting Harness session {id}"))
-    }
-
-    /// Commit the explicitly selected native checkpoint for a rollback or resume repair.
-    pub(in crate::storage) fn event_session_resume_checkpoint(
-        &mut self,
+    /// Save a confirmed provider model without reloading the session or its history.
+    pub(crate) fn save_resolved_session_model(
+        &self,
         id: &str,
         client_id: &str,
-        checkpoint: Option<CheckpointId>,
+        model: Option<&str>,
         now_ms: i64,
     ) -> Result<()> {
         self.session_owner(id, client_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        observation::set_checkpoint(&transaction, id, checkpoint, now_ms)?;
-        transaction.commit()?;
+        if let Some(failure) = self.history_write_failure(id) {
+            return Err(failure.into());
+        }
+        let updated = self.connection.execute(
+            "UPDATE session SET settings = json_set(settings, '$.applied.resolved_model', ?2),
+                                updated_at_ms = max(updated_at_ms, ?3)
+             WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL",
+            params![id, model, now_ms],
+        )?;
+        ensure!(
+            updated == 1,
+            "session {id} is unavailable or requires configuration recovery"
+        );
+        Ok(())
+    }
+
+    /// Commit the native capabilities confirmed by the session's provider.
+    pub(crate) fn save_session_native_capabilities(
+        &self,
+        id: &str,
+        client_id: &str,
+        capability: &forge_provider_api::ProviderCapability,
+        now_ms: i64,
+    ) -> Result<(String, i64)> {
+        self.session_owner(id, client_id)?;
+        self.connection.writer(&self.data_root)?.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(id.to_owned()),
+            |transaction| {
+                transaction
+                    .query_row(
+                        "UPDATE session SET settings = json_set(settings,
+                         '$.applied.native_fork', json(?2), '$.applied.native_compact', json(?3)),
+                         updated_at_ms = max(updated_at_ms, ?4)
+                     WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
+                     RETURNING name, updated_at_ms",
+                        params![
+                            id,
+                            capability.native_fork.to_string(),
+                            capability.native_compact.to_string(),
+                            now_ms
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .context("session is unavailable or requires configuration recovery")
+            },
+        )
+    }
+
+    /// Persist the session-owned label, approval timeout, and activity time after an exchange.
+    pub(crate) fn save_completed_session_metadata(
+        &self,
+        id: &str,
+        client_id: &str,
+        provider_label: &str,
+        approval_timeout: crate::session::InputTimeout,
+        now_ms: i64,
+    ) -> Result<(String, i64)> {
+        self.session_owner(id, client_id)?;
+        let approval_timeout = serde_json::to_string(&approval_timeout)?;
+        self.connection.writer(&self.data_root)?.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(id.to_owned()),
+            |transaction| {
+                transaction
+                    .query_row(
+                        "UPDATE session SET settings = json_set(settings,
+                         '$.applied.provider_label', ?2, '$.applied.approval_timeout', json(?3)),
+                         updated_at_ms = max(updated_at_ms, ?4)
+                     WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
+                     RETURNING name, updated_at_ms",
+                        params![id, provider_label, approval_timeout, now_ms],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .context("session is unavailable or requires configuration recovery")
+            },
+        )
+    }
+
+    /// Bind the first native conversation under the established runtime owner.
+    pub(crate) fn bind_initial_native_session(
+        &self,
+        id: &str,
+        client_id: &str,
+        native: &forge_provider_api::ProviderSessionId,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.session_owner(id, client_id)?;
+        if let Some(failure) = self.history_write_failure(id) {
+            return Err(failure.into());
+        }
+        let changed = self.connection.execute(
+            "UPDATE session SET provider_thread_id = ?2, updated_at_ms = max(updated_at_ms, ?3)
+             WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
+               AND (provider_thread_id IS NULL OR provider_thread_id = ?2)",
+            params![id, native.as_str(), now_ms],
+        )?;
+        ensure!(
+            changed == 1,
+            "session {id} is unavailable or has a different native conversation"
+        );
         Ok(())
     }
 
@@ -348,7 +412,6 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         configuration::commit_effect(&transaction, view, intent, preference)?;
-        observation::retain(&transaction, view)?;
         transaction.commit()?;
         Ok(())
     }
@@ -358,7 +421,6 @@ impl SqliteStore {
         &self,
         id: &str,
         client_id: &str,
-        now_ms: i64,
     ) -> Result<bool> {
         self.session_owner(id, client_id)?;
         if configuration::pending_intent(&self.connection, id)?.is_none() {
@@ -368,7 +430,7 @@ impl SqliteStore {
             &self.data_root,
             crate::storage::preferences::attach_writable,
         )?;
-        configuration::recover_effect(&mut connection, &self.data_root, id, now_ms)
+        configuration::recover_effect(&mut connection, &self.data_root, id)
     }
 
     /// Load the current replay intent without opening the writable settings attachment.
@@ -393,25 +455,6 @@ impl SqliteStore {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Find a checkpoint whose membership the selected native binding must establish.
-    pub(crate) fn event_inherited_fork_candidate(
-        &self,
-        source_id: &str,
-        exchange_id: &str,
-        turn_id: &str,
-        configured_provider: &str,
-    ) -> Result<Option<fork::InheritedForkCandidate>> {
-        self.read_snapshot(|| {
-            fork::inherited_candidate(
-                &self.connection,
-                source_id,
-                exchange_id,
-                turn_id,
-                configured_provider,
-            )
-        })
-    }
-
     /// Admit a child from the current committed source boundary.
     ///
     /// The live-head option requires the caller to hold the source controller's idle permit.
@@ -423,7 +466,6 @@ impl SqliteStore {
         creation: ForkCreation,
         selected_turn: Option<(&str, &str, bool)>,
         reserve_live_head: impl FnOnce() -> Result<()>,
-        inherited: Option<InheritedForkCheckpoint<'_>>,
     ) -> Result<HarnessSession> {
         let transaction = self
             .connection
@@ -449,11 +491,6 @@ impl SqliteStore {
                 stops_at_compaction,
             },
         );
-        let inherited = inherited.map(|point| fork::ResolvedInheritedCheckpoint {
-            finish_event_id: point.event_id,
-            source_thread_id: point.thread_id,
-            checkpoint_id: point.checkpoint_id,
-        });
         let mut child = SessionRow::from_session(child, None);
         child.workspace_path = canonical_workspace(&child.workspace_path);
         child.parent = match creation {
@@ -461,14 +498,7 @@ impl SqliteStore {
             ForkCreation::Aside => SessionParent::Aside(source_id.to_owned()),
             ForkCreation::PlanViewThread => SessionParent::PlanViewThread(source_id.to_owned()),
         };
-        let row = fork::admit(
-            &transaction,
-            &self.objects,
-            source_id,
-            child,
-            boundary,
-            inherited,
-        )?;
+        let row = fork::admit(&transaction, source_id, child, boundary)?;
         if row.fork.as_ref().is_some_and(|fork| {
             matches!(&fork.state, Some(session::ForkState::Preparing { point })
                 if point.checkpoint_id.is_none())
@@ -480,18 +510,19 @@ impl SqliteStore {
         Ok(view)
     }
 
-    /// Publish a selected turn's durable cutoff under the child's current owner.
+    /// Publish the selected turn's native boundary under the child's current owner.
     pub(crate) fn event_session_advance_fork(
         &mut self,
         id: &str,
         client_id: &str,
         now_ms: i64,
+        stops_at_compaction: bool,
     ) -> Result<HarnessSession> {
         self.session_owner(id, client_id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = fork::advance_waiting(&transaction, &self.objects, id, now_ms)?;
+        let row = fork::advance_waiting(&transaction, id, now_ms, stops_at_compaction)?;
         let view = project(&transaction, row, Some(client_id.to_owned()))?;
         transaction.commit()?;
         Ok(view)
@@ -604,8 +635,7 @@ fn save_owned(connection: &Connection, row: &SessionRow, view: &HarnessSession) 
         &SessionSettings::from(view),
         view.provider_session_id.as_deref(),
         view.updated_at_ms,
-    )?;
-    observation::retain(connection, view)
+    )
 }
 
 fn canonical_workspace(path: &str) -> String {

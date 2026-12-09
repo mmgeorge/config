@@ -1,59 +1,61 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    exchange::{ChecklistSnapshot, ChecklistTracker, Exchange},
+    exchange::{
+        ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange, ExchangeState,
+    },
     provider::{ProviderChecklistUpdate, TurnAddress},
     storage::{CommittedChecklist, SqliteStore},
+    turn::TurnState,
 };
 
 use super::{
-    exchange::{ExchangeOwner, runtime},
-    turn::{self, TurnOwner},
+    admission::row_id,
+    exchange::ExchangeOwner,
+    state_code::StateCode,
+    turn::{self, TurnOwner, record::Lifecycle},
 };
 
 pub(super) mod record;
 
 impl SqliteStore {
-    /// Commit a live provider checklist and the observed exchange clock together.
+    /// Commit a resident checklist revision using its accepted in-memory predecessor.
     pub(in crate::storage) fn save_event_checklist_update(
         &mut self,
         exchange: &Exchange,
         address: &TurnAddress,
         snapshot: &ChecklistSnapshot,
     ) -> Result<()> {
-        let turn = turn::addressed_owner(&exchange.session_id, address)?;
+        ensure!(
+            address.scope.exchange_id.as_str() == exchange.id
+                && exchange
+                    .turn_by_address(address)
+                    .is_some_and(|turn| turn.state() == TurnState::Running),
+            "checklist has no original running turn"
+        );
+        let exchange_id = row_id(&exchange.id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            turn.exchange_id == exchange.id
-                && turn.native_started_at(&transaction)?.is_some()
-                && exchange.turn_by_address(address).is_some(),
-            "checklist has no original turn"
-        );
-        ensure!(
-            turn.retained_finish(&transaction)?.is_none(),
-            "completed turn rejects checklist updates"
-        );
-        let owner = exchange_owner(turn);
-        let previous_revision = exchange
-            .checklist
-            .as_ref()
-            .map(|snapshot| snapshot.revision);
-        let previous = visible(&transaction, owner, i64::MAX)?;
-        ensure!(
-            previous.as_ref().map(|snapshot| snapshot.revision) == previous_revision,
-            "checklist predecessor or original durable turn changed"
-        );
-        let now_ms = crate::provider::retry::now_ms();
-        record(&transaction, turn, now_ms, snapshot)?;
-        runtime::advance_observed_elapsed(
+        record::write(
             &transaction,
-            owner,
-            exchange.metrics.observed_elapsed_ms,
-            now_ms,
+            exchange_id,
+            exchange.checklist.as_ref(),
+            snapshot,
         )?;
+        let changed = transaction.execute(
+            "UPDATE exchange SET observed_elapsed_ms = max(observed_elapsed_ms, ?3)
+             WHERE id = ?1 AND session_id = ?2 AND state IN (?4, ?5)",
+            params![
+                exchange_id,
+                exchange.session_id,
+                exchange.metrics.observed_elapsed_ms,
+                StateCode(ExchangeState::Running),
+                StateCode(ExchangeState::Finalizing)
+            ],
+        )?;
+        ensure!(changed == 1, "checklist has no open exchange");
         transaction.commit()?;
         Ok(())
     }
@@ -64,88 +66,86 @@ impl SqliteStore {
         session_id: &str,
         address: &TurnAddress,
         update: &ProviderChecklistUpdate,
-        now_ms: i64,
     ) -> Result<Option<CommittedChecklist>> {
         let Ok(turn) = turn::addressed_owner(session_id, address) else {
             return Ok(None);
         };
+        let exchange_id = row_id(turn.exchange_id)?;
+        let turn_id = row_id(turn.turn_id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if turn.native_started_at(&transaction)?.is_none() {
+        let Some((StateCode(state), started_at, elapsed_ms)) = transaction
+            .query_row(
+                "SELECT turn.state, turn.started_at_ms, exchange.observed_elapsed_ms
+             FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+             WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3",
+                params![turn_id, exchange_id, session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, StateCode<Lifecycle>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if started_at.is_none() {
             return Ok(None);
         }
         ensure!(
-            turn.retained_finish(&transaction)?.is_none(),
+            state == Lifecycle::Running,
             "completed turn rejects checklist updates"
         );
-        let owner = exchange_owner(turn);
-        let previous = visible(&transaction, owner, i64::MAX)?;
-        let previous_revision = previous.as_ref().map(|snapshot| snapshot.revision);
+        let turn_id = turn::presentation_id(&transaction, turn)?;
+        let previous = record::snapshot(&transaction, exchange_id)?;
         let mut tracker = previous
+            .clone()
             .map(ChecklistTracker::from_snapshot)
             .unwrap_or_default();
         let snapshot = tracker.replace(update).clone();
-        let clock = runtime::clock_observation(&transaction, owner, i64::MAX)?
-            .context("checklist owner has no clock")?;
-        let elapsed_ms = clock.clock.elapsed(now_ms);
-        let turn_id = turn::presentation_id(&transaction, turn)?;
-        record(&transaction, turn, now_ms, &snapshot)?;
-        runtime::advance_observed_elapsed(&transaction, owner, elapsed_ms, now_ms)?;
+        record::write(&transaction, exchange_id, previous.as_ref(), &snapshot)?;
         transaction.commit()?;
         Ok(Some(CommittedChecklist {
-            exchange_id: owner.exchange_id.to_owned(),
+            exchange_id: turn.exchange_id.to_owned(),
             turn_id,
-            previous_revision,
+            previous_revision: previous.map(|snapshot| snapshot.revision),
             snapshot,
             elapsed_ms,
         }))
     }
 }
 
-/// Seek the last standalone or tool-attributed checklist visible through this cutoff.
+/// Load checklist facts directly from the exchange-owned entities.
 pub(super) fn visible(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
-    cutoff: i64,
 ) -> Result<Option<ChecklistSnapshot>> {
-    let details: Option<String> = connection
-        .prepare_cached(
-            "SELECT details FROM session_event
-         WHERE session_id = ?1 AND exchange_id = ?2 AND event_id <= ?3
-           AND kind IN ('checklist_revised', 'tool_checklist_attributed')
-         ORDER BY event_id DESC LIMIT 1",
-        )?
-        .query_row(
-            params![owner.session_id, owner.exchange_id, cutoff],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(details.as_deref().map(serde_json::from_str).transpose()?)
+    record::snapshot(connection, row_id(owner.exchange_id)?)
 }
 
-fn exchange_owner(turn: TurnOwner<'_>) -> ExchangeOwner<'_> {
-    ExchangeOwner {
-        session_id: turn.session_id,
-        exchange_id: turn.exchange_id,
-    }
-}
-
-fn record(
-    connection: &Connection,
+/// Retain the attributed item together with its original tool's mutation.
+pub(super) fn attribute(
+    transaction: &Connection,
     turn: TurnOwner<'_>,
-    now_ms: i64,
-    snapshot: &ChecklistSnapshot,
+    attribution: &ChecklistAttribution,
 ) -> Result<()> {
-    connection.execute(
-        "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details)
-         VALUES (?1, ?2, ?3, 'checklist_revised', ?4, ?5)",
-        params![turn.session_id, turn.exchange_id, turn.turn_id, now_ms, serde_json::to_string(snapshot)?],
+    ensure!(
+        !transaction.is_autocommit(),
+        "checklist attribution requires an owner transaction"
+    );
+    ensure!(
+        attribution.call.turn.scope.exchange_id.as_str() == turn.exchange_id
+            && attribution.call.turn.scope.turn_id.as_str() == turn.turn_id,
+        "checklist attribution changed its original turn"
+    );
+    let changed = transaction.execute(
+        "UPDATE checklist_item SET attributed = 1 WHERE checklist_id = ?1 AND item_id = ?2",
+        params![row_id(turn.exchange_id)?, attribution.target],
     )?;
-    record::write(
-        connection,
-        super::admission::row_id(turn.exchange_id)?,
-        snapshot,
-    )?;
+    ensure!(changed == 1, "tool has no checklist item to attribute");
     Ok(())
 }

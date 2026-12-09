@@ -1,14 +1,8 @@
-use std::collections::BTreeSet;
-
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use rusqlite::params;
 
-use super::{
-    SqliteStore,
-    event_store::admission::{read_id, row_id},
-};
-use crate::exchange::{CommittedBackgroundTool, Exchange, ToolClock};
+use super::{SqliteStore, event_store::admission::read_id};
+use crate::exchange::{CommittedBackgroundTool, Exchange};
 
 const MANAGED_SESSION_TREE: &str = "
     WITH RECURSIVE member(id) AS (
@@ -32,7 +26,7 @@ pub(crate) enum SettledToolAppend {
     Ignored,
     Appended {
         exchange_id: String,
-        output: crate::exchange::ToolOutputAppend,
+        output: Box<crate::exchange::ToolOutputAppend>,
     },
 }
 
@@ -100,72 +94,21 @@ impl SqliteStore {
             "tool output replacement requires canonical bytes"
         );
         {
-            self.settle_write_behind();
-            if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+            if let Some(failure) = self.history_write_failure(&exchange.session_id) {
                 return Err(failure.into());
             }
-            return self.event_save_tool_replacement(exchange, replacement, checklist);
+            self.event_save_tool_replacement(exchange, replacement, checklist)
         }
     }
 
-    /// Persist a pause of an already committed exchange without rewriting its history.
-    pub(crate) fn save_paused_exchange_clock(
-        &mut self,
-        exchange: &Exchange,
-        now_ms: i64,
-    ) -> Result<()> {
-        ensure!(
-            exchange.execution_started_at_ms().is_none(),
-            "exchange clock is still running"
-        );
-        {
-            return self.save_event_exchange_clock(exchange, now_ms);
-        }
-    }
-
-    /// Commit only answer wait membership and its clock and occupancy changes.
-    pub(crate) fn save_question_waits(
-        &mut self,
-        exchange: &Exchange,
-        previous_clock: crate::exchange::ExchangeClock,
-        previous_questions: &[String],
-        previous_blockers: usize,
-    ) -> Result<()> {
-        return self.save_event_question_waits(
-            exchange,
-            previous_clock,
-            previous_questions,
-            previous_blockers,
-        );
-    }
-
-    /// Commit an approval receipt and its wait membership with the same timing record.
+    /// Retain a timeout notice when an approval observation ends its resident wait.
     pub(crate) fn save_approval_observation(
         &mut self,
         exchange: &Exchange,
         event: &crate::provider::PermissionApprovalEvent,
-        previous: &crate::exchange::ApprovalObservationEdit,
+        _previous: &crate::exchange::ApprovalObservationEdit,
     ) -> Result<()> {
-        return self.save_event_approval_wait(exchange, event, previous);
-    }
-
-    /// Commit the parent exchange's child-wait membership and occupancy.
-    pub(crate) fn save_agent_wait(
-        &mut self,
-        exchange: &Exchange,
-        previous: crate::exchange::WaitBlockerState,
-    ) -> Result<()> {
-        return self.save_event_agent_wait(exchange, previous);
-    }
-
-    /// Change the collection label at its durable predecessor without rewriting turn history.
-    pub(crate) fn save_exchange_collection(
-        &mut self,
-        exchange: &Exchange,
-        next: Option<crate::exchange::ExchangeCollection>,
-        now_ms: i64,
-    ) -> Result<()> {
-        return self.save_event_exchange_collection(exchange, next, now_ms);
+        self.save_event_approval_wait(exchange, event)
     }
 
     /// Commit one existing tool and its occupancy without rewriting the exchange header.
@@ -178,7 +121,7 @@ impl SqliteStore {
             update.updates_existing_tool(),
             "tool lifecycle requires an existing tool owner"
         );
-        self.save_existing_tool(exchange, &update.call, None, None)
+        self.save_existing_tool(exchange, &update.call, None, None, Some(update))
     }
 
     /// Commit metadata for an existing tool and attach its first checklist attribution.
@@ -187,7 +130,7 @@ impl SqliteStore {
         exchange: &Exchange,
         attribution: &crate::exchange::ChecklistAttribution,
     ) -> Result<()> {
-        self.save_existing_tool(exchange, &attribution.call, Some(attribution), None)
+        self.save_existing_tool(exchange, &attribution.call, Some(attribution), None, None)
     }
 
     /// Commit the addressed metadata fields without resynchronizing exchange history.
@@ -201,7 +144,13 @@ impl SqliteStore {
             checklist.is_none_or(|attribution| attribution.call == update.call),
             "checklist metadata crosses tool ownership"
         );
-        self.save_existing_tool(exchange, &update.call, checklist, Some(&update.change))
+        self.save_existing_tool(
+            exchange,
+            &update.call,
+            checklist,
+            Some(&update.change),
+            None,
+        )
     }
 
     fn save_existing_tool(
@@ -210,17 +159,17 @@ impl SqliteStore {
         call: &crate::turn::ToolAddress,
         checklist: Option<&crate::exchange::ChecklistAttribution>,
         metadata: Option<&crate::turn::ToolMetadataChange>,
+        lifecycle: Option<&crate::exchange::ToolLifecycleUpdate>,
     ) -> Result<()> {
         ensure!(
             exchange.output_store.is_none(),
             "tool lifecycle requires canonical output"
         );
         {
-            self.settle_write_behind();
-            if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+            if let Some(failure) = self.history_write_failure(&exchange.session_id) {
                 return Err(failure.into());
             }
-            return self.event_save_existing_tool(exchange, call, metadata, checklist);
+            self.event_save_existing_tool(exchange, call, metadata, checklist, lifecycle)
         }
     }
 
@@ -232,11 +181,10 @@ impl SqliteStore {
         event: &forge_provider_api::ItemEvent,
         now_ms: i64,
     ) -> Result<SettledToolUpdate> {
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(session_id) {
+        if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        return self.event_update_settled_tool(session_id, call, event, now_ms);
+        self.event_update_settled_tool(session_id, call, event, now_ms)
     }
 
     /// Apply output to its original certified background item without loading an exchange.
@@ -246,7 +194,7 @@ impl SqliteStore {
         call: crate::turn::ToolAddress,
         delta: &str,
     ) -> Result<SettledToolAppend> {
-        return self.event_append_settled_tool(session_id, call, delta);
+        self.event_append_settled_tool(session_id, call, delta)
     }
 
     /// Replace a certified historical stream after its queued append prefix has committed.
@@ -256,13 +204,10 @@ impl SqliteStore {
         call: &crate::turn::ToolAddress,
         text: &str,
     ) -> Result<SettledToolReplacement> {
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(session_id) {
+        if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        {
-            return self.event_replace_settled_tool(session_id, call, text);
-        }
+        { self.event_replace_settled_tool(session_id, call, text) }
     }
 
     pub(crate) fn list_session_agent_exchange_metadata(
@@ -274,7 +219,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         {
-            return self.read_snapshot(|| {
+            self.read_snapshot(|| {
                 let requested = agents
                     .iter()
                     .filter(|agent| agent.session_id == session && !agent.is_primary())
@@ -283,7 +228,7 @@ impl SqliteStore {
                 let mut statement = self.connection.prepare_cached(&format!(
                     "{MANAGED_SESSION_TREE} SELECT work.id {INDEXED_DELEGATED_EXCHANGES}
                      AND child.deleted = 0 AND child.id IN (SELECT value FROM json_each(?2))
-                     ORDER BY child.id, work.opening_source_event_id",
+                     ORDER BY child.id, work.opened_at_ms, work.id",
                 ))?;
                 let ids = statement
                     .query_map(
@@ -297,12 +242,12 @@ impl SqliteStore {
                             .context("managed assignment lost its exchange metadata")
                     })
                     .collect()
-            });
+            })
         }
     }
     /// Loads display metadata while leaving every tool-output chunk in SQLite.
     pub(crate) fn list_exchange_metadata(&self, session: &str) -> Result<Vec<Exchange>> {
-        return self.list_event_exchanges(session);
+        self.list_event_exchanges(session)
     }
 
     /// Reads one byte window and its committed source length without loading other output.
@@ -314,36 +259,12 @@ impl SqliteStore {
         offset: u64,
         limit: u64,
     ) -> Result<(Vec<u8>, u64)> {
-        return self.event_tool_output_bytes(exchange, turn, tool, offset, limit);
+        self.event_tool_output_bytes(exchange, turn, tool, offset, limit)
     }
 
     /// Reads timeline metadata without hydrating any stored tool output.
     pub(crate) fn load_exchange_metadata(&self, id: &str) -> Result<Option<Exchange>> {
-        return self.load_event_exchange_metadata(id);
-    }
-
-    /// Read one delegated exchange for attribution while leaving tool output deferred.
-    pub(crate) fn load_delegated_exchange_metadata(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        exchange_id: &str,
-    ) -> Result<Option<Exchange>> {
-        return self.read_snapshot(|| {
-            let owned: bool = self
-                .connection
-                .prepare_cached(&format!(
-                    "{MANAGED_SESSION_TREE} SELECT EXISTS(SELECT 1 {INDEXED_DELEGATED_EXCHANGES}
-                     AND child.id = ?2 AND work.id = ?3)",
-                ))?
-                .query_row(params![session_id, agent_id, row_id(exchange_id)?], |row| {
-                    row.get(0)
-                })?;
-            if !owned {
-                return Ok(None);
-            }
-            self.load_event_exchange_metadata(exchange_id)
-        });
+        self.load_event_exchange_metadata(id)
     }
 
     /// Find a root exchange by its opening input without loading tool output or unrelated exchanges.
@@ -352,7 +273,7 @@ impl SqliteStore {
         session: &str,
         input: &str,
     ) -> Result<Option<Exchange>> {
-        return self.load_event_input_exchange(session, input);
+        self.load_event_input_exchange(session, input)
     }
 
     /// Seeks a character page through indexed chunk offsets on one committed snapshot.
@@ -365,14 +286,11 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<ToolOutputPage> {
         ensure!(limit > 0, "output page must contain at least one character");
-        {
-            return self.event_tool_output_page(exchange, turn, tool, offset, limit);
-        }
+        { self.event_tool_output_page(exchange, turn, tool, offset, limit) }
     }
 
-    /// Queue one tool-output append whose text is already shown. The writer thread checks
-    /// that the append follows the saved byte offset, so the saved output stays a prefix.
-    pub(crate) fn save_tool_output_delta_behind(
+    /// Commit a tool-output append before it reaches the live timeline.
+    pub(crate) fn save_tool_output_delta(
         &self,
         exchange: &Exchange,
         output: &crate::exchange::ToolOutputAppend,
@@ -382,19 +300,17 @@ impl SqliteStore {
             call: output.call.clone(),
             turn_id: output.turn_id.clone(),
             offset: output.offset,
+            preceding_digest: output.preceding_digest.clone(),
             bytes: output.bytes,
             characters: output.characters,
             delta: output.delta.clone(),
             digest: output.digest.clone(),
             hash_state: output.hash_state.clone(),
         };
-        let now = crate::provider::retry::now_ms();
-        let ticket = self.connection.writer(&self.data_root)?.enqueue(
+        self.connection.writer(&self.data_root)?.commit_scoped(
             super::writer::WriteScope::Session(session_id.clone()),
-            move |transaction| Self::event_append_tool(transaction, &session_id, &output, now),
-        )?;
-        self.connection.retain(ticket);
-        return Ok(());
+            move |transaction| Self::event_append_tool(transaction, &session_id, &output),
+        )
     }
 
     /// Commit the first checklist attribution and the tool append that established it.
@@ -408,18 +324,17 @@ impl SqliteStore {
             output.call == attribution.call,
             "checklist attribution changed tool owner"
         );
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        {
-            return self.event_append_checklist_tool(exchange, output, attribution);
-        }
+        { self.event_append_checklist_tool(exchange, output, attribution) }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::session::SessionStore;
     use forge_provider_api::{
@@ -427,6 +342,7 @@ mod tests {
         MessageClassification, MessageItemEvent, ProviderEvent, TextUpdate, ToolCompletion,
         ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent, turn::TurnStarted,
     };
+    use serde_json::Value;
 
     /// Give each fixture a real owned turn before the operation under test.
     fn open_fixture_turn(
@@ -456,7 +372,7 @@ mod tests {
             .observe_provider_evidence(&address.scope.clone().into(), &event, 30, Vec::new())?
             .turn_start
             .context("fixture native turn start")?;
-        assert!(store.save_native_turn_start(exchange, &start)?);
+        assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
     }
 
@@ -504,8 +420,8 @@ mod tests {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
-        let task = store.admit_agent_task(&agent, &task, &parent, None)?;
-        store.start_agent_inbox_task(&agent, &task.id, &[])?;
+        let task = store.admit_agent_task(&agent, &task, &parent)?;
+        store.start_managed_task(&agent, &task.id)?;
         store
             .load_exchange(&task.id)?
             .context("indexed managed fixture exchange")
@@ -559,138 +475,6 @@ mod tests {
     }
 
     #[test]
-    fn historical_background_metadata_restores_the_tool_occupancy() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-
-        let mut exchange = { open_indexed_managed_fixture_exchange(&mut store, "managed")? };
-        let address = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
-        let scope = address.scope.clone().into();
-        let item_id = ItemId::new("background")?;
-        let outcome = crate::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        };
-        {
-            start_indexed_fixture_turn(&mut store, &mut exchange, &address)?;
-            open_indexed_fixture_tool(
-                &mut store,
-                &mut exchange,
-                &address,
-                &item_id,
-                "Produce output",
-                31,
-            )?;
-            let backgrounded = exchange
-                .observe_provider_evidence(
-                    &scope,
-                    &ProviderEvent::Item {
-                        thread_id: address.thread_id.clone(),
-                        turn_id: address.turn_id.clone(),
-                        item_id: item_id.clone(),
-                        event: ItemEvent::Tool {
-                            event: ToolItemEvent::Backgrounded,
-                        },
-                    },
-                    31,
-                    Vec::new(),
-                )?
-                .tool_lifecycle
-                .context("fixture backgrounded tool")?;
-            store.save_tool_lifecycle(&exchange, &backgrounded)?;
-            let completed = crate::provider::test_support::completed_turn(
-                address.scope.clone(),
-                forge_provider_api::TurnResult::new(
-                    outcome,
-                    36,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )?,
-            )?;
-            let terminal = exchange
-                .prepare_terminal_turn(&address, &completed, 36)?
-                .context("fixture finished turn")?;
-            store.save_terminal_turn(&exchange, &terminal)?;
-            exchange.apply_terminal_turn(&terminal);
-        }
-        assert_eq!(exchange.metrics.activity_counts(), (0, 0));
-        let before_update = store
-            .load_exchange(&exchange.id)?
-            .context("managed exchange before background update")?;
-        let before_update_counts = before_update.metrics.activity_counts();
-
-        let update = ProviderEvent::Item {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            item_id: item_id.clone(),
-            event: ItemEvent::Tool {
-                event: ToolItemEvent::TitleChanged("Writing output".into()),
-            },
-        };
-        let ProviderEvent::Item {
-            event: metadata, ..
-        } = &update
-        else {
-            unreachable!("tool metadata is an item event");
-        };
-        let call = crate::turn::ToolAddress {
-            turn: address,
-            item_id,
-        };
-        for now in [42, 50] {
-            assert!(exchange.observe_provider_event(&scope, &update, now)?);
-            assert!(matches!(
-                store.update_settled_tool(&exchange.session_id, call.clone(), metadata, now)?,
-                SettledToolUpdate::Updated { .. }
-            ));
-            let loaded = store
-                .load_exchange(&exchange.id)?
-                .context("managed exchange")?;
-            assert_eq!(loaded.metrics.activity_counts(), (1, 1));
-            assert_eq!(
-                crate::codec::to_value(&loaded)?,
-                crate::codec::to_value(&exchange)?
-            );
-        }
-        let completion = ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
-            outcome: ToolOutcome::Succeeded,
-            descriptor: None,
-            output: None,
-            changes: Default::default(),
-        }));
-        assert!(exchange.observe_provider_event(
-            &scope,
-            &ProviderEvent::Item {
-                thread_id: call.turn.thread_id.clone(),
-                turn_id: call.turn.turn_id.clone(),
-                item_id: call.item_id.clone(),
-                event: completion.clone(),
-            },
-            60
-        )?);
-        assert!(matches!(
-            store.update_settled_tool(&exchange.session_id, call, &completion, 60)?,
-            SettledToolUpdate::Updated { .. }
-        ));
-        let completed = store
-            .load_exchange(&exchange.id)?
-            .context("managed exchange after background completion")?;
-        assert_eq!(completed.metrics.activity_counts(), (0, 0));
-        assert_eq!(
-            crate::codec::to_value(&completed)?,
-            crate::codec::to_value(&exchange)?
-        );
-        assert_eq!(
-            before_update_counts,
-            (0, 0),
-            "reopening before a late update restored settled occupancy"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn active_tool_output_replacement_commits_after_the_ordered_prefix() -> Result<()> {
         for managed in [false, true] {
             let root = tempfile::tempdir()?;
@@ -738,16 +522,19 @@ mod tests {
                     Vec::new(),
                 )
             };
-            store.connection().execute_batch({
-                "CREATE TEMP TRIGGER forbid_tool_history_rewrite BEFORE UPDATE ON session_event
-                 WHEN OLD.kind IN ('exchange_opened', 'tool_opened')
+            store
+                .connection
+                .writer(&store.data_root)?
+                .connection()?
+                .execute_batch({
+                    "CREATE TEMP TRIGGER forbid_tool_history_rewrite BEFORE UPDATE ON exchange
                  BEGIN SELECT RAISE(ABORT, 'unexpected history rewrite'); END;
-                 CREATE TEMP TRIGGER block_replacement_timing BEFORE INSERT ON session_event
-                 WHEN NEW.kind = 'exchange_clock_changed'
-                 BEGIN SELECT RAISE(ABORT, 'replacement timing unavailable'); END"
-            })?;
+                 CREATE TEMP TRIGGER block_replacement_chunk BEFORE INSERT ON content_chunk
+                 WHEN CAST(NEW.bytes AS TEXT) LIKE 'ν replacement%'
+                 BEGIN SELECT RAISE(ABORT, 'replacement chunk unavailable'); END"
+                })?;
             let appended = observe(&mut exchange, TextUpdate::Append("old\n".into()), 40)?;
-            store.save_tool_output_delta_behind(
+            store.save_tool_output_delta(
                 &exchange,
                 &appended.tool_output.context("accepted append")?,
             )?;
@@ -770,6 +557,7 @@ mod tests {
                         .context("retained tool")?;
                     Ok((tool.output.clone(), loaded.metrics.observed_elapsed_ms))
                 };
+            let durable_elapsed = loaded_output(&store)?.1;
             assert!(
                 format!(
                     "{:#}",
@@ -777,12 +565,14 @@ mod tests {
                         .save_tool_output_replacement(&exchange, &replacement)
                         .unwrap_err()
                 )
-                .contains("replacement timing unavailable")
+                .contains("replacement chunk unavailable")
             );
             assert_eq!(loaded_output(&store)?.0, "old\n");
             store
-                .connection()
-                .execute_batch("DROP TRIGGER block_replacement_timing")?;
+                .connection
+                .writer(&store.data_root)?
+                .connection()?
+                .execute_batch("DROP TRIGGER block_replacement_chunk")?;
             let conflicting = crate::exchange::ToolOutputReplacement {
                 call: replacement.call.clone(),
                 preceding_bytes: replacement.preceding_bytes,
@@ -802,102 +592,21 @@ mod tests {
             store.save_tool_output_replacement(&exchange, &replacement)?;
             store.save_tool_output_replacement(&exchange, &replacement)?;
             let appended = observe(&mut exchange, TextUpdate::Append("after\n".into()), 51)?;
-            store.save_tool_output_delta_behind(
+            store.save_tool_output_delta(
                 &exchange,
                 &appended.tool_output.context("accepted append")?,
             )?;
-            store.settle_write_behind();
             drop(store);
             let reopened = SqliteStore::read_only(root.path())?;
             let (output, elapsed) = loaded_output(&reopened)?;
             assert_eq!(output, "ν replacement\nafter\n");
-            assert_eq!(elapsed, exchange.elapsed(50));
+            assert_eq!(elapsed, durable_elapsed);
         }
         Ok(())
     }
 
     #[test]
-    fn paused_exchange_clock_restores_without_rewriting_history() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("active");
-        exchange.metrics.user_wait_resume = true;
-
-        {
-            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-        }
-
-        let headers: String = store.connection().query_row(
-            { "SELECT details FROM session_event WHERE exchange_id=1 AND kind='exchange_opened'" },
-            [],
-            |row| row.get(0),
-        )?;
-        let headers: Value = super::super::decode(&headers)?;
-        assert!(headers.get("execution_started_at_ms").is_none());
-        assert!(headers.get("duration_ms").is_none());
-        assert_eq!(
-            store
-                .load_exchange(&exchange.id)?
-                .context("active exchange")?
-                .execution_started_at_ms(),
-            Some(30)
-        );
-        store.connection().execute_batch({
-            "CREATE TEMP TRIGGER forbid_history_rewrite BEFORE UPDATE ON session_event
-             WHEN OLD.kind = 'exchange_opened'
-             BEGIN SELECT RAISE(ABORT, 'unexpected exchange rewrite'); END"
-        })?;
-        exchange.cancellation_requested = true;
-        exchange.pause(530);
-        store.save_paused_exchange_clock(&exchange, 530)?;
-        drop(store);
-
-        let reopened = SqliteStore::read_only(root.path())?;
-        let restored = reopened
-            .load_exchange(&exchange.id)?
-            .context("reopened exchange")?;
-        assert_eq!(restored.execution_started_at_ms(), None);
-        assert_eq!(restored.duration_ms(), 520);
-        assert!(restored.cancellation_requested);
-        assert!(!restored.metrics.user_wait_resume);
-        Ok(())
-    }
-
-    #[test]
-    fn indexed_exchange_reopens_at_the_committed_pause() -> Result<()> {
-        use crate::exchange::ExchangeCollection;
-
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        let mut exchange = super::super::test::running_exchange("active");
-        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-        exchange.cancellation_requested = true;
-        exchange.pause(530);
-        store.save_paused_exchange_clock(&exchange, 530)?;
-        store.save_exchange_collection(&exchange, Some(ExchangeCollection::Settling), 531)?;
-        assert!(
-            store
-                .save_exchange_collection(&exchange, None, 532)
-                .is_err()
-        );
-        drop(store);
-
-        let reopened = SqliteStore::open(root.path())?;
-        let retained = reopened
-            .load_exchange(&exchange.id)?
-            .context("reopened exchange")?;
-        assert_eq!(retained.execution_started_at_ms(), None);
-        assert_eq!(retained.duration_ms(), exchange.duration_ms());
-        assert_eq!(retained.collection, Some(ExchangeCollection::Settling));
-        assert!(retained.cancellation_requested);
-        Ok(())
-    }
-
-    #[test]
-    fn approval_wait_commits_receipts_in_order_and_preserves_overlapping_waits() -> Result<()> {
+    fn approval_wait_keeps_overlapping_resident_questions_without_reloading_state() -> Result<()> {
         use crate::provider::{
             ApprovalRequestId, ApprovalScope, PermissionApprovalEvent, PermissionApprovalRequest,
             PermissionApprovalResolution,
@@ -915,11 +624,23 @@ mod tests {
             turn_id: address.turn_id.clone(),
         };
 
-        store.connection().execute_batch({
-            "CREATE TEMP TRIGGER freeze_approval_turn BEFORE UPDATE ON session_event
-             WHEN OLD.kind GLOB 'turn_*'
-             BEGIN SELECT RAISE(ABORT,'approval rewrote turn history'); END;"
-        })?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        store
+            .connection()
+            .authorizer(Some(|request: AuthContext<'_>| match request.action {
+                AuthAction::Select | AuthAction::Insert { .. } | AuthAction::Update { .. } => {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }))?;
+        {
+            let writer = store.connection.writer(&store.data_root)?.connection()?;
+            writer.flush_prepared_statement_cache();
+            writer.authorizer(Some(|request: AuthContext<'_>| match request.action {
+                AuthAction::Select => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+        }
         let requested = |id: &str| -> Result<_> {
             Ok(PermissionApprovalEvent::Requested(
                 PermissionApprovalRequest {
@@ -952,257 +673,50 @@ mod tests {
         assert!(apply(&mut exchange, &mut store, &requested("first")?, 40)?.is_some());
         assert!(exchange.execution_started_at_ms().is_none());
         let question = BTreeSet::from(["question".to_owned()]);
-        assert!(exchange.commit_question_waits(
-            &question,
-            41,
-            |staged, clock, questions, blockers| {
-                store.save_question_waits(staged, clock, questions, blockers)
-            }
-        )?);
+        assert!(exchange.commit_question_waits(&question, 41, |_, _, _, _| Ok(()))?);
         assert!(apply(&mut exchange, &mut store, &requested("second")?, 42)?.is_some());
         assert!(apply(&mut exchange, &mut store, &resolved("first", 43)?, 43)?.is_some());
         assert!(exchange.metrics.awaiting_approval());
         assert!(exchange.metrics.awaiting_answer());
         assert!(exchange.execution_started_at_ms().is_none());
 
-        store.connection().execute_batch({
-            "CREATE TEMP TRIGGER refuse_approval_timing BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'exchange_clock_changed'
-             BEGIN SELECT RAISE(ABORT,'approval timing refused'); END;"
-        })?;
         let resolution = resolved("second", 44)?;
-        let error = apply(&mut exchange, &mut store, &resolution, 44)
-            .err()
-            .context("approval timing must fail")?;
-        assert!(format!("{error:#}").contains("approval timing refused"));
-        assert_eq!(exchange.approval_resolution.len(), 1);
-        assert!(exchange.metrics.awaiting_approval());
-        assert!(exchange.metrics.awaiting_answer());
-        assert!(exchange.metrics.user_wait_resume);
-        let saved = store
-            .load_exchange(&exchange.id)?
-            .context("retained approval")?;
-        assert_eq!(saved.approval_resolution.len(), 1);
-        assert!(saved.metrics.awaiting_approval());
-        assert!(saved.metrics.awaiting_answer());
-
-        store
-            .connection()
-            .execute_batch("DROP TRIGGER refuse_approval_timing")?;
         assert!(apply(&mut exchange, &mut store, &resolution, 44)?.is_some());
         assert!(!exchange.metrics.awaiting_approval());
         assert!(exchange.metrics.awaiting_answer());
         assert!(exchange.execution_started_at_ms().is_none());
         assert!(apply(&mut exchange, &mut store, &resolution, 45)?.is_none());
-        let mut reloaded = store
-            .load_exchange(&exchange.id)?
-            .context("committed approval")?;
-        assert_eq!(reloaded.approval_resolution.len(), 2);
-        assert!(apply(&mut reloaded, &mut store, &resolution, 45)?.is_none());
-        assert!(apply(&mut reloaded, &mut store, &resolved("second", 45)?, 45).is_err());
-        assert!(apply(&mut reloaded, &mut store, &requested("first")?, 47)?.is_none());
-        assert!(exchange.commit_question_waits(
-            &BTreeSet::new(),
-            50,
-            |staged, clock, questions, blockers| {
-                store.save_question_waits(staged, clock, questions, blockers)
-            },
-        )?);
+        assert!(exchange.commit_question_waits(&BTreeSet::new(), 50, |_, _, _, _| Ok(()),)?);
         assert_eq!(exchange.execution_started_at_ms(), Some(50));
-        let saved = store
-            .load_exchange(&exchange.id)?
-            .context("resumed approval")?;
-        assert_eq!(saved.execution_started_at_ms(), Some(50));
-        assert!(!saved.metrics.awaiting_user());
-        assert_eq!(saved.approval_resolution[0].request_id().as_str(), "first");
-        assert_eq!(saved.approval_resolution[1].request_id().as_str(), "second");
-        Ok(())
-    }
-
-    #[test]
-    fn child_wait_commit_updates_only_membership_and_timing() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("child-wait");
-        let address = open_fixture_turn(&mut store, &mut exchange)?;
-
-        let clock = exchange.clock;
-        store.connection().execute_batch({
-            "CREATE TEMP TRIGGER freeze_turn BEFORE UPDATE ON session_event WHEN OLD.kind GLOB 'turn_*'
-             BEGIN SELECT RAISE(ABORT,'child wait rewrote terminal history'); END;
-             CREATE TEMP TRIGGER refuse_wait_timing BEFORE INSERT ON session_event WHEN NEW.kind = 'exchange_clock_changed'
-             BEGIN SELECT RAISE(ABORT,'child wait timing refused'); END;"
-        })?;
-        let error = exchange
-            .commit_agent_wait(true, 40, |staged, previous| {
-                store.save_agent_wait(staged, previous)
-            })
-            .err()
-            .context("expected a timing rejection")?;
-        assert!(format!("{error:#}").contains("child wait timing refused"));
-        assert_eq!(exchange.clock, clock);
-        assert!(!exchange.metrics.waiting_for_agent());
-        assert_eq!(exchange.metrics.activity_counts(), (0, 0));
-        let saved = store
-            .load_exchange(&exchange.id)?
-            .context("rolled-back child wait")?;
-        assert!(!saved.metrics.waiting_for_agent());
-        assert_eq!(saved.metrics.activity_counts(), (0, 0));
-        store
-            .connection()
-            .execute_batch("DROP TRIGGER refuse_wait_timing")?;
-
-        assert!(
-            exchange
-                .commit_agent_wait(true, 40, |staged, previous| {
-                    store.save_agent_wait(staged, previous)
-                })?
-                .is_some()
-        );
-        let saved = store
-            .load_exchange(&exchange.id)?
-            .context("committed child wait")?;
-        assert!(saved.has_turn(&address));
-        assert!(saved.metrics.waiting_for_agent());
-        assert_eq!(saved.metrics.activity_counts(), (0, 1));
-        assert_eq!(saved.clock, clock);
-        assert!(
-            exchange
-                .commit_agent_wait(true, 41, |_, _| {
-                    anyhow::bail!("duplicate child wait must avoid storage")
-                })?
-                .is_none()
-        );
-
-        assert!(
-            exchange
-                .commit_agent_wait(false, 50, |staged, previous| {
-                    store.save_agent_wait(staged, previous)
-                })?
-                .is_some()
-        );
-        let saved = store
-            .load_exchange(&exchange.id)?
-            .context("finished child wait")?;
-        assert!(!saved.metrics.waiting_for_agent());
-        assert_eq!(saved.metrics.activity_counts(), (0, 0));
-        assert_eq!(saved.metrics.blocked_duration_ms, 10);
-        assert_eq!(saved.clock, clock);
-        Ok(())
-    }
-
-    #[test]
-    fn question_wait_commits_only_membership_and_timing_and_restores_on_failure() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("question-wait");
-        let address = open_fixture_turn(&mut store, &mut exchange)?;
-
-        {
-            exchange.commit_agent_wait(true, 40, |staged, previous| {
-                store.save_agent_wait(staged, previous)
-            })?;
-        }
-        store.connection().execute_batch({
-            "CREATE TEMP TRIGGER guard_wait_header BEFORE UPDATE ON session_event WHEN OLD.kind = 'exchange_opened'
-             BEGIN SELECT RAISE(ABORT,'wait changed unrelated metadata'); END;
-             CREATE TEMP TRIGGER refuse_wait_timing BEFORE INSERT ON session_event WHEN NEW.kind = 'exchange_clock_changed'
-             BEGIN SELECT RAISE(ABORT,'wait timing failure'); END;"
-        })?;
-        let waiting = BTreeSet::from(["question-id".to_owned()]);
-        let before = exchange.clock;
-        let elapsed_before = exchange.metrics.observed_elapsed_ms;
-        let error = exchange
-            .commit_question_waits(&waiting, 50, |exchange, clock, questions, blockers| {
-                store.save_question_waits(exchange, clock, questions, blockers)
-            })
-            .unwrap_err();
-        assert!(error.to_string().contains("wait timing failure"));
-        assert_eq!(exchange.clock, before);
         assert!(!exchange.metrics.awaiting_user());
-        assert!(!exchange.metrics.user_wait_resume);
-        assert!(exchange.metrics.waiting_for_agent());
-        assert_eq!(exchange.metrics.observed_elapsed_ms, elapsed_before);
-        let restored = store
-            .load_exchange(&exchange.id)?
-            .context("rolled back wait")?;
-        assert_eq!(restored.clock, before);
-        assert!(!restored.metrics.awaiting_user());
+        assert_eq!(
+            exchange.approval_resolution[0].request_id().as_str(),
+            "first"
+        );
+        assert_eq!(
+            exchange.approval_resolution[1].request_id().as_str(),
+            "second"
+        );
         store
             .connection()
-            .execute_batch("DROP TRIGGER refuse_wait_timing")?;
-        assert!(exchange.commit_question_waits(
-            &waiting,
-            50,
-            |exchange, clock, questions, blockers| {
-                store.save_question_waits(exchange, clock, questions, blockers)
-            }
-        )?);
-        let paused = store
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        store
+            .connection
+            .writer(&store.data_root)?
+            .connection()?
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        let saved = store
             .load_exchange(&exchange.id)?
-            .context("committed wait")?;
-        assert_eq!(paused.clock, exchange.clock);
-        assert!(paused.metrics.awaiting_user());
-        assert!(paused.metrics.waiting_for_agent());
-        assert!(paused.has_turn(&address));
-        assert!(exchange.commit_question_waits(
-            &BTreeSet::new(),
-            80,
-            |exchange, clock, questions, blockers| {
-                store.save_question_waits(exchange, clock, questions, blockers)
-            }
-        )?);
-        let resumed = store.load_exchange(&exchange.id)?.context("ended wait")?;
-        assert_eq!(resumed.execution_started_at_ms(), Some(80));
-        assert!(!resumed.metrics.awaiting_user());
-        assert!(resumed.metrics.waiting_for_agent());
-        Ok(())
-    }
-
-    #[test]
-    fn collection_acknowledgement_changes_only_the_matching_clock() -> Result<()> {
-        use crate::exchange::ExchangeCollection;
-
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("collection");
-        let address = open_fixture_turn(&mut store, &mut exchange)?;
-        exchange.collection = Some(ExchangeCollection::TimedOut);
-        exchange.cancellation_requested = true;
-        exchange.pause(45);
-
-        {
-            store.save_paused_exchange_clock(&exchange, 45)?;
-        }
-        store.connection().execute_batch({
-            "CREATE TEMP TRIGGER forbid_collection_history_rewrite BEFORE UPDATE ON session_event
-             WHEN OLD.kind = 'exchange_opened'
-             BEGIN SELECT RAISE(ABORT,'collection rewrote history'); END;"
-        })?;
-        store.save_exchange_collection(&exchange, None, 50)?;
-        assert!(
-            store
-                .save_exchange_collection(&exchange, Some(ExchangeCollection::Settling), 51)
-                .is_err()
+            .context("saved approval owner")?;
+        assert_eq!(
+            serde_json::to_value(&saved.approval_resolution)?,
+            serde_json::to_value(&exchange.approval_resolution)?
         );
-        let restored = store
-            .load_exchange(&exchange.id)?
-            .context("retained collection owner")?;
-        assert!(restored.collection.is_none());
-        assert_eq!(restored.clock, exchange.clock);
-        assert!(restored.cancellation_requested);
-        assert!(restored.has_turn(&address));
         Ok(())
     }
 
     #[test]
-    fn delegated_attribution_does_not_open_sibling_exchange_content() -> Result<()> {
+    fn saved_delegated_exchange_read_leaves_sibling_content_unopened() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
@@ -1215,12 +729,14 @@ mod tests {
             sibling.session_id.clone_from(&target.session_id);
             sibling.agent_id.clone_from(&target.agent_id);
             let turn = open_fixture_turn(&mut store, &mut sibling)?;
-            assert!(store.connection().execute(
-                "UPDATE content_chunk SET bytes = x'FF' WHERE stream_id = (
-                     SELECT stream_id FROM session_event WHERE exchange_id = ?1 AND kind = 'exchange_opened'
+            assert!(
+                store.connection().execute(
+                    "UPDATE content_chunk SET bytes = x'FF' WHERE stream_id = (
+                     SELECT opening_stream_id FROM exchange WHERE id = ?1
                  )",
-                [&sibling.id],
-            )? > 0);
+                    [&sibling.id],
+                )? > 0
+            );
             assert!(store.list_exchange(&target.session_id).is_err());
             turn
         };
@@ -1230,24 +746,18 @@ mod tests {
         assert_eq!(frontier.id, sibling.id);
         assert_eq!(frontier.turn_count, 1);
         assert_eq!(frontier.last_turn.as_ref(), Some(&sibling_turn));
-        let delegated_agent = { &target.session_id };
         let retained = store
-            .load_delegated_exchange_metadata("session", delegated_agent, &target.id)?
+            .load_exchange_metadata(&target.id)?
             .context("original delegated exchange")?;
         assert_eq!(retained.id, target.id);
-        assert!(
-            store
-                .load_delegated_exchange_metadata("session", "wrong-agent", &target.id,)?
-                .is_none()
-        );
+        assert_eq!(retained.session_id, target.session_id);
         Ok(())
     }
 
     #[test]
     fn live_tool_metadata_preserves_output_and_rolls_back_its_predecessor() -> Result<()> {
         use forge_provider_api::{
-            InspectableArguments, ItemEvent, ItemId, ItemStart, ProviderEvent, TextUpdate,
-            ToolDescriptor, ToolInputUpdate, ToolItemEvent,
+            ItemEvent, ItemId, ProviderEvent, TextUpdate, ToolInputUpdate, ToolItemEvent,
         };
 
         let root = tempfile::tempdir()?;
@@ -1278,8 +788,7 @@ mod tests {
                 )?
                 .tool_output
                 .context("fixture tool output")?;
-            store.save_tool_output_delta_behind(&exchange, &appended)?;
-            store.settle_write_behind();
+            store.save_tool_output_delta(&exchange, &appended)?;
         }
         let call = crate::turn::ToolAddress {
             turn: address.clone(),
@@ -1308,14 +817,17 @@ mod tests {
                 .context("durable tool fixture")?,
         )?;
 
-        store.connection().execute_batch({
-            "CREATE TEMP TRIGGER forbid_tool_metadata_header_rewrite BEFORE UPDATE ON session_event
-             WHEN OLD.kind IN ('exchange_opened', 'tool_opened')
+        store
+            .connection
+            .writer(&store.data_root)?
+            .connection()?
+            .execute_batch({
+                "CREATE TEMP TRIGGER forbid_tool_metadata_header_rewrite BEFORE UPDATE ON exchange
              BEGIN SELECT RAISE(ABORT,'tool metadata rewrote exchange header'); END;
-             CREATE TEMP TRIGGER reject_tool_metadata_timing BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'exchange_clock_changed'
-             BEGIN SELECT RAISE(ABORT,'tool metadata timing unavailable'); END;"
-        })?;
+             CREATE TEMP TRIGGER reject_tool_metadata BEFORE UPDATE OF execution_json ON tool_call
+             WHEN NEW.title = 'after'
+             BEGIN SELECT RAISE(ABORT,'tool metadata unavailable'); END;"
+            })?;
         let title = update(
             &mut exchange,
             ToolItemEvent::TitleChanged("after".into()),
@@ -1324,7 +836,7 @@ mod tests {
         let error = store
             .save_tool_metadata(&exchange, &title, None)
             .unwrap_err();
-        assert!(format!("{error:#}").contains("tool metadata timing unavailable"));
+        assert!(format!("{error:#}").contains("tool metadata unavailable"));
         exchange.restore_tool_metadata(&title);
         assert_eq!(crate::codec::to_value(&exchange)?, before);
         assert_eq!(exchange.running_tool_label().as_deref(), Some("before"));
@@ -1334,8 +846,10 @@ mod tests {
         assert_eq!(crate::codec::to_value(&loaded)?, durable_before);
 
         store
-            .connection()
-            .execute_batch("DROP TRIGGER reject_tool_metadata_timing")?;
+            .connection
+            .writer(&store.data_root)?
+            .connection()?
+            .execute_batch("DROP TRIGGER reject_tool_metadata")?;
         let title = update(
             &mut exchange,
             ToolItemEvent::TitleChanged("after".into()),
@@ -1352,6 +866,31 @@ mod tests {
             store.save_tool_metadata(&exchange, &input, None)?;
             assert!(store.save_tool_metadata(&exchange, &input, None).is_err());
         }
+        let mut chunks = store.connection().prepare(
+            "SELECT chunk.byte_offset, chunk.character_offset, chunk.bytes, json_extract(tool.execution_json, '$.execution.input')
+             FROM tool_call AS tool JOIN content_chunk AS chunk ON chunk.stream_id = tool.input_stream_id
+             WHERE tool.turn_id = ?1 AND tool.item_id = ?2 ORDER BY chunk.byte_offset",
+        )?;
+        let chunk_rows = chunks
+            .query_map(
+                rusqlite::params![call.turn.scope.turn_id.as_str(), call.item_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, usize>(0)?,
+                        row.get::<_, usize>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            chunk_rows,
+            vec![
+                (0, 0, "λ".as_bytes().to_vec(), String::new()),
+                (2, 1, b" trailing".to_vec(), String::new()),
+            ]
+        );
         let opened = SqliteStore::read_only(root.path())?;
         let retained = opened
             .load_exchange(&exchange.id)?
@@ -1362,15 +901,11 @@ mod tests {
         assert_eq!(tool.title, "after");
         assert_eq!(tool.output, "retained output");
         assert_eq!(execution.input, "λ trailing");
-        assert_eq!(
-            retained.metrics.observed_elapsed_ms,
-            exchange.metrics.observed_elapsed_ms
-        );
         Ok(())
     }
 
     #[test]
-    fn tool_lifecycle_persists_only_its_owner_and_restores_overlapping_timing() -> Result<()> {
+    fn tool_lifecycle_preserves_owned_timing_without_writing_the_exchange_clock() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
@@ -1449,13 +984,12 @@ mod tests {
                 store.save_approval_observation(staged, &approval, previous)
             })?;
         }
-        let saved_header = |store: &SqliteStore| -> Result<String> {
+        let exchange_id = exchange.id.clone();
+        let saved_header = |store: &SqliteStore| -> Result<(i64, i64, u64)> {
             Ok(store.connection().query_row(
-                {
-                    "SELECT details FROM session_event WHERE exchange_id=1 AND kind='exchange_opened'"
-                },
-                [],
-                |row| row.get(0),
+                "SELECT state, opened_at_ms, observed_elapsed_ms FROM exchange WHERE id = ?1",
+                [exchange_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?)
         };
         let header = saved_header(&store)?;
@@ -1470,7 +1004,6 @@ mod tests {
             )?;
             store.save_tool_lifecycle(&exchange, &update.tool_lifecycle.context("tool start")?)?;
         }
-        let saved_metrics = serde_json::to_value(&exchange.metrics)?;
         let output = apply(
             &mut exchange,
             &first,
@@ -1491,19 +1024,23 @@ mod tests {
         let error = store
             .save_tool_lifecycle(&exchange, &background)
             .unwrap_err();
-        assert!(error.to_string().contains("committed output prefix"));
+        assert!(
+            error
+                .to_string()
+                .contains("committed owner or output prefix")
+        );
         let loaded = store
-            .load_provider_exchange("session", &address)?
+            .load_exchange_metadata(&exchange.id)?
             .context("owner")?;
         let (_, tool, execution) = loaded
             .tool_history_record(&background.call)
             .context("first tool")?;
         assert!(!execution.is_running_background(tool));
-        assert_eq!(serde_json::to_value(&loaded.metrics)?, saved_metrics);
-        store.save_tool_output_delta_behind(&exchange, &output.tool_output.context("output")?)?;
+        assert_eq!(saved_header(&store)?, header);
+        store.save_tool_output_delta(&exchange, &output.tool_output.context("output")?)?;
         store.save_tool_lifecycle(&exchange, &background)?;
         let loaded = store
-            .load_provider_exchange("session", &address)?
+            .load_exchange_metadata(&exchange.id)?
             .context("owner")?;
         let turn = loaded.turn[0].id();
         let tool = loaded.tool(turn, &first).context("first tool")?;
@@ -1513,10 +1050,6 @@ mod tests {
             assert_eq!(page.output, "prefix");
             assert_eq!(page.total_chars, 6);
         }
-        assert_eq!(
-            serde_json::to_value(&loaded.metrics)?,
-            serde_json::to_value(&exchange.metrics)?
-        );
 
         let completed = apply(
             &mut exchange,
@@ -1542,12 +1075,11 @@ mod tests {
             anyhow::bail!("expected an accepted message append");
         };
         store.save_message_append(&exchange, append)?;
-        store.settle_write_behind();
         assert_eq!(saved_header(&store)?, header);
 
         let reader = SqliteStore::read_only(root.path())?;
         let loaded = reader
-            .load_provider_exchange("session", &address)?
+            .load_exchange_metadata(&exchange.id)?
             .context("owner")?;
         let turn = loaded.turn[0].id();
         assert_eq!(
@@ -1564,24 +1096,13 @@ mod tests {
             loaded.tool(turn, &second).context("second tool")?.state(),
             crate::turn::ToolState::Running
         );
-        assert_eq!(
-            serde_json::to_value(&loaded.metrics)?,
-            serde_json::to_value(&exchange.metrics)?
-        );
 
         let remaining: i64 = reader.connection().query_row(
-            { "SELECT count(*) FROM exchange WHERE id=1" },
+            "SELECT count(*) FROM exchange WHERE id=1",
             [],
             |row| row.get(0),
         )?;
         assert_eq!(remaining, 1);
-        let loaded = reader
-            .load_provider_exchange("session", &address)?
-            .context("checkpointed owner")?;
-        assert_eq!(
-            serde_json::to_value(&loaded.metrics)?,
-            serde_json::to_value(&exchange.metrics)?
-        );
         Ok(())
     }
 }

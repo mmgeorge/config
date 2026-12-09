@@ -3,6 +3,7 @@ use super::*;
 use crate::agent::Delegation;
 use crate::plan::PlanElicitation;
 use crate::provider::ScopeOwner;
+#[cfg(test)]
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
@@ -74,14 +75,14 @@ impl ActiveExchange {
         outcome: ExchangeOutcome,
         now_ms: i64,
         commit: impl FnOnce(&CompletedExchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<()>,
-    ) -> Result<CompletedExchange, ExchangeCompletionFailure> {
+    ) -> Result<CompletedExchange, Box<ExchangeCompletionFailure>> {
         let undo = match self.stage_finish(outcome, now_ms) {
             Ok(undo) => undo,
             Err(error) => {
-                return Err(ExchangeCompletionFailure {
+                return Err(Box::new(ExchangeCompletionFailure {
                     active: self,
                     error,
-                });
+                }));
             }
         };
         let mut completed = CompletedExchange {
@@ -90,10 +91,10 @@ impl ActiveExchange {
         let receipt = undo.receipt(&completed.record);
         if let Err(error) = commit(&completed, receipt) {
             undo.restore(&mut completed.record);
-            return Err(ExchangeCompletionFailure {
+            return Err(Box::new(ExchangeCompletionFailure {
                 active: Self::new(completed.record),
                 error,
-            });
+            }));
         }
         Ok(completed)
     }
@@ -171,21 +172,31 @@ impl ExchangeFinishUndo {
     }
 }
 
+/// Borrow the exact turn and message edits staged for the Stop transaction.
+pub(crate) struct StopSettlement<'exchange> {
+    exchange: &'exchange Exchange,
+    turns: &'exchange [TurnSettlement],
+}
+
+impl StopSettlement<'_> {
+    /// Visit only the interrupted turns and their previously streaming message IDs.
+    pub(crate) fn interrupted_turns(
+        &self,
+    ) -> impl Iterator<Item = (&crate::turn::Turn, &[String])> {
+        self.turns.iter().map(|settlement| {
+            (
+                &self.exchange.turn[settlement.index],
+                settlement.streaming.as_slice(),
+            )
+        })
+    }
+}
+
 /// Carry the addressed wait and terminal-receipt predecessor across an approval commit.
 pub(crate) struct ApprovalObservationEdit {
     pub(crate) clock: super::ExchangeClock,
     pub(crate) wait: WaitBlockerState,
     pub(crate) terminal_count: usize,
-}
-
-/// Retain one observed child's committed approval membership, clock and terminal proof.
-pub(crate) struct CommittedObservedApproval {
-    pub(crate) address: crate::provider::TurnAddress,
-    pub(crate) blocker: String,
-    pub(crate) previous: ApprovalObservationEdit,
-    pub(crate) clock: super::ExchangeClock,
-    pub(crate) wait: WaitBlockerState,
-    pub(crate) terminal: Option<crate::provider::PermissionApprovalEvent>,
 }
 
 /// Describe the durable lifecycle rows settled before or with a checkpoint.
@@ -194,8 +205,6 @@ pub(crate) struct CheckpointSettlement<'a> {
     pub(crate) clock: super::ExchangeClock,
     pub(crate) collection: Option<ExchangeCollection>,
     pub(crate) waiting: bool,
-    pub(crate) activity_count: (usize, usize),
-    pub(crate) active_tool: Vec<(&'a str, &'a forge_provider_api::ItemId)>,
     input: &'a [(SourcePosition, InputConsumption)],
     activity: &'a super::metrics::ActivityBeforeSettlement,
     retry: Option<&'a crate::provider::retry::ProviderRetry>,
@@ -282,6 +291,23 @@ enum InputAppend {
 
 /// A validated input and its placement in the exchange's current source order.
 pub(crate) struct PreparedInput(PreparedInputRecord);
+
+impl PreparedInput {
+    /// Retain the same attachments used by the acknowledged native steer.
+    pub(crate) fn retain_steering_attachments(
+        &mut self,
+        delivery: crate::provider::session_execution::AcceptedInputDelivery,
+        attachments: &[crate::attachment::InputAttachment],
+    ) {
+        if matches!(
+            delivery,
+            crate::provider::session_execution::AcceptedInputDelivery::Steering
+        ) && let PreparedInputRecord::New { prompt, .. } = &mut self.0
+        {
+            prompt.steering_attachments = attachments.to_vec();
+        }
+    }
+}
 
 #[allow(
     clippy::large_enum_variant,
@@ -470,11 +496,61 @@ enum NativeInput {
     Unread,
 }
 
+/// Restore the old output frontier if a streaming write is rejected.
+#[derive(Debug)]
+pub(crate) struct StreamObservationUndo {
+    turn_index: usize,
+    elapsed_ms: u64,
+    stream: StreamObservationPredecessor,
+}
+
+#[derive(Debug)]
+enum StreamObservationPredecessor {
+    MessageAdmission(Box<MessageAdmissionUndo>),
+    ToolAdmission {
+        call: Box<crate::turn::ToolAddress>,
+        previous: Box<super::content::ChecklistToolUndo>,
+    },
+    Message {
+        id: String,
+        append: crate::turn::MessageAppendUndo,
+        entry: super::content::MessageEntrySettlement,
+    },
+    MessageLifecycle {
+        id: String,
+        previous: Box<crate::turn::MessageLifecycleUndo>,
+        entry: super::content::MessageEntrySettlement,
+        position: Option<super::content::EntryPosition>,
+    },
+    Tool {
+        item_id: forge_provider_api::ItemId,
+        output: crate::turn::ToolOutputText,
+    },
+}
+
+#[derive(Debug)]
+struct MessageAdmissionUndo {
+    item_id: forge_provider_api::ItemId,
+    source_length: usize,
+    entry: super::content::MessageEntrySettlement,
+    inputs: Vec<AdmissionInputUndo>,
+}
+
+#[derive(Debug)]
+struct AdmissionInputUndo {
+    position: SourcePosition,
+    rank: usize,
+    consumption: InputConsumption,
+    restarted_submission: Option<forge_provider_api::SubmissionId>,
+}
+
 /// Reports the effect of one native observation on the exchange record.
 #[derive(Debug, Default)]
 pub(crate) struct ProviderObservation {
     /// Whether the observation changed durable exchange state.
     pub changed: bool,
+    /// The resident predecessor of a staged output write.
+    pub stream_undo: Option<StreamObservationUndo>,
     /// A newly admitted native turn and the flags it cleared.
     pub turn_start: Option<NativeTurnStart>,
     /// Metadata admitted under the original turn.
@@ -527,41 +603,6 @@ pub(crate) struct TerminalTurn {
     source_tail: Option<String>,
 }
 
-impl TerminalTurn {
-    /// Assemble a committed terminal receipt for one independently observed native turn.
-    pub(crate) fn observed(
-        turn: crate::turn::TurnCompletion,
-        usage: super::UsageCompletion,
-        tool_finishes: Vec<crate::turn::ToolTurnFinish>,
-        tool_blockers: Vec<String>,
-        elapsed_ms: u64,
-        observed_at_ms: i64,
-        clock: &super::ToolClock,
-        state: ExchangeState,
-        source_node_count: usize,
-        source_tail: Option<String>,
-    ) -> Self {
-        let tool_instant = clock.instant(turn.completed.result().completed_at_ms());
-        Self {
-            turn,
-            usage,
-            tool_finishes,
-            tool_blockers,
-            elapsed_ms,
-            active_compaction: false,
-            compaction_policy: TerminalCompactionPolicy::Preserve,
-            compactions: Vec::new(),
-            observed_at_ms,
-            tool_instant,
-            clock: clock.clock,
-            state,
-            turn_count: 1,
-            source_node_count,
-            source_tail,
-        }
-    }
-}
-
 /// Define which compactions may remain active after the provider finishes its turn.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TerminalCompactionPolicy {
@@ -572,8 +613,12 @@ pub(crate) enum TerminalCompactionPolicy {
 /// Locate the source predecessor of a durable compaction edit.
 #[derive(Debug)]
 pub(crate) enum CompactionPredecessor {
+    /// Replace an existing observation under its original owner.
     Existing(Box<crate::provider::Compaction>),
+    /// Append after the source owner's accepted resident tail.
     Tail(Option<String>),
+    /// Append the first late observation under a saved invocation.
+    DetachedOpening,
 }
 
 /// Apply a terminal transition to one exact running compaction source row.
@@ -676,32 +721,6 @@ impl MessageUpdate {
         })
     }
 
-    /// Name one committed classification and its prior text and lifecycle boundary.
-    pub(crate) fn classified(
-        turn: crate::provider::TurnAddress,
-        item: forge_provider_api::ItemId,
-        predecessor: MessagePredecessor,
-    ) -> Self {
-        Self::Classified(MessageAddress {
-            turn,
-            item,
-            durable_predecessor: Some(predecessor),
-        })
-    }
-
-    /// Name one committed message completion and its prior text and lifecycle boundary.
-    pub(crate) fn completed(
-        turn: crate::provider::TurnAddress,
-        item: forge_provider_api::ItemId,
-        predecessor: MessagePredecessor,
-    ) -> Self {
-        Self::Completed(MessageAddress {
-            turn,
-            item,
-            durable_predecessor: Some(predecessor),
-        })
-    }
-
     pub(crate) fn address(&self) -> (&crate::provider::TurnAddress, &forge_provider_api::ItemId) {
         match self {
             Self::Started(address) | Self::Classified(address) | Self::Completed(address) => {
@@ -732,12 +751,12 @@ impl MessageUpdate {
 pub(crate) struct MessageAppend {
     pub turn: crate::provider::TurnAddress,
     pub item: forge_provider_api::ItemId,
-    pub turn_id: String,
     pub message_id: String,
     pub offset: usize,
+    /// Unicode scalar end of the accepted prefix before this append.
+    pub character_offset: usize,
     pub sequence: u64,
     pub text: String,
-    pub elapsed_ms: u64,
     pub may_change_input_ownership: bool,
 }
 
@@ -750,6 +769,8 @@ pub(crate) struct ToolOutputAppend {
     pub turn_id: String,
     /// Byte length before the append.
     pub offset: usize,
+    /// Digest of the accepted prefix before the append.
+    pub preceding_digest: String,
     /// New output bytes in original UTF-8.
     pub delta: String,
     /// Byte length after the append.
@@ -763,7 +784,7 @@ pub(crate) struct ToolOutputAppend {
 }
 
 /// Identify the exact tool stream and prior bytes for an accepted replacement.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ToolOutputReplacement {
     pub call: crate::turn::ToolAddress,
     pub preceding_bytes: usize,
@@ -781,7 +802,13 @@ impl ToolOutputReplacement {
 pub(crate) struct ToolLifecycleUpdate {
     pub call: crate::turn::ToolAddress,
     pub lifecycle: crate::turn::ToolLifecycle,
+    /// Timestamp of the accepted provider observation.
+    pub(crate) observed_at_ms: i64,
     pub elapsed_ms: u64,
+    /// Predecessor of the authoritative output supplied on completion.
+    pub(crate) completion_output: Option<ToolOutputReplacement>,
+    /// Whether completion accepted a new file-change snapshot.
+    pub(crate) completion_changes_updated: bool,
 }
 
 /// Address one accepted metadata edit and the exact fields it replaced.
@@ -805,20 +832,6 @@ pub(crate) struct CommittedBackgroundTool {
     pub(crate) tool: crate::turn::ToolCall,
     pub(crate) execution: crate::turn::ToolExecution,
     pub(crate) elapsed_ms: u64,
-}
-
-/// Move one durable observed tool transition into its retained projection.
-pub(crate) struct CommittedObservedTool {
-    pub(crate) call: crate::turn::ToolAddress,
-    pub(crate) tool: crate::turn::ToolCall,
-    pub(crate) execution: crate::turn::ToolExecution,
-    pub(crate) predecessor: crate::turn::ToolTransitionPredecessor,
-    pub(crate) prior_bytes: usize,
-    pub(crate) prior_digest: String,
-    pub(crate) was_settled: bool,
-    pub(crate) replace_output: bool,
-    pub(crate) elapsed_ms: u64,
-    pub(crate) activity_elapsed_ms: u64,
 }
 
 fn message_durable_predecessor(
@@ -883,16 +896,6 @@ pub enum ExchangeOutcome {
 }
 
 impl ExchangeOutcome {
-    /// Translate provider terminal evidence into the outcome of a single-turn observed exchange.
-    pub(crate) fn for_native_turn_outcome(outcome: crate::turn::TurnOutcome) -> Self {
-        use crate::turn::TurnOutcome;
-        match outcome {
-            TurnOutcome::Completed { .. } => Self::Complete,
-            TurnOutcome::Interrupted => Self::Interrupted,
-            TurnOutcome::Failed { .. } => Self::Failed,
-        }
-    }
-
     pub fn state(self) -> ExchangeState {
         match self {
             Self::Complete => ExchangeState::Complete,
@@ -971,7 +974,7 @@ impl ExchangeCollection {
 ///
 /// Borrow it for reads, move it across projection recovery, and publish changed records
 /// during live work so earlier turns stay in place.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Exchange {
     #[serde(default)]
     pub opening: super::ExchangeOpening,
@@ -1150,7 +1153,7 @@ impl Exchange {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(remote = "Exchange")]
 struct ExchangeRecord {
     #[serde(default)]
@@ -1215,7 +1218,7 @@ struct ExchangeRecord {
     pub created_at_ms: i64,
     #[serde(skip_serializing)]
     pub node_list: super::SourceSequence,
-    #[serde(default, serialize_with = "super::content::serialize_history_entries")]
+    #[serde(default)]
     pub(crate) entry: super::content::EntryList,
     #[serde(skip)]
     pub tool_counter: super::ToolCounter,
@@ -1232,7 +1235,7 @@ struct ExchangeRecord {
     // The timing record owns this clock when encoding normalized history.
     #[serde(flatten, skip_serializing)]
     pub(crate) clock: super::ExchangeClock,
-    #[serde(default, serialize_with = "super::metrics::serialize_history")]
+    #[serde(default)]
     /// Retains usage identities and observed tool, approval, and delegated wait occupancy.
     pub metrics: ExchangeMetrics,
     #[serde(default)]
@@ -1317,39 +1320,6 @@ impl Exchange {
             }
         }
         Ok(exchange)
-    }
-
-    /// Borrow the normalized exchange header for storage with independently addressed turns.
-    pub(crate) fn history_header(&self) -> impl Serialize + '_ {
-        #[derive(Serialize)]
-        #[serde(transparent)]
-        struct HistoryHeader<'a>(#[serde(with = "ExchangeRecord")] &'a Exchange);
-
-        HistoryHeader(self)
-    }
-
-    /// Borrow the durable exchange metadata and references to separately stored items.
-    pub(crate) fn history_metadata(&self) -> impl Serialize + '_ {
-        #[derive(Serialize)]
-        struct HistoryMetadata<'a> {
-            #[serde(flatten, with = "ExchangeRecord")]
-            exchange: &'a Exchange,
-            message_format: u8,
-            turn_format: u8,
-            tool_output_format: u8,
-            usage_format: u8,
-            completion_format: u8,
-            order_format: u8,
-        }
-        HistoryMetadata {
-            exchange: self,
-            message_format: 1,
-            turn_format: 1,
-            tool_output_format: 3,
-            usage_format: 1,
-            completion_format: 1,
-            order_format: 1,
-        }
     }
 
     /// Rebuild invocation positions after loading or selecting a historical subview.
@@ -1701,7 +1671,7 @@ impl Exchange {
         self.turn
             .iter()
             .rev()
-            .find_map(|turn| turn.completed()?.result().checkpoint_id())
+            .find_map(crate::turn::Turn::provider_boundary)
             .map(|checkpoint| checkpoint.as_str())
             .or(self.provider_checkpoint_id.as_deref())
     }
@@ -1801,74 +1771,6 @@ impl Exchange {
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
         }
-    }
-
-    /// Admit a registry-proven native child without manufacturing a submitted host input.
-    pub(crate) fn observed(
-        id: String,
-        ordinal: u64,
-        address: crate::provider::TurnAddress,
-        started_at_ms: i64,
-    ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !id.trim().is_empty() && ordinal > 0,
-            "observed exchange identity is incomplete"
-        );
-        anyhow::ensure!(
-            address.thread_id == address.scope.owner().thread_id()
-                && address.turn_id == address.scope.turn_id()?,
-            "observed turn identity disagrees with original owner"
-        );
-        let mut exchange = Self {
-            id: id.clone(),
-            session_id: address.scope.owner().session_id().as_str().to_owned(),
-            agent_id: address.scope.owner().agent_id().as_str().to_owned(),
-            ordinal,
-            prompt: String::new(),
-            opening: crate::exchange::ExchangeOpening::NativeAgent,
-            opening_access_label: None,
-            approval_mode: None,
-            phase: crate::exchange::ExchangePhase::Running,
-            finalization_error: None,
-            collection: None,
-            cancellation_requested: false,
-            stop_unrecorded_provider_work: false,
-            check_owner: None,
-            output_store: None,
-            archived_output: Default::default(),
-            input_message_id: None,
-            provider_retry: None,
-            checkpoint_before: None,
-            checkpoint_after: None,
-            attributed_diff_text: None,
-            checkpoint_diff_text: None,
-            attributed_matches_checkpoint: false,
-            provider_checkpoint_id: None,
-            approval_resolution: Vec::new(),
-            tool_timeout: Vec::new(),
-            host_file_changes: Vec::new(),
-            check_setup: None,
-            created_at_ms: started_at_ms,
-            tool_counter: Default::default(),
-            content_index: Default::default(),
-            entry: Default::default(),
-            node_list: Default::default(),
-            turn_by_invocation: std::collections::HashMap::from([(address.scope.clone(), 0)]),
-            turn: vec![crate::turn::Turn::new(
-                format!("{}:turn:1", id),
-                address,
-                started_at_ms,
-            )],
-            metrics: ExchangeMetrics::default(),
-            comment: Vec::new(),
-            checklist: None,
-            closed_input_consumption: Vec::new(),
-
-            question: crate::exchange::ExchangeQuestion::None,
-            clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
-        };
-        exchange.clock.resume(started_at_ms);
-        Ok(exchange)
     }
 
     /// Freeze execution for persistence, allowing later cleanup or capture failure to downgrade the outcome.
@@ -2015,6 +1917,7 @@ impl Exchange {
                 && self.source_node_count().checked_sub(1)
                     .and_then(|position| self.source_node(position))
                     .map(ExchangeNode::id) == tail.as_deref(),
+            CompactionPredecessor::DetachedOpening => existing.is_none(),
         }
     }
 
@@ -2030,8 +1933,10 @@ impl Exchange {
             (compaction.state == crate::provider::CompactionState::Running)
                 .then(|| compaction.started_at_ms.unwrap_or(self.created_at_ms))
         };
-        if matches!(predecessor, CompactionPredecessor::Tail(_))
-            && let Some(start) = running_start(compaction)
+        if matches!(
+            predecessor,
+            CompactionPredecessor::Tail(_) | CompactionPredecessor::DetachedOpening
+        ) && let Some(start) = running_start(compaction)
         {
             return Some(start);
         }
@@ -2069,7 +1974,10 @@ impl Exchange {
                     .project_retained_compaction(node)
                     .map(|changed| (position, changed)))
             }
-            CompactionPredecessor::Tail(_) => {
+            CompactionPredecessor::Tail(_) | CompactionPredecessor::DetachedOpening => {
+                if self.content_node_position(node.id()).is_some() {
+                    return Ok(None);
+                }
                 let position = self.node_list.len();
                 self.append_content_node(node.clone());
                 Ok(Some((position, true)))
@@ -2099,24 +2007,6 @@ impl Exchange {
         }
         existing.clone_from(compaction);
         Some(true)
-    }
-
-    /// Settle running compactions after losing provider evidence for their thread or exchange.
-    pub(crate) fn unconfirm_compactions(&mut self, thread_id: Option<&str>, now_ms: i64) -> bool {
-        let mut changed = false;
-        for position in &self.content_index.compactions {
-            if let ExchangeNode::Compaction { compaction, .. } =
-                &mut self.node_list[position.handle]
-                && thread_id.is_none_or(|thread_id| compaction.thread_id == thread_id)
-                && compaction.state == crate::provider::CompactionState::Running
-            {
-                compaction.state = crate::provider::CompactionState::Unconfirmed;
-                compaction.completed_at_ms =
-                    Some(now_ms.max(compaction.started_at_ms.unwrap_or(now_ms)));
-                changed = true;
-            }
-        }
-        changed
     }
 
     /// Retain a committed host effect without rewriting native item snapshots.
@@ -2214,7 +2104,8 @@ impl Exchange {
         Ok(true)
     }
 
-    fn restore_host_file_record(&mut self, edit: HostFileChangeEdit) {
+    /// Roll back an uncommitted host effect in reverse preparation order.
+    pub(crate) fn restore_host_file_record(&mut self, edit: HostFileChangeEdit) {
         match edit {
             HostFileChangeEdit::Correlate { position } => {
                 self.host_file_changes[position].native_item_id = None
@@ -2252,6 +2143,7 @@ impl Exchange {
     }
 
     /// Reduce native evidence without deriving ownership from the currently visible turn.
+    #[cfg(test)]
     pub(crate) fn observe_provider_event(
         &mut self,
         scope: &crate::provider::EventScope,
@@ -2264,12 +2156,31 @@ impl Exchange {
     }
 
     /// Reduce native evidence and report which acknowledged input it first showed as consumed.
+    #[cfg(test)]
     pub(crate) fn observe_provider_evidence(
         &mut self,
         scope: &crate::provider::EventScope,
         event: &forge_provider_api::ProviderEvent,
         now_ms: i64,
         pending_check_results: Vec<String>,
+    ) -> anyhow::Result<ProviderObservation> {
+        self.observe_provider_evidence_committing_usage(
+            scope,
+            event,
+            now_ms,
+            pending_check_results,
+            |_, _, _| Ok(()),
+        )
+    }
+
+    /// Commit prepared usage before updating its original turn and affected totals.
+    pub(crate) fn observe_provider_evidence_committing_usage(
+        &mut self,
+        scope: &crate::provider::EventScope,
+        event: &forge_provider_api::ProviderEvent,
+        now_ms: i64,
+        pending_check_results: Vec<String>,
+        commit_usage: impl FnOnce(&Self, &super::UsageMutation, u64) -> anyhow::Result<()>,
     ) -> anyhow::Result<ProviderObservation> {
         use forge_provider_api::{
             ItemEvent, MessageItemEvent, ProviderEvent, ToolItemEvent, TurnEvent,
@@ -2323,6 +2234,32 @@ impl Exchange {
         let Some(index) = self.turn_position(&address) else {
             return Ok(ProviderObservation::default());
         };
+        if let ProviderEvent::Turn {
+            event: TurnEvent::Usage(report),
+            ..
+        } = event
+        {
+            let Some(usage) = self.metrics.prepare_usage_report(&address, report)? else {
+                return Ok(ProviderObservation::default());
+            };
+            let elapsed_ms = self.elapsed(now_ms);
+            commit_usage(self, &usage, elapsed_ms)?;
+            anyhow::ensure!(
+                self.project_usage(usage.clone(), elapsed_ms),
+                "committed usage lost its resident predecessor"
+            );
+            return Ok(ProviderObservation {
+                changed: true,
+                usage: Some(usage),
+                ..Default::default()
+            });
+        }
+        let stream_undo = self.stage_stream_observation(
+            index,
+            &address,
+            event,
+            !pending_check_results.is_empty(),
+        );
         let tool_metadata = if let ProviderEvent::Item {
             item_id,
             event:
@@ -2361,16 +2298,18 @@ impl Exchange {
             }
             _ => None,
         };
-        let tool_output_replacement = match event {
+        let tool_output_predecessor = match event {
             ProviderEvent::Item {
                 item_id,
                 event:
                     ItemEvent::Tool {
-                        event:
-                            forge_provider_api::ToolItemEvent::Output(
-                                forge_provider_api::TextUpdate::Replace(_),
-                            ),
-                    },
+                        event: forge_provider_api::ToolItemEvent::Output(_),
+                    }
+                    | ItemEvent::Completed(
+                        forge_provider_api::ItemCompletion::CommandExecution(_)
+                        | forge_provider_api::ItemCompletion::FileChange(_)
+                        | forge_provider_api::ItemCompletion::ToolCall(_),
+                    ),
                 ..
             } => self
                 .tool(self.turn[index].id(), item_id)
@@ -2383,6 +2322,24 @@ impl Exchange {
                     preceding_digest: tool.output.digest().to_owned(),
                 }),
             _ => None,
+        };
+        let completion_changes_updated = match event {
+            ProviderEvent::Item {
+                item_id,
+                event:
+                    ItemEvent::Completed(
+                        forge_provider_api::ItemCompletion::CommandExecution(completion)
+                        | forge_provider_api::ItemCompletion::FileChange(completion)
+                        | forge_provider_api::ItemCompletion::ToolCall(completion),
+                    ),
+                ..
+            } => {
+                !completion.changes.is_empty()
+                    && self
+                        .tool(self.turn[index].id(), item_id)
+                        .is_some_and(|tool| tool.change != completion.changes)
+            }
+            _ => false,
         };
         let item_count = self.turn[index].items().len();
         let mut reduction = ProviderObservation::default();
@@ -2419,6 +2376,11 @@ impl Exchange {
                 },
                 turn_id: turn_id.to_owned(),
                 offset: bytes - delta.len(),
+                preceding_digest: tool_output_predecessor
+                    .as_ref()
+                    .expect("accepted tool append has a predecessor")
+                    .preceding_digest
+                    .clone(),
                 delta: delta.clone(),
                 bytes,
                 characters: tool.output.characters(),
@@ -2427,6 +2389,19 @@ impl Exchange {
             })
         } else {
             None
+        };
+        let tool_output_replacement = match event {
+            ProviderEvent::Item {
+                event:
+                    ItemEvent::Tool {
+                        event:
+                            forge_provider_api::ToolItemEvent::Output(
+                                forge_provider_api::TextUpdate::Replace(_),
+                            ),
+                    },
+                ..
+            } => tool_output_predecessor.clone(),
+            _ => None,
         };
         let tool_lifecycle = if changed
             && let ProviderEvent::Item { item_id, event, .. } = event
@@ -2454,7 +2429,17 @@ impl Exchange {
                 } else {
                     ToolLifecycle::Admitted
                 },
+                observed_at_ms: now_ms,
                 elapsed_ms: self.elapsed(now_ms),
+                completion_output: match event {
+                    ItemEvent::Completed(
+                        forge_provider_api::ItemCompletion::CommandExecution(completion)
+                        | forge_provider_api::ItemCompletion::FileChange(completion)
+                        | forge_provider_api::ItemCompletion::ToolCall(completion),
+                    ) if completion.output.is_some() => tool_output_predecessor,
+                    _ => None,
+                },
+                completion_changes_updated,
             })
         } else {
             None
@@ -2482,12 +2467,11 @@ impl Exchange {
                     } => MessageUpdate::Appended(std::sync::Arc::new(MessageAppend {
                         turn: address.turn,
                         item: address.item,
-                        turn_id: turn.id().into(),
                         message_id: message.id().into(),
                         offset: message.text().len() - text.len(),
+                        character_offset: message.text_character_count() - text.chars().count(),
                         sequence: message.append_sequence,
                         text: text.clone(),
-                        elapsed_ms: self.metrics.observed_elapsed_ms,
                         may_change_input_ownership: message.kind()
                             == crate::turn::MessageKind::User,
                     })),
@@ -2500,6 +2484,7 @@ impl Exchange {
         };
         Ok(ProviderObservation {
             changed,
+            stream_undo: stream_undo.filter(|_| changed),
             turn_start: None,
             turn_metadata: reduction.turn_metadata,
             terminal_turn: reduction.terminal_turn,
@@ -2524,7 +2509,6 @@ impl Exchange {
         pending_check_results: Vec<String>,
     ) -> anyhow::Result<bool> {
         use forge_provider_api::{ItemEvent, ProviderEvent, ToolItemEvent, TurnEvent};
-        let mut usage_changes = Vec::new();
         match event {
             ProviderEvent::Turn {
                 event: TurnEvent::InstructionRead(read),
@@ -2550,18 +2534,6 @@ impl Exchange {
                 self.apply_terminal_turn(&terminal);
                 reduction.terminal_turn = Some(Box::new(terminal));
                 return Ok(true);
-            }
-            ProviderEvent::Turn {
-                event: TurnEvent::Usage(report),
-                ..
-            } => {
-                if !self.turn[index].record_usage_report(report, || {
-                    (usage_changes, reduction.usage) =
-                        self.metrics.usage_report(address, report)?;
-                    Ok(())
-                })? {
-                    return Ok(false);
-                }
             }
             ProviderEvent::Turn {
                 event: TurnEvent::ChecklistUpdated(_),
@@ -2629,6 +2601,7 @@ impl Exchange {
                     item_id,
                     event,
                     pending_check_results,
+                    now_ms,
                 )? {
                     return Ok(false);
                 }
@@ -2715,22 +2688,179 @@ impl Exchange {
             }
             _ => return Ok(false),
         }
-        if matches!(
-            event,
-            ProviderEvent::Turn {
-                event: TurnEvent::Usage(_),
-                ..
-            }
-        ) {
-            self.turn[index].set_usage(self.metrics.turn_usage(address));
-            for (changed, usage) in usage_changes {
-                if let Some(position) = self.turn_position(&changed) {
-                    self.turn[position].set_usage(usage);
-                }
-            }
-        }
         self.metrics.observe_elapsed(self.elapsed(now_ms));
         Ok(true)
+    }
+
+    fn stage_stream_observation(
+        &self,
+        turn_index: usize,
+        address: &crate::provider::TurnAddress,
+        observation: &forge_provider_api::ProviderEvent,
+        incoming_checks: bool,
+    ) -> Option<StreamObservationUndo> {
+        use forge_provider_api::{
+            ItemEvent, ItemStart, MessageItemEvent, ProviderEvent, ToolItemEvent,
+        };
+        let ProviderEvent::Item { item_id, event, .. } = observation else {
+            return None;
+        };
+        let turn = &self.turn[turn_index];
+        let stream = match event {
+            ItemEvent::Started(_) if tool_event(event) => {
+                let call = crate::turn::ToolAddress {
+                    turn: address.clone(),
+                    item_id: item_id.clone(),
+                };
+                let previous = self.stage_checklist_tool(&call, event)?;
+                StreamObservationPredecessor::ToolAdmission {
+                    call: Box::new(call),
+                    previous: Box::new(previous),
+                }
+            }
+            ItemEvent::Started(start) if turn.provider_message(item_id).is_none() => {
+                let inputs = match start {
+                    ItemStart::UserMessage(start) => start
+                        .submission_id
+                        .as_ref()
+                        .map_or_else(Vec::new, |submission| {
+                            self.stage_admission_inputs(submission)
+                        }),
+                    _ => Vec::new(),
+                };
+                StreamObservationPredecessor::MessageAdmission(Box::new(MessageAdmissionUndo {
+                    item_id: item_id.clone(),
+                    source_length: self.node_list.len(),
+                    entry: self.message_entry_settlement(),
+                    inputs,
+                }))
+            }
+            ItemEvent::Message {
+                event: MessageItemEvent::Delta(_),
+            } => {
+                let message = turn.provider_message(item_id)?;
+                if message.kind() == crate::turn::MessageKind::User {
+                    return None;
+                }
+                StreamObservationPredecessor::Message {
+                    id: message.id().to_owned(),
+                    append: message.stage_append(),
+                    entry: self.message_entry_settlement(),
+                }
+            }
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(_),
+            } => StreamObservationPredecessor::Tool {
+                item_id: item_id.clone(),
+                output: self.tool(turn.id(), item_id)?.output.clone(),
+            },
+            ItemEvent::Message {
+                event: MessageItemEvent::Classified(_),
+            }
+            | ItemEvent::Completed(_) => {
+                let message = turn.provider_message(item_id)?;
+                if message.kind() == crate::turn::MessageKind::User {
+                    return None;
+                }
+                StreamObservationPredecessor::MessageLifecycle {
+                    id: message.id().to_owned(),
+                    previous: Box::new(message.stage_lifecycle(event, incoming_checks)?),
+                    entry: self.message_entry_settlement(),
+                    position: self.message_entry_position(turn.id(), message.id()),
+                }
+            }
+            _ => return None,
+        };
+        Some(StreamObservationUndo {
+            turn_index,
+            elapsed_ms: self.metrics.observed_elapsed_ms,
+            stream,
+        })
+    }
+
+    /// Restore the resident stream and its display position after a rejected write.
+    pub(crate) fn restore_stream_observation(&mut self, undo: StreamObservationUndo) {
+        let StreamObservationUndo {
+            turn_index,
+            elapsed_ms,
+            stream,
+        } = undo;
+        match stream {
+            StreamObservationPredecessor::MessageAdmission(previous) => {
+                self.restore_message_admission(
+                    turn_index,
+                    &previous.item_id,
+                    previous.source_length,
+                );
+                for input in previous.inputs {
+                    self.restore_admission_input(
+                        input.position,
+                        input.rank,
+                        input.consumption,
+                        input.restarted_submission,
+                    );
+                }
+                self.restore_message_entry_settlement(previous.entry);
+            }
+            StreamObservationPredecessor::ToolAdmission { call, previous } => {
+                self.restore_checklist_tool(&call, *previous, None);
+            }
+            StreamObservationPredecessor::Message { id, append, entry } => {
+                if self.turn[turn_index].restore_message_append(&id, append) {
+                    self.refresh_message_entry(turn_index, &id);
+                }
+                self.restore_message_entry_settlement(entry);
+            }
+            StreamObservationPredecessor::MessageLifecycle {
+                id,
+                previous,
+                entry,
+                position,
+            } => {
+                self.turn[turn_index].restore_message_lifecycle(&id, *previous);
+                self.refresh_message_entry_at(turn_index, &id, position);
+                self.restore_message_entry_settlement(entry);
+            }
+            StreamObservationPredecessor::Tool { item_id, output } => {
+                let turn_id = self.turn[turn_index].id().to_owned();
+                self.restore_tool_output(&turn_id, &item_id, output);
+            }
+        }
+        self.metrics.observed_elapsed_ms = elapsed_ms;
+    }
+
+    fn stage_admission_inputs(
+        &self,
+        submission: &forge_provider_api::SubmissionId,
+    ) -> Vec<AdmissionInputUndo> {
+        let moved = self
+            .content_index
+            .input_by_submission
+            .get(submission)
+            .and_then(|positions| positions.first())
+            .map(|position| position.handle)
+            .into_iter();
+        let restarted = self
+            .content_index
+            .restarted_inputs
+            .get(submission)
+            .into_iter()
+            .flatten()
+            .copied();
+        moved
+            .chain(restarted)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|handle| {
+                let input = self.input_at(handle);
+                AdmissionInputUndo {
+                    position: self.node_list.position(handle),
+                    rank: self.node_list.rank(handle),
+                    consumption: input.consumption.clone(),
+                    restarted_submission: input.restarted_submission.clone(),
+                }
+            })
+            .collect()
     }
 
     /// Prepare the native terminal boundary without mutating exchange or turn state.
@@ -3123,6 +3253,7 @@ impl Exchange {
     }
 
     /// Resume collected check evidence without replacing the request or reviving cancellation.
+    #[cfg(test)]
     pub(crate) fn continue_check_result(&mut self, now_ms: i64) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
@@ -3165,14 +3296,6 @@ impl Exchange {
             self.opening,
             super::ExchangeOpening::TaskContinuation { .. }
         ) && self.is_output_free()
-    }
-
-    /// Only an unsent user opening with no completed work can disappear during draft recovery.
-    pub(crate) fn is_provisional_user_opening(&self) -> bool {
-        matches!(self.opening, super::ExchangeOpening::User { .. })
-            && !self.is_finished()
-            && self.turn.is_empty()
-            && self.is_output_free()
     }
 
     /// Report a Harness-authored task exchange that settled without showing anything beneath
@@ -3457,32 +3580,6 @@ impl Exchange {
         true
     }
 
-    pub(crate) fn project_observed_approval(&mut self, edit: CommittedObservedApproval) -> bool {
-        if !self.has_turn(&edit.address)
-            || self.clock != edit.previous.clock
-            || self.approval_resolution.len() != edit.previous.terminal_count
-            || edit.terminal.as_ref().is_some_and(|event| {
-                self.content_index
-                    .approval_resolution
-                    .contains_key(event.request_id().as_str())
-            })
-            || !self
-                .metrics
-                .project_wait_blocker(&edit.blocker, edit.previous.wait, edit.wait)
-        {
-            return false;
-        }
-        self.clock = edit.clock;
-        if let Some(event) = edit.terminal {
-            self.content_index.approval_resolution.insert(
-                event.request_id().as_str().to_owned(),
-                self.approval_resolution.len(),
-            );
-            self.approval_resolution.push(event);
-        }
-        true
-    }
-
     /// Commit a child-wait boundary and restore its occupancy on a write failure.
     pub(crate) fn commit_agent_wait(
         &mut self,
@@ -3678,8 +3775,34 @@ impl Exchange {
         now_ms: i64,
         commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.commit_finish_with(outcome, now_ms, |exchange, undo| {
+            commit(exchange, undo.receipt(exchange))
+        })
+    }
+
+    /// Commit Stop with only the turn and message edits that it staged.
+    pub(crate) fn commit_stop<T>(
+        &mut self,
+        now_ms: i64,
+        commit: impl FnOnce(&Exchange, StopSettlement<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.commit_finish_with(ExchangeOutcome::Cancelled, now_ms, |exchange, undo| {
+            let turns = match undo {
+                ExchangeFinishUndo::AlreadyFinished(_) => &[],
+                ExchangeFinishUndo::Staged(staged) => staged.turns.as_slice(),
+            };
+            commit(exchange, StopSettlement { exchange, turns })
+        })
+    }
+
+    fn commit_finish_with<T>(
+        &mut self,
+        outcome: ExchangeOutcome,
+        now_ms: i64,
+        commit: impl FnOnce(&Exchange, &ExchangeFinishUndo) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let undo = self.stage_finish(outcome, now_ms)?;
-        let result = commit(self, undo.receipt(self));
+        let result = commit(self, &undo);
         if result.is_err() {
             undo.restore(self);
         }
@@ -3758,22 +3881,18 @@ impl Exchange {
         if self.output_store.is_some() || self.turn.last()?.completed().is_none() {
             return None;
         }
-        let activity_count = previous.activity.counts();
-        let mut active_tool = Vec::new();
-        if activity_count.0 != 0 {
-            active_tool.extend(
-                self.running_tools()
-                    .filter(|(turn, item, _)| previous.activity.has_tool(turn.id(), item.as_str()))
-                    .map(|(turn, item, _)| (turn.id(), item)),
-            );
-        }
-        (active_tool.len() == activity_count.0).then_some(CheckpointSettlement {
+        let (active_tool_count, _) = previous.activity.counts();
+        let preserves_active_tools = active_tool_count == 0
+            || self
+                .running_tools()
+                .filter(|(turn, item, _)| previous.activity.has_tool(turn.id(), item.as_str()))
+                .count()
+                == active_tool_count;
+        preserves_active_tools.then_some(CheckpointSettlement {
             phase: &previous.phase,
             clock: previous.clock,
             collection,
             waiting: previous.waiting,
-            activity_count,
-            active_tool,
             input,
             activity: &previous.activity,
             retry: previous.retry.as_ref(),
@@ -3919,13 +4038,14 @@ impl Exchange {
             "steering identity already retained"
         );
         Ok(ExchangeInput {
-            steering_observation_event_id: None,
+            saved_steer_id: None,
             id: message.id.clone(),
             text: message.text.clone(),
             created_at_ms: now_ms,
             intent: InputIntent::user_text(message.text.clone()),
             question: None,
             adopted_attachments: Some(attachments),
+            steering_attachments: Vec::new(),
             submission_id: None,
             restarted_submission: None,
             consumption: InputConsumption::Unconfirmed,
@@ -3963,7 +4083,7 @@ impl Exchange {
     /// Restore a normalized steering row with its retained consumption state.
     pub(crate) fn restore_retained_steering(
         &mut self,
-        observation_event_id: i64,
+        saved_steer_id: i64,
         id: String,
         text: String,
         consumption: InputConsumption,
@@ -3971,7 +4091,7 @@ impl Exchange {
     ) {
         self.append_content_node(ExchangeNode::ExchangeInput {
             prompt: ExchangeInput {
-                steering_observation_event_id: Some(observation_event_id),
+                saved_steer_id: Some(saved_steer_id),
                 intent: InputIntent::user_text(text.clone()),
                 text,
                 id,
@@ -3979,24 +4099,11 @@ impl Exchange {
                 created_at_ms: now_ms,
                 question: None,
                 adopted_attachments: None,
+                steering_attachments: Vec::new(),
                 submission_id: None,
                 restarted_submission: None,
             },
         });
-    }
-
-    /// Restore a retained native echo into the owning turn without adding a transcript row.
-    pub(crate) fn restore_native_input_echo(
-        &mut self,
-        address: &crate::provider::TurnAddress,
-        item: &forge_provider_api::ItemId,
-        event: &forge_provider_api::ItemEvent,
-    ) -> anyhow::Result<()> {
-        let turn = self
-            .turn_position(address)
-            .context("retained native echo has no owning turn")?;
-        self.turn[turn].record_item_message(item, event, Vec::new())?;
-        Ok(())
     }
 
     /// Locate an accepted fallback prompt while recovering its original exchange.
@@ -4019,34 +4126,24 @@ impl Exchange {
         )
     }
 
-    /// Restore acknowledged check evidence at its native echo or current history boundary.
-    pub(crate) fn restore_accepted_check_input(
-        &mut self,
+    /// Prepare a persisted steer carried as a prelude into this invocation.
+    pub(crate) fn prepare_pending_steer(
+        &self,
+        invocation: &forge_provider_api::InvocationScope,
         id: String,
-        content: crate::input::UserInputContent,
-        consumption: InputConsumption,
-        occurred_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(content, crate::input::UserInputContent::CheckResult { .. })
-                && !self.has_content_node(&id),
-            "accepted check input changed its source identity"
-        );
-        let (intent, text) = content.exchange_input();
-        let prompt = ExchangeInput {
-            steering_observation_event_id: None,
-            id,
+        input: &crate::provider::ProviderInput,
+        now_ms: i64,
+    ) -> anyhow::Result<PreparedInput> {
+        let text = input.text();
+        self.prepare_input(
+            InputAppend::RecoveredPrompt(invocation.clone()),
+            Some(id),
+            None,
+            InputIntent::user_text(text.clone()),
             text,
-            created_at_ms: occurred_at_ms,
-            intent,
-            question: None,
-            adopted_attachments: None,
-            submission_id: None,
-            restarted_submission: None,
-            consumption,
-        };
-        self.place_admitted_input(ExchangeNode::ExchangeInput { prompt }, None, None);
-        Ok(())
+            None,
+            now_ms,
+        )
     }
 
     /// Record accepted input that the provider received as the prompt of `invocation`.
@@ -4362,8 +4459,9 @@ impl Exchange {
             .map(|position| position.handle);
         let prompt_ordinal = self.content_index.input_positions.len() + 1;
         let prompt = ExchangeInput {
-            steering_observation_event_id: None,
+            saved_steer_id: None,
             adopted_attachments: None,
+            steering_attachments: Vec::new(),
             question,
             intent,
             id: id.unwrap_or_else(|| format!("{}:input:{prompt_ordinal}", self.id)),
@@ -4657,44 +4755,6 @@ impl Exchange {
                 id
             })
             .collect()
-    }
-
-    /// Stage steer confirmation for a full exchange write and restore it on failure.
-    pub(crate) fn commit_restarted_steering(
-        &mut self,
-        submission: &forge_provider_api::SubmissionId,
-        persist: impl FnOnce(&Self) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let previous = self
-            .content_index
-            .restarted_inputs
-            .get(submission)
-            .into_iter()
-            .flatten()
-            .map(|&position| (position, self.input_at(position).consumption.clone()))
-            .collect::<Vec<_>>();
-        self.confirm_restarted_steering(submission);
-        if let Err(error) = persist(self) {
-            for (position, consumption) in previous {
-                let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
-                    unreachable!("restart index must point to an input node");
-                };
-                prompt.consumption = consumption;
-                prompt.restarted_submission = Some(submission.clone());
-                if prompt.is_awaiting_consumption() {
-                    self.content_index
-                        .awaiting_input
-                        .insert(self.node_list.position(position));
-                }
-                self.content_index
-                    .restarted_inputs
-                    .entry(submission.clone())
-                    .or_default()
-                    .insert(position);
-            }
-            return Err(error);
-        }
-        Ok(())
     }
 
     pub(crate) fn bind_restarted_steering(
@@ -6152,6 +6212,58 @@ mod test {
     }
 
     #[test]
+    fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
+        use crate::turn::MessageState;
+        use forge_provider_api::{
+            AgentMessageRole, ItemCompletion, MessageCompletion, MessageOutcome,
+        };
+
+        let mut exchange = interaction();
+        exchange.resume(1)?;
+        let address = running_turn(&mut exchange, "first", 1);
+        exchange.observe_event(
+            &crate::turn::test_support::message(
+                &address,
+                "complete",
+                Some(AgentMessageRole::Response),
+                "Complete answer",
+            ),
+            2,
+        )?;
+        exchange.observe_event(
+            &item_event(
+                &address,
+                "complete",
+                ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
+                    text: "Complete answer".to_owned().into(),
+                    outcome: MessageOutcome::Completed,
+                })),
+            ),
+            3,
+        )?;
+        exchange.observe_event(
+            &crate::turn::test_support::message(&address, "streaming", None, "Draft"),
+            4,
+        )?;
+        exchange.cancellation_requested = true;
+        let before = crate::codec::to_value(&exchange)?;
+        let error = exchange.commit_stop(5, |stopped, edits| {
+            assert_eq!(stopped.state(), ExchangeState::Cancelled);
+            let mut turns = edits.interrupted_turns();
+            let (turn, ids) = turns.next().expect("Stop owns the running turn");
+            assert_eq!(ids.len(), 1);
+            assert_eq!(turn.messages()[0].state(), MessageState::Completed);
+            assert_eq!(turn.messages()[1].state(), MessageState::Interrupted);
+            assert_eq!(ids[0], turn.messages()[1].id());
+            assert!(turns.next().is_none());
+            Err::<(), _>(anyhow::anyhow!("Stop write refused"))
+        });
+        assert_eq!(error.unwrap_err().to_string(), "Stop write refused");
+        assert_eq!(crate::codec::to_value(&exchange)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::Result<()> {
         let running = || -> anyhow::Result<Exchange> {
             let mut exchange = interaction();
@@ -6287,6 +6399,45 @@ mod test {
             consumption(&exchange, &prompt.id),
             InputConsumption::AwaitingConsumption { invocation } if invocation == first.scope
         ));
+    }
+
+    #[test]
+    fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::Result<()> {
+        let mut exchange = interaction();
+        exchange.resume(1)?;
+        let address = running_turn(&mut exchange, "first", 1);
+        let pending = submission("pending");
+        let prompt = acknowledge(&mut exchange, &address, &pending, 2);
+        exchange.observe_event(
+            &crate::turn::test_support::message(&address, "later", None, "Later content"),
+            3,
+        )?;
+        let before = crate::codec::to_value(&exchange)?;
+        let early = submission("early");
+        for submission in [&pending, &early] {
+            let event = echo(&address, "rejected-echo", submission);
+            let observation = observe(&mut exchange, &event, 4);
+            assert!(observation.changed);
+            exchange.restore_stream_observation(
+                observation.stream_undo.context("staged echo rollback")?,
+            );
+            assert_eq!(crate::codec::to_value(&exchange)?, before);
+            assert!(
+                exchange
+                    .consumption_anchor(&address.scope, submission)
+                    .is_none()
+            );
+            assert_eq!(
+                exchange
+                    .awaiting_inputs()
+                    .map(|input| input.id.as_str())
+                    .collect::<Vec<_>>(),
+                [prompt.id.as_str()]
+            );
+        }
+        let report = observe(&mut exchange, &echo(&address, "rejected-echo", &pending), 5);
+        assert_eq!(report.consumed_input.map(|input| input.id), Some(prompt.id));
+        Ok(())
     }
 
     /// Recovery closes consumption evidence, so late acknowledgement cannot recreate waiting state.

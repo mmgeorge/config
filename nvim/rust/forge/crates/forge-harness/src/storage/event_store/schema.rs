@@ -16,7 +16,7 @@ pub(in crate::storage) fn validate_current(connection: &Connection) -> Result<()
     validate(connection, crate::storage::state::VERSION)
 }
 
-const SCHEMA: &str = include_str!("schema_v109.sql");
+const SCHEMA: &str = include_str!("schema_v110.sql");
 
 /// Create the schema and version marker together in a pristine database.
 ///
@@ -30,14 +30,14 @@ pub(super) fn initialize(connection: &mut Connection, version: u32) -> Result<()
     );
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .context("acquire Harness event schema initialization write lock")?;
+        .context("acquire Harness history schema initialization write lock")?;
     let (application, existing_version) = database_identity(&transaction)?;
     if application != 0 || existing_version != 0 || !schema_objects(&transaction)?.is_empty() {
         validate(&transaction, version)?;
     } else {
         transaction
             .execute_batch(SCHEMA)
-            .context("create Harness event schema")?;
+            .context("create Harness history schema")?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", version)?;
     }

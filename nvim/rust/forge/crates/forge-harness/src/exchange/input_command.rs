@@ -42,18 +42,13 @@ impl InputCommandRun {
                 {
                     drafts.push(authored.attachments.clone());
                 }
-                prepare_attachments(
-                    services.history.clone(),
-                    services.observer.session_id().to_owned(),
-                    drafts,
-                )
+                prepare_attachments(services.input.workspace().to_owned(), drafts)
             }
             InputCommand::CommitEdit(edits)
                 if edits.edits.iter().any(|edit| !edit.attachments.is_empty()) =>
             {
                 prepare_attachments(
-                    services.history.clone(),
-                    services.observer.session_id().to_owned(),
+                    services.input.workspace().to_owned(),
                     edits
                         .edits
                         .iter()
@@ -105,14 +100,12 @@ pub(super) struct PreparedInput;
 
 /// Validate the retained attachment sources without applying input or lifecycle changes.
 fn prepare_attachments(
-    history: crate::storage::writer::HistoryWriter,
-    session_id: String,
+    workspace: std::path::PathBuf,
     drafts: Vec<Vec<crate::attachment::AttachmentSelection>>,
 ) -> InputStage {
     InputStage::Waiting(tokio::spawn(async move {
         for attachments in drafts {
-            crate::attachment::resolve_history_selections(&history, &session_id, attachments)
-                .await
+            crate::attachment::resolve_selections(&workspace, attachments)
                 .map_err(|_| CommandFailure::AttachmentUnavailable)?;
         }
         Ok(PreparedInput)

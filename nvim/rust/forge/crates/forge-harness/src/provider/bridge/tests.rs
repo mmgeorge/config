@@ -54,9 +54,6 @@ struct BridgeFixtureProvider {
     open_binding_override: Mutex<Option<BindingId>>,
     shutdown_failed: std::sync::atomic::AtomicBool,
     shutdown_calls: AtomicUsize,
-    shutdown_callback: tokio::sync::Mutex<
-        Option<tokio::task::JoinHandle<forge_provider_api::permissions::PermissionResponse>>,
-    >,
     fail_fence: bool,
     close_failed: std::sync::atomic::AtomicBool,
     retire_calls: AtomicUsize,
@@ -124,7 +121,6 @@ impl BridgeFixtureProvider {
             open_binding_override: Mutex::new(None),
             shutdown_failed: std::sync::atomic::AtomicBool::new(false),
             shutdown_calls: AtomicUsize::new(0),
-            shutdown_callback: tokio::sync::Mutex::new(None),
             fail_fence,
             close_failed: std::sync::atomic::AtomicBool::new(false),
             retire_calls: AtomicUsize::new(0),
@@ -567,21 +563,6 @@ impl NativeProvider for BridgeFixtureProvider {
     ) -> Result<(), ProviderError> {
         operation.check_admission(ProviderOperation::Shutdown)?;
         self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
-        let callback = self.shutdown_callback.lock().await.take();
-        if let Some(callback) = callback {
-            let response = callback.await.map_err(|_| {
-                provider_failure(ProviderOperation::Shutdown, ProviderFailureKind::Runtime)
-            })?;
-            if !matches!(
-                response,
-                forge_provider_api::permissions::PermissionResponse::Deny { .. }
-            ) {
-                return Err(provider_failure(
-                    ProviderOperation::Shutdown,
-                    ProviderFailureKind::Authorization,
-                ));
-            }
-        }
         if self.shutdown_failed.load(Ordering::Acquire) {
             return Err(provider_failure(
                 ProviderOperation::Shutdown,
@@ -628,8 +609,8 @@ fn provider_request(root: &std::path::Path) -> ProviderRequest {
         approval_mode: Default::default(),
         provider_session_id: None,
         submission: None,
-        acknowledged_child_reports: Vec::new(),
-        child_report_delivery_ids: Vec::new(),
+        pending_inputs: Default::default(),
+        pending_message_ids: Vec::new(),
         recovered_input: Default::default(),
         control_context: None,
         child_agent: None,
@@ -704,7 +685,10 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = crate::storage::SqliteStore::open(root.path())?;
         for id in ["bridge-test-session", "second-bridge-owner"] {
-            store.save_session(&crate::storage::test::session(id, &root.path().to_string_lossy()))?;
+            store.save_session(&crate::storage::test::session(
+                id,
+                &root.path().to_string_lossy(),
+            ))?;
         }
         drop(store);
         let native = BridgeFixtureProvider::new(false);
@@ -717,7 +701,9 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
         let observing = provider.clone();
         let observer = tokio::spawn(async move {
             while let Some(event) = original_events.recv().await? {
-                if let Some((binding, sequence)) = event.native { observing.event_consumed(&binding, sequence).await?; }
+                if let Some((binding, sequence)) = event.native {
+                    observing.event_consumed(&binding, sequence).await?;
+                }
             }
             Ok::<_, ProviderError>(())
         });
@@ -734,51 +720,61 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
         original.lock().unwrap().prepare(original_scope.clone())?;
         let original_sink = native.sinks.lock().unwrap().get(&binding).unwrap().clone();
         let child_scope = forge_provider_api::InvocationScope::new(
-            ThreadOwner::new(first_owner.session_id().clone(), forge_provider_api::AgentId::new("pending-native-child-owner")?)?,
+            ThreadOwner::new(
+                first_owner.session_id().clone(),
+                forge_provider_api::AgentId::new("pending-native-child-owner")?,
+            )?,
             original_scope.exchange_id.clone(),
         );
-        let child_address = forge_provider_api::TurnAddress { thread_id: child_scope.owner().thread_id(), turn_id:child_scope.turn_id()?, scope:child_scope.clone() };
-        let agent_id = forge_provider_api::AgentId::new("pending-native-child")?;
-        let proof = {
-            let mut registry = original.lock().unwrap();
-            registry.resolve(&binding, &ProviderEvent::Agent { agent_id:agent_id.clone(), event:forge_provider_api::agent::AgentEvent::Lifecycle { event:forge_provider_api::agent::AgentLifecycleEvent::Started {
-                agent:forge_provider_api::agent::AgentDescription { parent_agent_id:Some(first_owner.agent_id().clone()),delegation:Some(forge_provider_api::agent::AgentDelegation {parent_thread_id:first_owner.thread_id(),parent_turn_id:original_scope.turn_id()?,parent_item_id:None}),thread_id:Some(child_address.thread_id.clone()),definition:None,nickname:None,task:None }.into(),
-                state:forge_provider_api::agent::AgentActiveState::Running,
-            } } })?;
-            registry.admit_observed(child_address.clone())?;
-            registry.observed_agent(&agent_id, Some(&child_address.turn_id))?
+        let child_address = forge_provider_api::TurnAddress {
+            thread_id: child_scope.owner().thread_id(),
+            turn_id: child_scope.turn_id()?,
+            scope: child_scope.clone(),
         };
-        let mut original_request = provider_request(root.path());
-        original_request.approval_mode = crate::session::ApprovalMode::Ask;
-        let _directories = provider.permissions.directories(Some(root.path()), &original_request, &original_scope)?;
-        provider.permissions.store().write().unwrap().set_rule_list(&[(crate::permissions::document::CATEGORY_TOOL.into(), "fixture-pending-child".into(), crate::permissions::document::PermissionDecision::Ask)])?;
-        let template = crate::permissions::provider::ProviderPermissionContext::new(provider.permissions.clone());
-        template.bind_provider_fence(provider.closed.clone())?;
-        template.configure(first_owner.clone(), crate::session::ApprovalMode::Ask, root.path().display().to_string(), Some(crate::provider::events::channel(original_scope.clone()).0))?;
-        let (child_sink, mut child_events) = crate::provider::events::channel(child_scope.clone());
-        let child_policy = template.fork_observed(&proof, child_sink)?;
-        provider.sessions.lock().await.get(&first_owner).unwrap().observed_contexts.lock().unwrap().insert(child_address.turn_id.clone(), child_policy.clone());
-        let mut callback = tokio::spawn(async move {
-            use forge_provider_api::permissions::ProviderPermissions;
-            child_policy.authorize(&child_scope, forge_provider_api::permissions::PermissionRequest { id:"native-pending".into(),provider:forge_providers::registry::nonselectable_id().unwrap(),subject:forge_provider_api::permissions::PermissionSubject::Unattached,reason:None,target_list:vec![forge_provider_api::permissions::PermissionTarget::Tool {target:"fixture-pending-child".into()}] }).await
-        });
-        *stage.lock().unwrap() = "await child approval";
-        loop {
-            let event = tokio::select! {
-                event = child_events.recv() => event?.expect("pending native child approval is published"),
-                result = &mut callback => anyhow::bail!("child approval finished before request: {result:?}"),
-            };
-            if matches!(event, super::super::session_execution::OwnerObservation::Event(crate::provider::HarnessEvent::Host {event:crate::provider::HostEvent::PermissionApproval {event:crate::provider::PermissionApprovalEvent::Requested(_),..},..})) { break; }
+        let agent_id = forge_provider_api::AgentId::new("pending-native-child")?;
+        {
+            let mut registry = original.lock().unwrap();
+            registry.resolve(
+                &binding,
+                &ProviderEvent::Agent {
+                    agent_id: agent_id.clone(),
+                    event: forge_provider_api::agent::AgentEvent::Lifecycle {
+                        event: forge_provider_api::agent::AgentLifecycleEvent::Started {
+                            agent: forge_provider_api::agent::AgentDescription {
+                                parent_agent_id: Some(first_owner.agent_id().clone()),
+                                delegation: Some(forge_provider_api::agent::AgentDelegation {
+                                    parent_thread_id: first_owner.thread_id(),
+                                    parent_turn_id: original_scope.turn_id()?,
+                                    parent_item_id: None,
+                                }),
+                                thread_id: Some(child_address.thread_id.clone()),
+                                definition: None,
+                                nickname: None,
+                                task: None,
+                            }
+                            .into(),
+                            state: forge_provider_api::agent::AgentActiveState::Running,
+                        },
+                    },
+                },
+            )?;
+            registry.admit_observed(child_address.clone())?;
         }
-        assert!(!callback.is_finished());
-        *native.shutdown_callback.lock().await = Some(callback);
+        assert_eq!(
+            provider.observed_scope(&child_scope)?.binding_id(),
+            &binding
+        );
         *stage.lock().unwrap() = "open duplicate";
         *native.open_binding_override.lock().unwrap() = Some(binding.clone());
         let mut second = provider_request(root.path());
         second.harness_session_id = "second-bridge-owner".into();
         let second_owner = second.owner()?;
-            assert!(matches!(provider.thread_open(second).await,
-                Err(ProviderError::Observation(forge_provider_api::ObservationFailure::OwnershipConflict))));
+        assert!(matches!(
+            provider.thread_open(second).await,
+            Err(ProviderError::Observation(
+                forge_provider_api::ObservationFailure::OwnershipConflict
+            ))
+        ));
         assert!(Arc::ptr_eq(
             &original,
             provider.ownership.lock().unwrap().get(&binding).unwrap()
@@ -790,7 +786,9 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
         let started = ProviderEvent::Turn {
             thread_id: first_owner.thread_id(),
             turn_id: original_scope.turn_id()?,
-            event: forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(1)),
+            event: forge_provider_api::TurnEvent::Started(
+                forge_provider_api::turn::TurnStarted::new(1),
+            ),
         };
         assert_eq!(
             original.lock().unwrap().resolve(&binding, &started)?,
@@ -812,8 +810,12 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
         let capabilities =
             forge_provider_api::CapabilityManifest::from_descriptor(native.descriptor());
-        original_sink.capabilities_changed(capabilities.clone()).await?;
-        rejected_sink.capabilities_changed(capabilities.clone()).await?;
+        original_sink
+            .capabilities_changed(capabilities.clone())
+            .await?;
+        rejected_sink
+            .capabilities_changed(capabilities.clone())
+            .await?;
         native.shutdown_failed.store(true, Ordering::Release);
         *stage.lock().unwrap() = "first shutdown";
         assert!(provider.shutdown().await.is_err());
@@ -830,8 +832,12 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
                 .is_some()
         );
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
-        original_sink.capabilities_changed(capabilities.clone()).await?;
-        rejected_sink.capabilities_changed(capabilities.clone()).await?;
+        original_sink
+            .capabilities_changed(capabilities.clone())
+            .await?;
+        rejected_sink
+            .capabilities_changed(capabilities.clone())
+            .await?;
         native.shutdown_failed.store(false, Ordering::Release);
         *stage.lock().unwrap() = "second shutdown";
         provider.shutdown().await?;
@@ -842,12 +848,19 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
         observer.await??;
         assert!(
             rejected_sink
-                .capabilities_changed(capabilities.clone()).await
+                .capabilities_changed(capabilities.clone())
+                .await
                 .is_err()
         );
-        assert!(original_sink.capabilities_changed(capabilities).await.is_err());
+        assert!(
+            original_sink
+                .capabilities_changed(capabilities)
+                .await
+                .is_err()
+        );
         Ok::<_, anyhow::Error>(())
-    }.await
+    }
+    .await
 }
 
 /// Collect positively rejected native admission while retaining every uncertain or invalidated cause.

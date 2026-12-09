@@ -76,7 +76,7 @@ impl ApprovalTimeoutFeedback {
     }
 
     /// Format the human notice from original request records and their exact admitted tool items.
-    pub(crate) fn display(&self, exchanges: &[crate::exchange::Exchange]) -> Result<String> {
+    pub(crate) fn display(&self, exchange: Option<&crate::exchange::Exchange>) -> Result<String> {
         let mut display = String::new();
         for request in &self.request {
             if !display.is_empty() {
@@ -116,8 +116,8 @@ impl ApprovalTimeoutFeedback {
                 item_id,
             } = &request.scope
             {
-                let execution = exchanges
-                    .iter()
+                let execution = exchange
+                    .into_iter()
                     .flat_map(|exchange| exchange.entry.iter())
                     .filter_map(|entry| match entry {
                         crate::exchange::ExchangeEntry::Commentary { commentary } => {
@@ -157,7 +157,7 @@ pub(crate) fn execution_display(execution: &crate::turn::ToolExecution) -> Resul
     if !execution.input.is_empty() {
         display.push_str(&format!(
             "\n    {}",
-            execution.input.replace('\n', "\n    ")
+            execution.input.as_ref().replace('\n', "\n    ")
         ));
     }
     Ok(display)
@@ -207,7 +207,7 @@ mod tests {
         let mut feedback = ApprovalTimeoutFeedback::default();
         feedback.request_push(request("first"));
         feedback.request_push(request("second"));
-        let display = feedback.display(&[])?;
+        let display = feedback.display(None)?;
         assert_eq!(display.matches("Request\n").count(), 2);
         assert_eq!(
             display
@@ -254,7 +254,7 @@ mod tests {
         };
         let mut feedback = ApprovalTimeoutFeedback::default();
         feedback.request_push(request);
-        let display = feedback.display(&[exchange])?;
+        let display = feedback.display(Some(&exchange))?;
         assert!(display.contains("\"workdir\": \"/workspace\""));
         assert!(display.contains("\"command\": \"git status\\ngit diff --stat\""));
         Ok(())

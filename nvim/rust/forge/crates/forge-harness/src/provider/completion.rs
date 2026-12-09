@@ -17,7 +17,6 @@ struct CompletionState {
     batches: Vec<HostEffectBatch>,
     file_changes: Vec<crate::tools::lsp::HostFileChange>,
     revision: u64,
-    descendant_work_admitted: bool,
 }
 
 /// Preserve one host effect batch and its stable publication revision.
@@ -124,20 +123,6 @@ impl CompletionSlot {
             .clone()
     }
 
-    /// Preserve replay ambiguity once trusted independently owned descendant work is admitted.
-    pub(crate) fn record_descendant_work(&self) -> Result<(), ProviderError> {
-        let mut state = self.state.lock().map_err(|_| publication_failure())?;
-        if state.descendant_work_admitted {
-            return Ok(());
-        }
-        let revision = state
-            .revision
-            .checked_add(1)
-            .ok_or_else(publication_failure)?;
-        state.descendant_work_admitted = true;
-        state.revision = revision;
-        Ok(())
-    }
     /// Retain accumulated effects while starting another provider-authorized attempt.
     pub(crate) fn begin_attempt(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().map_err(|_| publication_failure())?;
@@ -152,15 +137,9 @@ impl CompletionSlot {
     /// Inspect the effect revision that the host is about to settle.
     pub(crate) fn preview(&self) -> Result<CompletionPreview, ProviderError> {
         let state = self.state.lock().map_err(|_| publication_failure())?;
-        let mut completion = HostEffectBatch::active_completion(&state.batches);
-        if state.descendant_work_admitted {
-            completion
-                .get_or_insert_with(ProviderCompletion::default)
-                .descendant_work_admitted = true;
-        }
         Ok(CompletionPreview {
             revision: state.revision,
-            completion,
+            completion: HostEffectBatch::active_completion(&state.batches),
             batches: state.batches.clone(),
         })
     }

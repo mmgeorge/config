@@ -1,4 +1,4 @@
-//! Hand a committed event-store fork cutoff to the provider owner.
+//! Hand the committed native fork boundary to the provider owner.
 
 use super::{
     MessageSender, ProviderForkGate, ProviderForkState, SessionController,
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Advance the current durable fork record for one child by its stored local turn pin.
 ///
-/// The implementation runs the event-store advancement transaction and returns the committed
+/// The implementation advances the saved fork record and returns the committed
 /// projected state. Its arguments identify the child, source session, and selected local turn.
 pub(super) type Advance = dyn Fn(&str, &str, &str) -> Result<ProviderForkState> + Send + Sync;
 

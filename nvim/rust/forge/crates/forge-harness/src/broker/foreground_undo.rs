@@ -182,9 +182,13 @@ impl HarnessBroker {
         )?;
         session.active_task = self.task_controller.current()?;
         self.session = session;
+        self.observer
+            .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
         self.context_usage_fresh = false;
         // The session's first exchange named it; with no exchange left current, neither is that name.
-        if let Some(first) = exchanges.first() {
+        if let Some(first) = exchanges.first()
+            && !self.store.has_current_root_exchange(&self.session.id)?
+        {
             self.release_automatic_session_name(&first.prompt)?;
         }
         self.rolled_back_events(&rewind.exchanges)

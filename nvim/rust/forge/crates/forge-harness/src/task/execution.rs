@@ -66,7 +66,7 @@ impl SessionTaskController {
                         None,
                         report.filter(|_| true).map(|node| {
                             crate::storage::ImplementationReportHistory {
-                                exchange_id: &exchange.id,
+                                exchange,
                                 turn_id,
                                 node,
                             }

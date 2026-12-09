@@ -2574,7 +2574,7 @@ mod tests {
         observed.model_revision = 1;
         let mut exchange = crate::storage::test::running_exchange("document-exchange");
         store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-        exchange.set_awaiting_input(true);
+        exchange.check_setup = Some(crate::checks::CheckSetupState::Discovery);
         let error = controller
             .apply_with_plan_document(
                 &mut store,
@@ -2591,7 +2591,10 @@ mod tests {
         assert!(error.is::<crate::plan::WorkingDocumentChanged>());
         assert_eq!(store.load_plan("document-plan")?.unwrap().model_revision, 0);
         assert_eq!(controller.current()?.unwrap().revision, task.revision);
-        assert!(!store.load_exchange(&exchange.id)?.unwrap().awaiting_input());
+        assert_eq!(
+            store.load_exchange(&exchange.id)?.unwrap().check_setup,
+            None
+        );
 
         controller.apply_with_plan_document(
             &mut store,
@@ -2605,7 +2608,10 @@ mod tests {
             4,
         )?;
         assert_eq!(store.load_plan("document-plan")?.unwrap().model_revision, 1);
-        assert!(store.load_exchange(&exchange.id)?.unwrap().awaiting_input());
+        assert_eq!(
+            store.load_exchange(&exchange.id)?.unwrap().check_setup,
+            Some(crate::checks::CheckSetupState::Discovery)
+        );
         Ok(())
     }
 

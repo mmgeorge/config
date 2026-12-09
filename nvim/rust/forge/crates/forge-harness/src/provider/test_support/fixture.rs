@@ -30,8 +30,6 @@ type PromptHandler = dyn Fn(
     + Sync;
 type SteeringHandler =
     dyn Fn(SteeringRequest) -> BoxFuture<'static, Result<(), ProviderError>> + Send + Sync;
-type AdmissionHandler =
-    dyn Fn(&PromptRequest) -> Result<Option<RecoveryToken>, ProviderError> + Send + Sync;
 type PreDispatchHandler =
     dyn Fn(PromptRequest) -> BoxFuture<'static, Result<(), ProviderError>> + Send + Sync;
 type SendingHandler = dyn Fn(PromptRequest, watch::Receiver<bool>) -> BoxFuture<'static, Result<(), ProviderError>>
@@ -213,7 +211,6 @@ struct FixtureDriver {
     handler: Arc<PromptHandler>,
     pre_dispatch: Option<Arc<PreDispatchHandler>>,
     sending: Option<Arc<SendingHandler>>,
-    admission: Option<Arc<AdmissionHandler>>,
     cleanup: Option<Arc<CleanupHandler>>,
     identity: Option<Arc<IdentityHandler>>,
     context: OperationContext,
@@ -257,15 +254,7 @@ impl forge_providers::testing::NativeTurnDriver for FixtureDriver {
                 return Err(ProviderError::MutationUnconfirmed);
             }
             request.dispatch.confirm();
-            let receipt = match self.admission.as_ref().map_or(Ok(None), |hook| hook(&request)) {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    if matches!(error, ProviderError::MutationUnconfirmed) { request.receipt.clone().record_failure(error.clone()).await?; }
-                    else { request.receipt.clone().record_rejected(error.clone()).await?; }
-                    return Err(error);
-                }
-            };
-            request.receipt.clone().record_accepted(receipt).await?;
+            request.receipt.clone().record_accepted(None).await?;
             if let Some(accepted) = self.accepted.lock().expect("fixture acceptance lock is not poisoned").take() { let _ = accepted.send(Ok(InputAcceptance { submission_id: request.submission_id.clone() })); }
             let writer = self.session.sink.activity_writer().invocation_writer(&request.scope)?;
             (self.handler)(request, writer, start, cancelled).await
@@ -319,7 +308,6 @@ pub struct EventFixtureProvider {
     steering: std::sync::RwLock<Option<Arc<SteeringHandler>>>,
     models: std::sync::RwLock<Option<Vec<ProviderModel>>>,
     model_list_answer: std::sync::RwLock<Option<Arc<ModelListHandler>>>,
-    admission: std::sync::RwLock<Option<Arc<AdmissionHandler>>>,
     pre_dispatch: std::sync::RwLock<Option<Arc<PreDispatchHandler>>>,
     sending: std::sync::RwLock<Option<Arc<SendingHandler>>>,
     thread_open: std::sync::RwLock<Option<Arc<OpenHandler>>>,
@@ -359,7 +347,6 @@ impl EventFixtureProvider {
             steering: Default::default(),
             models: Default::default(),
             model_list_answer: Default::default(),
-            admission: Default::default(),
             pre_dispatch: Default::default(),
             sending: Default::default(),
             thread_open: Default::default(),
@@ -463,21 +450,6 @@ impl EventFixtureProvider {
             .write()
             .expect("fixture model list hook lock is not poisoned") =
             Some(Arc::new(move || Box::pin(answer())));
-        self.clone()
-    }
-
-    /// Inject native acceptance, rejection, or uncertainty after sending evidence is persisted.
-    pub fn with_admission<F>(self: &Arc<Self>, handler: F) -> Arc<Self>
-    where
-        F: Fn(&PromptRequest) -> Result<Option<RecoveryToken>, ProviderError>
-            + Send
-            + Sync
-            + 'static,
-    {
-        *self
-            .admission
-            .write()
-            .expect("fixture admission lock is not poisoned") = Some(Arc::new(handler));
         self.clone()
     }
 
@@ -1072,11 +1044,6 @@ impl EventFixtureProvider {
                 .clone(),
             sending: self
                 .sending
-                .read()
-                .expect("fixture hook lock is not poisoned")
-                .clone(),
-            admission: self
-                .admission
                 .read()
                 .expect("fixture hook lock is not poisoned")
                 .clone(),

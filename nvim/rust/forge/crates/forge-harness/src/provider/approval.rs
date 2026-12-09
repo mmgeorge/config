@@ -107,29 +107,6 @@ fn require_tui_test(required: bool, policy: Option<&DirectoryPolicy>) -> Result<
     Ok(())
 }
 
-/// Capture immutable directory and selected-skill authority for independently retained native children.
-#[derive(Clone)]
-pub(crate) struct PermissionInheritance {
-    directory: Option<Arc<DirectoryPolicy>>,
-    skills: Option<Arc<crate::skill::SkillAccess>>,
-}
-
-/// Revoke one child's inherited grants when its independent callback owner is retired.
-#[must_use = "dropping the lease revokes inherited child grants"]
-pub(crate) struct InheritedPermissionLease {
-    _directory: DirectoryExecution,
-    _skills: Option<crate::skill::SkillExecution>,
-}
-
-impl InheritedPermissionLease {
-    /// Get the selected-skill observer retained for this child's independent native items.
-    pub(crate) fn skill_observer(&self) -> Option<Arc<dyn crate::provider::events::EventObserver>> {
-        self._skills
-            .as_ref()
-            .map(crate::skill::SkillExecution::event_observer)
-    }
-}
-
 /// Serialize retirement with approval admission and persistent decisions for one native generation.
 #[derive(Default)]
 pub(crate) struct ApprovalAuthority(Mutex<bool>);
@@ -201,68 +178,6 @@ pub struct PermissionCoordinator {
 }
 
 impl PermissionCoordinator {
-    /// Capture the original policy before parent foreground collection releases its leases.
-    pub(crate) fn capture_inheritance(
-        &self,
-        scope: &crate::provider::InvocationScope,
-    ) -> Result<PermissionInheritance> {
-        let directory = self
-            .directory_by_scope
-            .lock()
-            .map_err(|_| anyhow::anyhow!("directory permission lock poisoned"))?
-            .get(scope)
-            .cloned();
-        let skills = self
-            .skill_by_owner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("skill permission lock poisoned"))?
-            .get(&scope.owner())
-            .cloned();
-        Ok(PermissionInheritance { directory, skills })
-    }
-
-    /// Install only a proven child's captured policy under its original independent owner.
-    pub(crate) fn inherit(
-        self: &Arc<Self>,
-        scope: &crate::provider::InvocationScope,
-        captured: &PermissionInheritance,
-    ) -> Result<InheritedPermissionLease> {
-        let policy = captured
-            .directory
-            .clone()
-            .context("native child has no captured directory policy")?;
-        let mut directories = self
-            .directory_by_scope
-            .lock()
-            .map_err(|_| anyhow::anyhow!("directory permission lock poisoned"))?;
-        let mut skills = self
-            .skill_by_owner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("skill permission lock poisoned"))?;
-        anyhow::ensure!(
-            !directories.contains_key(scope) && !skills.contains_key(&scope.owner()),
-            "native child policy already has an independent owner"
-        );
-        directories.insert(scope.clone(), policy.clone());
-        let skills = captured.skills.as_ref().map(|access| {
-            skills.insert(scope.owner().clone(), access.clone());
-            crate::skill::SkillExecution {
-                observer: Arc::new(Mutex::new(crate::skill::SkillObserver::new(access.clone()))),
-                access: access.clone(),
-                owner: scope.owner().clone(),
-                coordinator: self.clone(),
-            }
-        });
-        Ok(InheritedPermissionLease {
-            _directory: DirectoryExecution {
-                scope: scope.clone(),
-                policy,
-                coordinator: self.clone(),
-            },
-            _skills: skills,
-        })
-    }
-
     /// Report the captured write-off boundary for an active execution owner.
     pub(crate) fn writes_disabled(
         &self,
@@ -2713,24 +2628,19 @@ mod test {
             turn_id: scope.turn_id()?,
             scope: scope.clone(),
         };
-        let _lease = coordinator.inherit(
-            &scope,
-            &PermissionInheritance {
-                directory: Some(Arc::new(DirectoryPolicy {
-                    access: AccessPolicy {
-                        write_access: WriteScope::Full,
-                        ..Default::default()
-                    },
-                    root_write_scope: Some(
-                        coordinator.root_write_scope(owner.session_id().as_str()),
-                    ),
-                    workspace,
-                    session_id: owner.session_id().as_str().into(),
-                    settings_root: None,
-                })),
-                skills: None,
-            },
-        )?;
+        coordinator.directory_by_scope.lock().unwrap().insert(
+            scope,
+            Arc::new(DirectoryPolicy {
+                access: AccessPolicy {
+                    write_access: WriteScope::Full,
+                    ..Default::default()
+                },
+                root_write_scope: Some(coordinator.root_write_scope(owner.session_id().as_str())),
+                workspace,
+                session_id: owner.session_id().as_str().into(),
+                settings_root: None,
+            }),
+        );
         let write = || {
             normalized_permission(
                 "same-write",
@@ -2802,8 +2712,8 @@ mod test {
             approval_mode: ApprovalMode::Ask,
             provider_session_id: None,
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,

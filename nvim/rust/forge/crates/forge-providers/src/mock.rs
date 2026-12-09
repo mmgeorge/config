@@ -3309,6 +3309,14 @@ async fn run_prompt_inner(
                 })
                 .await?;
             }
+            TestPromptStep::Usage { report } => {
+                sink.send_wait(AdapterActivity::Turn {
+                    thread_id: turn.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    event: forge_provider_api::TurnMetadataEvent::Usage(report),
+                })
+                .await?;
+            }
             TestPromptStep::CompactionStarted { id } => {
                 sink.send_wait(AdapterActivity::Thread {
                     thread_id: turn.thread_id.clone(),
@@ -3420,6 +3428,13 @@ async fn run_prompt_inner(
                     forge_provider_api::testing::TestToolEvent::ExecutionStarted => {
                         ItemEvent::Tool {
                             event: ToolItemEvent::ExecutionStarted,
+                        }
+                    }
+                    forge_provider_api::testing::TestToolEvent::OutputDelta { text } => {
+                        ItemEvent::Tool {
+                            event: ToolItemEvent::Output(forge_provider_api::TextUpdate::Append(
+                                text,
+                            )),
                         }
                     }
                     forge_provider_api::testing::TestToolEvent::Completed { outcome } => {

@@ -57,7 +57,6 @@ impl RewindProvider<'_> {
         exchanges: &[Exchange],
         exchange: &Exchange,
         turn: &crate::turn::Turn,
-        has_checkpoint: bool,
     ) -> Option<&'static str> {
         if !self.capability.native_fork {
             return Some("The current provider does not support session fork");
@@ -68,7 +67,7 @@ impl RewindProvider<'_> {
         let Some(finished_at) = turn.completed_at_ms() else {
             return Some("The selected turn has not finished");
         };
-        if !self.native_history || !has_checkpoint {
+        if !self.native_history || turn.provider_boundary().is_none() {
             return Some("The selected turn has no recorded provider checkpoint");
         }
         if self.capability.conversation_rewind_stops_at_compaction
@@ -77,26 +76,6 @@ impl RewindProvider<'_> {
             return Some("The provider cannot fork before its context was compacted");
         }
         None
-    }
-
-    /// Find when the newest session-row compaction that may have replaced native history started.
-    ///
-    /// A failed compaction left the history in place. An unconfirmed one may have replaced it,
-    /// and offering a rollback the provider then refuses is the failure this rule prevents.
-    pub(crate) fn newest_session_compaction(
-        events: &[crate::timeline::SessionEventRecord],
-    ) -> Option<i64> {
-        events
-            .iter()
-            .filter_map(|event| match &event.detail {
-                crate::timeline::SessionEventKind::Compaction { compaction }
-                    if replaced_history(compaction) =>
-                {
-                    Some(compaction.started_at_ms.unwrap_or(event.created_at_ms))
-                }
-                _ => None,
-            })
-            .max()
     }
 }
 
@@ -180,10 +159,7 @@ fn compacted_after(exchanges: &[Exchange], kept: &Exchange, provider: &RewindPro
         .turn
         .iter()
         .rev()
-        .find(|turn| {
-            turn.completed()
-                .is_some_and(|completed| completed.result().checkpoint_id().is_some())
-        })
+        .find(|turn| turn.provider_boundary().is_some())
         .or(kept.turn.last())
         .and_then(crate::turn::Turn::completed_at_ms)
         .or_else(|| kept.completed_at_ms())
@@ -649,6 +625,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn rewind_refuses_to_keep_a_stop_without_a_native_boundary() {
+        let mut stopped = finished_exchange("stopped", 2);
+        stopped.stop_unrecorded_provider_work = true;
+        let exchanges = vec![
+            finished_exchange("first", 1),
+            stopped,
+            finished_exchange("third", 3),
+        ];
+        let capability = crate::provider::ProviderCapability {
+            native_conversation_rewind: true,
+            ..Default::default()
+        };
+        let provider = RewindProvider {
+            label: "mock",
+            capability: &capability,
+            native_history: true,
+            newest_session_compaction_ms: None,
+        };
+
+        let refusal = rewind_target(&exchanges, 2, &provider).unwrap_err();
+        assert_eq!(refusal.code(), "rollback_unsupported");
+        assert!(refusal.to_string().contains("interaction 2"));
+        assert!(matches!(
+            rewind_target(&exchanges, 1, &provider),
+            Ok(Some(Some(checkpoint))) if checkpoint == "checkpoint-first"
+        ));
+    }
+
     /// A provider whose compaction replaces the native history before it cannot resume at an
     /// earlier checkpoint, so the exchange list marks every rollback that would keep only
     /// pre-compaction history unavailable before confirmation, and preparation refuses it.
@@ -744,46 +749,6 @@ mod tests {
                 .map(|entry| entry.rollback_unavailable.is_some())
                 .collect::<Vec<_>>(),
             [true, false, false, false]
-        );
-    }
-
-    /// Only a session-row compaction that may have replaced native history bounds a rewind.
-    #[test]
-    fn newest_session_compaction_ignores_failed_attempts() {
-        let event = |id: &str, state: crate::provider::CompactionState, started_at_ms: i64| {
-            crate::timeline::SessionEventRecord {
-                id: id.into(),
-                session_id: "session".into(),
-                owner: crate::timeline::TimelineOwner::session("session"),
-                created_at_ms: started_at_ms,
-                detail: crate::timeline::SessionEventKind::Compaction {
-                    compaction: Box::new(crate::provider::Compaction {
-                        id: id.into(),
-                        thread_id: crate::provider::ThreadOwner::root("session")
-                            .thread_id()
-                            .to_string(),
-                        state,
-                        manual: true,
-                        started_at_ms: Some(started_at_ms),
-                        completed_at_ms: None,
-                        result: Default::default(),
-                    }),
-                },
-            }
-        };
-        let events = vec![
-            event("completed", crate::provider::CompactionState::Completed, 10),
-            event(
-                "unconfirmed",
-                crate::provider::CompactionState::Unconfirmed,
-                20,
-            ),
-            event("failed", crate::provider::CompactionState::Failed, 30),
-        ];
-        assert_eq!(RewindProvider::newest_session_compaction(&events), Some(20));
-        assert_eq!(
-            RewindProvider::newest_session_compaction(&events[2..]),
-            None
         );
     }
 

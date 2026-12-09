@@ -167,14 +167,6 @@ impl ExchangeClock {
                 .map_or(0, |started| now_ms.saturating_sub(started).max(0) as u64),
         )
     }
-    #[cfg(test)]
-    pub fn fixture(duration_ms: u64, started_at_ms: Option<i64>) -> Self {
-        ClockRecord {
-            duration_ms,
-            execution_started_at_ms: started_at_ms,
-        }
-        .into()
-    }
 }
 
 impl From<ClockRecord> for ExchangeClock {

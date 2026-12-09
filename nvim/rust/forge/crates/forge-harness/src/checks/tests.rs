@@ -213,117 +213,6 @@ fn custom_history_ignores_legacy_sidecars_and_excludes_other_versions() -> Resul
     Ok(())
 }
 
-/// Recovery retains collected cases, unfinished cases, and an already committed outcome.
-#[test]
-fn recovery_preserves_partial_results_and_committed_outcomes() -> Result<()> {
-    use adapter::events::{CaseStatus, TestEvent, TestEventSink};
-
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
-    save_nextest(workspace.path());
-    let runner = make_runner(workspace.path(), data.path());
-    let admitted = runner
-        .prepare(
-            ConfigSnapshot::load(workspace.path())?,
-            CheckAdmission {
-                owner: runner.session_owner(),
-                request: RunRequest::All,
-                overrides: Default::default(),
-                task_overrides: Default::default(),
-                inventory: super::ChangeInventory::Untracked,
-                shell: Default::default(),
-                trigger: "recovery".into(),
-                task_id: None,
-                revision: 1,
-            },
-        )?
-        .into_record();
-    let mut observed = admitted.clone();
-    let mut events = TestEventSink::new(Default::default(), data.path())?;
-    events.accept(TestEvent::Plan {
-        cases: vec![
-            "first".to_owned().try_into()?,
-            "second".to_owned().try_into()?,
-            "third".to_owned().try_into()?,
-        ],
-        widened: None,
-        items: vec![],
-    })?;
-    events.accept(TestEvent::Started {
-        id: "first".to_owned().try_into()?,
-    })?;
-    events.accept(TestEvent::Finished {
-        id: "first".to_owned().try_into()?,
-        status: CaseStatus::Passed,
-        duration_ms: Some(1),
-        failures: vec![],
-    })?;
-    events.accept(TestEvent::Started {
-        id: "second".to_owned().try_into()?,
-    })?;
-    observed.commands[0].state = CheckState::Running;
-    observed.commands[0].started_at_ms = Some(observed.started_at_ms);
-    observed.commands[0].result = Some(adapter::AdapterResult::Tests(events.finish(None, true)));
-    let path = data.path().join(&admitted.id).join("record.json");
-    super::supervisor::write_record(&path, &observed)?;
-    let recovered =
-        super::recover_runs(data.path(), "checks-test", std::slice::from_ref(&admitted))?;
-    let run = &recovered[0];
-    assert_eq!(run.state, CheckState::Interrupted);
-    assert!(run.completed_at_ms.is_some());
-    assert_eq!(run.commands[0].state, CheckState::Interrupted);
-    assert_eq!(run.commands[0].completed_at_ms, run.completed_at_ms);
-    let cases = &run.commands[0]
-        .result
-        .as_ref()
-        .unwrap()
-        .tests()
-        .unwrap()
-        .cases;
-    assert_eq!(cases[0].status, Some(CaseStatus::Passed));
-    assert!(cases[1..].iter().all(|case| case.status.is_none()));
-    let repeated =
-        super::recover_runs(data.path(), "checks-test", std::slice::from_ref(&admitted))?;
-    assert_eq!(
-        serde_json::to_value(&recovered)?,
-        serde_json::to_value(repeated)?
-    );
-
-    let mut uncommitted = observed.clone();
-    uncommitted.state = CheckState::Passed;
-    uncommitted.commands[0].state = CheckState::Passed;
-    let Some(adapter::AdapterResult::Tests(result)) = &mut uncommitted.commands[0].result else {
-        anyhow::bail!("test fixture lost its test result");
-    };
-    result.cancelled = false;
-    result.exit = Some(0);
-    for case in &mut result.cases {
-        case.status = Some(CaseStatus::Passed);
-    }
-    super::supervisor::write_record(&path, &uncommitted)?;
-    let unfinished =
-        super::recover_runs(data.path(), "checks-test", std::slice::from_ref(&admitted))?;
-    assert_eq!(unfinished[0].state, CheckState::Interrupted);
-    assert_eq!(unfinished[0].commands[0].state, CheckState::Passed);
-
-    let mut committed = run.clone();
-    committed.state = CheckState::Failed;
-    super::supervisor::write_record(&path, &observed)?;
-    let recovered =
-        super::recover_runs(data.path(), "checks-test", std::slice::from_ref(&committed))?;
-    assert_eq!(
-        serde_json::to_value(&recovered[0])?,
-        serde_json::to_value(&committed)?
-    );
-    let restored = CheckSupervisor::saved_history(data.path())?;
-    assert_eq!(
-        serde_json::to_value(restored)?,
-        serde_json::to_value(recovered)?
-    );
-    Ok(())
-}
-
 /// A torn run record is skipped rather than failing the supervisor that session open builds.
 #[test]
 fn undecodable_check_record_does_not_block_session_open() -> Result<()> {
@@ -431,7 +320,10 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
     let original = r#"{"checks":[{"name":"shared","builtin":"rust-nextest"}]}"#;
     std::fs::write(&config, original)?;
     let runner = make_runner(workspace.path(), data.path());
-    let revision = runner.catalog(None)?["revision"].as_str().unwrap().to_owned();
+    let revision = runner.catalog(None)?["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let request: super::ConfigureChecks = serde_json::from_value(serde_json::json!({
         "expected_revision": revision,
         "config": [],
@@ -455,7 +347,12 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
             None,
         )
         .await;
-    assert!(result.unwrap_err().to_string().contains("directory changed"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("directory changed")
+    );
     assert_eq!(
         std::fs::read_to_string(other.path().join("checks.json"))?,
         original

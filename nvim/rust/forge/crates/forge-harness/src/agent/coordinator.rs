@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{Agent, AgentContinuationPolicy, AgentSource, AgentTask};
+use super::{Agent, AgentSource, AgentTask};
 use crate::{
     exchange::ExchangeState,
     provider::{ProviderCompletion, ThreadOwner},
@@ -183,6 +183,12 @@ pub enum AgentCommand {
         access_label: Option<&'static str>,
         event: Box<crate::provider::session_execution::OwnerObservation>,
     },
+    /// Wait for the assigning broker to commit the last retained background terminal exit.
+    AwaitBackgroundTerminals {
+        owner: ThreadOwner,
+        task_id: String,
+        ready: oneshot::Sender<Result<()>>,
+    },
     Completed {
         owner: ThreadOwner,
         task_id: String,
@@ -195,8 +201,11 @@ pub enum AgentCommand {
 /// Decide scheduling separately from actual resource collection and native completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentSettlementDisposition {
+    /// Release execution and advance any queued assignment.
     Ready,
-    RequiresAuthorization,
+    /// Release execution after the stopped task's queued assignments settle.
+    Stopped,
+    /// Keep the execution slot until cleanup succeeds.
     CleanupFailed,
 }
 
@@ -441,7 +450,6 @@ pub struct ReservedAgentWork {
     pub agent: Agent,
     pub task: AgentTask,
     pub launch: bool,
-    continuation_authorization: Option<forge_provider_api::ExchangeId>,
 }
 
 #[derive(Clone, Debug)]
@@ -464,11 +472,6 @@ impl AgentWork {
 }
 
 impl ReservedAgentWork {
-    /// Get the exact stopped task acknowledged by this explicit user admission.
-    pub fn continuation_authorization(&self) -> Option<&forge_provider_api::ExchangeId> {
-        self.continuation_authorization.as_ref()
-    }
-
     fn committed(&self, task: AgentTask) -> AgentWork {
         AgentWork {
             agent: self.agent.clone(),
@@ -547,19 +550,6 @@ impl AgentAdmission {
                 .is_some_and(|execution| execution.active_task_id == work.task.id);
             return Ok(AgentCommit::Existing(work));
         }
-        if let Some(current) = state.agent_by_id.get(&admission.agent.id) {
-            match &admission.continuation_authorization {
-                Some(stopped) => ensure!(
-                    admission.task.source == AgentSource::User
-                        && matches!(&current.continuation, AgentContinuationPolicy::RequiresAuthorization { task_id } if task_id == stopped),
-                    "child continuation authorization is stale"
-                ),
-                None => ensure!(
-                    current.continuation == admission.agent.continuation,
-                    "child continuation policy changed during admission"
-                ),
-            }
-        }
         ensure!(
             state
                 .admission_by_operation
@@ -567,8 +557,7 @@ impl AgentAdmission {
                 .is_some_and(|reserved| Arc::ptr_eq(reserved, admission)),
             "child reservation was cancelled"
         );
-        let launch = matches!(admission.agent.continuation, AgentContinuationPolicy::Ready)
-            && !state.execution_by_agent.contains_key(&admission.agent.id)
+        let launch = !state.execution_by_agent.contains_key(&admission.agent.id)
             && !state.pending_launches.iter().any(|id| {
                 state
                     .task_by_id
@@ -734,6 +723,17 @@ impl AgentCollectionCount {
 /// Rejects new child work until its owning cancellation or policy transition finishes.
 pub struct AgentQuiescence {
     coordinator: Arc<AgentCoordinator>,
+}
+
+impl AgentQuiescence {
+    /// Wait for managed workers to commit the children they collected while launches stay fenced.
+    pub(crate) async fn wait_for_child_settlement(&self) -> Result<(), watch::error::RecvError> {
+        let mut activity = self.coordinator.activity();
+        while self.coordinator.collection_count().running != 0 {
+            activity.changed().await?;
+        }
+        Ok(())
+    }
 }
 
 /// Prevent child launches while an idle root runs checks, without parking its response.
@@ -1186,7 +1186,6 @@ impl AgentCoordinator {
             agent,
             task,
             launch,
-            continuation_authorization: None,
         });
         state
             .admission_by_operation
@@ -1206,7 +1205,14 @@ impl AgentCoordinator {
         parent_exchange_id: &str,
         now_ms: i64,
     ) -> Result<AgentAdmission> {
-        self.reserve_followup_with_selection(request, target, message, parent_exchange_id, now_ms, None)
+        self.reserve_followup_with_selection(
+            request,
+            target,
+            message,
+            parent_exchange_id,
+            now_ms,
+            None,
+        )
     }
 
     /// Reserve one exact assignment using validated controls for its next invocation.
@@ -1222,21 +1228,17 @@ impl AgentCoordinator {
         validate_message(message)?;
         let mut state = self.state.lock().expect("agent state poisoned");
         let mut agent = resolve_agent(&state, &self.session_id, target)?.clone();
+        ensure!(
+            agent.state.is_open(),
+            "child conversation is closing or closed"
+        );
         if let Some(selection) = selection {
-            ensure!(request.source == AgentSource::User, "only manual assignments select model settings");
+            ensure!(
+                request.source == AgentSource::User,
+                "only manual assignments select model settings"
+            );
             agent.selection = Some(selection);
         }
-        let continuation_authorization = if request.source == AgentSource::User {
-            match agent.continuation.clone() {
-                AgentContinuationPolicy::RequiresAuthorization { task_id } => {
-                    agent.authorize_continuation(&task_id)?;
-                    Some(task_id)
-                }
-                AgentContinuationPolicy::Ready => None,
-            }
-        } else {
-            None
-        };
         if let Some(existing) = state.admission_by_operation.get(&request.operation_id) {
             ensure!(
                 existing.agent.id == agent.id
@@ -1250,13 +1252,6 @@ impl AgentCoordinator {
                 work: existing.clone(),
                 builtin_assignment: None,
             });
-        }
-        // Only an explicit user grant clears a stopped task; queued work behind the gate could
-        // never launch and would leave its parent's delegation tree permanently unsettled.
-        if continuation_authorization.is_none()
-            && let Some(required) = super::ContinuationRequired::for_agent(&agent)
-        {
-            return Err(required.into());
         }
         ensure!(
             state.quiescence_count == 0 && state.launch_hold_count == 0,
@@ -1278,8 +1273,7 @@ impl AgentCoordinator {
                 admission.launch && !state.task_by_id.contains_key(&admission.task.id)
             })
             .count();
-        let launch = matches!(agent.continuation, AgentContinuationPolicy::Ready)
-            && !state.execution_by_agent.contains_key(&agent.id)
+        let launch = !state.execution_by_agent.contains_key(&agent.id)
             && state.has_capacity(reserved_launches)
             && state.pending_launches.is_empty();
         if let Some(execution) = state.execution_by_agent.get(&agent.id) {
@@ -1335,7 +1329,6 @@ impl AgentCoordinator {
             agent,
             task,
             launch,
-            continuation_authorization,
         });
         state
             .admission_by_operation
@@ -1477,14 +1470,6 @@ impl AgentCoordinator {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    /// Get the child's display path without retaining its conversation metadata.
-    pub(crate) fn task_path(&self, target: &str) -> Result<String> {
-        let state = self.state.lock().expect("agent state poisoned");
-        Ok(resolve_agent(&state, &self.session_id, target)?
-            .task_path
-            .to_string())
-    }
-
     /// Selects the executing run before queued follow-ups, or the last run when idle.
     pub(crate) fn inspection(&self, target: &str) -> Result<(Agent, AgentTask)> {
         let state = self.state.lock().expect("agent state poisoned");
@@ -1550,23 +1535,6 @@ impl AgentCoordinator {
             "child state crosses root ownership"
         );
         let mut state = self.state.lock().expect("agent state poisoned");
-        if let AgentContinuationPolicy::RequiresAuthorization { task_id } = &agent.continuation {
-            let stopped = if task.id == task_id.as_str() {
-                &task
-            } else {
-                state
-                    .task_by_id
-                    .get(task_id.as_str())
-                    .map(Arc::as_ref)
-                    .context("child continuation policy points to an unknown task")?
-            };
-            ensure!(
-                stopped.agent_id == agent.id
-                    && stopped.session_id == agent.session_id
-                    && stopped.completed_at_ms.is_some(),
-                "child continuation policy requires its original collected task"
-            );
-        }
 
         state.agent_by_id.insert(agent.id.clone(), agent);
         state.retain_task(task);
@@ -1575,17 +1543,12 @@ impl AgentCoordinator {
         Ok(())
     }
 
-    /// Restore every stored child task before validating continuation policies.
-    ///
-    /// A policy names the child's latest stopped task, which storage may list after the child's
-    /// earlier tasks, so validation waits until the whole set is present. A policy whose task is
-    /// missing or never collected is disposable evidence from an interrupted host; it is reset to
-    /// `Ready` and returned so the caller persists the repair instead of failing startup.
+    /// Restore reusable child identities and their owned assignments.
     pub fn restore(
         &self,
         agents: impl IntoIterator<Item = Agent>,
         tasks: impl IntoIterator<Item = AgentTask>,
-    ) -> Result<Vec<Agent>> {
+    ) -> Result<()> {
         let mut state = self.state.lock().expect("agent state poisoned");
         let mut owners = HashMap::new();
         for agent in agents {
@@ -1602,20 +1565,6 @@ impl AgentCoordinator {
             );
             state.retain_task(task);
         }
-        let mut repaired = Vec::new();
-        for agent in owners.values_mut() {
-            if let AgentContinuationPolicy::RequiresAuthorization { task_id } = &agent.continuation
-                && !state
-                    .task_by_id
-                    .get(task_id.as_str())
-                    .is_some_and(|stopped| {
-                        stopped.agent_id == agent.id && stopped.completed_at_ms.is_some()
-                    })
-            {
-                agent.continuation = AgentContinuationPolicy::Ready;
-                repaired.push(agent.clone());
-            }
-        }
         let owned: std::collections::HashSet<_> = state
             .task_by_id
             .values()
@@ -1628,7 +1577,7 @@ impl AgentCoordinator {
         }
         self.activity
             .send_modify(|revision| *revision = revision.wrapping_add(1));
-        Ok(repaired)
+        Ok(())
     }
 
     /// Identifies a retained process cleanup obligation after its task has ended.
@@ -1644,23 +1593,7 @@ impl AgentCoordinator {
             .map(|task| task.as_ref().clone())
     }
 
-    /// Check whether a settled report can wake the parent without retaining any task payload.
-    pub(crate) fn has_continuation_result(&self, parent_exchange_id: &str) -> bool {
-        let state = self.state.lock().expect("agent state poisoned");
-        state.task_by_id.values().any(|task| {
-            task.source == AgentSource::Model
-                && task.parent_exchange_id == parent_exchange_id
-                && task.completed_at_ms.is_some()
-                && !task.parent_reported
-                && task.starts_parent_continuation()
-        })
-    }
-
     /// Reports unfinished model-delegated work owned by this exchange.
-    ///
-    /// Admission rejects work behind a stopped child's authorization gate, and a stop
-    /// terminalizes the follow-ups already queued behind it, so every unfinished task counted
-    /// here can still run to a durable outcome.
     pub fn has_active_task(&self, parent_exchange_id: &str) -> bool {
         let state = self.state.lock().expect("agent state poisoned");
         state.task_by_id.values().any(|task| {
@@ -1721,27 +1654,10 @@ impl AgentCoordinator {
         disposition: AgentSettlementDisposition,
     ) -> Result<Option<AgentWork>> {
         let mut state = self.state.lock().expect("agent state poisoned");
-        let authorization_required = match &state
-            .agent_by_id
-            .get(agent_id)
-            .context("child identity missing")?
-            .continuation
-        {
-            AgentContinuationPolicy::Ready => {
-                ensure!(
-                    disposition != AgentSettlementDisposition::RequiresAuthorization,
-                    "stopped child policy must be durably retained before releasing execution"
-                );
-                false
-            }
-            AgentContinuationPolicy::RequiresAuthorization { task_id: stopped } => {
-                ensure!(
-                    stopped.as_str() == task_id,
-                    "child continuation policy belongs to another task"
-                );
-                true
-            }
-        };
+        ensure!(
+            state.agent_by_id.contains_key(agent_id),
+            "child identity missing"
+        );
         let Some(execution) = state.execution_by_agent.get_mut(agent_id) else {
             return Ok(None);
         };
@@ -1759,7 +1675,7 @@ impl AgentCoordinator {
             repository.published()?;
         }
         execution.repository.take();
-        if authorization_required {
+        if disposition == AgentSettlementDisposition::Stopped {
             let pending = std::mem::take(&mut execution.pending);
             // The broker terminalizes queued follow-ups in the stop's completion transaction;
             // a follow-up still unfinished here would be stranded behind the stopped task.
@@ -1889,9 +1805,7 @@ impl AgentCoordinator {
         let Some(index) = state.pending_launches.iter().position(|id| {
             state.task_by_id.get(id).is_some_and(|task| {
                 !state.execution_by_agent.contains_key(&task.agent_id)
-                    && state.agent_by_id.get(&task.agent_id).is_some_and(|agent| {
-                        matches!(agent.continuation, AgentContinuationPolicy::Ready)
-                    })
+                    && state.agent_by_id.contains_key(&task.agent_id)
             })
         }) else {
             return Ok(None);
@@ -1995,10 +1909,6 @@ impl AgentCoordinator {
 }
 
 /// Count queued tasks and uncommitted reservations without charging live executions twice.
-/// Report a task queued for launch whose child must be authorized by the user before it runs.
-///
-/// `ready_launch` skips such a task, so nothing launches it until an explicit user admission
-/// acknowledges the child's stopped task.
 fn pending_task_count(state: &AgentStateStore) -> usize {
     state.pending_launches.len()
         + state

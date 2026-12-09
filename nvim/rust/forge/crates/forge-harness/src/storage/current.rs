@@ -1,5 +1,5 @@
 use super::event_store::{
-    admission::{read_id, read_optional_id, row_id},
+    admission::{read_id, read_optional_id},
     state_code::StateCode,
 };
 use super::*;
@@ -32,51 +32,76 @@ pub(crate) struct AdmissionExchange {
     pub(crate) created_at_ms: i64,
 }
 
+impl CurrentExchangeState {
+    /// Capture only the setup hint that may carry into a new ordinary exchange.
+    pub(crate) fn follow_up_check_setup(&self) -> Option<(crate::checks::CheckSetupState, i64)> {
+        let previous = self.latest.as_ref()?;
+        if previous.state == crate::exchange::ExchangeState::Cancelled
+            || previous.disposition != crate::exchange::HistoryDisposition::Current
+        {
+            return None;
+        }
+        previous
+            .check_setup
+            .map(|setup| (setup, previous.created_at_ms))
+    }
+}
+
 pub(crate) struct ExchangeFrontier {
     pub(crate) id: String,
-    pub(crate) state: crate::exchange::ExchangeState,
     pub(crate) turn_count: usize,
     pub(crate) last_turn: Option<crate::provider::TurnAddress>,
 }
 
 impl SqliteStore {
+    pub(in crate::storage) fn read_check_setup(
+        row: &rusqlite::Row<'_>,
+        column: usize,
+    ) -> rusqlite::Result<Option<crate::checks::CheckSetupState>> {
+        use crate::checks::CheckSetupState;
+        match row.get_ref(column)? {
+            rusqlite::types::ValueRef::Null => Ok(None),
+            rusqlite::types::ValueRef::Text(b"discovery") => Ok(Some(CheckSetupState::Discovery)),
+            rusqlite::types::ValueRef::Text(b"reviewed") => Ok(Some(CheckSetupState::Reviewed)),
+            _ => Err(rusqlite::Error::InvalidColumnType(
+                column,
+                "check_setup".to_owned(),
+                row.get_ref(column)?.data_type(),
+            )),
+        }
+    }
+
     /// Read the latest root exchange and its turn boundary without opening its content.
     pub(crate) fn latest_exchange_frontier(
         &self,
         session_id: &str,
     ) -> Result<Option<ExchangeFrontier>> {
-        return self.event_exchange_frontier(session_id);
-    }
-
-    fn event_exchange_frontier(&self, session_id: &str) -> Result<Option<ExchangeFrontier>> {
         let record = self
             .connection
             .query_row(
                 "WITH latest AS (
-                 SELECT id, state FROM exchange
+                 SELECT id FROM exchange
                  WHERE session_id = ?1 AND retracted_at_ms IS NULL
-                 ORDER BY opening_source_event_id DESC LIMIT 1
+                 ORDER BY opened_at_ms DESC, id DESC LIMIT 1
              ), started AS (
                  SELECT turn.id FROM latest JOIN turn ON turn.exchange_id = latest.id
                  WHERE turn.started_at_ms IS NOT NULL
              )
-             SELECT latest.id, latest.state, (SELECT count(*) FROM started),
+             SELECT latest.id, (SELECT count(*) FROM started),
                  (SELECT id FROM started ORDER BY id DESC LIMIT 1)
              FROM latest",
                 [session_id],
                 |row| {
                     Ok((
                         read_id(row, 0)?,
-                        row.get::<_, StateCode<crate::exchange::ExchangeState>>(1)?
-                            .0,
-                        row.get::<_, i64>(2)?,
-                        read_optional_id(row, 3)?,
+                        row.get::<_, i64>(1)?,
+                        read_optional_id(row, 2)?,
                     ))
                 },
             )
             .optional()?;
         record
-            .map(|(id, state, turn_count, last_turn)| {
+            .map(|(id, turn_count, last_turn)| {
                 let last_turn = last_turn
                     .map(|turn_id| {
                         let turn_id = forge_provider_api::TurnId::new(turn_id)?;
@@ -94,7 +119,6 @@ impl SqliteStore {
                     .transpose()?;
                 Ok(ExchangeFrontier {
                     id,
-                    state,
                     turn_count: usize::try_from(turn_count)?,
                     last_turn,
                 })
@@ -143,39 +167,16 @@ impl SqliteStore {
         Ok(state)
     }
 
-    /// Check whether retained conversation history follows this exchange for the same agent.
-    pub(crate) fn has_later_current_exchange(&self, exchange: &Exchange) -> Result<bool> {
-        return Ok(self.connection.query_row(
-            "SELECT EXISTS (
-                    SELECT 1 FROM exchange AS candidate
-                    WHERE candidate.session_id = ?1
-                       AND candidate.history_disposition = 0
-                       AND candidate.retracted_at_ms IS NULL
-                       AND candidate.opening_source_event_id > (
-                           SELECT opening_source_event_id FROM exchange
-                           WHERE id = ?2 AND session_id = ?1
-                       )
-                 )",
-            params![exchange.session_id, row_id(&exchange.id)?],
-            |row| row.get(0),
-        )?);
-    }
-
     /// Check automatic naming eligibility without loading root content or output.
     pub(crate) fn has_current_root_exchange(&self, session_id: &str) -> Result<bool> {
-        return Ok(self.connection.query_row(
+        Ok(self.connection.query_row(
             "SELECT EXISTS (
                     SELECT 1 FROM exchange WHERE session_id = ?1 AND history_disposition = 0
                     AND retracted_at_ms IS NULL
                  )",
             [session_id],
             |row| row.get(0),
-        )?);
-    }
-
-    /// Read the exact exchange header that authorizes delivery of a completed check result.
-    pub(crate) fn accepts_check_result(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        self.event_accepts_check_result(session_id, exchange_id)
+        )?)
     }
 
     pub(crate) fn latest_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
@@ -184,15 +185,15 @@ impl SqliteStore {
                 .connection
                 .query_row(
                     "SELECT id FROM exchange WHERE session_id = ?1 AND retracted_at_ms IS NULL
-                     ORDER BY opening_source_event_id DESC LIMIT 1",
+                     ORDER BY opened_at_ms DESC, id DESC LIMIT 1",
                     [session_id],
                     |row| read_id(row, 0),
                 )
                 .optional()?;
-            return match id {
+            match id {
                 Some(id) => self.load_event_exchange(&id),
                 None => Ok(None),
-            };
+            }
         };
         if self.connection.is_autocommit() {
             self.read_snapshot(read)
@@ -206,14 +207,12 @@ impl SqliteStore {
         session_id: &str,
         state: crate::exchange::ExchangeState,
     ) -> Result<Option<Exchange>> {
-        let read = || {
-            return match self.exchange_id_in_state(session_id, state)? {
-                Some(id) if state == crate::exchange::ExchangeState::Finalizing => {
-                    self.load_event_exchange_metadata(&id)
-                }
-                Some(id) => self.load_event_exchange(&id),
-                None => Ok(None),
-            };
+        let read = || match self.exchange_id_in_state(session_id, state)? {
+            Some(id) if state == crate::exchange::ExchangeState::Finalizing => {
+                self.load_event_exchange_metadata(&id)
+            }
+            Some(id) => self.load_event_exchange(&id),
+            None => Ok(None),
         };
         if self.connection.is_autocommit() {
             self.read_snapshot(read)
@@ -228,33 +227,34 @@ impl SqliteStore {
         session_id: &str,
         state: crate::exchange::ExchangeState,
     ) -> Result<Option<String>> {
-        return Ok(self
+        Ok(self
             .connection
             .query_row(
                 "SELECT id FROM exchange WHERE session_id = ?1 AND state = ?2
-                 AND retracted_at_ms IS NULL ORDER BY opening_source_event_id LIMIT 1",
+                 AND retracted_at_ms IS NULL ORDER BY opened_at_ms, id LIMIT 1",
                 params![session_id, StateCode(state)],
                 |row| read_id(row, 0),
             )
-            .optional()?);
+            .optional()?)
     }
 
     pub(crate) fn pending_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
-        return self.read_snapshot(|| {
-            match self.event_latest_interaction_elicitation(session_id)? {
+        self.read_snapshot(
+            || match self.event_latest_interaction_elicitation(session_id)? {
                 Some((id, _)) => self.load_exchange(&id),
                 None => Ok(None),
-            }
-        });
+            },
+        )
     }
 
     fn read_current_exchange_state(&self, session_id: &str) -> Result<CurrentExchangeState> {
         let latest = self
             .connection
             .query_row(
-                "SELECT id, state, history_disposition, opened_at_ms FROM exchange
+                "SELECT id, state, history_disposition, opened_at_ms,
+                    CASE WHEN close_cause IS NOT 'stopped' THEN check_setup END FROM exchange
              WHERE session_id = ?1 AND retracted_at_ms IS NULL
-             ORDER BY opening_source_event_id DESC LIMIT 1",
+             ORDER BY opened_at_ms DESC, id DESC LIMIT 1",
                 [session_id],
                 |row| {
                     Ok(AdmissionExchange {
@@ -265,13 +265,13 @@ impl SqliteStore {
                         disposition: row
                             .get::<_, StateCode<crate::exchange::HistoryDisposition>>(2)?
                             .0,
-                        check_setup: None,
+                        check_setup: Self::read_check_setup(row, 4)?,
                         created_at_ms: row.get(3)?,
                     })
                 },
             )
             .optional()?;
         let pending = self.event_waiting_exchanges(session_id)?.pop();
-        return Ok(CurrentExchangeState { latest, pending });
+        Ok(CurrentExchangeState { latest, pending })
     }
 }

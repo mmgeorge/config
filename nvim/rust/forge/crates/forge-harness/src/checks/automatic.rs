@@ -115,7 +115,10 @@ impl AutomaticChecks {
             {
                 return Ok(Some(prompt.clone()));
             }
-            self.blocked = Some("Automatic repair stopped: the same checks reported the same failures again.".into());
+            self.blocked = Some(
+                "Automatic repair stopped: the same checks reported the same failures again."
+                    .into(),
+            );
             self.save()?;
             return Ok(None);
         }

@@ -148,8 +148,6 @@ impl PendingPlanAcceptance {
 }
 
 struct PendingReconnect {
-    cursor: Option<super::publication::PublicationSequence>,
-    limit: std::num::NonZeroU16,
     reply: oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>,
 }
 
@@ -260,10 +258,9 @@ impl ExchangeDriver {
             }
             // A running turn may hold the broker for its whole duration. Reconnect then reads the
             // committed state with the last published runtime metadata instead of waiting.
-            // The capture reads history and the publication outbox, so it runs on the blocking pool.
+            // The capture may read saved history, so it runs on the blocking pool.
             let capture_broker = broker.clone();
             let capture_services = services.clone();
-            let (cursor, limit) = (request.cursor, request.limit);
             let span = tracing::Span::current();
             let result = tokio::task::spawn_blocking(move || {
                 let _entered = span.enter();
@@ -273,8 +270,6 @@ impl ExchangeDriver {
                         Err(_) => capture_services.observer.client_snapshot(),
                     },
                     &capture_services,
-                    cursor,
-                    limit,
                 )
             })
             .await
@@ -292,13 +287,12 @@ impl ExchangeDriver {
                 self.reconnect_requests.push_front(request);
                 return;
             }
-            let cursor = request.cursor;
             let observed = request.reply.send(result).is_ok();
             trace.record(
                 session,
                 "exchange.reconnect.snapshot",
                 serde_json::json!({
-                    "update_step":step,"observed":observed,"after":cursor,
+                    "update_step":step,"observed":observed,
                 }),
             );
             return;
@@ -327,33 +321,10 @@ impl ExchangeDriver {
             ..
         } = &env;
         self.child_sender.get_or_init(|| services.children.sender());
-        match services.check_inbox.snapshot() {
-            Ok(snapshot) => {
-                for message in snapshot.messages {
-                    if let crate::input::InputPurpose::CheckResult {
-                        exchange_id,
-                        run_id,
-                    } = &message.purpose
-                    {
-                        tracing::info!(target: "forge::harness", event_name = "check_result.recovered",
-                            session_id, exchange_id, run_id, input_id = message.id,
-                            delivery = ?message.delivery(), submission_id = message.submission_id(),
-                            "Recovered internal check delivery");
-                    }
-                }
-            }
-            Err(error) => self.startup_fail(services, "Recover check result inbox", &error),
-        }
         self.commands
             .bind_publications(services.publications.clone());
         let (check_sender, check_events) = crate::checks::owner::CheckOwnerSender::channel();
         let mut state = DriverState::new(services, check_events, check_runs);
-        if let Err(error) = state
-            .check_runs
-            .recover_retired_inputs(&services.check_inbox)
-        {
-            self.startup_fail(services, "Recover retired check inputs", &error);
-        }
         let mut closed = false;
         let mut step = 0_u64;
         let mut continuing_event_phase = false;
@@ -975,7 +946,6 @@ enum DriverWake {
     QuestionWait,
     BrokerAvailable,
     QuestionInput,
-    CheckResult,
     Publication,
     InputDelivery(InputDeliveryTarget, InputDeliveryEvent),
     InputCollected(Option<Result<CollectedInput, tokio::task::JoinError>>),
@@ -1162,69 +1132,51 @@ fn notify_input_offer(
 }
 
 /// Publish task state without turning a lost notification into a failed task mutation or native effect.
-fn publish_task_state(
-    _messages: Option<&MessageSender>,
-    services: &OwnerServices,
-    trace: &TraceStore,
-    session: &str,
-    command: &CommandId,
-    step: u64,
-) {
-    if let Err(error) = publish_session_snapshot(services, session) {
-        trace.record(session, "exchange.command.publication_failed", serde_json::json!({"command_id":command.as_str(),"source":"task_commit","update_step":step,"reason":error.to_string()}));
+async fn publish_task_state(env: &DriverEnv, command: &CommandId, step: u64) {
+    if let Err(error) = publish_session_snapshot(env).await {
+        env.trace.record(&env.session_id, "exchange.command.publication_failed", serde_json::json!({"command_id":command.as_str(),"source":"task_commit","update_step":step,"reason":error.to_string()}));
     }
 }
 
 /// Publish task state that native input acceptance committed outside any caller command.
-fn publish_task_snapshot(
-    _messages: Option<&MessageSender>,
-    services: &OwnerServices,
-    trace: &TraceStore,
-    session: &str,
-    step: u64,
-) {
-    if let Err(error) = publish_session_snapshot(services, session) {
-        trace.record(session, "exchange.input_receipt.publication_failed", serde_json::json!({"source":"task_acceptance","update_step":step,"reason":error.to_string()}));
+async fn publish_task_snapshot(env: &DriverEnv, step: u64) {
+    if let Err(error) = publish_session_snapshot(env).await {
+        env.trace.record(&env.session_id, "exchange.input_receipt.publication_failed", serde_json::json!({"source":"task_acceptance","update_step":step,"reason":error.to_string()}));
     }
 }
 
 /// Publish the committed session snapshot with any timeline presentation patch it implies.
-fn publish_session_snapshot(services: &OwnerServices, session: &str) -> Result<()> {
-    let retained = services
-        .presentation
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-        .live_root_exchange_ids();
-    let events = services
-        .observer
-        .owned_snapshot(&retained, |store, snapshot| {
-            let mut events = vec![forge_protocol::message::SessionEvent {
-                session_id: session.into(),
-                event: "session_changed".into(),
-                payload: serde_json::json!({"snapshot":&snapshot}),
-            }];
-            let patch = services
-                .presentation
-                .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                .reconcile_with_status_thoughts(
-                    store,
-                    snapshot.timeline,
-                    services
-                        .observer
-                        .status_thoughts
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    snapshot.retired_task_notices,
-                )?;
-            if !patch.is_empty() {
-                events.push(forge_protocol::message::SessionEvent {
-                    session_id: session.into(),
-                    event: "document_changed".into(),
-                    payload: patch.notification(),
-                });
-            }
-            Ok(events)
-        })?;
+async fn publish_session_snapshot(env: &DriverEnv) -> Result<()> {
+    let services = &env.services;
+    let session = &env.session_id;
+    let (snapshot, patch) = {
+        let broker = env.broker.lock().await;
+        let snapshot = services.observer.publish_resident(&broker)?;
+        let checks = services.checks.snapshot()?.status;
+        let patch = services
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .publish_resident_tasks(
+                &services.observer.admission,
+                snapshot.status.clone(),
+                checks,
+                snapshot.status_thoughts,
+            )?;
+        (snapshot, patch)
+    };
+    let mut events = vec![forge_protocol::message::SessionEvent {
+        session_id: session.clone(),
+        event: "session_changed".into(),
+        payload: serde_json::json!({"snapshot":&snapshot}),
+    }];
+    if !patch.is_empty() {
+        events.push(forge_protocol::message::SessionEvent {
+            session_id: session.clone(),
+            event: "document_changed".into(),
+            payload: patch.notification(),
+        });
+    }
     services.publications.publish_batch(events)?;
     Ok(())
 }
@@ -1255,41 +1207,6 @@ fn publish_input_observation(
     session: &str,
     step: u64,
 ) {
-    let internal = update
-        .upsert
-        .iter()
-        .map(|message| message.id.as_str())
-        .chain(update.removed.iter().map(String::as_str))
-        .chain(update.retracted.as_deref())
-        .map(|id| services.check_inbox.owns(id))
-        .collect::<Result<Vec<_>>>();
-    let internal = match internal {
-        Ok(owned) => owned.into_iter().any(|owned| owned),
-        Err(error) => {
-            tracing::error!(target: "forge::harness", event_name = "check_result.publication_failed",
-                session_id = session, %error, "Cannot classify result delivery update");
-            return;
-        }
-    };
-    if internal {
-        for message in &update.upsert {
-            if let crate::input::InputPurpose::CheckResult {
-                exchange_id,
-                run_id,
-            } = &message.purpose
-            {
-                tracing::info!(target: "forge::harness", event_name = "check_result.delivery_changed",
-                    session_id = session, exchange_id, run_id, input_id = message.id,
-                    delivery = ?message.delivery(), submission_id = message.submission_id(), error = message.error(),
-                    "Check result delivery state changed");
-            }
-        }
-        for id in &update.removed {
-            tracing::info!(target: "forge::harness", event_name = "check_result.settled",
-                session_id = session, input_id = id, "Check result delivery settled");
-        }
-        return;
-    }
     let published = (|| -> Result<()> {
         let payload = serde_json::to_value(update)?;
         retain_publication(
@@ -1615,6 +1532,7 @@ enum ForegroundRetirement {
     /// child agents, whose sessions a root interrupt does not reach.
     Stop {
         interrupt: bool,
+        background_interrupt: Option<Box<crate::provider::InvocationScope>>,
         engine: Option<Arc<crate::provider::session_execution::SessionExecution>>,
         provider: Arc<crate::provider::Provider>,
         settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
@@ -1679,6 +1597,7 @@ async fn collect_failed_foreground(
         match retirement {
             ForegroundRetirement::Stop {
                 interrupt,
+                background_interrupt,
                 engine: root_engine,
                 provider,
                 children,
@@ -1701,6 +1620,9 @@ async fn collect_failed_foreground(
                     let step = std::sync::atomic::AtomicUsize::new(0);
                     let reached =
                         || STOP_INTERRUPT_STEPS[step.load(std::sync::atomic::Ordering::Relaxed)];
+                    let invocation = invocation.or_else(|| {
+                        Some((root_engine.as_ref()?.clone(), Ok(Some(background_interrupt.as_deref()?.clone()))))
+                    });
                     let (outcome, error) = match invocation {
                         Some((engine, Ok(Some(scope)))) => {
                             trace.record(
@@ -1714,7 +1636,11 @@ async fn collect_failed_foreground(
                                 let release =
                                     engine.abandon_exchange(scope.exchange_id.clone()).await?;
                                 advance();
-                                engine.cancel_exchange(scope).await?;
+                                if let Some(background_scope) = background_interrupt {
+                                    provider.collect_invocation(*background_scope).await?;
+                                } else {
+                                    engine.cancel_exchange(scope).await?;
+                                }
                                 advance();
                                 release.released().await?;
                                 advance();
@@ -1850,36 +1776,39 @@ async fn collect_failed_foreground(
                         }
                     }));
                 let terminated = tokio::time::timeout(STOP_TERMINATION_DEADLINE, async {
-                    tokio::join!(provider.session_terminate_native(&owner), child_cleanup)
+                    let (root, results) = tokio::join!(provider.session_terminate_native(&owner), child_cleanup);
+                    let mut errors: Vec<_> = root.err().into_iter().collect();
+                    for (owner, retry_task, native, approvals) in results {
+                        if native.is_ok()
+                            && let Some(task) = retry_task
+                        {
+                            collected_children.push((owner, task));
+                        }
+                        errors.extend(native.err());
+                        errors.extend(approvals.err());
+                    }
+                    let mut errors = errors.into_iter();
+                    if let Some(primary) = errors.next() {
+                        return Err(crate::provider::ProviderError::Combined {
+                            primary: Box::new(primary),
+                            secondary: errors.collect(),
+                        });
+                    }
+                    // Native termination can finish before the child worker's result reaches
+                    // the owner. Keep the parent close behind those durable child settlements.
+                    quiescence.wait_for_child_settlement().await
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 })
                 .await;
                 drop(quiescence);
-                let Ok((root, results)) = terminated else {
-                    return Err(crate::provider::ProviderError::Failure(
+                terminated.unwrap_or_else(|_| {
+                    Err(crate::provider::ProviderError::Failure(
                         forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::ThreadClose,
                             forge_provider_api::ProviderFailureKind::Timeout,
                         ),
-                    ));
-                };
-                let mut errors: Vec<_> = root.err().into_iter().collect();
-                for (owner, retry_task, native, approvals) in results {
-                    if native.is_ok()
-                        && let Some(task) = retry_task
-                    {
-                        collected_children.push((owner, task));
-                    }
-                    errors.extend(native.err());
-                    errors.extend(approvals.err());
-                }
-                let mut errors = errors.into_iter();
-                if let Some(primary) = errors.next() {
-                    return Err(crate::provider::ProviderError::Combined {
-                        primary: Box::new(primary),
-                        secondary: errors.collect(),
-                    });
-                }
-                Ok(())
+                    ))
+                })
             }
             ForegroundRetirement::Interrupt => {
                 if let Some((engine, scope)) = invocation
@@ -2018,17 +1947,15 @@ enum ForegroundProgress {
 #[derive(Clone, Copy)]
 enum SteeringAdmission {
     Open,
-    HistoricalCheck,
     Parked,
     Closed,
 }
 
 impl SteeringAdmission {
-    /// Keep ordinary follow-ups queued while an older check consumes its own results.
+    /// Keep ordinary follow-ups queued while the resident exchange waits for a check result.
     fn admits(self, purpose: &crate::input::InputPurpose) -> bool {
         match self {
             Self::Open => true,
-            Self::HistoricalCheck => !matches!(purpose, crate::input::InputPurpose::User),
             Self::Parked => matches!(purpose, crate::input::InputPurpose::CheckResult { .. }),
             Self::Closed => false,
         }
@@ -2045,10 +1972,6 @@ impl From<Option<&ActiveTurn>> for SteeringAdmission {
             Self::Parked
         } else if foreground.is_some_and(|runtime| !runtime.transaction.accepts_steering()) {
             Self::Closed
-        } else if foreground.is_some_and(|runtime| {
-            matches!(&runtime.transaction, TurnTransaction::Running { transaction, .. } if transaction.historical_check)
-        }) {
-            Self::HistoricalCheck
         } else {
             Self::Open
         }
@@ -2068,6 +1991,10 @@ enum ForegroundEffectGate {
     CollectionOnly,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Both publication payloads are already owned by the driver. Queue them without allocating a second envelope."
+)]
 enum Publication {
     Effect(ForegroundJob),
     Forward(ForegroundSignal),

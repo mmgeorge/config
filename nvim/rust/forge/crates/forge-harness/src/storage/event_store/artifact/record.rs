@@ -216,6 +216,30 @@ pub(in crate::storage::event_store) fn reference_record(
         );
         return Ok(existing.artifact);
     }
+    reference_insert(
+        connection,
+        scope,
+        ordinal,
+        serialized_details.as_deref(),
+        content,
+    )
+}
+
+/// Write content metadata and its new reference at the addressed owner and ordinal.
+///
+/// The caller owns the transaction and has established that this reference is new.
+/// A duplicate ordinal fails and the caller rolls back the transaction.
+pub(in crate::storage::event_store) fn reference_insert(
+    connection: &Connection,
+    scope: ReferenceScope<'_>,
+    ordinal: i64,
+    details: Option<&str>,
+    content: ArtifactContent,
+) -> Result<Artifact> {
+    ensure!(
+        !connection.is_autocommit(),
+        "artifact writes require an owner transaction"
+    );
     let artifact = artifact_insert(connection, content)?;
     connection.execute(
         "INSERT INTO artifact_reference (owner_kind, owner_id, role, ordinal, artifact_id, details)
@@ -226,7 +250,7 @@ pub(in crate::storage::event_store) fn reference_record(
             scope.role,
             ordinal,
             artifact.id,
-            serialized_details
+            details
         ],
     )?;
     Ok(artifact)
@@ -263,12 +287,15 @@ pub(in crate::storage::event_store) fn checkpoint_put(
         "checkpoint writes require an owner transaction"
     );
     let id = checkpoint_identity(manifest)?;
-    if checkpoint_manifest(connection, &id)?.is_none() {
-        let artifact = artifact_put(connection, objects, &serde_json::to_vec(manifest)?)?;
-        connection.execute(
-            "INSERT INTO checkpoint (id, manifest_artifact_id) VALUES (?1, ?2)",
-            params![id, artifact.id],
-        )?;
+    let artifact = artifact_put(connection, objects, &serde_json::to_vec(manifest)?)?;
+    let inserted = connection.execute(
+        "INSERT INTO checkpoint (id, manifest_artifact_id) VALUES (?1, ?2)
+         ON CONFLICT(id) DO NOTHING",
+        params![id, artifact.id],
+    )?;
+    if inserted == 0 {
+        // A prior capture of the same workspace state still owns its original manifest.
+        connection.execute("DELETE FROM artifact WHERE id = ?1", [artifact.id])?;
     }
     Ok(id)
 }
@@ -438,7 +465,7 @@ mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v109.sql"))?;
+        connection.execute_batch(include_str!("../schema_v110.sql"))?;
         Ok(connection)
     }
 }

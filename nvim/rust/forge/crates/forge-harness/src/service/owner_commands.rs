@@ -53,12 +53,18 @@ pub(super) async fn apply(
     };
     let references = crate::attachment::format_source_references(&attachments);
     let mut operation = agent_operation(method, request)?;
-    let selection: Option<crate::agent::AgentPromptSelection> = request.params.get("selection")
+    let selection: Option<crate::agent::AgentPromptSelection> = request
+        .params
+        .get("selection")
         .cloned()
         .map(serde_json::from_value)
         .transpose()?;
     ensure!(
-        selection.is_none() || matches!(&operation, Some(AgentOperation::Spawn(_) | AgentOperation::Followup { .. })),
+        selection.is_none()
+            || matches!(
+                &operation,
+                Some(AgentOperation::Spawn(_) | AgentOperation::Followup { .. })
+            ),
         "model settings apply to a child assignment"
     );
     let previous = controller.exchange_owner.command_status(id.clone()).await?;
@@ -83,11 +89,15 @@ pub(super) async fn apply(
         command
     } else if let Some(operation) = operation {
         crate::attachment::validate_source_references(&attachments)?;
-        Command::Agent(AgentCommand::capture(
-            operation,
-            &controller.agent_coordinator,
-            request.params["task_id"].as_str(),
-        )?.with_selection(selection).with_authored_text(authored))
+        Command::Agent(
+            AgentCommand::capture(
+                operation,
+                &controller.agent_coordinator,
+                request.params["task_id"].as_str(),
+            )?
+            .with_selection(selection)
+            .with_authored_text(authored),
+        )
     } else {
         let command = capture_rollback(controller, method, request).await?;
         Command::Rollback(controller.broker.lock().await.capture_rollback(&command)?)
@@ -135,8 +145,12 @@ pub(super) async fn apply(
 
 /// Decode agent aliases without consulting mutable child ownership.
 fn agent_operation(method: RuntimeMethod, request: &Request) -> Result<Option<AgentOperation>> {
-    let prompt = || request.params["message"].as_str().map(str::to_owned)
-        .context("owner command requires message");
+    let prompt = || {
+        request.params["message"]
+            .as_str()
+            .map(str::to_owned)
+            .context("owner command requires message")
+    };
     Ok(match method {
         RuntimeMethod::SessionAgentStart => {
             let mut params = request.params.clone();
@@ -178,23 +192,47 @@ async fn prepare_agent_body(
         _ => return Ok(None),
     };
     let authored_retry = append_agent_sources(authored.to_owned(), references);
-    let expanded = if expand_skill && matches!(crate::provider::parse_user_input(authored), forge_provider_api::PromptInput::Skill { .. }) {
+    let expanded = if expand_skill
+        && matches!(
+            crate::provider::parse_user_input(authored),
+            forge_provider_api::PromptInput::Skill { .. }
+        ) {
         let owner = controller.observer.session_id();
         let (destination, provider) = match &*operation {
-            AgentOperation::Spawn(spawn) => (owner.to_owned(), controller.agent_provider_factory.profile_provider(spawn.profile.as_deref())?),
+            AgentOperation::Spawn(spawn) => (
+                owner.to_owned(),
+                controller
+                    .agent_provider_factory
+                    .profile_provider(spawn.profile.as_deref())?,
+            ),
             AgentOperation::Message { target, .. } | AgentOperation::Followup { target, .. } => {
                 let child = controller.agent_coordinator.resolve(target)?;
-                (child.id, child.selection.context("managed child has no skill catalog")?.provider)
+                (
+                    child.id,
+                    child
+                        .selection
+                        .context("managed child has no skill catalog")?
+                        .provider,
+                )
             }
             _ => unreachable!("only child prompt operations have authored text"),
         };
         let workspace = &controller.catalog_request.read().await.workspace;
-        Some(crate::skill::expand_text_prompt(&controller.data_root, workspace, &destination, provider.as_str(), authored)?)
+        Some(crate::skill::expand_text_prompt(
+            &controller.data_root,
+            workspace,
+            &destination,
+            provider.as_str(),
+            authored,
+        )?)
     } else {
         None
     };
     let (body, authored_retry) = match expanded {
-        Some(expanded) => (append_agent_sources(expanded, references), Some(authored_retry)),
+        Some(expanded) => (
+            append_agent_sources(expanded, references),
+            Some(authored_retry),
+        ),
         None => (authored_retry, None),
     };
     match operation {

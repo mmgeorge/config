@@ -4,14 +4,15 @@ use forge_protocol::{message::SessionEvent, outbound::MessageSender};
 use tokio::time::Instant;
 
 use super::services::OwnerServices;
-use crate::input::{InputIntent, InputMessage, InputPurpose};
+use crate::{
+    input::{InputIntent, InputMessage, InputPurpose},
+    storage::pending_messages::{PendingPayload, PendingSource, QuestionSource},
+};
 
-/// Report which question revision and receipts the owner reconciled.
+/// Report which question revision the owner reconciled.
 pub(crate) struct QuestionInputProgress {
     /// Current committed question-list revision after this update step.
     pub(crate) revision: u64,
-    /// Number of accepted replies removed from the outbox during recovery.
-    pub(crate) acknowledged: usize,
 }
 
 /// Retain automatic question scheduling and notification deduplication on the exchange owner.
@@ -89,45 +90,6 @@ impl QuestionInputs {
         services: &OwnerServices,
         messages: Option<&MessageSender>,
     ) -> Result<QuestionInputProgress, QuestionInputError> {
-        let mut acknowledged = 0;
-        for message in services
-            .questions
-            .outbox()
-            .map_err(QuestionInputError::QuestionState)?
-        {
-            let record = services
-                .submissions
-                .latest_input_record(services.observer.session_id(), &message.id)
-                .map_err(QuestionInputError::InputState)?;
-            if record.is_some_and(|record| {
-                matches!(
-                    record.delivery,
-                    crate::provider::submission::SendAttemptState::Accepted { .. }
-                )
-            }) {
-                services
-                    .questions
-                    .admitted(&message.id)
-                    .map_err(QuestionInputError::QuestionState)?;
-                acknowledged += 1;
-            }
-        }
-        for message in services
-            .questions
-            .clarification_outbox()
-            .map_err(QuestionInputError::QuestionState)?
-        {
-            if directed_delivery_settled(services, &message.id)
-                .map_err(QuestionInputError::InputState)?
-                || !delivery_is_current(services, &message, false)
-                    .map_err(QuestionInputError::QuestionState)?
-            {
-                services
-                    .questions
-                    .retire_targeted_clarification(&message.id)
-                    .map_err(QuestionInputError::QuestionState)?;
-            }
-        }
         if let Some(input) = services
             .questions
             .explicit_continuation()
@@ -166,10 +128,7 @@ impl QuestionInputs {
             )?;
             self.published_revision = Some(revision);
         }
-        Ok(QuestionInputProgress {
-            revision,
-            acknowledged,
-        })
+        Ok(QuestionInputProgress { revision })
     }
 }
 
@@ -191,51 +150,77 @@ pub(super) fn pending_reply(
     active: Option<&crate::provider::InvocationScope>,
     in_flight: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Option<InputMessage>> {
-    use crate::provider::submission::SendAttemptState;
-    let outbox = services.questions.outbox_for_delivery(active.is_some())?;
-    if outbox.is_empty() {
-        return Ok(None);
-    }
-    let task = services.tasks.current()?;
-    for message in outbox {
+    use forge_provider_api::forge::TurnKind;
+
+    for message in services.pending.snapshot() {
         if in_flight(&message.id)
-            || message.task_id.as_deref().is_some_and(|task_id| {
-                task.as_ref()
-                    .is_none_or(|current| current.id.as_str() != task_id)
-            })
+            || services.pending.awaits_tool_confirmation(&message.id)
+            || !pending_delivery_ready(services, &message.id, active)?
         {
             continue;
         }
-        let receipt = services
-            .submissions
-            .latest_input_record(services.observer.session_id(), &message.id)?;
-        if receipt.is_some_and(|record| match record.delivery {
-            SendAttemptState::Sending { .. }
-            | SendAttemptState::Accepted { .. }
-            | SendAttemptState::Discarded => true,
-            SendAttemptState::Cancelled => match record.steering_target() {
-                Some((scope, _)) => Some(scope) == active,
-                None => !record.returns_to_queue(),
-            },
-            SendAttemptState::Prepared => false,
+        let payload = message.decode()?;
+        if matches!(&payload, PendingPayload::ManagedMessage(_)) {
+            continue;
+        }
+        let (input, source) = payload.into_input_and_source()?;
+        let PendingSource::Question(QuestionSource {
+            exchange_ids,
+            task_id,
+            message_kind,
+            text,
+        }) = source
+        else {
+            continue;
+        };
+        if services.questions.pending_reply_waits_for_turn(
+            &exchange_ids,
+            active.map(|scope| scope.exchange_id.as_str()),
+        ) {
+            continue;
+        }
+        if let Some(owner) = &task_id
+            && services
+                .tasks
+                .current()?
+                .as_ref()
+                .is_none_or(|task| task.id.as_str() != owner)
+        {
+            continue;
+        }
+        let (reply, additional_replies) = match input.turn().kind() {
+            TurnKind::QuestionResponse { response } => (response, &[][..]),
+            TurnKind::QuestionBatch { responses } => responses
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("pending question reply batch is empty"))?,
+            _ => anyhow::bail!("pending question reply has a different provider input kind"),
+        };
+        let question_id = reply.question_id.clone().try_into()?;
+        if services.questions.has_live_wait(&question_id) {
+            continue;
+        }
+        if additional_replies.iter().any(|reply| {
+            crate::question::QuestionId::try_from(reply.question_id.clone())
+                .is_ok_and(|id| services.questions.has_live_wait(&id))
         }) {
             continue;
         }
-        return Ok(Some(InputMessage::queued(crate::input::InputDraft {
-            id: message.id,
-            text: message.text,
+        let offer = InputMessage::queued(crate::input::InputDraft {
+            id: message.id.clone(),
+            text,
             purpose: InputPurpose::Question {
-                content_revision: Some(message.reply.revision),
-                question_id: message.question_id,
-                task_id: message.task_id,
-                message_kind: message.kind,
-                reply: message.reply,
-                additional_replies: message.additional_replies,
+                content_revision: Some(reply.revision),
+                question_id,
+                task_id,
+                message_kind,
+                reply: reply.clone(),
+                additional_replies: additional_replies.to_vec(),
             },
             attachments: Vec::new(),
             config: None,
             intent: InputIntent::Auto,
-        })));
+        });
+        return Ok(Some(offer.with_turn(input.turn().clone())));
     }
     Ok(None)
 }
@@ -246,22 +231,15 @@ pub(super) fn delivery_is_current(
     message: &InputMessage,
     direct: bool,
 ) -> anyhow::Result<bool> {
+    if direct && services.pending.contains(&message.id) {
+        return Ok(true);
+    }
     if direct && matches!(message.purpose, InputPurpose::Question { .. }) {
         return Ok(services
             .questions
             .outbox()?
             .iter()
             .any(|reply| reply.id == message.id));
-    }
-    if direct
-        && matches!(message.purpose, InputPurpose::Clarification { .. })
-        && !services
-            .questions
-            .clarification_outbox()?
-            .iter()
-            .any(|entry| entry.id == message.id)
-    {
-        return Ok(false);
     }
     if direct
         && matches!(
@@ -288,14 +266,53 @@ pub(super) fn delivery_is_current(
 pub(super) fn pending_clarification(
     services: &OwnerServices,
 ) -> anyhow::Result<Option<InputMessage>> {
-    for message in services.questions.clarification_outbox()? {
-        if directed_delivery_ready(services, &message.id)?
+    for pending in services.pending.snapshot() {
+        let payload = pending.decode()?;
+        if matches!(&payload, PendingPayload::ManagedMessage(_)) {
+            continue;
+        }
+        let (input, source) = payload.into_input_and_source()?;
+        let PendingSource::Clarification { target, text, .. } = source else {
+            continue;
+        };
+        let message = InputMessage::queued(crate::input::InputDraft {
+            id: pending.id.clone(),
+            text,
+            purpose: InputPurpose::Clarification { target },
+            attachments: Vec::new(),
+            config: None,
+            intent: InputIntent::Auto,
+        })
+        .with_turn(input.turn().clone());
+        if pending_delivery_ready(services, &message.id, None)?
             && delivery_is_current(services, &message, false)?
         {
             return Ok(Some(message));
         }
     }
     Ok(None)
+}
+
+/// Check whether a committed pending row can be offered through this live invocation.
+pub(super) fn pending_delivery_ready(
+    services: &OwnerServices,
+    id: &str,
+    active: Option<&crate::provider::InvocationScope>,
+) -> anyhow::Result<bool> {
+    use crate::provider::submission::SendAttemptState;
+    Ok(services
+        .submissions
+        .latest_input_record(services.observer.session_id(), id)?
+        .is_none_or(|record| match record.delivery {
+            SendAttemptState::Prepared => true,
+            SendAttemptState::Cancelled => match record.steering_target() {
+                Some((scope, _)) => Some(scope) != active,
+                None => record.returns_to_queue(),
+            },
+            SendAttemptState::Sending { .. }
+            | SendAttemptState::Accepted { .. }
+            | SendAttemptState::Discarded => false,
+        }))
 }
 
 /// Build the reserved question continuation only while its original source still owns it.
@@ -359,14 +376,24 @@ pub(super) fn pending_continuation(
     else {
         return Ok(None);
     };
-    let original = crate::storage::HistoryReader::current(&services.root)
-        .map_err(QuestionInputError::SourceState)?
-        .load_exchange(&exchange)
-        .map_err(QuestionInputError::SourceState)?
-        .ok_or(QuestionInputError::SourceMissing)?;
+    let session_id = services.observer.session_id();
+    let resident = services
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+        .resident_exchange(&exchange)
+        .filter(|source| source.session_id == session_id)
+        .map(|source| source.prompt.clone());
+    let original = match resident {
+        Some(prompt) => prompt,
+        None => crate::storage::HistoryReader::current(&services.root)
+            .and_then(|reader| reader.exchange_opening_prompt(session_id, &exchange))
+            .map_err(QuestionInputError::SourceState)?
+            .ok_or(QuestionInputError::SourceMissing)?,
+    };
     let turn = forge_provider_api::forge::TurnInput::new(
         forge_provider_api::forge::TurnKind::QuestionsResolved {
-            original: crate::provider::parse_user_input(&original.prompt),
+            original: crate::provider::parse_user_input(&original),
         },
     );
     Ok(Some(

@@ -97,6 +97,7 @@ impl AgentRuntime {
             stream: None,
             owner: owner.clone(),
             native_outcome: None,
+            saw_background: false,
         };
         // Retain the engine through collection, as the dispatch loop's owner did before.
         let mut retained_engine = None;
@@ -278,8 +279,17 @@ impl AgentRuntime {
                 );
                 request.submission = None;
                 request.recovered_input = Default::default();
+                request.pending_message_ids.clear();
             }
         };
+        if output.is_ok()
+            && events.saw_background
+            && let Err(error) = self
+                .wait_for_background_terminals(&owner, &mut events)
+                .await
+        {
+            preserve_child_failure(&mut output, error);
+        }
         drop(self.lsp_lease.take());
         // Read identity already published by open or the ordered binding stream.
         let retained = self.provider.retained_session_id(&owner).await;
@@ -340,6 +350,40 @@ impl AgentRuntime {
             .await;
         drop(retained_engine);
         delivered
+    }
+
+    /// Keep the ordered child stream moving until its broker commits terminal exits or Stop wins.
+    async fn wait_for_background_terminals(
+        &self,
+        owner: &ThreadOwner,
+        events: &mut ChildObservation,
+    ) -> Result<()> {
+        let mut cancelled = self.cancellation.clone();
+        let (ready, settled) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(AgentCommand::AwaitBackgroundTerminals {
+                owner: self.assignment_owner.clone(),
+                task_id: self.task_id.clone(),
+                ready,
+            })
+            .await?;
+        let stopped = async { cancelled.wait_for(|stopped| *stopped).await.map(|_| ()) };
+        tokio::pin!(settled);
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                biased;
+                stop = &mut stopped => {
+                    stop.context("child cancellation owner closed")?;
+                    return Err(crate::broker::TurnCancelled.into());
+                }
+                result = &mut settled => return result.context("child background owner closed")?,
+                event = events.next() => {
+                    let event = event?.context("child background observation stream closed")?;
+                    self.publish(owner, event).await?;
+                }
+            }
+        }
     }
 
     async fn publish(&self, owner: &ThreadOwner, event: OwnerObservation) -> Result<()> {
@@ -406,23 +450,33 @@ struct ChildObservation {
     stream: Option<crate::provider::events::HarnessEventStream>,
     owner: ThreadOwner,
     native_outcome: Option<forge_provider_api::turn::TurnOutcome>,
+    saw_background: bool,
 }
 
 impl ChildObservation {
-    /// Retain only this managed child's outcome for host continuation decisions.
-    fn observe_completion(&mut self, observation: &OwnerObservation) {
+    /// Track this child's native completion and whether it needs a background exit barrier.
+    fn observe(&mut self, observation: &OwnerObservation) {
         if let OwnerObservation::Event(HarnessEvent::Native {
             scope,
             event: boxed_native_event,
             ..
         }) = observation
-            && let forge_provider_api::ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::Completed(completed),
-                ..
-            } = boxed_native_event.as_ref()
             && scope.owner() == self.owner
         {
-            self.native_outcome = Some(completed.result().outcome());
+            match boxed_native_event.as_ref() {
+                forge_provider_api::ProviderEvent::Turn {
+                    event: forge_provider_api::TurnEvent::Completed(completed),
+                    ..
+                } => self.native_outcome = Some(completed.result().outcome()),
+                forge_provider_api::ProviderEvent::Item {
+                    event:
+                        forge_provider_api::ItemEvent::Tool {
+                            event: forge_provider_api::ToolItemEvent::Backgrounded,
+                        },
+                    ..
+                } => self.saw_background = true,
+                _ => {}
+            }
         }
     }
 
@@ -438,7 +492,7 @@ impl ChildObservation {
         };
         match stream.recv().await {
             Ok(Some(event)) => {
-                self.observe_completion(&event);
+                self.observe(&event);
                 Ok(Some(event))
             }
             Ok(None) => {
@@ -486,7 +540,7 @@ impl ChildObservation {
         while let Some(stream) = self.stream.as_mut() {
             match stream.try_recv() {
                 Ok(event) => {
-                    self.observe_completion(&event);
+                    self.observe(&event);
                     if let Err(error) = runtime.publish(owner, event).await {
                         failure.get_or_insert(error);
                     }

@@ -2,10 +2,7 @@ use super::CheckRun;
 use crate::broker::publication::{SessionUpdate, SessionUpdateSink};
 use anyhow::{Context, Result};
 use std::{path::PathBuf, sync::Arc};
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::watch, task::JoinHandle};
 
 /// Persists the latest snapshot independently of command I/O and cancellation.
 pub(super) struct CheckPublication {

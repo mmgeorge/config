@@ -211,42 +211,6 @@ impl ProjectedEntry {
         )
     }
 
-    /// Render the current parent name and keep navigation tied to its durable session ID.
-    pub(crate) fn retained_fork_origin(
-        width: &WidthProfile,
-        session_id: &str,
-        parent_id: String,
-        parent_name: &str,
-    ) -> Result<Self> {
-        let id = format!("{session_id}:fork-origin");
-        let name = if parent_name.trim().is_empty() {
-            parent_id.as_str()
-        } else {
-            parent_name
-        };
-        let mut block = TranscriptRenderer::new(width)?.literal(
-            BlockId(id.clone()),
-            &format!("◇ Forked from {name}"),
-            2,
-        )?;
-        let heading_rows = block.text.row_count();
-        TranscriptRenderer::prepare_event(&mut block, heading_rows);
-        let target = TargetId(id);
-        let range = super::changes::whole_block(&block);
-        block.metadata.target.push(TargetRange {
-            id: target.clone(),
-            range,
-        });
-        let mut projected = Self::retained_block(block, width, false)?;
-        projected.action.insert(
-            target,
-            TranscriptAction::Session {
-                session_id: parent_id,
-            },
-        );
-        Ok(projected)
-    }
-
     /// Retain the Edits heading and defer its saved checkpoint sources until expansion.
     pub(crate) fn retained_edits(
         width: &WidthProfile,
@@ -1227,12 +1191,21 @@ fn timing_exchanges<'source>(entry: &'source TimelineEntry, result: &mut Vec<&'s
     }
 }
 
+/// Carry one refresh's elapsed-time and display inputs.
+pub(super) struct TimingProjection<'a> {
+    pub width: &'a WidthProfile,
+    pub now_ms: i64,
+    pub show_token_usage: bool,
+}
+
 /// Refresh only running tool rows and the headings whose clocks can advance.
 pub(super) fn timing_blocks<'projection>(
     entry: &TimelineEntry,
-    width: &WidthProfile,
-    now_ms: i64,
-    show_token_usage: bool,
+    TimingProjection {
+        width,
+        now_ms,
+        show_token_usage,
+    }: TimingProjection<'_>,
     document: &forge_buffer::document::BufferDocument,
     nodes: &super::nodes::NodeMap,
     display: &super::identity::DisplayRegistry,
@@ -3105,14 +3078,13 @@ impl<'profile> TimelineRenderer<'profile> {
                         stop_reason: reason,
                     },
             } = turn.state()
+                && let Some(notice) = turn_stop_notice(reason)
             {
-                if let Some(notice) = turn_stop_notice(reason) {
-                    self.literal(
-                        &format!("{id}:turn:{}:stop-reason", turn.id()),
-                        notice,
-                        None,
-                    )?;
-                }
+                self.literal(
+                    &format!("{id}:turn:{}:stop-reason", turn.id()),
+                    notice,
+                    None,
+                )?;
             }
         }
         if depth == 0
@@ -3475,10 +3447,11 @@ impl<'profile> TimelineRenderer<'profile> {
         interaction: ConversationSection<'exchange>,
         thought: &crate::exchange::CommentaryView<'exchange>,
     ) -> Result<()> {
+        let live = !interaction.is_finished();
         let section = if let Some(message) = thought.message {
             self.markdown(&thought.id, message.text(), MarkdownRole::Commentary)?;
-            thought.has_activity().then(|| self.begin_section(2))
-        } else if thought.initial_heading {
+            (live && thought.has_activity()).then(|| self.begin_section(2))
+        } else if live && thought.initial_heading {
             self.markdown(
                 &thought.id,
                 "Considering initial steps",
@@ -4393,17 +4366,9 @@ impl<'profile> TimelineRenderer<'profile> {
         if let SessionEventKind::Compaction { compaction } = &event.detail {
             return self.compaction(&event.id, compaction, false);
         }
-        let action = match &event.detail {
-            SessionEventKind::Forked {
-                source_session_id, ..
-            } => Some(TranscriptAction::Session {
-                session_id: source_session_id.clone(),
-            }),
-            _ => None,
-        };
         let text = session_event_text(&event.detail);
         let (heading, body) = text.split_once('\n').unwrap_or((&text, ""));
-        self.event_row(&event.id, heading, body, action)
+        self.event_row(&event.id, heading, body, None)
     }
 
     /// Render an event row whose heading stays whole, so only its body starts folded.
@@ -4884,30 +4849,6 @@ pub(crate) fn turn_stop_notice(
     }
 }
 
-/// Get the prior and next heading when the child body and fold defaults stay compatible.
-pub(crate) fn observed_heading_text_change(
-    previous: &crate::agent::ObservedAgentHead,
-    head: &crate::agent::ObservedAgentHead,
-) -> Option<(String, String)> {
-    use crate::agent::{ObservedAgentAvailability, ObservedAgentState};
-
-    if previous.availability() != ObservedAgentAvailability::Available
-        || head.availability() != ObservedAgentAvailability::Available
-        || matches!(previous.state(), ObservedAgentState::Finished(_))
-        || matches!(head.state(), ObservedAgentState::Finished(_))
-        || previous.description().task != head.description().task
-    {
-        return None;
-    }
-    Some((
-        observed_heading_text(
-            previous.description(),
-            observed_state_label(previous.state()),
-        ),
-        observed_heading_text(head.description(), observed_state_label(head.state())),
-    ))
-}
-
 fn observed_heading_text(
     description: &forge_provider_api::agent::AgentDescription,
     state: &str,
@@ -5109,26 +5050,6 @@ pub(crate) fn session_event_text(event: &SessionEventKind) -> String {
         SessionEventKind::Compaction { .. } => "Context compaction".into(),
         SessionEventKind::Renamed { name } if name.is_empty() => "Session name cleared".into(),
         SessionEventKind::Renamed { name } => format!("Session renamed to {name}"),
-        SessionEventKind::Forked {
-            source_session_id,
-            source_session_name,
-            unfinished_exchange_omitted,
-            retained_ordinal,
-        } => {
-            // The omission leads the line: a session ID and name fill most of a transcript row,
-            // and a wrapped event folds every row after its first.
-            let mut text = if let Some(ordinal) = retained_ordinal {
-                format!("Forked after Exchange {ordinal} from {source_session_id}")
-            } else if *unfinished_exchange_omitted {
-                format!("Forked before the unfinished exchange of {source_session_id}")
-            } else {
-                format!("Forked from {source_session_id}")
-            };
-            if !source_session_name.is_empty() {
-                text.push_str(&format!(" ({source_session_name})"));
-            }
-            text
-        }
     }
 }
 
@@ -6861,6 +6782,7 @@ pub(crate) mod tests {
                 item_id: forge_provider_api::ItemId::new((outcomes.len() - 1).to_string())?,
                 title: format!("Run {}", outcomes.len() - 1),
                 timeout_ms: 600_000,
+                observed_at_ms: 0,
             });
         let projected = super::project(
             super::ProjectionSource::Exchange(&exchange),

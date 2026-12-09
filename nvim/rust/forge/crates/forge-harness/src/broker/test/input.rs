@@ -4,9 +4,7 @@ use super::super::{
     ProviderEvent, ProviderInput, Request, TurnTransaction, publication,
 };
 use super::test_support::{completed_message, planning_question_broker, repository};
-use crate::input::{
-    InputAction, InputMessage, InputOperation, InputPurpose, InputRoute, SessionInputQueue,
-};
+use crate::input::{InputAction, InputMessage, InputOperation, InputRoute, SessionInputQueue};
 use crate::provider::ScopeOwner;
 use crate::provider::test_support::host_fixture_provider;
 use anyhow::{Context, Result, ensure};
@@ -200,15 +198,10 @@ async fn await_boundary_barrier(semaphore: &tokio::sync::Semaphore) -> Result<()
 fn admit_steering(
     queue: &SessionInputQueue,
     id: &str,
-    input: &ProviderInput,
-    purpose: InputPurpose,
-) -> Result<()> {
-    let mut message: InputMessage =
+    input: ProviderInput,
+) -> Result<ProviderInput> {
+    let message: InputMessage =
         serde_json::from_value(json!({"id": id, "text": input.text(), "intent": "auto"}))?;
-    if !matches!(purpose, InputPurpose::User) {
-        message = message.with_turn(input.turn().clone());
-    }
-    message.purpose = purpose;
     let update = queue.apply(InputOperation {
         id: format!("submit-{id}"),
         control_revision: 0,
@@ -228,10 +221,14 @@ fn admit_steering(
         .into_iter()
         .find(|message| message.id == id)
         .context("steer is missing from the queue")?;
-    queue
+    let claimed = queue
         .claim(id, message.revision, InputRoute::Steering)?
         .context("steer could not claim delivery")?;
-    Ok(())
+    let prompt_id = claimed
+        .message
+        .prompt_id()
+        .context("steer has no admitted prompt")?;
+    Ok(input.with_authored_prompt_id(Some(prompt_id)))
 }
 
 impl BoundarySteeringProvider {
@@ -402,15 +399,11 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     let lane = broker.parent_input.clone();
     let catalog = broker.provider_catalog_request()?;
     broker.turn_cancellation().arm();
-    let input = ProviderInput::from_user_text("Retain café 東京");
-    {
-        admit_steering(
-            &broker.observer.input,
-            "cancelled-followup",
-            &input,
-            InputPurpose::User,
-        )?;
-    }
+    let input = admit_steering(
+        &broker.observer.input,
+        "cancelled-followup",
+        ProviderInput::from_user_text("Retain café 東京"),
+    )?;
     let submission = broker.submission_store.prepare_input(
         &catalog,
         input,
@@ -479,6 +472,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         let lane = broker.parent_input.clone();
         let catalog = broker.provider_catalog_request()?;
         let observer = broker.observer();
+        let history = broker.history_writer.clone();
         let session_id = broker.session.id.clone();
         let store = crate::storage::SqliteStore::open(data.path())?;
         let journal = crate::provider::submission::SubmissionStore::open(data.path(), broker.trace.clone())?;
@@ -502,14 +496,13 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
                     .latest_exchange(&session_id)?
                     .context("check has no open exchange")?;
                 result.exchange_id = exchange.id.clone();
-                let purpose = InputPurpose::CheckResult {
-                    exchange_id: exchange.id,
-                    run_id: result.run_id.clone(),
-                };
                 input = ProviderInput::kind(forge_provider_api::forge::TurnKind::CheckResult { result });
-                admit_steering(&observer.check_inbox, "boundary-message", &input, purpose)?;
+                let pending = crate::storage::pending_messages::PendingMessage::prepare(
+                    "boundary-message".into(), session_id.clone(), &input,
+                )?;
+                history.commit(|transaction| transaction.enqueue_pending(pending))?;
             } else {
-                admit_steering(&observer.input, "boundary-message", &input, InputPurpose::User)?;
+                input = admit_steering(&observer.input, "boundary-message", input)?;
             }
         }
         let label = input.text();
@@ -564,38 +557,21 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         provider.continuation_release.add_permits(1);
         let (broker, result) = running.await?;
         result?;
-        let exchange = broker.store.list_exchange(&broker.session.id)?;
-        assert_eq!(exchange.len(), 1, "continuation created a second execution record");
-        assert_eq!(exchange[0].node_list.iter().filter(|node| matches!(node,
-            crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.text == label && prompt.id == "boundary-message")).count(), 1);
-        assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
-        // The deferred steer became the continuation's own prompt, which the model reads when
-        // that turn starts, so its row is consumed at the turn boundary, before the output that
-        // answers it, rather than settled as steering nobody reported reading.
-        let input_position = exchange[0].node_list.iter().position(|node| matches!(node,
-            crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "boundary-message")).unwrap();
-        let crate::exchange::ExchangeNode::ExchangeInput { prompt } = &exchange[0].node_list[input_position] else {
-            unreachable!("position matched an input node");
+        let exchanges = broker.store.list_exchange(&broker.session.id)?;
+        let [exchange] = exchanges.as_slice() else {
+            panic!("continuation created a second execution record");
         };
-        assert_eq!(prompt.consumption, crate::exchange::InputConsumption::Consumed);
+        let [original, continuation] = exchange.turn.as_slice() else {
+            panic!("check delivery did not continue the original exchange");
+        };
+        assert!(original.messages().iter().any(|message| message.text() == "handled initial request"));
         let answer = format!("handled {wire_input}");
-        let answer_position = exchange[0].node_list.iter().position(|node| {
-            let crate::exchange::ExchangeNode::TurnContent { turn_id, item: crate::turn::TurnItem::Message { id }, .. } = node else {
-                return false;
-            };
-            exchange[0].turn.iter().filter(|turn| turn.id() == turn_id).flat_map(|turn| turn.messages())
-                .any(|message| message.id() == id && message.text() == answer)
-        }).expect("the continuation answered the steer");
-        assert!(input_position < answer_position, "the steer's row follows the answer to it");
-        let original_position = exchange[0].node_list.iter().position(|node| {
-            let crate::exchange::ExchangeNode::TurnContent { turn_id, item: crate::turn::TurnItem::Message { id }, .. } = node else {
-                return false;
-            };
-            exchange[0].turn.iter().filter(|turn| turn.id() == turn_id).flat_map(|turn| turn.messages())
-                .any(|message| message.id() == id && message.text() == "handled initial request")
-        }).expect("the original turn answered before continuation");
-        assert!(original_position < input_position, "continuation input moved before the original answer");
-        assert_eq!(exchange[0].response().unwrap().1.text(), answer);
+        assert!(continuation.messages().iter().any(|message| message.text() == answer));
+        assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
+        assert_eq!(exchange.response().unwrap().1.text(), answer);
+        assert!(exchange.input_node("boundary-message").is_none());
+        let history = crate::storage::test::raw_connection(data.path())?;
+        assert!(crate::storage::pending_messages::load(&history, &broker.session.id, "boundary-message")?.is_none());
         Ok::<(), anyhow::Error>(())
     }.await
 }
@@ -613,10 +589,10 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
 
     // Once the turn observation commits, native readiness must only fence that saved prefix.
     {
-        super::execute_owner_fixture_sql(
-            &broker,
-            "CREATE TEMP TRIGGER reject_repeated_native_ready_save BEFORE UPDATE ON main.session_event
-             WHEN OLD.kind = 'turn_finished'
+        let history = broker.history_writer.connection()?;
+        history.execute_batch(
+            "CREATE TEMP TRIGGER reject_repeated_native_ready_save BEFORE UPDATE OF finished_at_ms ON main.turn
+             WHEN OLD.finished_at_ms IS NOT NULL
              BEGIN SELECT RAISE(ABORT,'native readiness rewrote the committed turn finish'); END",
         )?;
     }
@@ -677,23 +653,26 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     provider.initial_release.add_permits(1);
     let (broker, result) = running.await?;
     let (response, events) = result?;
-    let indexed_close = {
-        let history = crate::storage::test::raw_connection(data.path())?;
-        let mut statement = history.prepare(
-            "SELECT kind FROM session_event WHERE session_id = ?1
-             AND kind IN ('turn_finished', 'exchange_finalizing', 'exchange_closed')
-             ORDER BY event_id",
-        )?;
-        let lifecycle: Vec<String> = statement
-            .query_map([&broker.session.id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        assert_eq!(
-            lifecycle,
-            ["turn_finished", "exchange_finalizing", "exchange_closed"]
-        );
+    let (close_revision, settled_ms) = {
         let id = response["exchange"]["id"]
             .as_str()
             .context("exchange response ID")?;
+        let history = crate::storage::test::raw_connection(data.path())?;
+        let mut statement = history.prepare(
+            "SELECT turn.finished_at_ms, exchange.closed_at_ms
+             FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+             WHERE exchange.session_id = ?1 AND exchange.id = ?2",
+        )?;
+        let finishes: Vec<(i64, i64)> = statement
+            .query_map(
+                rusqlite::params![broker.session.id, id.parse::<i64>()?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let [(turn_finished, exchange_closed)] = finishes.as_slice() else {
+            panic!("expected exactly one saved terminal turn: {finishes:?}");
+        };
+        assert!(turn_finished <= exchange_closed);
         let exchange = broker.store.load_exchange(id)?.context("closed exchange")?;
         let close = events
             .iter()
@@ -705,25 +684,16 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
             .find(|event| event.event == "document_changed")
             .and_then(|event| event.payload["revision"].as_u64())
             .context("the close published a document revision")?;
-        Some((revision, exchange.duration_ms()))
+        (revision, exchange.duration_ms())
     };
     drop(broker);
     let (snapshots, clock_pause) = snapshots.await?;
     let clock_pause = clock_pause.context("finalization did not publish a clock update")?;
-    let (settled, settled_ms) = if let Some((revision, elapsed_ms)) = indexed_close {
-        assert!(
-            clock_pause < revision,
-            "the exchange closed before the clock pause"
-        );
-        (snapshots.len(), elapsed_ms)
-    } else {
-        let settled = snapshots
-            .iter()
-            .position(|(finished, _)| *finished)
-            .context("the settled exchange was published")?;
-        (settled, snapshots[settled].1.elapsed_ms)
-    };
-    let before = &snapshots[..settled];
+    assert!(
+        clock_pause < close_revision,
+        "the exchange closed before the clock pause"
+    );
+    let before = &snapshots;
     let (_, last) = before.last().expect("the running exchange was published");
     assert!(
         last.running_since_ms.is_none(),
@@ -767,6 +737,9 @@ async fn steered_publications(
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.clock = Arc::new(super::AdvancingClock(std::sync::atomic::AtomicI64::new(
+        100,
+    )));
     let started = Arc::new(tokio::sync::Semaphore::new(0));
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let echo_now = Arc::new(tokio::sync::Semaphore::new(0));
@@ -855,12 +828,9 @@ async fn steered_publications(
                     report,
                     ConsumptionReport::AfterAcknowledgement | ConsumptionReport::AfterAnswer
                 ) {
-                    // A repeated report under a new item must not publish the prompt twice.
-                    for item in ["echo", "echo-again"] {
-                        for event in echo(&address, item, &covered) {
-                            sink.send_wait(crate::provider::test_support::activity(event)?)
-                                .await?;
-                        }
+                    for event in echo(&address, "echo", &covered) {
+                        sink.send_wait(crate::provider::test_support::activity(event)?)
+                            .await?;
                     }
                 }
                 for event in completed_message(
@@ -871,6 +841,15 @@ async fn steered_publications(
                 ) {
                     sink.send_wait(crate::provider::test_support::activity(event)?)
                         .await?;
+                }
+                if matches!(
+                    report,
+                    ConsumptionReport::AfterAcknowledgement | ConsumptionReport::AfterAnswer
+                ) {
+                    for event in echo(&address, "echo-again", &covered) {
+                        sink.send_wait(crate::provider::test_support::activity(event)?)
+                            .await?;
+                    }
                 }
                 let mut coverage = request.input_coverage();
                 coverage.push(covered);
@@ -956,10 +935,11 @@ async fn steered_publications(
             anyhow::bail!("foreground ended before initial native start: {result:?}");
         }
     }
-    let input = ProviderInput::from_user_text("prefer the short form");
-    {
-        admit_steering(&observer.input, "steer-message", &input, InputPurpose::User)?;
-    }
+    let input = admit_steering(
+        &observer.input,
+        "steer-message",
+        ProviderInput::from_user_text("prefer the short form"),
+    )?;
     let submission =
         journal.prepare_input(&catalog, input, provider_id, Some("steer-message".into()))?;
     let native_receipt = submission.receipt_id().as_str().to_owned();
@@ -974,15 +954,13 @@ async fn steered_publications(
     result?;
     if report == ConsumptionReport::AfterAnswer {
         let connection = crate::storage::test::raw_connection(data.path())?;
-        let retained_receipt: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id = ?1
-               AND (item_id = ?2 OR instr(details, ?2) > 0 OR instr(stream_id, ?2) > 0))",
-            rusqlite::params![broker.session.id, native_receipt],
-            |row| row.get(0),
-        )?;
         assert!(
-            !retained_receipt,
-            "steering retained its live provider receipt"
+            crate::storage::pending_messages::load(
+                &connection,
+                &broker.session.id,
+                "steer-message"
+            )?
+            .is_none()
         );
         let reader = crate::storage::inspection::SessionReader::open(data.path())?;
         let mut history = Vec::new();
@@ -998,17 +976,35 @@ async fn steered_publications(
             ["initial request"]
         );
         let exchange = reader.exchange(&broker.session.id, &history[0].0)?;
-        assert_eq!(&exchange.prompt, &history[0].1);
+        let (receipt, exchange_id, turn_id, displayed_at_ms): (String, i64, i64, i64) = connection
+            .query_row(
+                "SELECT submission_id, exchange_id, turn_id, display_at_ms FROM steer
+             WHERE session_id = ?1 AND input_id = 'steer-message'",
+                [&broker.session.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        assert_eq!(receipt, native_receipt);
+        assert_eq!(exchange_id.to_string(), exchange.id);
         assert_eq!(
-            exchange
-                .turn
+            turn_id.to_string(),
+            exchange.turn[0].provider().scope.turn_id.as_str()
+        );
+        assert_eq!(&exchange.prompt, &history[0].1);
+        let answers = exchange
+            .turn
+            .iter()
+            .flat_map(|turn| turn.messages())
+            .filter(|message| message.kind() == crate::turn::MessageKind::Assistant)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            answers
                 .iter()
-                .flat_map(|turn| turn.messages())
-                .filter(|message| message.kind() == crate::turn::MessageKind::Assistant)
                 .map(|message| message.text())
                 .collect::<Vec<_>>(),
             ["Original answer", "Short form"]
         );
+        assert!(answers[0].opened_at_ms() < displayed_at_ms);
+        assert!(displayed_at_ms < answers[1].opened_at_ms());
         assert_eq!(exchange.response().unwrap().1.text(), "Short form");
     }
     let exchange = broker
@@ -1117,16 +1113,16 @@ async fn early_consumption_publishes_its_prompt_at_acknowledgement() -> Result<(
     Ok(())
 }
 
-/// Terminal coverage without a report settles the input unconfirmed and publishes no prompt.
+/// Keep accepted steering in history when native coverage arrives without a live echo.
 #[tokio::test]
-async fn covered_steering_without_report_settles_unconfirmed() -> Result<()> {
+async fn covered_steering_without_report_retains_accepted_input_without_live_echo() -> Result<()> {
     let (prompts, acknowledgements, exchange) =
         steered_publications(ConsumptionReport::Never).await?;
     assert_eq!(acknowledgements, 1);
     assert!(prompts.is_empty(), "{prompts:?}");
     assert_eq!(
         steered_row(&exchange).0,
-        crate::exchange::InputConsumption::Unconfirmed
+        crate::exchange::InputConsumption::Consumed
     );
     Ok(())
 }

@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -87,20 +90,24 @@ pub(crate) fn insert_events(exchange: &mut Exchange, mut events: Vec<Arc<Exchang
 
 /// Preserve derived events when live provider updates replace the exchange's source state.
 ///
-/// The in-memory record holds neither planning events nor projected question rows. Keep plan
-/// events at their recorded anchors. Use authoritative question rows when supplied, otherwise
-/// carry each question after the source node it followed in the previous projection.
+/// Keep previously projected and newly committed planning events at their recorded anchors.
+/// Use authoritative question rows when supplied, otherwise carry each question after the
+/// source node it followed in the previous projection.
 /// Share retained question payloads and check evidence until replacement commits.
 pub(crate) fn replacement_exchange(
     current: &Exchange,
     mut replacement: Exchange,
     questions: Option<crate::question::QuestionRows>,
 ) -> anyhow::Result<Exchange> {
+    let mut seen = HashSet::new();
     let events = current
         .node_list
         .iter()
+        .chain(replacement.node_list.iter())
         .filter_map(|node| match node {
-            ExchangeNode::PlanEvent { event } => Some(Arc::clone(event)),
+            ExchangeNode::PlanEvent { event } if seen.insert(event.id.clone()) => {
+                Some(Arc::clone(event))
+            }
             _ => None,
         })
         .collect();

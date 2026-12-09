@@ -1,10 +1,6 @@
 //! Capture a coherent owner snapshot while a bounded lease pauses outbound publication.
 
-use std::num::NonZeroU16;
-
-use super::publication::{
-    PublicationError, PublicationLease, PublicationReconciliation, PublicationSequence,
-};
+use super::publication::{PublicationError, PublicationLease};
 use super::services::OwnerServices;
 
 /// Keep response content and its output barrier together until transport reports complete admission.
@@ -20,18 +16,15 @@ impl ReconnectSnapshot {
     }
 }
 
-/// Prove which exact retained page was included in a successfully admitted owner snapshot.
+/// Carry the output lease until the reconnect snapshot has been admitted.
 pub(crate) struct ReconnectConfirmation {
     lease: PublicationLease,
-    receipt: PublicationReconciliation,
 }
 
 impl ReconnectConfirmation {
-    /// Record the admitted page before releasing the matching outbound barrier.
+    /// Confirm that the admitted response still holds the current output lease.
     pub(super) fn confirm(self, services: &OwnerServices) -> Result<(), ReconnectError> {
-        services
-            .publications
-            .confirm_reconciliation(&self.lease, &self.receipt)?;
+        services.publications.confirm_reconciliation(&self.lease)?;
         Ok(())
     }
 }
@@ -61,7 +54,6 @@ impl ReconnectError {
             Self::Snapshot(_) => "reconnect_snapshot_unavailable",
             Self::Publication(PublicationError::DeliveryInProgress) => "reconnect_output_busy",
             Self::Publication(PublicationError::ReconciliationExpired) => "reconnect_expired",
-            Self::Publication(PublicationError::InvalidCursor) => "reconnect_invalid_cursor",
             Self::Publication(
                 PublicationError::IdentityConflict
                 | PublicationError::SessionMismatch
@@ -69,10 +61,7 @@ impl ReconnectError {
                 | PublicationError::InvalidSequence
                 | PublicationError::SequenceExhausted
                 | PublicationError::Unavailable
-                | PublicationError::Database(_)
-                | PublicationError::Storage(_)
-                | PublicationError::Codec(_)
-                | PublicationError::DeliveryState { .. },
+                | PublicationError::Codec(_),
             ) => "reconnect_publication_unavailable",
         }
     }
@@ -82,8 +71,6 @@ impl ReconnectError {
 pub(super) fn capture(
     snapshot: impl FnOnce() -> anyhow::Result<crate::broker::BrokerSnapshot>,
     services: &OwnerServices,
-    cursor: Option<PublicationSequence>,
-    limit: NonZeroU16,
 ) -> Result<ReconnectSnapshot, ReconnectError> {
     let lease = services.publications.begin_reconciliation()?;
     let live_boundary = services.publications.live_boundary();
@@ -92,17 +79,15 @@ pub(super) fn capture(
         .input
         .snapshot()
         .map_err(ReconnectError::Snapshot)?;
-    let (_, receipt) = services.publications.snapshot(cursor, limit)?.into_parts();
     let mut response =
         serde_json::to_value(snapshot).map_err(|error| ReconnectError::Snapshot(error.into()))?;
-    // Reconciliation may acknowledge input deltas carried only in this snapshot response.
-    // Include their authoritative queue state before that page can be confirmed.
+    // Include current input state so the client can ignore older queued notifications.
     response["input"] =
         serde_json::to_value(input).map_err(|error| ReconnectError::Snapshot(error.into()))?;
     response["live_publication"] = serde_json::to_value(live_boundary)
         .map_err(|error| ReconnectError::Snapshot(error.into()))?;
     Ok(ReconnectSnapshot {
         response,
-        confirmation: ReconnectConfirmation { lease, receipt },
+        confirmation: ReconnectConfirmation { lease },
     })
 }

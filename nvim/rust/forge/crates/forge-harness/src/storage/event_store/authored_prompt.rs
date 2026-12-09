@@ -24,20 +24,12 @@ impl PromptId {
     }
 }
 
-/// Distinguish direct submissions from internal immutable display copies.
-#[derive(Clone, Copy)]
-pub(crate) enum RecallEligibility {
-    Submitted,
-    DisplayCopy,
-}
-
 /// Save immutable authored text and paths inside the owner's admission transaction.
 pub(crate) fn insert(
     transaction: &Connection,
     session_id: &SessionId,
     workspace: &Path,
     draft: &PromptDraft,
-    recall: RecallEligibility,
 ) -> Result<PromptId> {
     ensure!(
         !transaction.is_autocommit(),
@@ -48,15 +40,19 @@ pub(crate) fn insert(
         .iter()
         .map(|path| InputAttachment::select(workspace, path))
         .collect::<Result<Vec<_>>>()?;
-    let eligible = matches!(recall, RecallEligibility::Submitted);
     let id = PromptId(transaction.query_row(
-        "INSERT INTO prompt (session_id, recall_eligible) VALUES (?1, ?2) RETURNING id",
-        params![session_id.as_str(), eligible],
+        "INSERT INTO prompt (session_id, recall_eligible) VALUES (?1, 1) RETURNING id",
+        [session_id.as_str()],
         |row| row.get(0),
     )?);
+    let stream = stream_id(id);
     if !draft.text.is_empty() {
-        content::append(transaction, &stream_id(id), 0, &draft.text)?;
+        content::append_prepared(transaction, &stream, 0, 0, &draft.text)?;
     }
+    transaction.execute(
+        "UPDATE prompt SET authored_stream_id = ?2, authored_text_end_byte = ?3 WHERE id = ?1",
+        params![id.get(), stream, i64::try_from(draft.text.len())?],
+    )?;
     let mut statement = transaction
         .prepare_cached("INSERT INTO attachment (prompt_id, ordinal, path) VALUES (?1, ?2, ?3)")?;
     for (ordinal, selection) in paths.into_iter().enumerate() {
@@ -98,22 +94,31 @@ pub(super) fn recall(
     .transpose()
 }
 
-/// Load retained text and paths without opening the referenced source files.
-pub(super) fn load(
-    snapshot: &Connection,
-    session_id: &SessionId,
-    id: PromptId,
-) -> Result<Option<PromptDraft>> {
-    let exists: bool = snapshot.query_row(
-        "SELECT EXISTS(SELECT 1 FROM prompt WHERE session_id = ?1 AND id = ?2)",
-        params![session_id.as_str(), id.get()],
-        |row| row.get(0),
+fn read_draft(snapshot: &Connection, id: PromptId) -> Result<PromptDraft> {
+    let extent = snapshot.query_row(
+        "SELECT authored_stream_id, authored_text_end_byte FROM prompt WHERE id = ?1",
+        [id.get()],
+        read_extent,
     )?;
-    exists.then(|| read_draft(snapshot, id)).transpose()
+    read_extent_draft(snapshot, id, extent)
 }
 
-fn read_draft(snapshot: &Connection, id: PromptId) -> Result<PromptDraft> {
-    let text = content::read_characters(snapshot, &stream_id(id), 0, usize::MAX)?.content;
+fn read_extent(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, usize)> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
+fn read_extent_draft(
+    snapshot: &Connection,
+    id: PromptId,
+    (stream, end): (String, usize),
+) -> Result<PromptDraft> {
+    let text = if end == 0 {
+        String::new()
+    } else {
+        let bytes = content::read_bytes(snapshot, &stream, 0, end)?.content;
+        ensure!(bytes.len() == end, "authored prompt text is incomplete");
+        String::from_utf8(bytes)?
+    };
     let mut statement = snapshot
         .prepare_cached("SELECT path FROM attachment WHERE prompt_id = ?1 ORDER BY ordinal")?;
     let attachments = statement
@@ -136,7 +141,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v109.sql"))?;
+        connection.execute_batch(include_str!("schema_v110.sql"))?;
         let session_id = SessionId::from("session");
         let transaction = connection.transaction()?;
         transaction.execute(
@@ -151,27 +156,13 @@ mod tests {
             text: "Review these files".to_owned(),
             attachments: vec![PathBuf::from("missing.txt"), present.clone()],
         };
-        let first = insert(
-            &transaction,
-            &session_id,
-            workspace.path(),
-            &draft,
-            RecallEligibility::Submitted,
+        let first = insert(&transaction, &session_id, workspace.path(), &draft)?;
+        let hidden = insert(&transaction, &session_id, workspace.path(), &draft)?;
+        transaction.execute(
+            "UPDATE prompt SET recall_eligible = 0 WHERE id = ?1",
+            [hidden.get()],
         )?;
-        let hidden = insert(
-            &transaction,
-            &session_id,
-            workspace.path(),
-            &draft,
-            RecallEligibility::DisplayCopy,
-        )?;
-        let latest = insert(
-            &transaction,
-            &session_id,
-            workspace.path(),
-            &draft,
-            RecallEligibility::Submitted,
-        )?;
+        let latest = insert(&transaction, &session_id, workspace.path(), &draft)?;
         transaction.commit()?;
 
         let expected = PromptDraft {
@@ -184,7 +175,7 @@ mod tests {
             Some((first, expected.clone()))
         );
         assert_eq!(recall(&connection, Some(first.get()))?, None);
-        assert_eq!(load(&connection, &session_id, hidden)?, Some(expected));
+        assert_eq!(read_draft(&connection, hidden)?, expected);
         let artifact_count: i64 =
             connection.query_row("SELECT count(*) FROM artifact", [], |row| row.get(0))?;
         assert_eq!(artifact_count, 0);
@@ -203,7 +194,7 @@ mod tests {
     fn recall_walks_past_one_hundred_submissions_across_sessions() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v109.sql"))?;
+        connection.execute_batch(include_str!("schema_v110.sql"))?;
         let transaction = connection.transaction()?;
         let first = SessionId::from("first");
         let other = SessionId::from("other");
@@ -226,7 +217,6 @@ mod tests {
                     text: number.to_string(),
                     attachments: Vec::new(),
                 },
-                RecallEligibility::Submitted,
             )?;
         }
         transaction.commit()?;

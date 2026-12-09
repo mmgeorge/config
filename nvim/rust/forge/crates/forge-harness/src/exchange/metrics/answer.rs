@@ -54,6 +54,11 @@ impl AnswerIndex {
     pub fn total(&self) -> AnswerTotal {
         TurnNode::total(&self.root)
     }
+
+    /// Get the suffix totals after replacing only the addressed report positions.
+    pub fn amended_total(&self, edits: &[(ReportPosition, Option<AnswerTotal>)]) -> AnswerTotal {
+        TurnNode::amended_total(self.root.as_deref(), edits)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +72,30 @@ struct TurnNode {
 }
 
 impl TurnNode {
+    fn amended_total(
+        node: Option<&Self>,
+        edits: &[(ReportPosition, Option<AnswerTotal>)],
+    ) -> AnswerTotal {
+        let Some(node) = node else {
+            return edits
+                .iter()
+                .filter_map(|(_, total)| *total)
+                .fold(AnswerTotal::default(), AnswerTotal::then);
+        };
+        if edits.is_empty() {
+            return node.aggregate;
+        }
+        let middle = edits.partition_point(|(position, _)| *position < node.position);
+        let replacement = edits
+            .get(middle)
+            .filter(|(position, _)| *position == node.position);
+        let current = replacement.map_or(Some(node.turn), |(_, total)| *total);
+        let later = middle + usize::from(replacement.is_some());
+        Self::amended_total(node.earlier.as_deref(), &edits[..middle])
+            .then(current.unwrap_or_default())
+            .then(Self::amended_total(node.later.as_deref(), &edits[later..]))
+    }
+
     fn total(node: &Option<Box<Self>>) -> AnswerTotal {
         node.as_ref()
             .map_or_else(AnswerTotal::default, |node| node.aggregate)

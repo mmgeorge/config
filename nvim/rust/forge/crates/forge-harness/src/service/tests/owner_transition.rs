@@ -77,7 +77,10 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
             let delivered = delivered.clone();
             async move {
                 start.observed(1).await?;
-                let _ = started.send(request.scope.exchange_id.clone());
+                let _ = started.send((
+                    request.scope.exchange_id.clone(),
+                    request.recovered_inputs.clone(),
+                ));
                 let outcome = tokio::select! {
                     _ = finished.notified() => TurnOutcome::Completed {
                         stop_reason: TurnCompletionReason::Normal,
@@ -138,7 +141,8 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         &sink,
     )
     .await?;
-    let exchange = starts.recv().await.context("provider did not start")?;
+    let (exchange, opening_inputs) = starts.recv().await.context("provider did not start")?;
+    assert!(opening_inputs.is_empty());
     while !controller.parent_input.is_active() {
         tokio::task::yield_now().await;
     }
@@ -180,7 +184,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
             },
         },
     })?;
-    let receiving_exchange = if let Some(control) = control {
+    let (receiving_exchange, target, reply) = if let Some(control) = control {
         let request = Request {
             id: 3,
             method: "session.turn.cancel".into(),
@@ -206,19 +210,22 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
             &sink,
         )
         .await?;
-        let next = starts
+        let (next, carried) = starts
             .recv()
             .await
             .context("provider did not start the next prompt")?;
         assert_ne!(next, exchange);
-        next
+        let [carried] = carried.as_slice() else {
+            anyhow::bail!("expected exactly one committed reply in the next native request");
+        };
+        (next.clone(), next, carried.input.clone())
     } else {
-        exchange
+        let (target, reply) = steers
+            .recv()
+            .await
+            .context("provider did not receive the outbox reply")?;
+        (exchange, target, reply)
     };
-    let (target, reply) = steers
-        .recv()
-        .await
-        .context("provider did not receive the outbox reply")?;
     assert_eq!(target, receiving_exchange);
     assert!(matches!(
         reply.kind(),
@@ -229,8 +236,15 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     while !controller.questions.outbox()?.is_empty() {
         tokio::task::yield_now().await;
     }
+    assert!(
+        steers.try_recv().is_err(),
+        "the accepted reply was sent again"
+    );
     let queued = controller.coordinator.submissions.snapshot()?;
-    assert!(!controller.coordinator.submissions.owns("outbox-answer")?);
+    assert!(!crate::input::has_admitted_input(
+        &controller.coordinator.submissions,
+        "outbox-answer"
+    )?);
     if !stop_before_delivery {
         assert!(queued.suspended);
         assert_eq!(
@@ -557,7 +571,7 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
         &controller.data_root,
         &session,
         &receipts,
-        &Default::default(),
+        controller.coordinator.submissions.workspace(),
     )?
     .snapshot()?;
     assert!(reopened.messages.is_empty());
@@ -571,6 +585,7 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
         identity::{DocumentId, DocumentRevision, ViewId},
         width::WidthProfile,
     };
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     let fixture = owner_transition_fixture().await?;
     let document = DocumentId("pending-composer-input".into());
@@ -660,8 +675,24 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
         1,
         "{lines:?}"
     );
-    let interrupt = super::super::cancellation::capture_steering_interrupt(&fixture.controller)?
-        .context("Ctrl-I could not find the admitted steer while the owner was busy")?;
+    let data = &fixture.controller.data_root;
+    {
+        let reader = crate::storage::HistoryReader::current(data)?;
+        let connection = crate::storage::test::fixture_connection(&reader);
+        connection.flush_prepared_statement_cache();
+        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Select => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+    }
+    let interrupt = super::super::cancellation::capture_steering_interrupt(&fixture.controller);
+    {
+        let reader = crate::storage::HistoryReader::current(data)?;
+        crate::storage::test::fixture_connection(&reader)
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    }
+    let interrupt =
+        interrupt?.context("Ctrl-I could not find the admitted steer while the owner was busy")?;
     assert_eq!(
         interrupt
             .steering
@@ -800,9 +831,11 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
         &sink,
     )
     .await?;
-    let history = crate::storage::HistoryReader::current(&controller.data_root)?;
-    while !history
-        .load_exchange(opening.scope.exchange_id.as_str())?
+    while !controller
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+        .live_exchange(opening.scope.exchange_id.as_str())
         .is_some_and(|exchange| {
             exchange
                 .awaiting_inputs()
@@ -833,7 +866,7 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
             .label()
             .contains("Use the verified approach")
     );
-    let exchange = history
+    let exchange = crate::storage::HistoryReader::current(&controller.data_root)?
         .load_exchange(opening.scope.exchange_id.as_str())?
         .context("resumed exchange")?;
     let steer = exchange
@@ -1716,7 +1749,7 @@ async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -
             .clone();
         assert_eq!(checkpoints.len(), 2, "{native}");
         assert_eq!(
-            exchanges[0].provider_checkpoint_id.as_deref(),
+            exchanges[0].native_checkpoint(),
             checkpoints[0].as_str()
         );
         let provider_session = store.load_session(&session_id)?.unwrap().provider_session_id;
@@ -1880,10 +1913,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
             tokio::task::yield_now().await;
         }
 
-        let reconnect = controller
-            .exchange_owner
-            .reconnect_snapshot(None, std::num::NonZeroU16::new(1).unwrap())
-            .await?;
+        let reconnect = controller.exchange_owner.reconnect_snapshot(None).await?;
         let (response, confirmation) = reconnect.into_parts();
         let captured = response["timeline_revision"]
             .as_u64()

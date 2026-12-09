@@ -1,28 +1,63 @@
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{MessageClassification, ToolOutcome, turn::TurnOutcome};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use forge_provider_api::turn::TurnOutcome;
+use rusqlite::{Connection, params};
 
 use crate::{
     broker::{Clock, SystemClock},
-    exchange::{Exchange, ExchangeOutcome, ExchangeState, HistoryDisposition},
-    storage::SqliteStore,
-    turn::{MessageKind, MessageState},
+    exchange::{Exchange, ExchangeOutcome, ExchangeState, HistoryDisposition, StopSettlement},
+    storage::{
+        ExchangeCloseIntent, SqliteStore,
+        writer::{HistoryTransaction, HistoryWriter},
+    },
+    turn::{MessageState, Turn, TurnState},
 };
 
-use super::{ExchangeOwner, hydrate};
+use super::ExchangeOwner;
 
 use super::super::{
-    admission::{read_id, row_id},
-    check, delegation, exchange_summary,
-    message::{MessageOwner, Opening},
-    recovery,
-    tool::ToolFinish,
-    turn::{InterruptionCause, TurnFinish, TurnOwner},
+    admission::row_id,
+    message::MessageOwner,
+    turn::{self, InterruptionCause, TurnFinish, TurnOwner},
 };
 
 impl SqliteStore {
+    /// Retract an owned output-free exchange and settle its rows in one transaction.
+    pub(crate) fn retract_resident_exchange(
+        &mut self,
+        exchange: &mut Exchange,
+        now_ms: i64,
+        pending_message_ids: &[String],
+    ) -> Result<()> {
+        self.verify_committed_exchange(exchange)?;
+        let writer = self.connection.writer(&self.data_root)?;
+        let scope = crate::storage::writer::WriteScope::Session(exchange.session_id.clone());
+        if exchange.is_finished() {
+            writer.commit_borrowed(scope, |transaction| {
+                remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
+                retract_rows(transaction, exchange, now_ms)
+            })?;
+        } else {
+            exchange.commit_stop(now_ms, |stopped, edits| {
+                writer.commit_borrowed(scope, |transaction| {
+                    remove_stopped_inputs(writer, transaction, stopped, pending_message_ids)?;
+                    settle_resident_stop(transaction, stopped, now_ms, edits)?;
+                    retract_rows(transaction, stopped, now_ms)
+                })
+            })?;
+        }
+        self.publish_checkpoint_exchange(exchange)
+    }
+
     /// Freeze the stopped foreground before its owner collects the native interrupt.
-    pub(crate) fn save_event_stopped_exchange(&mut self, exchange: &Exchange) -> Result<()> {
+    pub(crate) fn save_event_stopped_exchange(
+        &mut self,
+        exchange: &Exchange,
+        edits: StopSettlement<'_>,
+        pending_message_ids: &[String],
+        defer_close: bool,
+    ) -> Result<()> {
         ensure!(
             exchange.state() == ExchangeState::Cancelled && exchange.cancellation_requested,
             "exchange has no committed Stop decision"
@@ -31,46 +66,41 @@ impl SqliteStore {
             .completed_at_ms()
             .context("stopped exchange has no completion time")?;
         self.verify_committed_exchange(exchange)?;
-        let writer = self.connection.writer(&self.data_root)?.clone();
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        interrupt_unsettled_execution(
-            &transaction,
-            exchange,
-            stopped_at,
-            Some(InterruptionCause::Stopped),
+        let writer = self.connection.writer(&self.data_root)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+            |transaction| {
+                settle_resident_stop(transaction, exchange, stopped_at, edits)?;
+                let owner = ExchangeOwner {
+                    session_id: &exchange.session_id,
+                    exchange_id: &exchange.id,
+                };
+                remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
+                if defer_close {
+                    super::runtime::write_close_cause(
+                        transaction,
+                        owner,
+                        InterruptionCause::Stopped,
+                    )?;
+                    super::runtime::write_close_intent(
+                        transaction,
+                        owner,
+                        &ExchangeCloseIntent {
+                            outcome: ExchangeOutcome::Cancelled,
+                            occurred_at_ms: stopped_at,
+                        },
+                    )?;
+                    super::runtime::retain_observed_elapsed(
+                        transaction,
+                        owner,
+                        exchange.elapsed(stopped_at),
+                    )?;
+                } else {
+                    Self::write_event_exchange_close(transaction, exchange)?;
+                }
+                Ok(())
+            },
         )?;
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
-        Self::retire_stopped_check_deliveries(&transaction, &self.data_root, owner, stopped_at)?;
-        check::retire_outstanding(&transaction, owner, stopped_at)?;
-        delegation::retire_stopped_assignments(&transaction, owner, stopped_at)?;
-        Self::write_event_exchange_close(&transaction, exchange)?;
-        let interrupted = transaction
-            .prepare_cached(
-                "SELECT id FROM turn WHERE exchange_id = ?1 AND state = 4
-               AND started_at_ms IS NOT NULL AND finished_at_ms = ?2
-               AND timeline_snapshot_artifact_id IS NULL ORDER BY id",
-            )?
-            .query_map(params![row_id(owner.exchange_id)?, stopped_at], |row| {
-                read_id(row, 0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for turn_id in interrupted {
-            super::super::capture_terminal_timeline(
-                &transaction,
-                &self.objects,
-                owner.session_id,
-                owner.exchange_id,
-                &turn_id,
-                stopped_at,
-            )?;
-        }
-        transaction.commit()?;
-        writer.publish_commit();
         self.publish_checkpoint_exchange(exchange)
     }
 
@@ -78,69 +108,109 @@ impl SqliteStore {
     ///
     /// Keep native requests, prompt references, and the preceding historical boundary.
     pub(in crate::storage) fn retract_event_exchange(&mut self, exchange_id: &str) -> Result<()> {
-        self.settle_write_behind();
-        let session_id: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT session_id FROM exchange WHERE id = ?1",
-                [exchange_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(session_id) = session_id else {
+        let Some(mut exchange) = self.load_exchange(exchange_id)? else {
             return Ok(());
         };
-        if let Some(failure) = self.write_behind_failure(&session_id) {
-            return Err(failure.into());
-        }
-        let now = SystemClock.now_ms();
-        let owner = ExchangeOwner {
-            session_id: &session_id,
-            exchange_id,
-        };
-        let writer = self.connection.writer(&self.data_root)?.clone();
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let retracted: bool = transaction.query_row(
-            "SELECT retracted_at_ms IS NOT NULL FROM exchange
-             WHERE session_id = ?1 AND id = ?2",
-            params![session_id, row_id(exchange_id)?],
-            |row| row.get(0),
-        )?;
-        if !retracted {
-            ensure!(
-                owner.disposition(&transaction, i64::MAX)? == HistoryDisposition::Current,
-                "rollback history cannot be retracted"
-            );
-            let mut exchange =
-                hydrate::load(&transaction, exchange_id, Some(&self.data_root), true)?
-                    .context("retracted exchange has no retained opening")?;
-            if !exchange.is_finished() {
-                exchange.cancellation_requested = true;
-                exchange.finish(ExchangeOutcome::Cancelled, now)?;
-                interrupt_unsettled_execution(
-                    &transaction,
-                    &exchange,
-                    now,
-                    Some(InterruptionCause::Stopped),
-                )?;
-                Self::retire_stopped_check_deliveries(&transaction, &self.data_root, owner, now)?;
-                check::retire_outstanding(&transaction, owner, now)?;
-                delegation::retire_stopped_assignments(&transaction, owner, now)?;
-                Self::write_event_exchange_close(&transaction, &exchange)?;
-            }
-            owner.append(&transaction, "exchange_retracted", now, None, None)?;
-            transaction.execute(
-                "UPDATE exchange SET retracted_at_ms = ?3 WHERE session_id = ?1 AND id = ?2",
-                params![session_id, row_id(exchange_id)?, now],
-            )?;
-            exchange_summary::remove(&transaction, owner)?;
-        }
-        transaction.commit()?;
-        writer.publish_commit();
-        self.publish_admission_exchange(&session_id, exchange_id, None)
+        self.retract_resident_exchange(&mut exchange, SystemClock.now_ms(), &[])
     }
+}
+
+fn remove_stopped_inputs(
+    writer: &HistoryWriter,
+    transaction: &HistoryTransaction<'_>,
+    exchange: &Exchange,
+    prepared: &[String],
+) -> Result<()> {
+    let mut ids: BTreeSet<_> = prepared.iter().cloned().collect();
+    if let Some(inbox) = writer.pending(&exchange.session_id) {
+        ids.extend(inbox.pending_steer_ids(&exchange.id));
+        ids.extend(
+            inbox
+                .pending_check_results(&exchange.id)
+                .into_iter()
+                .map(|(row, _)| row.id.clone()),
+        );
+    }
+    for id in ids {
+        transaction.remove_pending(&exchange.session_id, &id)?;
+    }
+    Ok(())
+}
+
+fn retract_rows(connection: &Connection, exchange: &Exchange, now_ms: i64) -> Result<()> {
+    use super::super::state_code::StateCode;
+
+    let id = row_id(&exchange.id)?;
+    let updated = connection.execute(
+        "UPDATE exchange
+         SET retracted_at_ms = COALESCE(retracted_at_ms, ?3),
+             state = CASE WHEN state IN (?5, ?6) THEN ?7 ELSE state END,
+             close_cause = CASE WHEN state IN (?5, ?6) THEN 'stopped' ELSE close_cause END,
+             closed_at_ms = COALESCE(closed_at_ms, ?3), close_intent_json = NULL
+         WHERE session_id = ?1 AND id = ?2 AND history_disposition = ?4",
+        params![
+            exchange.session_id,
+            id,
+            now_ms,
+            StateCode(HistoryDisposition::Current),
+            StateCode(ExchangeState::Queued),
+            StateCode(ExchangeState::Running),
+            StateCode(ExchangeState::Cancelled),
+        ],
+    )?;
+    ensure!(
+        updated == 1,
+        "the resident exchange is no longer retractable"
+    );
+    connection.execute("DELETE FROM exchange_summary WHERE exchange_id = ?1", [id])?;
+    Ok(())
+}
+
+fn settle_resident_stop(
+    connection: &Connection,
+    exchange: &Exchange,
+    stopped_at: i64,
+    edits: StopSettlement<'_>,
+) -> Result<()> {
+    let cause = Some(InterruptionCause::Stopped);
+    for (turn, message_ids) in edits.interrupted_turns() {
+        let owner = settlement_owner(exchange, turn)?;
+        let completed_at = stopped_at.max(turn.started_at_ms());
+        if settle_resident_turn(
+            connection,
+            owner,
+            turn,
+            completed_at,
+            TurnOutcome::Interrupted,
+            cause,
+        )? {
+            for message_id in message_ids {
+                let message = turn
+                    .message(message_id)
+                    .context("stopped message has no owner")?;
+                ensure!(
+                    (MessageOwner {
+                        turn: owner,
+                        item_id: message_id
+                    })
+                    .finish_stopped_entity(
+                        connection,
+                        completed_at,
+                        message
+                    )?,
+                    "stopped message changed its committed predecessor"
+                );
+            }
+        }
+    }
+    let exchange_id = row_id(&exchange.id)?;
+    turn::record::interrupt_requested_for_exchange(connection, exchange_id, stopped_at, cause)?;
+    super::super::tool::entity::settle_unfinished_foreground(
+        connection,
+        exchange_id,
+        stopped_at,
+        cause,
+    )
 }
 
 /// Settle this exchange's unresolved turns and their owned work before recording its next phase.
@@ -161,21 +231,10 @@ pub(super) fn settle_failed_execution(
     exchange: &Exchange,
     now_ms: i64,
 ) -> Result<()> {
-    settle_unfinished_execution(connection, exchange, now_ms, None, |owner| {
-        let Some(turn) = exchange
-            .turn
-            .iter()
-            .find(|turn| turn.provider().scope.turn_id.as_str() == owner.turn_id)
-        else {
-            return Ok((now_ms, TurnOutcome::Interrupted));
-        };
-        let crate::turn::TurnState::Finished { outcome } = turn.state() else {
+    settle_unfinished_execution(connection, exchange, now_ms, None, |turn| {
+        let TurnState::Finished { outcome } = turn.state() else {
             anyhow::bail!("foreground failure still owns a running turn");
         };
-        ensure!(
-            turn.completed().is_none(),
-            "native completion was not retained"
-        );
         let completed_at = turn
             .completed_at_ms()
             .context("settled turn has no completion time")?;
@@ -188,113 +247,84 @@ fn settle_unfinished_execution(
     exchange: &Exchange,
     now_ms: i64,
     cause: Option<InterruptionCause>,
-    terminal: impl Fn(TurnOwner<'_>) -> Result<(i64, TurnOutcome)>,
+    terminal: impl Fn(&Turn) -> Result<(i64, TurnOutcome)>,
 ) -> Result<()> {
-    let outstanding = recovery::outstanding(connection, &exchange.session_id)?;
-    let turns: Vec<_> = outstanding
-        .turns
-        .iter()
-        .map(|turn| turn.owner())
-        .filter(|turn| turn.exchange_id == exchange.id)
-        .collect();
-    for tool in outstanding
-        .tools
-        .iter()
-        .map(|tool| tool.owner())
-        .filter(|tool| {
-            tool.turn.exchange_id == exchange.id
-                && turns.iter().any(|turn| turn.turn_id == tool.turn.turn_id)
-        })
-    {
-        let observed_duration_ms = tool.observed_duration(connection)?;
-        tool.finish(
-            connection,
-            now_ms,
-            &ToolFinish {
-                outcome: ToolOutcome::Interrupted,
-                observed_duration_ms,
-                cause,
-            },
-        )?;
-    }
-    for turn in turns {
-        let (completed_at, outcome) = terminal(turn)?;
-        finish_messages(connection, turn, exchange, completed_at)?;
-        let observed_duration_ms = turn.timing(connection)?.and_then(|(_, timing)| {
-            timing.observed_duration_ms.or_else(|| {
-                u64::try_from(completed_at.checked_sub(timing.native_started_at_ms?)?).ok()
-            })
-        });
-        turn.finish(
-            connection,
-            completed_at,
-            &TurnFinish {
-                outcome,
-                checkpoint_id: None,
-                observed_duration_ms,
-                reported_duration_ms: None,
-                cause,
-            },
-        )?;
-    }
-    Ok(())
-}
-
-fn finish_messages(
-    connection: &Connection,
-    turn: TurnOwner<'_>,
-    exchange: &Exchange,
-    interrupted_at: i64,
-) -> Result<()> {
-    let settled = exchange
+    let exchange_id = row_id(&exchange.id)?;
+    if let Some(turn) = exchange
         .turn
-        .iter()
-        .find(|settled| settled.provider().scope.turn_id.as_str() == turn.turn_id);
-    let mut statement = connection.prepare_cached(
-        "SELECT opening.item_id, opening.details, EXISTS (
-            SELECT 1 FROM session_event AS classification
-            WHERE classification.session_id = opening.session_id AND classification.exchange_id = opening.exchange_id
-                AND classification.turn_id = opening.turn_id AND classification.item_id = opening.item_id
-                AND classification.kind = 'message_classified'
-         ) FROM session_event AS opening
-         WHERE opening.session_id = ?1 AND opening.exchange_id = ?2 AND opening.turn_id = ?3
-            AND opening.kind IN ('message_opened', 'commentary_opened', 'native_input_echo_opened')
-            AND NOT EXISTS (
-                SELECT 1 FROM session_event AS finish
-                WHERE finish.session_id = opening.session_id AND finish.exchange_id = opening.exchange_id
-                    AND finish.turn_id = opening.turn_id AND finish.item_id = opening.item_id
-                    AND finish.kind = 'message_finished'
-            )
-         ORDER BY opening.event_id",
-    )?;
-    let messages = statement.query_map(
-        params![turn.session_id, turn.exchange_id, turn.turn_id],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-            ))
-        },
-    )?;
-    for message in messages {
-        let (id, opening, classified) = message?;
-        let owner = MessageOwner { turn, item_id: &id };
-        if !classified {
-            let opening: Opening = serde_json::from_str(&opening)?;
-            if opening.classification == MessageClassification::Unclassified
-                && matches!(opening.kind, MessageKind::Assistant | MessageKind::Unknown)
+        .last()
+        .filter(|turn| turn.completed().is_none())
+    {
+        let owner = settlement_owner(exchange, turn)?;
+        let (completed_at, outcome) = terminal(turn)?;
+        let completed_at = completed_at.max(turn.started_at_ms());
+        let settled = settle_resident_turn(connection, owner, turn, completed_at, outcome, cause)?;
+        if settled {
+            for message in turn
+                .messages()
+                .iter()
+                .filter(|message| message.state() == MessageState::Interrupted)
             {
-                let role = settled
-                    .and_then(|turn| turn.message(&id))
-                    .and_then(|message| message.role())
-                    .context("interrupted prose has no settled classification")?;
-                owner.classify(connection, interrupted_at, role, &[])?;
+                MessageOwner {
+                    turn: owner,
+                    item_id: message.id(),
+                }
+                .finish_stopped_entity(connection, completed_at, message)?;
             }
         }
-        owner.finish(connection, interrupted_at, MessageState::Interrupted)?;
     }
-    Ok(())
+
+    // A requested turn may still be between durable admission and positive native start.
+    turn::record::interrupt_requested_for_exchange(connection, exchange_id, now_ms, cause)?;
+    super::super::message::entity::interrupt_detached_for_exchange(
+        connection,
+        exchange_id,
+        now_ms,
+    )?;
+    super::super::tool::entity::settle_unfinished_foreground(connection, exchange_id, now_ms, cause)
+}
+
+fn settlement_owner<'exchange>(
+    exchange: &'exchange Exchange,
+    turn: &'exchange Turn,
+) -> Result<TurnOwner<'exchange>> {
+    let scope = &turn.provider().scope;
+    ensure!(
+        scope.exchange_id.as_str() == exchange.id,
+        "turn belongs to another exchange"
+    );
+    Ok(TurnOwner {
+        session_id: &exchange.session_id,
+        exchange_id: &exchange.id,
+        turn_id: scope.turn_id.as_str(),
+    })
+}
+
+fn settle_resident_turn(
+    connection: &Connection,
+    owner: TurnOwner<'_>,
+    turn: &Turn,
+    completed_at: i64,
+    outcome: TurnOutcome,
+    cause: Option<InterruptionCause>,
+) -> Result<bool> {
+    let observed_duration_ms = completed_at
+        .checked_sub(turn.started_at_ms())
+        .map(u64::try_from)
+        .transpose()?;
+    turn::record::settle(
+        connection,
+        owner,
+        completed_at,
+        None,
+        &TurnFinish {
+            outcome,
+            checkpoint_id: turn.provider_boundary().cloned(),
+            observed_duration_ms,
+            reported_duration_ms: turn.duration_ms(),
+            cause,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -304,14 +334,13 @@ mod tests {
         provider::ProviderInput,
         session::SessionStore,
         storage::{
-            RecallEligibility, authored_insert,
+            authored_insert,
             test::{running_exchange, session},
         },
     };
     use forge_provider_api::{CheckpointId, turn::TurnCompletionReason};
 
     use super::super::super::{admission::allocate_turn, admitted_input::AdmittedTurnInput};
-    use super::super::PendingWork;
     use super::*;
 
     #[test]
@@ -321,17 +350,12 @@ mod tests {
         store.save_session(&session("session", "workspace"))?;
         let mut kept = running_exchange("kept");
         store.save_allocated_exchange_opening(&mut kept, None, None)?;
-        let mut effective_input = AdmittedTurnInput::new(
-            ProviderInput::from_user_text("work"),
-            Vec::new(),
-            Vec::new(),
-        );
+        let mut effective_input = AdmittedTurnInput::new(ProviderInput::from_user_text("work"));
         let kept_boundary = CheckpointId::new("last-native-boundary")?;
         {
             let transaction = store.connection.transaction()?;
             let turn_id = allocate_turn(
                 &transaction,
-                &kept.session_id,
                 &kept.id.as_str().into(),
                 "mock",
                 None,
@@ -343,34 +367,28 @@ mod tests {
                 exchange_id: &kept.id,
                 turn_id: turn_id.as_str(),
             };
-            kept_turn.finish(
-                &transaction,
-                2,
-                &TurnFinish {
-                    outcome: TurnOutcome::Completed {
-                        stop_reason: TurnCompletionReason::Normal,
-                    },
-                    checkpoint_id: Some(kept_boundary.clone()),
-                    observed_duration_ms: None,
-                    reported_duration_ms: None,
-                    cause: None,
+            let finish = TurnFinish {
+                outcome: TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
                 },
-            )?;
-            ExchangeOwner {
-                session_id: &kept.session_id,
-                exchange_id: &kept.id,
-            }
-            .close(
+                checkpoint_id: Some(kept_boundary.clone()),
+                observed_duration_ms: None,
+                reported_duration_ms: None,
+                cause: None,
+            };
+            assert!(turn::record::settle(
                 &transaction,
+                kept_turn,
                 2,
-                ExchangeOutcome::Complete,
-                None,
-                PendingWork::default(),
-            )?;
+                Some(&turn::fixture::collected(&finish, 2)?),
+                &finish,
+            )?);
+            kept.finish(ExchangeOutcome::Complete, 2)?;
+            SqliteStore::write_event_exchange_close(&transaction, &kept)?;
             transaction.commit()?;
         }
         let mut exchange = running_exchange("retracted");
-        exchange.ordinal = store.next_exchange_ordinal(&exchange.session_id)?;
+        exchange.ordinal = kept.ordinal + 1;
         exchange.input_message_id = Some("original".into());
         let prompt_id = {
             let transaction = store.connection.transaction()?;
@@ -382,7 +400,6 @@ mod tests {
                     text: exchange.prompt.clone(),
                     attachments: Vec::new(),
                 },
-                RecallEligibility::Submitted,
             )?;
             transaction.commit()?;
             prompt_id
@@ -394,7 +411,6 @@ mod tests {
             let transaction = store.connection.transaction()?;
             let turn_id = allocate_turn(
                 &transaction,
-                &exchange.session_id,
                 &exchange.id.as_str().into(),
                 "mock",
                 None,
@@ -426,9 +442,7 @@ mod tests {
             (finish.session_id, finish.exchange_id),
             (exchange.session_id.clone(), exchange.id.clone())
         );
-        let details = finish
-            .details
-            .context("retracted turn has no finish payload")?;
+        let details = finish.details;
         assert_eq!(details.outcome, TurnOutcome::Interrupted);
         assert!(matches!(details.cause, Some(InterruptionCause::Stopped)));
         let resumed = store
@@ -446,13 +460,13 @@ mod tests {
         )?;
         assert_eq!(reference, prompt_id.get());
         assert!(recall_eligible);
-        let events: Vec<String> = store.connection.prepare(
-            "SELECT kind FROM session_event WHERE exchange_id = ?1
-             AND kind IN ('turn_finished', 'exchange_closed', 'exchange_retracted') ORDER BY event_id",
-        )?.query_map([&exchange.id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let (state, cause, closed_at, retracted_at): (i64, String, i64, i64) = store.connection.query_row(
+            "SELECT state, close_cause, closed_at_ms, retracted_at_ms FROM exchange WHERE id = ?1",
+            [&exchange.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
         assert_eq!(
-            events,
-            ["turn_finished", "exchange_closed", "exchange_retracted"]
+            (state, cause.as_str(), closed_at),
+            (5, "stopped", retracted_at)
         );
         Ok(())
     }

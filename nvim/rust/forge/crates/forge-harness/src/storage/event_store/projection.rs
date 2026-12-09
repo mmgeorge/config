@@ -8,14 +8,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::projection::ProjectedEntry;
+
 use crate::buffer::transcript::TranscriptRenderer;
 use crate::storage::SqliteStore;
+pub(crate) use display::render_resident_compaction;
 
-use super::{content, transcript};
+use super::content;
 
 pub(super) mod display;
 mod summary_plan;
-pub(crate) use summary_plan::IndexedPlanPatch;
+pub use summary_plan::IndexedPlanPatch;
 
 enum HistoryView {
     Transcript,
@@ -34,7 +36,6 @@ pub(crate) struct DocumentPage {
 pub(crate) struct DocumentBodyPage {
     pub(crate) bytes: Vec<u8>,
     pub(crate) next_offset: Option<usize>,
-    pub(crate) total_bytes: usize,
 }
 
 /// A visible authored body selected in the page's lineage snapshot.
@@ -50,7 +51,6 @@ pub(crate) struct DocumentTextBody {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(crate) enum DocumentTextRole {
     Prompt,
-    UnconfirmedPrompt,
     Response,
     Commentary,
 }
@@ -136,18 +136,8 @@ impl DocumentBodyPage {
     }
 }
 
-/// First window of the selected tool output, with its stream and committed extent.
-pub(crate) struct IndexedToolOutput {
-    /// Selected stream, including an explicit empty replacement, if present.
-    pub(crate) stream_id: Option<String>,
-    /// Bytes touched by this request.
-    pub(crate) bytes: Vec<u8>,
-    /// Byte extent of the selected stream at the opening snapshot.
-    pub(crate) total: u64,
-}
-
 impl SqliteStore {
-    /// Resolve a historical question action from local display rows or its inherited snapshot.
+    /// Resolve a historical question action from the session's saved display rows.
     pub(crate) fn indexed_question_set(
         &self,
         session_id: &str,
@@ -157,7 +147,6 @@ impl SqliteStore {
         self.read_snapshot(|| {
             let questions = display::saved_question_set(
                 &self.connection,
-                &self.objects,
                 session_id,
                 exchange_id,
                 question_set_id,
@@ -174,6 +163,7 @@ impl SqliteStore {
     }
 
     /// Read all collapsed entries owned by the selected session in one snapshot.
+    #[cfg(test)]
     pub(crate) fn indexed_transcript_summaries(
         &self,
         session_id: &str,
@@ -182,7 +172,7 @@ impl SqliteStore {
         self.indexed_transcript_summaries_with_usage(session_id, width, true)
     }
 
-    /// Read collapsed local and inherited rows with the session's token display preference.
+    /// Read collapsed local rows with the session's token display preference.
     pub(crate) fn indexed_transcript_summaries_with_usage(
         &self,
         session_id: &str,
@@ -215,6 +205,7 @@ impl SqliteStore {
     }
 
     /// Read the latest committed projection of one settled local exchange.
+    #[cfg(test)]
     pub(crate) fn indexed_transcript_summary(
         &self,
         session_id: &str,
@@ -248,18 +239,12 @@ impl SqliteStore {
                 }
                 return Ok(Some(entry));
             }
-            display::inherited_exchange(
-                &self.connection,
-                &self.objects,
-                session_id,
-                exchange_id,
-                width,
-                show_token_usage,
-            )
+            Ok(None)
         })
     }
 
     /// Render the expanded scopes of the addressed settled exchange.
+    #[cfg(test)]
     pub(crate) fn indexed_transcript_expansion(
         &self,
         session_id: &str,
@@ -319,23 +304,6 @@ impl SqliteStore {
             aliases.insert(FoldId(format!("{}:exchange", exchange.id)));
         }
         Ok(aliases)
-    }
-
-    /// Select the current output of a visible tool and load its first byte window.
-    ///
-    /// The caller can read subsequent windows from the returned stream up to its reported extent.
-    pub(crate) fn indexed_tool_output(
-        root: &Path,
-        session_id: &str,
-        tool_call_id: i64,
-        limit: u64,
-    ) -> Result<IndexedToolOutput> {
-        let connection = crate::storage::database::HistoryConnection::read_only(root)?;
-        let transaction = connection.unchecked_transaction()?;
-        let objects = crate::storage::objects::ObjectStore::open(root)?;
-        let result = display::tool_output(&transaction, &objects, session_id, tool_call_id, limit)?;
-        transaction.commit()?;
-        Ok(result)
     }
 
     /// Get the saved tool identity for its exact owner and provider item.
@@ -402,7 +370,7 @@ impl SqliteStore {
         let mut local =
             display::collapsed_exchanges(&self.connection, session_id, width, show_token_usage)?
                 .into_iter()
-                .map(|(position, entry)| (transcript::SourcePosition::at(position), entry, true))
+                .map(|(position, entry)| (position, entry, true))
                 .collect::<Vec<_>>();
         local.extend(
             display::standalone_notices(&self.connection, session_id, width)?
@@ -417,32 +385,17 @@ impl SqliteStore {
         if let HistoryView::Preview { owned } = view
             && let Some((position, entry)) = display::unfinished_preview(
                 &self.connection,
-                &self.objects,
                 session_id,
                 width,
                 show_token_usage,
                 owned,
             )?
         {
-            local.push((transcript::SourcePosition::at(position), entry, true));
+            local.push((position, entry, true));
         }
         local.sort_unstable_by_key(|(position, ..)| *position);
-        let inherited = display::inherited_entries(
-            &self.connection,
-            &self.objects,
-            session_id,
-            width,
-            show_token_usage,
-        )?;
-        let mut entries = Vec::with_capacity(inherited.len() + local.len() + 1);
-        if let Some(origin) = fork_origin(&self.connection, session_id, width)? {
-            entries.push(origin);
-        }
-        for (mut entry, exchange) in inherited.into_iter().chain(
-            local
-                .into_iter()
-                .map(|(_, entry, exchange)| (entry, exchange)),
-        ) {
+        let mut entries = Vec::with_capacity(local.len());
+        for (_, mut entry, exchange) in local {
             if exchange && !entries.is_empty() {
                 prepend_exchange_separator(width, &mut entry)?;
             }
@@ -489,16 +442,6 @@ impl SqliteStore {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn indexed_session_preview(
-        &self,
-        session_id: &str,
-        width: &WidthProfile,
-    ) -> Result<Option<DocumentPage>> {
-        self.indexed_session_preview_with_usage(session_id, width, true)
-            .map(Some)
-    }
-
     /// Read a visible document body's bytes on demand.
     ///
     /// The stable block identity fixes the introduction, and the current visible state
@@ -525,7 +468,6 @@ fn windowed_document_body(bytes: Vec<u8>, offset: usize, limit: usize) -> Docume
     DocumentBodyPage {
         bytes: bytes[start..end].to_vec(),
         next_offset: (end < bytes.len()).then_some(end),
-        total_bytes: bytes.len(),
     }
 }
 
@@ -570,12 +512,9 @@ fn retained_text(
             };
             ProjectedEntry::retained_prose(id.clone(), text, role, node, exchange_id, width)?
         }
-        DocumentTextRole::Prompt | DocumentTextRole::UnconfirmedPrompt => {
-            let mut block = if matches!(body.role, DocumentTextRole::UnconfirmedPrompt) {
-                renderer.unconfirmed_prompt(id.clone(), text)?
-            } else {
-                renderer.prompt_with_access(id.clone(), text, body.access_label.as_deref())?
-            };
+        DocumentTextRole::Prompt => {
+            let mut block =
+                renderer.prompt_with_access(id.clone(), text, body.access_label.as_deref())?;
             block.metadata.transcript_exchange = Some(exchange_id.to_owned());
             let node = block
                 .metadata
@@ -665,28 +604,6 @@ fn implementation_report_markdown(
         let _ = writeln!(text, "\nUnavailable: {unavailable}");
     }
     text
-}
-
-fn fork_origin(
-    connection: &Connection,
-    session_id: &str,
-    width: &WidthProfile,
-) -> Result<Option<ProjectedEntry>> {
-    let Some((source_session_id, source_session_name)) = connection
-        .prepare_cached(
-            "SELECT child.parent_id, parent.name FROM session AS child
-         JOIN session AS parent ON parent.id = child.parent_id
-         WHERE child.id = ?1 AND child.deleted = 0 AND child.session_type IN (1, 3, 5)",
-        )?
-        .query_row([session_id], |row| {
-            Ok((row.get(0)?, row.get::<_, String>(1)?))
-        })
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    ProjectedEntry::retained_fork_origin(width, session_id, source_session_id, &source_session_name)
-        .map(Some)
 }
 
 pub(super) struct Body<'entry> {

@@ -32,37 +32,72 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     });
     controller.attach_agents(&sink).await?;
-    let request = |id, method: &str, params| Request { id, method: method.into(), params };
-    let spawn = request(1, "session.agent.start", json!({
-        "operation_id":"child-source-spawn", "profile":"worker", "text":"Inspect",
-        "attachments":["child & source.txt"], "selection":{"model":"mock-alternate"}
-    }));
-    super::super::owner_commands::apply(&controller, &spawn, RuntimeMethod::SessionAgentStart, &sink)
-        .await?;
+    let request = |id, method: &str, params| Request {
+        id,
+        method: method.into(),
+        params,
+    };
+    let spawn = request(
+        1,
+        "session.agent.start",
+        json!({
+            "operation_id":"child-source-spawn", "profile":"worker", "text":"Inspect",
+            "attachments":["child & source.txt"], "selection":{"model":"mock-alternate"}
+        }),
+    );
+    super::super::owner_commands::apply(
+        &controller,
+        &spawn,
+        RuntimeMethod::SessionAgentStart,
+        &sink,
+    )
+    .await?;
     let session = controller.observer.session_id();
     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-    let first = store.list_agent_task(session)?.into_iter().next().context("spawn assignment missing")?;
+    let first = store
+        .list_agent_task(session)?
+        .into_iter()
+        .next()
+        .context("spawn assignment missing")?;
     assert_eq!(
-        store.load_session(&first.agent_id)?.context("child missing")?.model,
+        store
+            .load_session(&first.agent_id)?
+            .context("child missing")?
+            .model,
         "mock-alternate"
     );
     assert_ne!(
-        store.load_session(session)?.context("parent missing")?.model,
+        store
+            .load_session(session)?
+            .context("parent missing")?
+            .model,
         "mock-alternate"
     );
-    let send = |id, method, operation| request(id, method, json!({
-        "operation_id":operation, "target":first.agent_id, "message":"Use this source",
-        "attachments":["child & source.txt"]
-    }));
+    let send = |id, method, operation| {
+        request(
+            id,
+            method,
+            json!({
+                "operation_id":operation, "target":first.agent_id, "message":"Use this source",
+                "attachments":["child & source.txt"]
+            }),
+        )
+    };
     let message = send(2, "session.agent.message.send", "child-source-message");
     super::super::owner_commands::apply(
-        &controller, &message, RuntimeMethod::SessionAgentMessageSend, &sink,
+        &controller,
+        &message,
+        RuntimeMethod::SessionAgentMessageSend,
+        &sink,
     )
     .await?;
     let mut followup = send(3, "session.agent.followup", "child-source-followup");
     followup.params["selection"] = json!({"model":"mock-model"});
     super::super::owner_commands::apply(
-        &controller, &followup, RuntimeMethod::SessionAgentFollowup, &sink,
+        &controller,
+        &followup,
+        RuntimeMethod::SessionAgentFollowup,
+        &sink,
     )
     .await?;
     let assignments = store.list_agent_task(session)?;
@@ -71,20 +106,31 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
         assert_eq!(task.agent_id, first.agent_id);
         assert_eq!(task.message.matches("child &amp; source.txt").count(), 1);
     }
-    let second = assignments.iter().find(|task| task.ordinal == 2).context("follow-up missing")?;
+    let second = assignments
+        .iter()
+        .find(|task| task.ordinal == 2)
+        .context("follow-up missing")?;
     let storage = crate::storage::SqliteStore::read_only(&controller.data_root)?;
     assert_eq!(
-        storage.managed_assignment_selection(&first.agent_id, &second.id)?
-            .context("follow-up settings missing")?.model,
+        storage
+            .managed_assignment_selection(&first.agent_id, &second.id)?
+            .context("follow-up settings missing")?
+            .model,
         "mock-model"
     );
     assert_eq!(
-        store.load_session(&first.agent_id)?.context("child missing")?.model,
+        store
+            .load_session(&first.agent_id)?
+            .context("child missing")?
+            .model,
         "mock-alternate"
     );
     std::fs::remove_file(root.path().join("child & source.txt"))?;
     super::super::owner_commands::apply(
-        &controller, &followup, RuntimeMethod::SessionAgentFollowup, &sink,
+        &controller,
+        &followup,
+        RuntimeMethod::SessionAgentFollowup,
+        &sink,
     )
     .await?;
     assert_eq!(store.list_agent_task(session)?.len(), 2);

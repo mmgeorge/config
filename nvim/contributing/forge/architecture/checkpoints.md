@@ -31,6 +31,10 @@ An edit made before the baseline exists cannot be undone, so tools wait for capt
 
 The first workspace observation for Goal or the implementation baseline commits with the owning task update after capture. Session deletion keeps checkpoints named by surviving current tasks, retained task observations, and execution history visible through the surviving lineage.
 
+The session owner loads a Goal's last observed workspace checkpoint on attachment
+and keeps subsequent committed observations in memory. Result effects compare a
+new capture with that resident checkpoint without reading SQLite.
+
 Acquisition failure or the 25-second barrier deadline denies tool execution. If the deadline expires in the pre-send barrier, Harness reports that the prompt was not sent and that Forge made no edits. It treats this as a preparation failure, not uncertain delivery. If initial acquisition fails, finalization can retry, and because the closed barrier prevented edits, recovery records the current workspace as both boundaries. Capture runs on the shared read pool during provider reasoning, but it waits for intersecting mutation scopes first.
 
 ## Change attribution
@@ -39,14 +43,15 @@ At terminal capture, `ProviderChangeIndex` collects paths from successful struct
 
 Saved history shows **Changed** for a successful provider file-change tool
 with a saved patch. The tool's display row supplies the heading counts and the
-stream of reported operations. A fork reads the stream captured in its sealed
-display version. **Edits** separately compares the saved workspace checkpoints.
+stream of reported operations for its owning exchange. **Edits** compares the
+saved workspace checkpoints.
 
-The host stores each root or managed file callback under its original
-invocation. Its notice references the artifact that holds the exact reported
-operations. Native correlation keeps that artifact and its original display
-position. The callback commit releases the mutation reservation and leaves
-native terminal checkpoint and tool timing evidence under their existing owners.
+The host stores each root or managed file callback as an artifact reference
+keyed by exchange and callback ordinal. The reference identifies the original
+admitted invocation and retains the changed path identities for saved agent
+summaries. A patch notice points to the same artifact. Native correlation
+updates the callback's attribution in place. The callback commit releases the
+mutation reservation while the turn keeps its own checkpoint and timing facts.
 
 ## Comparison
 
@@ -92,6 +97,14 @@ An artifact row has a SQLite-assigned ID and a separate content key. A direct
 owner saves that row ID in the same transaction. An ordered reference uses the
 owner, role, and ordinal to reuse an identical recorded artifact. Distinct
 artifacts can address the same bytes.
+
+The deletion sweep follows checkpoint IDs from the owning exchange, retained plan
+execution, and current task. It follows admitted inputs, authored prompts, and
+live and completion-pinned tool output through their saved stream references.
+A pending native fork pins its selected turn until the provider copy commits.
+Once the copy commits, the fork keeps its own history and refers to its source
+by session ID. The sweep can remove the deleted source's display rows and pending
+inputs while preserving that ID.
 
 The collector marks the object keys of all surviving artifact rows. It also
 follows checkpoint manifests, check baselines and evidence, task reports,

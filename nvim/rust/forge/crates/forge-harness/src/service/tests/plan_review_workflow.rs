@@ -334,7 +334,19 @@ impl ReviewFixture {
         )
         .await?;
         let response = self.response(id).await?;
-        assert!(response.get("error").is_none(), "{response}");
+        assert!(
+            response.get("error").is_none(),
+            "{response}, provider errors: {:?}",
+            self.frame_list
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(
+                    |frame| frame.pointer("/payload/kind").and_then(Value::as_str) == Some("error")
+                )
+                .filter_map(|frame| frame.pointer("/payload/text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+        );
         Ok(())
     }
 
@@ -642,14 +654,21 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
         &fixture.session_id,
         &plan.id,
         Some(plan.model_revision),
-        plan.review_digest.as_deref().context("review digest is missing")?,
+        plan.review_digest
+            .as_deref()
+            .context("review digest is missing")?,
     )?;
     let saved_digest = source.saved_digest.clone();
     let line = source.rendered.navigation.anchor[0].line;
     let document_id = DocumentId("review-draft".into());
     let view = ViewId("plan".into());
-    let document =
-        ReadOnlyPlanReview::new(document_id.clone(), view.clone(), source, Default::default(), None)?;
+    let document = ReadOnlyPlanReview::new(
+        document_id.clone(),
+        view.clone(),
+        source,
+        Default::default(),
+        None,
+    )?;
     let snapshot = document.snapshot();
     let block = &snapshot.block[0];
     let target = &block.metadata.target[0];
@@ -661,16 +680,30 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
         "source":{"start_line":line,"end_line":line,"body":"$review-draft Explain this change"}});
     let mut annotations: Vec<ReviewAnnotation> = serde_json::from_value(json!([input]))?;
     store.save_annotations(&document_id, &saved_digest, annotations.clone())?;
-    let captured = store.questions(&fixture.session_id, serde_json::from_value(review.clone())?)?
-        .pop().context("question was not captured")?;
-    fixture.dispatch(20, "session.plan.question.answer", json!({"review":review,"question_ids":["question"]})).await?;
+    let captured = store
+        .questions(&fixture.session_id, serde_json::from_value(review.clone())?)?
+        .pop()
+        .context("question was not captured")?;
+    fixture
+        .dispatch(
+            20,
+            "session.plan.question.answer",
+            json!({"review":review,"question_ids":["question"]}),
+        )
+        .await?;
     let response = fixture.response(20).await?;
-    assert_eq!(response["result"]["annotation"][0]["reply"]["question_attachments"], json!(["review-source.txt"]), "{response}");
+    assert_eq!(
+        response["result"]["annotation"][0]["reply"]["question_attachments"],
+        json!(["review-source.txt"]),
+        "{response}"
+    );
     let registry = fixture.service.registry().await?;
     let children = registry.controller_by_id.read().await.clone();
     let mut read_only_turn = None;
     for child in children.keys().filter(|id| *id != &fixture.session_id) {
-        read_only_turn = fixture.submitted_inputs_for(child)?.into_iter()
+        read_only_turn = fixture
+            .submitted_inputs_for(child)?
+            .into_iter()
             .find(|input| input["turn"]["kind"]["kind"] == "plan_review_question");
         if read_only_turn.is_some() {
             break;
@@ -678,7 +711,10 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
     }
     let input = read_only_turn.context("read-only question was not submitted")?;
     let turn = &input["turn"];
-    assert_eq!(input["attachments"], json!([workspace.join("review-source.txt")]));
+    assert_eq!(
+        input["attachments"],
+        json!([workspace.join("review-source.txt")])
+    );
     assert_eq!(
         turn["kind"]["input"]["skill"],
         json!({"name":"review-draft","arguments":"Explain this change"}),
@@ -688,10 +724,16 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
     annotations[0].attachments = vec!["replacement.txt".into()];
     store.save_annotations(&document_id, &saved_digest, annotations)?;
     assert!(store.annotations(&document_id)?[0].reply.is_none());
-    assert!(store.answer(&document_id, &captured, "Stale answer".into(), 1).is_err());
+    assert!(
+        store
+            .answer(&document_id, &captured, "Stale answer".into(), 1)
+            .is_err()
+    );
 
     fixture
-        .script_prose_responses(usize::from(plan.generation.budget.max_consecutive_no_progress))
+        .script_prose_responses(usize::from(
+            plan.generation.budget.max_consecutive_no_progress,
+        ))
         .await?;
     fixture.dispatch(21, "session.command.apply", json!({
         "action":"request_changes","operation_id":"review-draft-revision","plan_id":plan.id,
@@ -701,17 +743,33 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
     })).await?;
     let response = fixture.response(21).await?;
     assert!(response.get("error").is_none(), "{response}");
-    fixture.settled("review draft revision", |fixture| {
-        Ok(fixture.submitted_turns()?.iter().any(|turn| turn["kind"]["kind"] == "plan_review"))
-    }).await?;
-    let turn = fixture.submitted_turns()?.into_iter()
+    fixture
+        .settled("review draft revision", |fixture| {
+            Ok(fixture
+                .submitted_turns()?
+                .iter()
+                .any(|turn| turn["kind"]["kind"] == "plan_review"))
+        })
+        .await?;
+    let turn = fixture
+        .submitted_turns()?
+        .into_iter()
         .find(|turn| turn["kind"]["kind"] == "plan_review")
         .context("planner did not receive the review feedback")?;
     let comment = turn["kind"]["review"]["feedback"]["comments"]
-        .as_str().context("planner feedback is missing")?;
-    assert!(turn["kind"]["review"]["feedback"]["overall"]
-        .as_str().is_some_and(|overall| overall.contains("replacement.txt")));
-    for expected in ["Previous discussion", "Inspect the selected evidence.", "Revise this change", "review-source.txt"] {
+        .as_str()
+        .context("planner feedback is missing")?;
+    assert!(
+        turn["kind"]["review"]["feedback"]["overall"]
+            .as_str()
+            .is_some_and(|overall| overall.contains("replacement.txt"))
+    );
+    for expected in [
+        "Previous discussion",
+        "Inspect the selected evidence.",
+        "Revise this change",
+        "review-source.txt",
+    ] {
         assert!(comment.contains(expected), "{comment}");
     }
     fixture.finish().await
@@ -1203,13 +1261,18 @@ async fn submitted_plan_keeps_its_artifact_and_transcript_row() -> Result<()> {
     let exchange = store
         .latest_exchange(&fixture.session_id)?
         .context("the submitting exchange is missing")?;
-    assert!(
-        exchange.node_list.iter().any(|node| matches!(
-            node,
-            crate::exchange::ExchangeNode::ArtifactChange { change }
-                if change.path == plan.working_path && !change.revision_request
-        )),
-        "reopened exchange omitted the submitted artifact"
+    let connection = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+    let retained: i64 = connection.query_row(
+        "SELECT count(*) FROM notice
+         WHERE session_id = ?1 AND exchange_id = ?2 AND plan_id = ?3
+           AND plan_revision = 1 AND artifact_id IS NOT NULL
+           AND heading LIKE 'Plan submitted:%'",
+        rusqlite::params![fixture.session_id, exchange.id, plan.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        retained, 1,
+        "the submitting exchange lost its anchored review artifact"
     );
     let lines = fixture.preview_lines(20).await?;
     assert_eq!(
@@ -1761,7 +1824,7 @@ async fn submission_refreshes_changed_sources_before_resubmission() -> Result<()
         crate::plan::PlanFileStore::new(&fixture.controller.data_root, fixture.root.path())?;
     let source = fixture.root.path().join("existing.rs");
     std::fs::write(&source, "pub fn existing() { configure_color(); }\n")?;
-    files.authoring_capture(&fixture.session_id, &plan.id, "existing.rs")?;
+    crate::plan::capture_fixture_source(&files, &fixture.session_id, &plan.id, "existing.rs")?;
     let proposal = files
         .authoring_directory(&fixture.session_id, &plan.id)
         .join("files/existing.rs");
@@ -1770,7 +1833,7 @@ async fn submission_refreshes_changed_sources_before_resubmission() -> Result<()
     std::fs::write(&source, "pub fn existing() {}\n")?;
     let config = fixture.root.path().join("settings.toml");
     std::fs::write(&config, "size = 1\n")?;
-    files.authoring_capture(&fixture.session_id, &plan.id, "settings.toml")?;
+    crate::plan::capture_fixture_source(&files, &fixture.session_id, &plan.id, "settings.toml")?;
     let deleted_proposal = files
         .authoring_directory(&fixture.session_id, &plan.id)
         .join("files/settings.toml");
@@ -1778,7 +1841,7 @@ async fn submission_refreshes_changed_sources_before_resubmission() -> Result<()
     std::fs::write(&config, "size = 2\n")?;
     let obsolete = fixture.root.path().join("obsolete.rs");
     std::fs::write(&obsolete, "pub fn obsolete() {}\n")?;
-    files.authoring_capture(&fixture.session_id, &plan.id, "obsolete.rs")?;
+    crate::plan::capture_fixture_source(&files, &fixture.session_id, &plan.id, "obsolete.rs")?;
     std::fs::remove_file(proposal.with_file_name("obsolete.rs"))?;
     std::fs::remove_file(obsolete)?;
     fixture
@@ -2147,7 +2210,35 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
                 || fixture.stopped_acceptance_notices() > 0)
         })
         .await?;
-    assert_eq!(fixture.stopped_acceptance_notices(), 0);
+    if fixture.stopped_acceptance_notices() != 0 {
+        let store = fixture.store()?;
+        let receipt = store.terminal_disposition(
+            &fixture.session_id,
+            &format!("plan_acceptance:{operation_id}"),
+        )?;
+        let saved = store.latest_exchange(&fixture.session_id)?;
+        let presentation = fixture.controller.presentation.lock().unwrap();
+        let resident = saved
+            .as_ref()
+            .and_then(|exchange| presentation.resident_exchange(&exchange.id));
+        let describe = |exchange: &crate::exchange::Exchange| {
+            (
+                exchange.id.clone(),
+                exchange.state(),
+                exchange
+                    .turn
+                    .last()
+                    .map(|turn| (turn.id().to_owned(), turn.state())),
+                exchange.finalization_error.clone(),
+            )
+        };
+        anyhow::bail!(
+            "automatic acceptance stopped with receipt {receipt:?}, saved {:?}, resident {:?}: {:?}",
+            saved.as_ref().map(describe),
+            resident.map(describe),
+            fixture.trace_events("plan.acceptance_"),
+        );
+    }
     assert_eq!(
         fixture.task()?.kind(),
         crate::task::TaskKind::Implement,
@@ -2391,8 +2482,11 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
                 .as_ref()
                 .is_some_and(|exchange| exchange.state() == crate::exchange::ExchangeState::Failed)
             {
-                let failure = fixture.trace_events("exchange.configuration.effect_failed");
-                anyhow::bail!("compaction replacement failed: {failure:#?}");
+                let command_failures = fixture.trace_events("exchange.configuration.effect_failed");
+                let foreground_failures = fixture.trace_events("exchange.turn.failure_classified");
+                anyhow::bail!(
+                    "compaction replacement failed. Command: {command_failures:#?}. Foreground: {foreground_failures:#?}"
+                );
             }
             Ok(
                 fixture.controller.coordinator.execution.available_permits() == 1
@@ -2433,7 +2527,8 @@ impl ReviewFixture {
     }
 
     fn submitted_turns_for(&self, session_id: &str) -> Result<Vec<Value>> {
-        Ok(self.submitted_inputs_for(session_id)?
+        Ok(self
+            .submitted_inputs_for(session_id)?
             .into_iter()
             .map(|mut input| input["turn"].take())
             .collect())
@@ -2442,21 +2537,28 @@ impl ReviewFixture {
     fn submitted_inputs_for(&self, session_id: &str) -> Result<Vec<Value>> {
         let history = crate::storage::test::raw_connection(&self.controller.data_root)?;
         let mut statement = history.prepare(
-            "SELECT json_extract((
-                 SELECT group_concat(piece, '') FROM (
-                     SELECT CAST(chunk.bytes AS TEXT) AS piece FROM content_chunk AS chunk
-                     WHERE chunk.stream_id = requested.stream_id ORDER BY chunk.byte_offset
-                 )
-             ), '$.input')
-             FROM session_event AS requested
-             WHERE requested.session_id = ?1 AND requested.kind = 'turn_requested'
-             ORDER BY requested.event_id",
+            "SELECT turn.exchange_id, turn.id
+             FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+             WHERE exchange.session_id = ?1 AND turn.admitted_input_stream_id IS NOT NULL
+             ORDER BY turn.id",
         )?;
-        let turns = statement
-            .query_map([session_id], |row| row.get::<_, String>(0))?
-            .map(|turn| Ok(serde_json::from_str(&turn?)?))
-            .collect::<Result<Vec<Value>>>()?;
-        Ok(turns)
+        let turns = statement.query_map([session_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let store = crate::storage::HistoryReader::current(&self.controller.data_root)?;
+        turns
+            .map(|turn| {
+                let (exchange_id, turn_id) = turn?;
+                let input = store
+                    .admitted_turn_input(
+                        session_id,
+                        &exchange_id.to_string(),
+                        &turn_id.to_string(),
+                    )?
+                    .context("admitted turn has no saved input")?;
+                Ok(serde_json::to_value(input)?)
+            })
+            .collect()
     }
 }
 
@@ -3122,22 +3224,35 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
         .context("amendment missing")?;
     assert_eq!(pending.accepted_revision, Some(1));
     assert_eq!(pending.state, crate::plan::PlanState::AwaitingReview);
-    let history = fixture.store()?.list_exchange(&fixture.session_id)?;
-    let diff = history
-        .iter()
-        .flat_map(|exchange| &exchange.node_list)
-        .find_map(|node| match node {
-            crate::exchange::ExchangeNode::ArtifactChange { change } if change.revision_request => {
-                Some(change)
-            }
-            _ => None,
-        })
-        .context("amendment diff was not published")?;
-    assert_eq!(
-        diff.declaration.as_ref().unwrap().reason.as_deref(),
-        Some("Give the callable a domain name.")
-    );
-    assert!(diff.diff_text.contains("apply_change") && !diff.diff_text.contains("private_helper"));
+    let amendment_exchange = fixture
+        .store()?
+        .latest_exchange(&fixture.session_id)?
+        .context("amendment has no originating exchange")?;
+    {
+        let presentation = fixture.controller.presentation.lock().unwrap();
+        let owner = presentation
+            .resident_exchange(&amendment_exchange.id)
+            .context("amendment has no resident exchange")?;
+        let diff = owner
+            .node_list
+            .iter()
+            .find_map(|node| match node {
+                crate::exchange::ExchangeNode::ArtifactChange { change }
+                    if change.revision_request =>
+                {
+                    Some(change)
+                }
+                _ => None,
+            })
+            .context("amendment diff was not published")?;
+        assert_eq!(
+            diff.declaration.as_ref().unwrap().reason.as_deref(),
+            Some("Give the callable a domain name.")
+        );
+        assert!(
+            diff.diff_text.contains("apply_change") && !diff.diff_text.contains("private_helper")
+        );
+    }
     release("amendment-submitted").await?;
     fixture
         .settled("amendment review", |fixture| {

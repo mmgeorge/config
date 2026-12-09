@@ -20,10 +20,17 @@ async fn opening_state_publication_matches_the_full_snapshot_payload() -> Result
     let (opening, _, _) = broker
         .test_stage_interaction_for_turn("Fresh opening", true, 1)
         .await?;
+    broker.present_admitted_interaction(opening.clone())?;
+    broker.observer.rename_session(json!({
+        "session_id": broker.session.id,
+        "name": "Explicit name",
+    }))?;
+    assert_ne!(broker.session.name, "Explicit name");
     let live = broker.observer.publish_opening_state(&broker, &opening)?;
     let full = broker.snapshot()?;
+    assert_eq!(live.session.name, "Explicit name");
+    assert_eq!(broker.observer.client_snapshot()?.status, live.status);
     assert!(live.timeline.is_empty());
-    assert!(live.continuation_source.is_empty());
     assert!(full.timeline.iter().any(|entry| matches!(
         entry,
         crate::timeline::TimelineEntry::Exchange { exchange, .. } if exchange.id == opening.id
@@ -47,6 +54,7 @@ async fn optional_question_survives_completed_exchange() -> Result<()> {
         .test_stage_interaction_for_turn("Describe both formats", true, 1)
         .await?;
     broker.begin_exchange_runtime(&mut exchange, 1)?;
+    broker.present_admitted_interaction(exchange.clone())?;
     let question = broker
         .questions
         .ask(
@@ -86,10 +94,12 @@ async fn optional_question_survives_completed_exchange() -> Result<()> {
 #[tokio::test]
 async fn detached_required_answer_continues_original_exchange_before_or_after_completion()
 -> Result<()> {
+    use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider, io_failure};
     use crate::question::{
         QuestionAction, QuestionAnswer, QuestionCommand, QuestionDraft, QuestionMessageKind,
         QuestionOrigin, QuestionRequirement,
     };
+    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
     for answer_before_completion in [false, true] {
         let repository = repository();
         let data = tempfile::tempdir()?;
@@ -99,6 +109,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             .await?;
 
         broker.begin_exchange_runtime(&mut original, 1)?;
+        broker.present_admitted_interaction(original.clone())?;
 
         let question_id = broker
             .questions
@@ -126,16 +137,52 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             },
         };
         if answer_before_completion {
-            broker.questions.apply(answer.clone())?;
+            let answer = Arc::new(std::sync::Mutex::new(Some(answer.clone())));
+            let questions = broker.questions.clone();
+            let descriptor = broker.provider.descriptor().clone();
+            let provider = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
+                let answer = answer.clone();
+                let questions = questions.clone();
+                async move {
+                    start.observed(10).await?;
+                    if let Some(answer) = answer.lock().unwrap().take() {
+                        questions.apply(answer).map_err(|error| {
+                            io_failure(std::io::Error::other(error.into_boxed_dyn_error()))
+                        })?;
+                    }
+                    Ok(forge_provider_api::TurnResult::new(
+                        TurnOutcome::Completed {
+                            stop_reason: TurnCompletionReason::Normal,
+                        },
+                        11,
+                        None,
+                        request.input_coverage(),
+                        Vec::new(),
+                        None,
+                    )
+                    .expect("fixture coverage"))
+                }
+            });
+            broker.provider = host_fixture_provider(
+                &broker.data_root,
+                broker.permission_coordinator.clone(),
+                broker.trace.clone(),
+                provider,
+            );
         }
-        broker
+        let (discussion, _) = broker
             .run_interaction(
                 "Explain the two formats without selecting one".into(),
                 PromptMode::Chat,
                 None,
             )
             .await?;
-        let waiting = broker.store.latest_exchange(&broker.session.id)?.unwrap();
+        let waiting = broker.owner_current_exchange()?.with_context(|| {
+            format!(
+                "exchange {} lost its required question wait (answer_before_completion={answer_before_completion}, discussion={})",
+                original.id, discussion["exchange"],
+            )
+        })?;
         assert_eq!(waiting.id, original.id);
         if !answer_before_completion {
             assert!(waiting.awaiting_input());
@@ -181,20 +228,29 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         assert_eq!(exchanges[0].turn.len(), 2);
         {
             let connection = crate::storage::test::raw_connection(data.path())?;
-            let mut statement = connection.prepare(
-                "SELECT kind FROM session_event
-                 WHERE session_id = ?1 AND exchange_id = ?2
-                   AND kind IN ('turn_requested', 'exchange_closed')
-                 ORDER BY event_id",
+            let (closed_at, close_intent): (Option<i64>, Option<String>) = connection.query_row(
+                "SELECT closed_at_ms, close_intent_json FROM exchange WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![broker.session.id, original.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let phase: Vec<String> = statement
+            assert!(closed_at.is_some());
+            assert!(close_intent.is_none());
+            let mut statement = connection.prepare(
+                "SELECT turn.id, turn.started_at_ms, turn.finished_at_ms
+                 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+                 WHERE exchange.session_id = ?1 AND exchange.id = ?2 ORDER BY turn.id",
+            )?;
+            let turns: Vec<(i64, i64, i64)> = statement
                 .query_map(rusqlite::params![broker.session.id, original.id], |row| {
-                    row.get(0)
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            assert_eq!(
-                phase,
-                ["turn_requested", "turn_requested", "exchange_closed"]
+            assert_eq!(turns.len(), 2);
+            assert!(turns[0].0 < turns[1].0);
+            assert!(
+                turns
+                    .iter()
+                    .all(|(_, started, finished)| started <= finished)
             );
         }
         assert!(
@@ -382,10 +438,14 @@ async fn usage_exchange(
         )?;
         {
             if let Some(start) = &observation.turn_start {
-                assert!(broker.store.save_native_turn_start(&exchange, start)?);
+                assert!(broker.store.save_native_turn_start(&exchange, start, &[])?);
             }
             if let Some(usage) = &observation.usage {
-                broker.store.save_usage_report(&exchange, usage)?;
+                broker.store.save_usage_report(
+                    &exchange,
+                    usage,
+                    exchange.metrics.observed_elapsed_ms,
+                )?;
             }
         }
     }
@@ -404,7 +464,7 @@ async fn usage_exchange(
         let terminal = exchange
             .prepare_terminal_turn(&address, &receipt, now_ms)?
             .context("usage fixture has no terminal turn")?;
-        broker.store.save_terminal_turn(&exchange, &terminal)?;
+        broker.store.save_terminal_turn(&exchange, &terminal, &[])?;
         exchange.apply_terminal_turn(&terminal);
     }
     exchange.finish(crate::exchange::ExchangeOutcome::Interrupted, now_ms)?;

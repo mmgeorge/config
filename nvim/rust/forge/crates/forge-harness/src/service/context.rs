@@ -1,7 +1,7 @@
 use super::SessionController;
 use crate::broker::{Clock, SystemClock};
 use crate::provider::{Provider, ProviderCatalogRequest, mcp};
-use crate::session::{ContextRead, ContextUsage, SessionStore};
+use crate::session::{ContextRead, ContextUsage};
 use crate::settings::SessionResources;
 use crate::storage::HistoryReader;
 use anyhow::{Context, Result, ensure};
@@ -47,7 +47,7 @@ pub(super) struct ContextSnapshot {
     catalog: Option<ContextCatalogTarget>,
     /// Provider snapshot when current structured accounting is available.
     breakdown: Option<ContextBreakdown>,
-    /// Last committed window measurement used when a breakdown is unavailable.
+    /// Last window measurement from the live owner when a breakdown is unavailable.
     last_usage: Option<ContextUsage>,
     /// UTC time at which the host collected the report.
     inspected_at_ms: i64,
@@ -130,16 +130,12 @@ pub(super) async fn respond(
 pub(super) async fn inspect(controller: &SessionController) -> anyhow::Result<ContextSnapshot> {
     let provider = controller.provider_handle();
     let request = controller.catalog_request.read().await.clone();
+    let last_usage = controller.observer.context_usage()?;
     let session_id = request.harness_session_id.clone();
     let root = controller.data_root.clone();
-    let (last_usage, reads) = tokio::task::spawn_blocking(move || {
+    let reads = tokio::task::spawn_blocking(move || {
         let store = HistoryReader::current(&root)?;
-        store.read_snapshot(|| {
-            let session = store
-                .load_session(&session_id)?
-                .context("Harness session is missing")?;
-            Ok((session.context_usage, store.context_reads(&session_id)?))
-        })
+        store.read_snapshot(|| store.context_reads(&session_id))
     })
     .await??;
 

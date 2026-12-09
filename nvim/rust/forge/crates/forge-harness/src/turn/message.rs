@@ -68,6 +68,26 @@ pub(crate) struct MessageStart {
     pub text: String,
 }
 
+/// Facts read from one saved message row and its addressed body range.
+pub(crate) struct SavedMessage {
+    /// Original local rendering identity.
+    pub(crate) id: String,
+    /// Original provider item identity.
+    pub(crate) provider_id: ItemId,
+    /// Retained native content kind and classification.
+    pub(crate) content: MessageContent,
+    /// Checks that were outstanding at the message observation.
+    pub(crate) pending_check_results: Vec<String>,
+    /// Last committed message lifecycle state.
+    pub(crate) state: MessageState,
+    /// Text from the retained UTF-8 stream.
+    pub(crate) text: String,
+    /// Original accepted display time.
+    pub(crate) opened_at_ms: i64,
+    /// Last committed nonempty append sequence.
+    pub(crate) append_sequence: u64,
+}
+
 /// Own one native message or reasoning item under its original turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
@@ -81,13 +101,98 @@ pub struct Message {
     pub(crate) state: MessageState,
     pub(crate) text: String,
     #[serde(skip)]
+    opened_at_ms: i64,
+    #[serde(skip)]
+    text_character_count: usize,
+    #[serde(skip)]
     pub(crate) has_visible_text: bool,
     /// Sequence of nonempty native appends to this item.
     #[serde(default, skip_serializing)]
     pub(crate) append_sequence: u64,
 }
 
+/// Keep the previous frontier of a staged message append.
+#[derive(Debug)]
+pub(crate) struct MessageAppendUndo {
+    bytes: usize,
+    characters: usize,
+    sequence: u64,
+    visible: bool,
+}
+
+/// Retain the facts a classification or authoritative completion can replace.
+#[derive(Debug)]
+pub(crate) struct MessageLifecycleUndo {
+    content: MessageContent,
+    checks: Option<Vec<String>>,
+    state: MessageState,
+    append: MessageAppendUndo,
+    text: Option<String>,
+}
+
 impl Message {
+    /// Capture the prior extent without copying the existing message text.
+    pub(crate) fn stage_append(&self) -> MessageAppendUndo {
+        MessageAppendUndo {
+            bytes: self.text.len(),
+            characters: self.text_character_count,
+            sequence: self.append_sequence,
+            visible: self.has_visible_text,
+        }
+    }
+
+    /// Restore the pre-append extent and report whether layout also changed.
+    pub(crate) fn restore_append(&mut self, previous: MessageAppendUndo) -> bool {
+        let layout_changed = self.has_visible_text != previous.visible;
+        self.text.truncate(previous.bytes);
+        self.text_character_count = previous.characters;
+        self.append_sequence = previous.sequence;
+        self.has_visible_text = previous.visible;
+        layout_changed
+    }
+
+    /// Capture only the prior text or checks that the accepted transition can replace.
+    pub(crate) fn stage_lifecycle(
+        &self,
+        event: &ItemEvent,
+        incoming_checks: bool,
+    ) -> Option<MessageLifecycleUndo> {
+        let (checks, text) = match event {
+            ItemEvent::Message {
+                event: MessageItemEvent::Classified(MessageClassification::Known(_)),
+            } if self.classification() == MessageClassification::Unclassified => (
+                incoming_checks.then(|| self.pending_check_results.clone()),
+                None,
+            ),
+            ItemEvent::Completed(
+                ItemCompletion::AgentMessage(completed) | ItemCompletion::Reasoning(completed),
+            ) if self.state == MessageState::Streaming => (
+                None,
+                (self.text != completed.text.as_str()).then(|| self.text.clone()),
+            ),
+            _ => return None,
+        };
+        Some(MessageLifecycleUndo {
+            content: self.content.clone(),
+            checks,
+            state: self.state,
+            append: self.stage_append(),
+            text,
+        })
+    }
+
+    pub(crate) fn restore_lifecycle(&mut self, previous: MessageLifecycleUndo) {
+        self.content = previous.content;
+        if let Some(checks) = previous.checks {
+            self.pending_check_results = checks;
+        }
+        self.state = previous.state;
+        if let Some(text) = previous.text {
+            self.text = text;
+        }
+        self.restore_append(previous.append);
+    }
+
     /// Create an admitted message using its ordinal among the turn's messages.
     pub(crate) fn from_provider_start(
         turn_id: &str,
@@ -95,6 +200,7 @@ impl Message {
         item_id: &ItemId,
         started: &ItemStart,
         pending_check_results: Vec<String>,
+        observed_at_ms: i64,
     ) -> Result<Self, ProviderError> {
         if message_ordinal == 0 {
             return Err(Self::provider_protocol_error());
@@ -111,9 +217,41 @@ impl Message {
             pending_check_results,
             state: MessageState::Streaming,
             text: text.to_owned(),
+            opened_at_ms: observed_at_ms,
+            text_character_count: text.chars().count(),
             has_visible_text: !text.trim().is_empty(),
             append_sequence: 0,
         })
+    }
+
+    /// Reconstruct the visible facts of a saved message for explicit history reads.
+    pub(crate) fn from_saved(saved: SavedMessage) -> Self {
+        let SavedMessage {
+            id,
+            provider_id,
+            content,
+            pending_check_results,
+            state,
+            text,
+            opened_at_ms,
+            append_sequence,
+        } = saved;
+        Self {
+            id,
+            provider_id,
+            start: MessageStart {
+                content: content.clone(),
+                text: String::new(),
+            },
+            content,
+            pending_check_results,
+            state,
+            text_character_count: text.chars().count(),
+            has_visible_text: !text.trim().is_empty(),
+            text,
+            opened_at_ms,
+            append_sequence,
+        }
     }
 
     /// Validate replay against admitted evidence, which later classifications and text do not change.
@@ -193,7 +331,7 @@ impl Message {
                 }
                 self.state = state;
                 if text_changed {
-                    self.text.clone_from(&completed.text);
+                    self.replace_text(&completed.text);
                 }
                 self.has_visible_text = !completed.text.trim().is_empty();
             }
@@ -234,28 +372,6 @@ impl Message {
             ItemStart::CommandExecution(_) | ItemStart::FileChange(_) | ItemStart::ToolCall(_) => {
                 Err(Self::provider_protocol_error())
             }
-        }
-    }
-
-    /// Borrow durable message metadata while storage writes text as a separate stream.
-    pub(crate) fn metadata(&self) -> impl Serialize + '_ {
-        #[derive(Serialize)]
-        struct Metadata<'message> {
-            id: &'message str,
-            provider_id: &'message ItemId,
-            content: &'message MessageContent,
-            start: &'message MessageStart,
-            pending_check_results: &'message [String],
-            state: MessageState,
-        }
-
-        Metadata {
-            id: &self.id,
-            provider_id: &self.provider_id,
-            content: &self.content,
-            start: &self.start,
-            pending_check_results: &self.pending_check_results,
-            state: self.state,
         }
     }
 
@@ -344,6 +460,31 @@ impl Message {
     /// Get retained text without granting mutation of terminal history.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Get the Unicode scalar length maintained alongside the resident byte range.
+    pub(crate) fn text_character_count(&self) -> usize {
+        self.text_character_count
+    }
+
+    /// Get the original accepted timestamp used for saved message placement.
+    pub(crate) fn opened_at_ms(&self) -> i64 {
+        self.opened_at_ms
+    }
+
+    pub(super) fn push_text(&mut self, text: &str) {
+        self.text_character_count += text.chars().count();
+        self.text.push_str(text);
+    }
+
+    pub(super) fn replace_text(&mut self, text: &str) {
+        self.text_character_count = text.chars().count();
+        self.text.clear();
+        self.text.push_str(text);
+    }
+
+    pub(super) fn refresh_text_character_count(&mut self) {
+        self.text_character_count = self.text.chars().count();
     }
 }
 

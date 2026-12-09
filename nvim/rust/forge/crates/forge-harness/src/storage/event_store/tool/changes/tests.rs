@@ -25,9 +25,7 @@ fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<(
          INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
          VALUES (1, 'source', 1, 0, 0);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-         VALUES (1, 1, 'codex', 1, 0);
-         INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms)
-         VALUES ('source', 1, 1, 'turn_requested', 0);",
+         VALUES (1, 1, 'codex', 1, 0);",
     )?;
     let turn = TurnOwner {
         session_id: "source",
@@ -36,7 +34,7 @@ fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<(
     };
     let tool = ToolOwner {
         turn,
-        item_id: "file-change",
+        item_id: "native-tool",
     };
     tool.open(
         &transaction,

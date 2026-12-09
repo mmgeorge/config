@@ -214,9 +214,9 @@ fn mark_history(
     })?;
     visit_text(
         &connection,
-        "SELECT CASE WHEN kind = 'plan_execution_state' THEN details END FROM session_event",
+        "SELECT json_extract(record_json, '$.implementation_report.object_id') FROM plan_execution",
         check,
-        |details, _| marks.add_report(&crate::codec::from_str(&details)?),
+        |object_id, _| marks.add(&object_id),
     )?;
     check()?;
     check::visit_record_artifacts(&connection, |id, artifact_id| {

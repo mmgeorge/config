@@ -78,11 +78,8 @@ pub(super) async fn interrupted_fork(
             capability,
             source_session_id,
             &params,
-            (
-                crate::broker::ForkTarget::Conversation,
-                Some(source.coordinator.execution.as_ref()),
-                None,
-            ),
+            crate::broker::ForkTarget::Conversation,
+            Some(source.coordinator.execution.as_ref()),
         )?
         .0
     };
@@ -325,7 +322,7 @@ struct RunningSourceFixture {
     _root: tempfile::TempDir,
 }
 
-/// Fork the exact provider checkpoint and reopen only the history pinned through that turn.
+/// Copy the exact native checkpoint and open a transcript containing only child work.
 #[tokio::test]
 async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
@@ -385,8 +382,8 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
             "turn_id": options[0]["turn_id"],
         });
         let (_, child_id) = fixture.fork_with(params.clone()).await?;
-        let timeline = fixture.fork_transcript(&child_id, &fixture.session_id).await?;
-        assert!(timeline.contains("Remember the word harbor"), "{timeline}");
+        let timeline = fixture.transcript(&child_id).await?;
+        assert!(!timeline.contains("Remember the word harbor"), "{timeline}");
         assert!(!timeline.contains("Keep working on the task"), "{timeline}");
         assert_eq!(
             fixture.native_checkpoints(&child_id).await?,
@@ -404,7 +401,7 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
                 "Advance the source",
             )
             .await?;
-        submit_input(
+        Box::pin(submit_input(
             &fixture.service,
             &retry,
             &retry_id,
@@ -412,7 +409,7 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
             "fork-retry",
             "Continue in the fork",
             &fixture.sink,
-        )
+        ))
         .await?;
         settle_exchanges(&retry, &retry_id, 1).await?;
         let retry_checkpoints = fixture.native_checkpoints(&retry_id).await?;
@@ -425,6 +422,8 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
         let timeline = { fixture.transcript(&retry_id).await? };
         assert!(!timeline.contains("Keep working on the task"), "{timeline}");
         assert!(!timeline.contains("Advance the source"), "{timeline}");
+        assert!(!timeline.contains("Remember the word harbor"), "{timeline}");
+        assert!(timeline.contains("Continue in the fork"), "{timeline}");
         fixture.release(&fixture.session_id, &hold).await?;
         Ok(())
     }
@@ -432,9 +431,9 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
     fixture.finish(scenario).await
 }
 
-/// Resolve an older inherited checkpoint in the selected fork's native conversation.
+/// Reject source turn addresses on a fork with only native inherited context.
 #[tokio::test]
-async fn fork_at_an_older_inherited_exchange_uses_the_selected_native_history() -> Result<()> {
+async fn fork_at_rejects_a_turn_from_the_source_session() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         fixture
@@ -449,7 +448,7 @@ async fn fork_at_an_older_inherited_exchange_uses_the_selected_native_history() 
         assert_child_connected(&source).await?;
         assert_eq!(fixture.native_checkpoints(&source_id).await?, checkpoints);
 
-        let (nested, gate) = super::super::start_session_fork(
+        let refusal = super::super::start_session_fork(
             fixture.service.registry().await?,
             source_id.clone(),
             json!({"session_id": source_id, "exchange_id": exchanges[0].id, "turn_id": exchanges[0].turn[0].provider().scope.turn_id}),
@@ -457,16 +456,10 @@ async fn fork_at_an_older_inherited_exchange_uses_the_selected_native_history() 
             crate::broker::ForkTarget::Conversation,
             &fixture.sink,
         )
-        .await?;
-        gate.wait().await?;
-        let nested_id = nested.observer.session_id();
-        assert_eq!(
-            fixture.native_checkpoints(nested_id).await?,
-            checkpoints[..1]
-        );
-        let timeline = fixture.fork_transcript(nested_id, &source_id).await?;
-        assert!(timeline.contains("Remember the word harbor"), "{timeline}");
-        assert!(!timeline.contains("Keep working on the task"), "{timeline}");
+        .await
+        .err()
+        .context("the source turn must be invisible in the fork")?;
+        assert!(refusal.to_string().contains("outside session"), "{refusal:#}");
         assert_eq!(fixture.native_checkpoints(&source_id).await?, checkpoints);
         Ok(())
     }
@@ -609,23 +602,6 @@ impl RunningSourceFixture {
             .to_string())
     }
 
-    async fn fork_transcript(&self, session_id: &str, source_id: &str) -> Result<String> {
-        let transcript = self.transcript(session_id).await?;
-        let source = crate::storage::HistoryReader::current(&self.controller.data_root)?
-            .load_session(source_id)?
-            .context("fork origin is unavailable")?;
-        let name = if source.name.trim().is_empty() {
-            source_id
-        } else {
-            source.name.as_str()
-        };
-        assert!(
-            transcript.contains(&format!("Forked from {name}")),
-            "{transcript}"
-        );
-        Ok(transcript)
-    }
-
     async fn fork(&self) -> Result<(Arc<SessionController>, String)> {
         self.fork_with(json!({"session_id": self.session_id})).await
     }
@@ -759,9 +735,7 @@ async fn assert_running_turn_pin(fixture: &RunningSourceFixture) -> Result<()> {
         fixture.native_checkpoints(&fixture.session_id).await?.len(),
         1
     );
-    let waiting = fixture
-        .fork_transcript(&child_id, &fixture.session_id)
-        .await?;
+    let waiting = fixture.transcript(&child_id).await?;
     assert!(!waiting.contains(r#""transcript_exchange":"#), "{waiting}");
 
     fixture
@@ -784,10 +758,8 @@ async fn assert_running_turn_pin(fixture: &RunningSourceFixture) -> Result<()> {
     gate.wait().await?;
     assert_eq!(fixture.native_checkpoints(&child_id).await?, selected);
 
-    let ready = fixture
-        .fork_transcript(&child_id, &fixture.session_id)
-        .await?;
-    assert!(ready.contains("Keep working on the task"), "{ready}");
+    let ready = fixture.transcript(&child_id).await?;
+    assert!(!ready.contains("Keep working on the task"), "{ready}");
     assert!(
         !ready.contains("Advance the source past the fork"),
         "{ready}"
@@ -843,7 +815,7 @@ async fn fork_of_a_fork_during_its_first_turn_uses_the_active_history_boundary()
                     .await?,
                 fixture.native_checkpoints(&child_id).await?
             );
-            return Ok(());
+            Ok(())
         }
     }
     .await;

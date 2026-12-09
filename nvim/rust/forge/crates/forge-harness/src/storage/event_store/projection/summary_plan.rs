@@ -12,7 +12,7 @@ use super::display;
 
 /// Address one exact patch in the review version attached to a Plan notice.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct IndexedPlanPatch {
+pub struct IndexedPlanPatch {
     viewing_session_id: String,
     notice_id: i64,
     artifact_id: ArtifactId,
@@ -67,13 +67,8 @@ impl IndexedPlanPatch {
         let connection = HistoryConnection::read_only(history_root)?;
         let snapshot = connection.unchecked_transaction()?;
         let objects = ObjectStore::open(history_root)?;
-        let notice = display::visible_notice(
-            &snapshot,
-            &objects,
-            &self.viewing_session_id,
-            self.notice_id,
-        )?
-        .context("saved Plan notice is outside the visible transcript")?;
+        let notice = display::visible_notice(&snapshot, &self.viewing_session_id, self.notice_id)?
+            .context("saved Plan notice is outside the visible transcript")?;
         ensure!(
             matches!(notice.kind, notice::NoticeKind::Plan { review: Some(id), .. } if id == self.artifact_id),
             "saved Plan review changed before the patch opened"

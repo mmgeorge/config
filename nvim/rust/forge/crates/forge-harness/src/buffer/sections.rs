@@ -15,190 +15,6 @@ use super::document::{
 
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use forge_buffer::identity::FoldId;
-    use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
-
-    #[test]
-    fn updating_a_message_preview_does_not_reproject_its_siblings() -> Result<()> {
-        let reply = BlockId("reply".into());
-        let sibling = BlockId("sibling".into());
-        let width = WidthProfile::default();
-        let reply_block = |text: &str| -> Result<_> {
-            let mut block = super::super::transcript::TranscriptRenderer::new(&width)?
-                .response(reply.clone(), text)?
-                .block;
-            block.metadata.node = Some(NodeState::new(
-                FoldId(reply.0.clone()),
-                NodeKind::Message,
-                NodeDisplay::Preview,
-            ));
-            super::super::message::prepare(&mut block, &width)?;
-            Ok(block)
-        };
-        let mut source = TranscriptDocument::initialize(
-            DocumentId("source".into()),
-            "session".into(),
-            0,
-            vec![TranscriptEntry {
-                id: "entry".into(),
-                block: vec![
-                    BufferBlock {
-                        id: sibling.clone(),
-                        text: BufferText::from_rows(["Source sibling"])?,
-                        metadata: Default::default(),
-                    },
-                    reply_block("first\nsecond\nthird\nfourth")?,
-                ],
-            }],
-        )?;
-        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
-        assert!(!view.complete.contains(&reply));
-        let mut retained = view
-            .document
-            .document
-            .block(&sibling)
-            .context("sibling")?
-            .clone();
-        retained.text = BufferText::from_rows(["Retained view sibling"])?;
-        view.document.document.replace_block(retained)?;
-
-        source.append(reply_block("updated\nsecond\nthird\nfourth")?)?;
-        view.refresh(&mut source)?;
-
-        assert_eq!(
-            view.document.document.block(&sibling).unwrap().text.row(0),
-            Some("Retained view sibling")
-        );
-        assert_eq!(
-            view.document.document.block(&reply).unwrap().text.row(0),
-            Some("updated")
-        );
-        assert!(!view.complete.contains(&reply));
-        Ok(())
-    }
-
-    #[test]
-    fn structural_edits_address_the_inserted_removed_and_transferred_entries() -> Result<()> {
-        let mut source = TranscriptDocument::initialize(
-            DocumentId("source".into()),
-            "session".into(),
-            0,
-            vec![
-                text_entry("stable", &["stable-block"])?,
-                text_entry("former", &["former-block", "transferred-block"])?,
-                text_entry("deleted", &["deleted-block"])?,
-            ],
-        )?;
-        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
-        let stable_id = BlockId("stable-block".into());
-        let mut stable = view
-            .document
-            .document
-            .block(&stable_id)
-            .context("stable block is missing")?
-            .clone();
-        stable.text = BufferText::from_rows(["retained layout"])?;
-        view.document.document.replace_block(stable)?;
-
-        source.apply_event(
-            "session",
-            0,
-            1,
-            vec![
-                TranscriptChange::Replace {
-                    index: 1,
-                    entry: text_entry("former", &["former-block"])?,
-                },
-                TranscriptChange::Remove {
-                    index: 2,
-                    id: "deleted".into(),
-                },
-                TranscriptChange::Insert {
-                    index: 1,
-                    entry: text_entry("recipient", &["transferred-block"])?,
-                },
-                TranscriptChange::Insert {
-                    index: 3,
-                    entry: text_entry("tail", &["tail-block"])?,
-                },
-            ],
-        )?;
-        view.refresh(&mut source)?;
-
-        assert!(
-            view.document
-                .entry_ids()
-                .eq(["stable", "recipient", "former", "tail"])
-        );
-        let transferred = BlockId("transferred-block".into());
-        assert_eq!(view.document.block_owner(&transferred), Some("recipient"));
-        assert!(view.complete.contains(&transferred));
-        assert!(!view.complete.contains(&BlockId("deleted-block".into())));
-        let stable = view
-            .document
-            .document
-            .block(&stable_id)
-            .context("stable block is missing")?;
-        assert_eq!(stable.text.row(0), Some("retained layout"));
-        assert!(view.refresh(&mut source)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn replacing_a_scope_reorders_indexed_loaded_entries() -> Result<()> {
-        let mut source = TranscriptDocument::initialize(
-            DocumentId("source".into()),
-            "session".into(),
-            0,
-            vec![
-                text_entry("first", &["first-block"])?,
-                text_entry("removed", &["removed-block"])?,
-                text_entry("second", &["second-block"])?,
-            ],
-        )?;
-        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
-
-        source.replace_scope(
-            vec![
-                text_entry("second", &["second-block"])?,
-                text_entry("inserted", &["inserted-block"])?,
-                text_entry("first", &["first-block"])?,
-            ],
-            1,
-        )?;
-        view.refresh(&mut source)?;
-
-        assert!(
-            view.document
-                .entry_ids()
-                .eq(["second", "inserted", "first"])
-        );
-        assert_eq!(view.document.entry_position("first"), Some(2));
-        assert!(!view.complete.contains(&BlockId("removed-block".into())));
-        assert!(view.refresh(&mut source)?.is_empty());
-        Ok(())
-    }
-
-    fn text_entry(id: &str, blocks: &[&str]) -> Result<TranscriptEntry> {
-        Ok(TranscriptEntry {
-            id: id.to_owned(),
-            block: blocks
-                .iter()
-                .map(|&block| {
-                    Ok(BufferBlock {
-                        id: BlockId(block.to_owned()),
-                        text: BufferText::from_rows([block])?,
-                        metadata: Default::default(),
-                    })
-                })
-                .collect::<Result<_>>()?,
-        })
-    }
-}
-
 #[derive(Clone, Copy)]
 struct PageQuota<Width = Arc<WidthProfile>> {
     bytes: usize,
@@ -1676,11 +1492,13 @@ fn index(
     sections
 }
 
+#[cfg(test)]
 pub(crate) fn preview(entry: TranscriptEntry) -> Result<TranscriptEntry> {
     preview_with_intent(entry, &HashMap::new())
 }
 
 /// Render a preview using the supplied fold choices.
+#[cfg(test)]
 pub(crate) fn preview_with_intent(
     entry: TranscriptEntry,
     intent: &HashMap<String, bool>,
@@ -2094,4 +1912,188 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
                 .collect(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_buffer::identity::FoldId;
+    use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
+
+    #[test]
+    fn updating_a_message_preview_does_not_reproject_its_siblings() -> Result<()> {
+        let reply = BlockId("reply".into());
+        let sibling = BlockId("sibling".into());
+        let width = WidthProfile::default();
+        let reply_block = |text: &str| -> Result<_> {
+            let mut block = super::super::transcript::TranscriptRenderer::new(&width)?
+                .response(reply.clone(), text)?
+                .block;
+            block.metadata.node = Some(NodeState::new(
+                FoldId(reply.0.clone()),
+                NodeKind::Message,
+                NodeDisplay::Preview,
+            ));
+            super::super::message::prepare(&mut block, &width)?;
+            Ok(block)
+        };
+        let mut source = TranscriptDocument::initialize(
+            DocumentId("source".into()),
+            "session".into(),
+            0,
+            vec![TranscriptEntry {
+                id: "entry".into(),
+                block: vec![
+                    BufferBlock {
+                        id: sibling.clone(),
+                        text: BufferText::from_rows(["Source sibling"])?,
+                        metadata: Default::default(),
+                    },
+                    reply_block("first\nsecond\nthird\nfourth")?,
+                ],
+            }],
+        )?;
+        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+        assert!(!view.complete.contains(&reply));
+        let mut retained = view
+            .document
+            .document
+            .block(&sibling)
+            .context("sibling")?
+            .clone();
+        retained.text = BufferText::from_rows(["Retained view sibling"])?;
+        view.document.document.replace_block(retained)?;
+
+        source.append(reply_block("updated\nsecond\nthird\nfourth")?)?;
+        view.refresh(&mut source)?;
+
+        assert_eq!(
+            view.document.document.block(&sibling).unwrap().text.row(0),
+            Some("Retained view sibling")
+        );
+        assert_eq!(
+            view.document.document.block(&reply).unwrap().text.row(0),
+            Some("updated")
+        );
+        assert!(!view.complete.contains(&reply));
+        Ok(())
+    }
+
+    #[test]
+    fn structural_edits_address_the_inserted_removed_and_transferred_entries() -> Result<()> {
+        let mut source = TranscriptDocument::initialize(
+            DocumentId("source".into()),
+            "session".into(),
+            0,
+            vec![
+                text_entry("stable", &["stable-block"])?,
+                text_entry("former", &["former-block", "transferred-block"])?,
+                text_entry("deleted", &["deleted-block"])?,
+            ],
+        )?;
+        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+        let stable_id = BlockId("stable-block".into());
+        let mut stable = view
+            .document
+            .document
+            .block(&stable_id)
+            .context("stable block is missing")?
+            .clone();
+        stable.text = BufferText::from_rows(["retained layout"])?;
+        view.document.document.replace_block(stable)?;
+
+        source.apply_event(
+            "session",
+            0,
+            1,
+            vec![
+                TranscriptChange::Replace {
+                    index: 1,
+                    entry: text_entry("former", &["former-block"])?,
+                },
+                TranscriptChange::Remove {
+                    index: 2,
+                    id: "deleted".into(),
+                },
+                TranscriptChange::Insert {
+                    index: 1,
+                    entry: text_entry("recipient", &["transferred-block"])?,
+                },
+                TranscriptChange::Insert {
+                    index: 3,
+                    entry: text_entry("tail", &["tail-block"])?,
+                },
+            ],
+        )?;
+        view.refresh(&mut source)?;
+
+        assert!(
+            view.document
+                .entry_ids()
+                .eq(["stable", "recipient", "former", "tail"])
+        );
+        let transferred = BlockId("transferred-block".into());
+        assert_eq!(view.document.block_owner(&transferred), Some("recipient"));
+        assert!(view.complete.contains(&transferred));
+        assert!(!view.complete.contains(&BlockId("deleted-block".into())));
+        let stable = view
+            .document
+            .document
+            .block(&stable_id)
+            .context("stable block is missing")?;
+        assert_eq!(stable.text.row(0), Some("retained layout"));
+        assert!(view.refresh(&mut source)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_scope_reorders_indexed_loaded_entries() -> Result<()> {
+        let mut source = TranscriptDocument::initialize(
+            DocumentId("source".into()),
+            "session".into(),
+            0,
+            vec![
+                text_entry("first", &["first-block"])?,
+                text_entry("removed", &["removed-block"])?,
+                text_entry("second", &["second-block"])?,
+            ],
+        )?;
+        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+
+        source.replace_scope(
+            vec![
+                text_entry("second", &["second-block"])?,
+                text_entry("inserted", &["inserted-block"])?,
+                text_entry("first", &["first-block"])?,
+            ],
+            1,
+        )?;
+        view.refresh(&mut source)?;
+
+        assert!(
+            view.document
+                .entry_ids()
+                .eq(["second", "inserted", "first"])
+        );
+        assert_eq!(view.document.entry_position("first"), Some(2));
+        assert!(!view.complete.contains(&BlockId("removed-block".into())));
+        assert!(view.refresh(&mut source)?.is_empty());
+        Ok(())
+    }
+
+    fn text_entry(id: &str, blocks: &[&str]) -> Result<TranscriptEntry> {
+        Ok(TranscriptEntry {
+            id: id.to_owned(),
+            block: blocks
+                .iter()
+                .map(|&block| {
+                    Ok(BufferBlock {
+                        id: BlockId(block.to_owned()),
+                        text: BufferText::from_rows([block])?,
+                        metadata: Default::default(),
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
 }

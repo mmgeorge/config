@@ -2,8 +2,7 @@ use crate::{
     exchange::{ConversationSection, Exchange},
     session::HarnessSession,
 };
-use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Reads committed history without initializing schemas, hydrating output, or acquiring ownership.
@@ -29,12 +28,12 @@ impl SessionReader {
         for session in super::event_store::session::list_unowned(&self.connection)? {
             visit(session)?;
         }
-        return Ok(());
+        Ok(())
     }
 
     pub(crate) fn session(&self, id: &str) -> Result<HarnessSession> {
-        return super::event_store::session::load_projection(&self.connection, id, None)?
-            .context("session does not exist");
+        super::event_store::session::load_projection(&self.connection, id, None)?
+            .context("session does not exist")
     }
 
     /// Visit each exchange under its durable identity.
@@ -43,12 +42,12 @@ impl SessionReader {
         session: &HarnessSession,
         mut visit: impl FnMut(ConversationSection<'_>) -> Result<()>,
     ) -> Result<()> {
-        return super::event_store::inspection::exchanges(
+        super::event_store::inspection::exchanges(
             &self.connection,
             &self.root,
             &session.id,
             |exchange| visit(ConversationSection::whole(exchange)),
-        );
+        )
     }
 
     pub(crate) fn exchange(&self, session: &str, id: &str) -> Result<Exchange> {
@@ -71,15 +70,15 @@ impl SessionReader {
         exchange: &str,
         turn: &str,
         tool: &str,
-        mut visit: impl FnMut(&str) -> Result<()>,
+        visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        return super::event_store::inspection::output(
+        super::event_store::inspection::output(
             &self.connection,
             session,
             exchange,
             turn,
             tool,
             visit,
-        );
+        )
     }
 }

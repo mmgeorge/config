@@ -1,0 +1,735 @@
+//! Exercise live history transactions through the native owner and MockProvider.
+
+use super::super::{HarnessService, InitializeRequest, SessionController};
+use super::bootstrap::{initialize, service};
+use super::owner_transition::submit_input;
+use crate::buffer::session::PresentationRequest;
+use crate::exchange::command::{
+    CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
+    CommandOutcome, CommandRequest, InputControl,
+};
+use crate::provider::mock_response::{MockResponseCommand, MockResponseControl};
+use crate::storage::test::raw_connection;
+use crate::storage::writer::HistoryWriter;
+use anyhow::{Context, Result, ensure};
+use forge_buffer::{
+    identity::{DocumentId, ViewId},
+    patch::BufferSnapshot,
+    width::WidthProfile,
+};
+use forge_protocol::outbound::{self, MessageSender};
+use forge_provider_api::{
+    ChecklistStatus, InspectableArguments, ItemId, ProviderChecklistEntry, ProviderChecklistUpdate,
+    ToolDescriptor, ToolOutcome, TurnUsageReport, UsageReportId,
+    testing::{
+        TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
+        TestToolEvent,
+    },
+    usage::TokenUsage,
+};
+use rusqlite::{
+    Connection,
+    hooks::{AuthAction, AuthContext, Authorization},
+    params,
+};
+use serde_json::json;
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
+use tokio::{sync::Notify, task::JoinHandle};
+
+/// Stream normal model work and an owed check continuation under one resident exchange.
+#[tokio::test]
+async fn resident_exchange_observations_and_close_issue_no_sql_selects() -> Result<()> {
+    Box::pin(resident_exchange()).await
+}
+
+async fn resident_exchange() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let workspace = crate::broker::test::git_repository();
+    crate::checks::configure_fixture(workspace.path());
+    let mut request = initialize(&root, "mock");
+    request.workspace = workspace.path().to_string_lossy().into_owned();
+    let fixture = Box::pin(LiveHistoryFixture::start(request)).await?;
+    let database = fixture.database()?;
+    let initial_checkpoint_count: i64 =
+        database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
+    let tool = ItemId::new("live-tool")?;
+    let hold = TestHoldId::new("stream-rendered")?;
+    let steps = vec![
+        TestPromptStep::UnclassifiedMessageStart {
+            item: "progress".into(),
+            text: "Applying ".into(),
+        },
+        TestPromptStep::MessageDelta {
+            item: "progress".into(),
+            text: "resident work".into(),
+        },
+        TestPromptStep::MessageCompletion {
+            item: "progress".into(),
+            content: TestMessageContent::Commentary,
+        },
+        announced_tool(&tool),
+        TestPromptStep::ToolEvent {
+            id: tool.clone(),
+            event: TestToolEvent::ExecutionStarted,
+        },
+        TestPromptStep::ToolEvent {
+            id: tool.clone(),
+            event: TestToolEvent::OutputDelta {
+                text: "stored λ output".into(),
+            },
+        },
+        TestPromptStep::ToolEvent {
+            id: tool.clone(),
+            event: TestToolEvent::Completed {
+                outcome: ToolOutcome::Succeeded,
+            },
+        },
+        TestPromptStep::Usage {
+            report: TurnUsageReport::accounting(
+                UsageReportId::new("resident-usage")?,
+                0,
+                Some(TokenUsage {
+                    input: Some(16),
+                    output: Some(7),
+                    ..Default::default()
+                }),
+                None,
+            )?,
+        },
+        TestPromptStep::Checklist {
+            update: ProviderChecklistUpdate {
+                scope_id: "resident-checklist".into(),
+                name: Some("Workflow".into()),
+                complete: true,
+                replace_entries: true,
+                entry_list: vec![ProviderChecklistEntry {
+                    provider_id: Some("stream".into()),
+                    content: "Commit live work".into(),
+                    priority: None,
+                    status: ChecklistStatus::Completed,
+                    provider_ordinal: 0,
+                }],
+            },
+        },
+        TestPromptStep::Barrier { id: hold.clone() },
+    ];
+    fixture.script(steps).await?;
+    fixture
+        .script(vec![TestPromptStep::Message {
+            content: TestMessageContent::Response,
+            text: "The resident exchange finished.".into(),
+        }])
+        .await?;
+    let audit = Arc::new(SelectAudit::default());
+    fixture.arm(&audit).await?;
+    let outcome = audit.observe(&fixture.errors, Box::pin(async {
+        audit.phase("opening the native exchange");
+        fixture.submit("live-input", "Keep this exchange resident").await?;
+        fixture.wait(&hold).await?;
+        audit.phase("applying native observations");
+        fixture.wait_for_text("Applying resident work").await?;
+        audit.phase("redrawing the active exchange");
+        let exchange_id = fixture.wait_for_started_exchange(&database).await?;
+        let baseline: String = database.query_row(
+            "SELECT baseline_checkpoint_id FROM exchange WHERE id = ?1 AND closing_checkpoint_id IS NULL",
+            [exchange_id], |row| row.get(0),
+        )?;
+        loop {
+            let checklist_ready: bool = database.query_row(
+                "SELECT EXISTS (SELECT 1 FROM checklist WHERE exchange_id = ?1 AND complete = 1)",
+                [exchange_id], |row| row.get(0),
+            )?;
+            if checklist_ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let active_checkpoint_count: i64 = database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
+        assert_eq!(active_checkpoint_count, initial_checkpoint_count + 1);
+        drop(fixture.controller.broker.lock().await);
+        let before_snapshot = *fixture.writer.commits().borrow();
+        assert!(contains(&fixture.snapshot().await?, "Applying resident work"));
+        assert_eq!(*fixture.writer.commits().borrow(), before_snapshot, "redraw committed a history write");
+        let resident = fixture.controller.presentation.lock().unwrap()
+            .live_exchange(&exchange_id.to_string()).context("missing resident exchange")?.clone();
+        let finish_check = crate::checks::hold_tool_check(
+            fixture.controller.checks.clone(), &resident, &resident.turn[0].provider().scope,
+            "resident-continuation-check",
+        )?;
+        std::fs::write(workspace.path().join("seed.txt"), "workspace change\n")?;
+        audit.phase("continuing and closing the exchange");
+        fixture.release(&hold).await?;
+        loop {
+            let first_turn_finished: bool = database.query_row(
+                "SELECT finished_at_ms IS NOT NULL FROM turn WHERE exchange_id = ?1 ORDER BY id LIMIT 1",
+                [exchange_id], |row| row.get(0),
+            )?;
+            if first_turn_finished {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        finish_check()?;
+        fixture.controller.exchange_owner.input_ready(fixture.sink.clone()).await?;
+        fixture.wait_for_text("The resident exchange finished.").await?;
+        wait_for_close(&database, exchange_id).await?;
+        while fixture.controller.coordinator.execution.available_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let (closing, turn_count, with_boundary, input, output, checklist): (String, i64, i64, i64, i64, i64) = database.query_row(
+            "SELECT e.closing_checkpoint_id,
+                    (SELECT count(*) FROM turn WHERE exchange_id = e.id),
+                    (SELECT count(*) FROM turn WHERE exchange_id = e.id AND provider_boundary_id IS NOT NULL),
+                    (SELECT sum(input_tokens) FROM turn WHERE exchange_id = e.id),
+                    (SELECT sum(output_tokens) FROM turn WHERE exchange_id = e.id),
+                    (SELECT count(*) FROM checklist_item AS i JOIN checklist AS c ON c.id = i.checklist_id
+                     WHERE c.exchange_id = e.id AND i.title = 'Commit live work')
+             FROM exchange AS e JOIN exchange_summary AS s ON s.exchange_id = e.id
+             WHERE e.id = ?1 AND e.state = 3",
+            [exchange_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )?;
+        assert_ne!(baseline, closing, "the closing checkpoint did not capture the workspace change");
+        assert_eq!((turn_count, with_boundary, input, output, checklist), (2, 2, 16, 7, 1));
+        let chunk: Vec<u8> = database.query_row(
+            "SELECT c.bytes FROM tool_call AS t JOIN content_chunk AS c ON c.stream_id = t.output_stream_id
+             WHERE t.exchange_id = ?1 AND t.item_id = ?2 AND c.byte_offset = 0",
+            params![exchange_id, tool.as_str()], |row| row.get(0),
+        )?;
+        assert_eq!(chunk, "stored λ output".as_bytes());
+        let legacy: bool = database.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'session_event')
+                 OR EXISTS (SELECT 1 FROM pragma_table_info('turn') WHERE name = 'timeline_snapshot_artifact_id')",
+            [], |row| row.get(0),
+        )?;
+        assert!(!legacy);
+        Ok(())
+    })).await;
+    fixture.disarm().await?;
+    outcome?;
+    fixture.finish().await
+}
+
+/// Acknowledge Stop and settle only the selected exchange while the interrupt stays unanswered.
+#[tokio::test(start_paused = true)]
+async fn resident_stop_settles_owned_work_without_replaying_history() -> Result<()> {
+    Box::pin(resident_stop(false)).await
+}
+
+/// Retract a task continuation that never produced output while history reads stay denied.
+#[tokio::test(start_paused = true)]
+async fn resident_stop_retracts_an_output_free_continuation_without_sql_selects() -> Result<()> {
+    Box::pin(resident_stop(true)).await
+}
+
+async fn resident_stop(output_free: bool) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let fixture = Box::pin(LiveHistoryFixture::start(initialize(&root, "mock"))).await?;
+    let database = fixture.database()?;
+    let unrelated: i64 = database.query_row(
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
+         VALUES (?1, 0, 0, 0) RETURNING id",
+        [&fixture.session],
+        |row| row.get(0),
+    )?;
+    let hold = TestHoldId::new("before-stop")?;
+    let mut steps = Vec::new();
+    if !output_free {
+        let tool = ItemId::new("stopped-tool")?;
+        steps.extend([
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "stopped-message".into(),
+                text: "Preserve the visible prefix".into(),
+            },
+            announced_tool(&tool),
+            TestPromptStep::ToolEvent {
+                id: tool,
+                event: TestToolEvent::ExecutionStarted,
+            },
+        ]);
+        fixture
+            .control
+            .dispatch(&fixture.session, MockResponseCommand::HoldInterrupt)
+            .await?;
+    }
+    steps.push(TestPromptStep::Barrier { id: hold.clone() });
+    fixture.script(steps).await?;
+    let continuation = if output_free {
+        let mut store = crate::storage::SqliteStore::open(&fixture.controller.data_root)?;
+        let tasks = &fixture.controller.task_controller;
+        tasks.change(
+            &mut store,
+            None,
+            crate::task::TaskChange::Install(Box::new(crate::task::Task::goal(
+                "Resume the resident goal".into(),
+                Default::default(),
+                1,
+            ))),
+            1,
+        )?;
+        let task = tasks.current()?.context("installed goal")?;
+        tasks.change(
+            &mut store,
+            Some(&task.revision),
+            crate::task::TaskChange::Pause,
+            1,
+        )?;
+        drop(store);
+        Box::pin(fixture.service.dispatch(
+            Some(fixture.session.clone()),
+            forge_protocol::message::Request {
+                id: 2,
+                method: "session.command.apply".into(),
+                params: json!({"operation_id":"resume-resident-goal","action":"resume"}),
+            },
+            &fixture.sink,
+        ))
+        .await?;
+        fixture.wait(&hold).await?;
+        let exchange = fixture.wait_for_started_exchange(&database).await?;
+        drop(fixture.controller.broker.lock().await);
+        assert!(
+            fixture
+                .controller
+                .presentation
+                .lock()
+                .unwrap()
+                .live_exchange(&exchange.to_string())
+                .is_some_and(|exchange| {
+                    matches!(
+                        exchange.opening,
+                        crate::exchange::ExchangeOpening::TaskContinuation { .. }
+                    )
+                })
+        );
+        Some(exchange)
+    } else {
+        None
+    };
+    let audit = Arc::new(SelectAudit::default());
+    fixture.arm(&audit).await?;
+    let outcome = audit.observe(&fixture.errors, Box::pin(async {
+        let exchange_id = if let Some(exchange_id) = continuation {
+            exchange_id
+        } else {
+            audit.phase("opening the native exchange");
+            fixture.submit("live-input", "Stop this exchange").await?;
+            fixture.wait(&hold).await?;
+            fixture.wait_for_started_exchange(&database).await?
+        };
+        audit.phase("applying native observations");
+        if !output_free {
+            fixture.wait_for_text("Preserve the visible prefix").await?;
+            audit.phase("queuing the next input");
+            let control_revision = fixture.controller.coordinator.submissions.snapshot()?.control_revision;
+            fixture.service.dispatch(
+                Some(fixture.session.clone()),
+                forge_protocol::message::Request {
+                    id: 3,
+                    method: "session.input.apply".into(),
+                    params: json!({"id":"queued-input", "control_revision":control_revision,
+                        "action":{"kind":"submit","message":{
+                            "id":"queued-input","text":"Keep this queued draft","intent":"queue","attachments":[]}}}),
+                },
+                &fixture.sink,
+            ).await?;
+        }
+        audit.phase("stopping the resident exchange");
+        let requested = tokio::time::Instant::now();
+        let stopped = fixture.controller.exchange_owner.execute_identified(
+            CommandRequest {
+                id: CommandId::new("resident-stop")?,
+                command: Command::CancelExchange(CancelExchangeRequest {
+                    input: if output_free {
+                        CancelledInputPolicy::RestoreIfUnconsumed
+                    } else {
+                        CancelledInputPolicy::Retain
+                    },
+                    ..CancelExchangeRequest::default()
+                }),
+                input_control: InputControl::AtExecution,
+            },
+            fixture.sink.clone(),
+        ).await?;
+        if output_free {
+            assert!(matches!(
+                stopped.outcome,
+                CommandOutcome::Cancelled(CancellationOutcome::Cancelled { .. } | CancellationOutcome::Retracted { .. })
+            ));
+            let retraction = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let retracted_and_collected: bool = database.query_row(
+                        "SELECT retracted_at_ms IS NOT NULL
+                                AND EXISTS (SELECT 1 FROM turn
+                                            WHERE exchange_id = exchange.id AND native_completed_at_ms IS NOT NULL)
+                         FROM exchange WHERE id = ?1",
+                        [exchange_id], |row| row.get(0),
+                    )?;
+                    if retracted_and_collected {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }).await;
+            match retraction {
+                Ok(result) => result?,
+                Err(_) => {
+                    let row: (i64, Option<i64>, Option<i64>, Option<String>, Option<i64>) =
+                        database.query_row(
+                            "SELECT e.state, e.retracted_at_ms, t.finished_at_ms, t.provider_boundary_id,
+                                    t.native_completed_at_ms
+                             FROM exchange AS e JOIN turn AS t ON t.exchange_id = e.id
+                             WHERE e.id = ?1",
+                            [exchange_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        )?;
+                    anyhow::bail!(
+                        "output-free Stop did not collect its native receipt and retract. Command {:?}, row {row:?}",
+                        stopped.outcome
+                    );
+                }
+            }
+        } else {
+            assert!(matches!(stopped.outcome, CommandOutcome::Cancelled(CancellationOutcome::Cancelled { .. })));
+            assert!(requested.elapsed().is_zero(), "Stop waited for the native interrupt");
+        }
+        let (state, cause, retracted): (i64, String, bool) = database.query_row(
+            "SELECT state, close_cause, retracted_at_ms IS NOT NULL FROM exchange WHERE id = ?1",
+            [exchange_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((state, cause.as_str(), retracted), (5, "stopped", output_free));
+        if !output_free {
+            let pending = fixture.controller.coordinator.submissions.snapshot()?;
+            assert!(pending.messages.iter().any(|message| message.id == "queued-input"));
+            let settled: (i64, i64) = database.query_row(
+                "SELECT (SELECT count(*) FROM tool_call WHERE exchange_id = ?1 AND outcome IS NOT NULL),
+                        (SELECT count(*) FROM exchange_text WHERE exchange_id = ?1 AND state <> 0)",
+                [exchange_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(settled, (1, 1));
+        }
+        let queued: (i64, Option<String>, Option<i64>) = database.query_row(
+            "SELECT state, close_cause, closed_at_ms FROM exchange WHERE id = ?1",
+            [unrelated], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(queued, (0, None, None));
+        Ok(())
+    })).await;
+    fixture.disarm().await?;
+    outcome?;
+    if !output_free {
+        tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+    }
+    fixture.finish().await
+}
+
+struct LiveHistoryFixture {
+    service: HarnessService,
+    controller: Arc<SessionController>,
+    session: String,
+    control: MockResponseControl,
+    writer: HistoryWriter,
+    document: DocumentId,
+    sink: MessageSender,
+    errors: Arc<RequestFailures>,
+    reader: JoinHandle<Result<()>>,
+}
+
+impl LiveHistoryFixture {
+    async fn start(request: InitializeRequest) -> Result<Self> {
+        let service = service();
+        let opened = Box::pin(service.open_session(1, request)).await?;
+        ensure!(
+            opened.error().is_none(),
+            "session initialization failed: {opened:?}"
+        );
+        let registry = service.registry().await?;
+        let session = registry.initial_session_id().to_owned();
+        let controller = registry.resolve(&session).await?;
+        let (sink, mut output) = outbound::channel();
+        let errors = Arc::new(RequestFailures::default());
+        let observed_errors = Arc::clone(&errors);
+        let sink = sink.observe_responses(move |response| {
+            if let Some(error) = response.error() {
+                let mut first = observed_errors.first.lock().unwrap();
+                if first.is_none() {
+                    *first = Some(error.message.clone());
+                    observed_errors.changed.notify_one();
+                }
+            }
+            Ok(())
+        });
+        let reader = tokio::spawn(async move {
+            while output.recv().await?.is_some() {}
+            Ok(())
+        });
+        controller.wait_for_provider(&sink).await?;
+        controller.attach_input(&sink).await?;
+        let document = DocumentId("resident-history".into());
+        Box::pin(service.document(
+            Some(session.clone()),
+            PresentationRequest::Open {
+                document: document.clone(),
+                view: ViewId("transcript".into()),
+                width: WidthProfile::default(),
+            },
+            &sink,
+        ))
+        .await?;
+        let control = controller
+            .provider_handle()
+            .mock_response_control()
+            .context("mock controls")?;
+        let writer = HistoryWriter::for_root(&controller.data_root)?;
+        Ok(Self {
+            service,
+            controller,
+            session,
+            control,
+            writer,
+            document,
+            sink,
+            errors,
+            reader,
+        })
+    }
+
+    async fn arm(&self, audit: &Arc<SelectAudit>) -> Result<()> {
+        {
+            let broker = self.controller.broker.lock().await;
+            SelectAudit::install(
+                crate::broker::test::owner_fixture_connection(&broker),
+                "broker connection",
+                audit,
+            )?;
+        }
+        let connection = self.writer.connection()?;
+        SelectAudit::install(&connection, "history writer", audit)?;
+        drop(connection);
+        let reader = crate::storage::HistoryReader::current(&self.controller.data_root)?;
+        SelectAudit::install(
+            crate::storage::test::fixture_connection(&reader),
+            "pooled history reader",
+            audit,
+        )?;
+        Ok(())
+    }
+
+    async fn disarm(&self) -> Result<()> {
+        {
+            let broker = self.controller.broker.lock().await;
+            crate::broker::test::owner_fixture_connection(&broker)
+                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        }
+        self.writer
+            .connection()?
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        let reader = crate::storage::HistoryReader::current(&self.controller.data_root)?;
+        crate::storage::test::fixture_connection(&reader)
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        Ok(())
+    }
+
+    fn database(&self) -> Result<Connection> {
+        Ok(raw_connection(&self.controller.data_root)?)
+    }
+
+    async fn submit(&self, id: &str, text: &str) -> Result<()> {
+        Box::pin(submit_input(
+            &self.service,
+            &self.controller,
+            &self.session,
+            2,
+            id,
+            text,
+            &self.sink,
+        ))
+        .await
+    }
+
+    async fn script(&self, steps: Vec<TestPromptStep>) -> Result<()> {
+        self.control
+            .dispatch(
+                &self.session,
+                MockResponseCommand::Script {
+                    script: TestPromptScript {
+                        acceptance: Default::default(),
+                        steps,
+                        terminal: TestPromptTerminal::Completed,
+                    },
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn wait(&self, hold: &TestHoldId) -> Result<()> {
+        self.control
+            .dispatch(
+                &self.session,
+                MockResponseCommand::Wait {
+                    id: hold.as_str().into(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn release(&self, hold: &TestHoldId) -> Result<()> {
+        self.control
+            .dispatch(
+                &self.session,
+                MockResponseCommand::Release {
+                    id: hold.as_str().into(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn snapshot(&self) -> Result<BufferSnapshot> {
+        Ok(serde_json::from_value(
+            Box::pin(self.service.document(
+                Some(self.session.clone()),
+                PresentationRequest::Snapshot {
+                    document: self.document.clone(),
+                },
+                &self.sink,
+            ))
+            .await?,
+        )?)
+    }
+
+    async fn wait_for_text(&self, text: &str) -> Result<()> {
+        while !contains(&self.snapshot().await?, text) {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_started_exchange(&self, database: &Connection) -> Result<i64> {
+        use rusqlite::OptionalExtension;
+        loop {
+            if let Some(exchange_id) = database
+                .query_row(
+                    "SELECT e.id FROM exchange AS e JOIN turn AS t ON t.exchange_id = e.id
+                 WHERE e.session_id = ?1 AND t.started_at_ms IS NOT NULL
+                 ORDER BY t.id LIMIT 1",
+                    [&self.session],
+                    |row| row.get(0),
+                )
+                .optional()?
+            {
+                return Ok(exchange_id);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn finish(self) -> Result<()> {
+        let result = Box::pin(self.service.shutdown(std::time::Duration::from_secs(5))).await;
+        self.reader.abort();
+        result
+    }
+}
+
+#[derive(Default)]
+struct SelectAudit {
+    first: Mutex<Option<(&'static str, &'static str)>>,
+    phase: Mutex<&'static str>,
+    denied: Notify,
+}
+
+#[derive(Default)]
+struct RequestFailures {
+    first: Mutex<Option<String>>,
+    changed: Notify,
+}
+
+impl SelectAudit {
+    fn install(connection: &Connection, name: &'static str, audit: &Arc<Self>) -> Result<()> {
+        connection.flush_prepared_statement_cache();
+        let audit = audit.clone();
+        connection.authorizer(Some(move |context: AuthContext<'_>| {
+            if !matches!(context.action, AuthAction::Select) {
+                return Authorization::Allow;
+            }
+            let mut first = audit.first.lock().unwrap();
+            if first.is_none() {
+                *first = Some((name, *audit.phase.lock().unwrap()));
+                audit.denied.notify_one();
+            }
+            Authorization::Deny
+        }))?;
+        Ok(())
+    }
+
+    fn phase(&self, phase: &'static str) {
+        *self.phase.lock().unwrap() = phase;
+    }
+
+    async fn observe(
+        &self,
+        errors: &RequestFailures,
+        work: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let result = tokio::select! {
+            biased;
+            _ = self.denied.notified() => Ok(()),
+            _ = errors.changed.notified() => Ok(()),
+            result = work => result,
+        };
+        let error = errors.first.lock().unwrap();
+        if let Some((connection, phase)) = self.first.lock().unwrap().as_ref() {
+            anyhow::bail!(
+                "live history requested a SELECT on the {connection} while {phase}\nrequest error: {error:?}"
+            );
+        }
+        if let Some(error) = error.as_deref() {
+            anyhow::bail!(
+                "live history request failed while {}: {error}",
+                self.phase.lock().unwrap()
+            );
+        }
+        result
+    }
+}
+
+fn announced_tool(id: &ItemId) -> TestPromptStep {
+    TestPromptStep::ToolEvent {
+        id: id.clone(),
+        event: TestToolEvent::Announced {
+            descriptor: ToolDescriptor {
+                name: "resident_tool".into(),
+                title: "Stream output".into(),
+                semantics: Default::default(),
+                arguments: InspectableArguments::new(json!({})),
+            },
+        },
+    }
+}
+
+fn contains(snapshot: &BufferSnapshot, text: &str) -> bool {
+    snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .any(|row| row.contains(text))
+}
+
+async fn wait_for_close(database: &Connection, exchange_id: i64) -> Result<()> {
+    loop {
+        let closed: bool = database.query_row(
+            "SELECT closed_at_ms IS NOT NULL FROM exchange WHERE id = ?1",
+            [exchange_id],
+            |row| row.get(0),
+        )?;
+        if closed {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+}

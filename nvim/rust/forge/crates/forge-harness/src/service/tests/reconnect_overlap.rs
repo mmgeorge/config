@@ -8,7 +8,7 @@ use crate::input::{
 };
 use anyhow::{Context, Result};
 
-/// Reconnect publishes current input even when its retained event page predates cancellation and edits.
+/// Reconnect publishes current input after a held snapshot overlaps cancellation and edits.
 #[tokio::test]
 async fn owner_reconnect_captures_latest_input_after_held_cancellation_publications() -> Result<()>
 {
@@ -30,12 +30,8 @@ async fn owner_reconnect_captures_latest_input_after_held_cancellation_publicati
                 sink.clone(),
             )
             .await?;
-        let initial = controller
-            .exchange_owner
-            .reconnect_snapshot(None, std::num::NonZeroU16::new(1).unwrap())
-            .await?;
+        let initial = controller.exchange_owner.reconnect_snapshot(None).await?;
         let (initial_state, held_publication) = initial.into_parts();
-        let cursor = initial_state["owner_publication"]["high_water"].as_u64();
         // The first Stop pauses live task work. Later Stops find the task and queue paused.
         controller.task_controller.change(
             &mut crate::storage::SqliteStore::open(&controller.data_root)?,
@@ -85,10 +81,7 @@ async fn owner_reconnect_captures_latest_input_after_held_cancellation_publicati
         assert_eq!(canonical.messages.len(), 2);
         drop(held_publication);
 
-        let reconnect = controller
-            .exchange_owner
-            .reconnect_snapshot(cursor, std::num::NonZeroU16::new(1).unwrap())
-            .await?;
+        let reconnect = controller.exchange_owner.reconnect_snapshot(None).await?;
         let (response, confirmation) = reconnect.into_parts();
         assert_eq!(response["input"], serde_json::to_value(&canonical)?);
         {

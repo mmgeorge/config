@@ -10,13 +10,6 @@ use crate::plan::DeclarationDesign;
 type Scope = (String, Vec<String>);
 type Position = (String, u32, u32);
 
-/// Determine external contracts through saved exports and owning-module metadata.
-pub(crate) fn symbols(workspace: &Path, design: &DeclarationDesign) -> Result<BTreeSet<Position>> {
-    snapshot_symbols(workspace, design, &|path| {
-        crate::plan::workspace_source(workspace, path)
-    })
-}
-
 /// Resolve exports from the same captured sources used for comparison.
 pub(crate) fn snapshot_symbols(
     workspace: &Path,

@@ -1,9 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::params;
 
 use super::{SessionRuntimeOwner, SqliteStore};
 use crate::session::HarnessSession;
-use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
 
 /// Grants metadata access only while the original runtime owner remains alive.
 pub(crate) struct SessionMetadataWriter {
@@ -13,6 +12,16 @@ pub(crate) struct SessionMetadataWriter {
 }
 
 impl SessionMetadataWriter {
+    /// Read the runtime owner's last committed name without reading history.
+    pub(crate) fn published_name(&self) -> Option<String> {
+        let owner = self.owner.upgrade()?;
+        owner
+            .name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Pins runtime ownership while committing an independent name update.
     pub(crate) fn rename(
         &self,
@@ -35,41 +44,32 @@ impl SessionMetadataWriter {
     }
 }
 
+impl SessionRuntimeOwner {
+    /// Publish the initial name unless the name writer has already committed a successor.
+    pub(super) fn initialize_name(&self, name: &str) {
+        self.name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| name.to_owned());
+    }
+
+    /// Publish an accepted name while the history writer still excludes the next name write.
+    pub(super) fn publish_name(&self, name: &str) {
+        *self
+            .name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.to_owned());
+    }
+}
+
 impl SqliteStore {
     /// Confirm the direct source of a retained fork.
     pub(crate) fn session_forked_from(&self, session_id: &str, source: &str) -> Result<bool> {
-        return Ok(self.connection.query_row(
+        Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session JOIN fork ON fork.session_id = session.id WHERE session.id = ?1 AND session.parent_id = ?2 AND session.deleted = 0)",
             params![session_id, source],
             |row| row.get(0),
-        )?);
-    }
-
-    /// Names a previously unnamed session without replacing a concurrent user rename.
-    pub(crate) fn initialize_session_name(
-        &mut self,
-        session_id: &str,
-        client_id: &str,
-        name: &str,
-    ) -> Result<HarnessSession> {
-        return self.event_session_change_automatic_name(session_id, client_id, name, |current| {
-            current.trim().is_empty()
-        });
-    }
-
-    /// Clear an automatically derived session name only while it still equals `derived_name`.
-    ///
-    /// Ordinary session saves preserve the stored name, so retracting the first prompt must
-    /// clear it here. A rename committed after automatic naming keeps the user's name.
-    pub(crate) fn release_session_name(
-        &mut self,
-        session_id: &str,
-        client_id: &str,
-        derived_name: &str,
-    ) -> Result<HarnessSession> {
-        return self.event_session_change_automatic_name(session_id, client_id, "", |current| {
-            current == derived_name
-        });
+        )?)
     }
 
     /// Captures revocable metadata access without extending the runtime owner's lifetime.
@@ -99,12 +99,12 @@ impl SqliteStore {
         );
         let _owner = self.acquire_runtime_lock(session_id)?;
         self.mark_event_session_deleted(session_id, now_ms)?;
-        return self.sweep_event_session_deletions([(session_id.to_owned(), cleanup)]);
+        self.sweep_event_session_deletions([(session_id.to_owned(), cleanup)])
     }
 
     /// Completes interrupted deletions before a new runtime selects a session.
     pub(crate) fn recover_session_deletions(&mut self) -> Result<()> {
-        return self.recover_event_session_deletions();
+        self.recover_event_session_deletions()
     }
 
     fn recover_event_session_deletions(&mut self) -> Result<()> {
@@ -134,7 +134,7 @@ impl SqliteStore {
         result
     }
 
-    /// Commits a name and its timeline event under the current owner and expected-name checks.
+    /// Commit and publish the name under current owner and expected-name checks.
     pub(crate) fn rename_owned_session(
         &mut self,
         session_id: &str,
@@ -143,6 +143,6 @@ impl SqliteStore {
         expected_name: Option<&str>,
         now_ms: i64,
     ) -> Result<HarnessSession> {
-        return self.event_session_rename(session_id, client_id, name, expected_name, now_ms);
+        self.event_session_rename(session_id, client_id, name, expected_name, now_ms)
     }
 }

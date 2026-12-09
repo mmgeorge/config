@@ -21,7 +21,6 @@ struct PermissionState {
     /// Reject every native tool, command, and file request, as Background generation requires.
     tool_free: bool,
     event_sink: Option<HarnessEventSink>,
-    inheritance: Option<crate::provider::approval::PermissionInheritance>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -38,7 +37,6 @@ pub(crate) struct ProviderPermissionContext {
     retired: tokio::sync::watch::Sender<bool>,
     approval_authority: Arc<ApprovalAuthority>,
     tool_watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
-    inherited_lease: StandardMutex<Option<crate::provider::approval::InheritedPermissionLease>>,
 }
 
 impl ProviderPermissionContext {
@@ -66,7 +64,6 @@ impl ProviderPermissionContext {
             retired: tokio::sync::watch::channel(false).0,
             approval_authority: Arc::new(ApprovalAuthority::default()),
             tool_watchdog: None,
-            inherited_lease: StandardMutex::new(None),
             state: StandardMutex::new(PermissionState {
                 task_authority: None,
                 checkpoint: None,
@@ -76,7 +73,6 @@ impl ProviderPermissionContext {
                 lsp_mutations: false,
                 tool_free: false,
                 event_sink: None,
-                inheritance: None,
             }),
         }
     }
@@ -112,75 +108,6 @@ impl ProviderPermissionContext {
             .map_err(|_| anyhow::anyhow!("provider permission fence already installed"))
     }
 
-    /// Create a distinct child policy context after the binding registry proves its original owner.
-    pub(crate) fn fork_observed(
-        &self,
-        association: &crate::provider::ObservedAgentAssociation,
-        sink: HarnessEventSink,
-    ) -> std::result::Result<Arc<Self>, ProviderError> {
-        let rejected = || {
-            ProviderError::Failure(forge_provider_api::ProviderFailure::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Authorization,
-            ))
-        };
-        let scope = association.turn().cloned().ok_or_else(rejected)?;
-        let address = crate::provider::TurnAddress {
-            thread_id: association.thread_id().cloned().ok_or_else(rejected)?,
-            turn_id: scope.turn_id().map_err(|_| rejected())?,
-            scope,
-        };
-        let mut state = self.state.lock().map_err(|_| rejected())?.clone();
-        let parent = state
-            .event_sink
-            .as_ref()
-            .and_then(|sink| sink.scope().invocation())
-            .ok_or_else(rejected)?;
-        if parent != association.parent()
-            || parent.owner() == address.scope.owner()
-            || parent.owner().session_id() != address.scope.owner().session_id()
-            || sink.scope().invocation() != Some(&address.scope)
-            || address.thread_id != address.scope.owner().thread_id()
-        {
-            return Err(rejected());
-        }
-        let captured = state.inheritance.as_ref().ok_or_else(rejected)?;
-        let inherited = self
-            .coordinator
-            .inherit(&address.scope, captured)
-            .map_err(|error| {
-                crate::provider::lifecycle_error::classify(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    error,
-                )
-            })?;
-        state.owner = Some(address.scope.owner().clone());
-        state.execution_kind = crate::provider::ApprovalExecutionKind::NativeObserved;
-        state.event_sink = Some(sink);
-        Ok(Arc::new(Self {
-            coordinator: self.coordinator.clone(),
-            state: StandardMutex::new(state),
-            provider_fence: self.provider_fence.clone(),
-            retired: tokio::sync::watch::channel(false).0,
-            approval_authority: Arc::new(ApprovalAuthority::default()),
-            tool_watchdog: None,
-            inherited_lease: StandardMutex::new(Some(inherited)),
-        }))
-    }
-
-    /// Get the independently retained child's selected-skill attribution observer.
-    pub(crate) fn skill_observer(
-        &self,
-    ) -> std::result::Result<Option<Arc<dyn crate::provider::events::EventObserver>>, ProviderError>
-    {
-        Ok(self
-            .inherited_lease
-            .lock()
-            .map_err(|_| ProviderError::Cancelled)?
-            .as_ref()
-            .and_then(crate::provider::approval::InheritedPermissionLease::skill_observer))
-    }
-
     /// Bind callbacks to the current invocation while retaining its native session directory.
     pub(crate) fn configure(
         &self,
@@ -197,11 +124,6 @@ impl ProviderPermissionContext {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("provider permission context lock poisoned"))?;
-        let inheritance = event_sink
-            .as_ref()
-            .and_then(|sink| sink.scope().invocation())
-            .map(|scope| self.coordinator.capture_inheritance(scope))
-            .transpose()?;
         self.coordinator
             .record_approval_mode(&owner, approval_mode)?;
         *state = PermissionState {
@@ -213,7 +135,6 @@ impl ProviderPermissionContext {
             lsp_mutations: false,
             tool_free: false,
             event_sink,
-            inheritance,
         };
         Ok(())
     }
@@ -224,10 +145,6 @@ impl ProviderPermissionContext {
     pub(crate) fn retire(&self) -> Result<()> {
         self.retired.send_replace(true);
         self.approval_authority.retire()?;
-        self.inherited_lease
-            .lock()
-            .map_err(|_| anyhow::anyhow!("native child permission lease lock poisoned"))?
-            .take();
         Ok(())
     }
 
@@ -1075,8 +992,8 @@ mod tests {
             approval_mode: ApprovalMode::Ask,
             provider_session_id: None,
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
@@ -1249,8 +1166,8 @@ mod tests {
             approval_mode: ApprovalMode::Allow,
             provider_session_id: None,
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,

@@ -166,9 +166,13 @@ impl PlanQuestionAnswerRequest {
 
     /// Check whether the answer includes explicit source selections.
     pub(crate) fn needs_prompt_preparation(&self) -> bool {
-        !self.request.attachments.is_empty() || self.authored_text().is_some_and(|text| matches!(
-            crate::provider::parse_user_input(text), forge_provider_api::PromptInput::Skill { .. }
-        ))
+        !self.request.attachments.is_empty()
+            || self.authored_text().is_some_and(|text| {
+                matches!(
+                    crate::provider::parse_user_input(text),
+                    forge_provider_api::PromptInput::Skill { .. }
+                )
+            })
     }
 
     fn authored_text(&self) -> Option<&str> {
@@ -189,10 +193,15 @@ impl PlanQuestionAnswerRequest {
     ) -> Result<(), PlanQuestionAnswerError> {
         let text = match &mut self.request.response {
             PlanQuestionResponse::Other { text } => text,
-            PlanQuestionResponse::Selected { feedback: Some(text), .. } if !text.trim().is_empty() => text,
-            _ => return Err(PlanQuestionAnswerError::InvalidAnswer(anyhow::anyhow!(
-                "only freeform question replies accept attachments"
-            ))),
+            PlanQuestionResponse::Selected {
+                feedback: Some(text),
+                ..
+            } if !text.trim().is_empty() => text,
+            _ => {
+                return Err(PlanQuestionAnswerError::InvalidAnswer(anyhow::anyhow!(
+                    "only freeform question replies accept attachments"
+                )));
+            }
         };
         *text = crate::skill::expand_text_prompt(data_root, workspace, session_id, provider, text)
             .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
@@ -229,6 +238,15 @@ pub(crate) struct PlanQuestionAnswerCommit {
 }
 
 impl PlanQuestionAnswerCommit {
+    /// Get the interaction update from a new commit without replaying an old answer.
+    pub(crate) fn committed_interaction(&self) -> Option<(&str, &PlanElicitation)> {
+        if !matches!(self.receipt, AnswerReceipt::Current) {
+            return None;
+        }
+        let id = self.active_elicitation.exchange_id.as_deref()?;
+        Some((id, &self.active_elicitation.elicitation))
+    }
+
     /// Create a committed result from the validated request and its stored question state.
     pub(crate) fn new(
         request: &PlanQuestionAnswerRequest,

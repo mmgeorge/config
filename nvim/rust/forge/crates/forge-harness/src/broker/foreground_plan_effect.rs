@@ -747,22 +747,29 @@ impl HarnessBroker {
                     review_comments,
                     &delivery,
                     &rendered,
-                    |body, attachments| crate::plan::prepare_review_body(
-                        &self.data_root, &self.session, body, attachments,
-                    ),
+                    |body, attachments| {
+                        crate::plan::prepare_review_body(
+                            &self.data_root,
+                            &self.session,
+                            body,
+                            attachments,
+                        )
+                    },
                 )?;
                 plan.retire_delivered_review(delivery, unplaced);
                 PlanStateMachine::apply(&mut plan, PlanEvent::PlanSubmitted, self.clock.now_ms())?;
                 let now_ms = self.clock.now_ms();
                 let source_start = interaction.source_node_count();
                 let resolution = if lifecycle_kind == PlanLifecycleKind::RevisionCreated {
-                    self.store
-                        .list_plan_lifecycle(&self.session.id)?
-                        .into_iter()
-                        .rev()
-                        .find(|item| {
+                    self.observer
+                        .admission
+                        .runtime()?
+                        .plan_lifecycle
+                        .revision_request
+                        .as_deref()
+                        .filter(|item| {
                             item.plan_id == plan.id
-                                && item.kind == PlanLifecycleKind::ChangesRequested
+                                && item.model_revision == before.model_revision
                                 && item.user_revision == plan.user_revision
                         })
                         .filter(|item| !item.annotation.is_empty())
@@ -771,7 +778,7 @@ impl HarnessBroker {
                                 "{}:resolved-comments:{}",
                                 interaction.id, plan.user_revision
                             ),
-                            annotation: lifecycle.annotation,
+                            annotation: lifecycle.annotation.clone(),
                             created_at_ms: now_ms,
                         })
                 } else {

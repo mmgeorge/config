@@ -7,9 +7,7 @@ use std::{
 };
 
 use forge_shell::{
-    containment::ProcessContainment,
-    process::ProcessOwner,
-    process_tree::ProcessIdentity,
+    containment::ProcessContainment, process::ProcessOwner, process_tree::ProcessIdentity,
 };
 
 use crate::storage::state::StateLease;

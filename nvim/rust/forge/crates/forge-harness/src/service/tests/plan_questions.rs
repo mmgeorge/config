@@ -14,7 +14,7 @@ use forge_provider_api::testing::{
     TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The outer bound on each wait guards only a hung run.
@@ -27,6 +27,7 @@ struct PlanSession {
     session_id: String,
     sink: forge_protocol::outbound::MessageSender,
     reader: tokio::task::JoinHandle<Result<()>>,
+    provider_errors: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 impl PlanSession {
@@ -41,8 +42,18 @@ impl PlanSession {
         let session_id = registry.initial_session_id().to_owned();
         let controller = registry.resolve(&session_id).await?;
         let (sink, mut output) = forge_protocol::outbound::channel();
+        let provider_errors = Arc::new(Mutex::new(Vec::new()));
+        let received_errors = Arc::clone(&provider_errors);
         let reader = tokio::spawn(async move {
-            while output.recv().await?.is_some() {}
+            while let Some(frame) = output.recv().await? {
+                let event: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+                if event["event"] == "provider_event" && event["payload"]["kind"] == "error" {
+                    received_errors
+                        .lock()
+                        .unwrap()
+                        .push(event["payload"].clone());
+                }
+            }
             Ok::<(), anyhow::Error>(())
         });
         controller.attach_input(&sink).await?;
@@ -52,6 +63,7 @@ impl PlanSession {
             session_id,
             sink,
             reader,
+            provider_errors,
         })
     }
 
@@ -145,7 +157,7 @@ impl PlanSession {
             let plan = self.plan().ok().flatten();
             let exchanges = self.exchanges().unwrap_or_default();
             format!(
-                "{what} never happened: plan {:?} budget {:?}; {} exchanges, latest {:?}; questions {:?}; status {:?}",
+                "{what} never happened: plan {:?} budget {:?}; {} exchanges, latest {:?}; questions {:?}; status {:?}; provider errors {:?}",
                 plan.as_ref().map(|plan| plan.state),
                 plan.as_ref().map(|plan| &plan.generation.budget),
                 exchanges.len(),
@@ -154,6 +166,7 @@ impl PlanSession {
                     .map(|question| (question.requirement, question.delivery, question.resolution))
                     .collect::<Vec<_>>()).ok(),
                 self.controller.observer.snapshot().map(|snapshot| snapshot.status).ok(),
+                self.provider_errors.lock().unwrap(),
             )
         })?
     }
@@ -252,7 +265,11 @@ async fn freeform_prompt_sources_reach_the_question_owner() -> Result<()> {
         let wait = controller
             .exchange_owner
             .question_events()
-            .begin_wait(creation(&context(&controller, &exchange), &exchange, operation)?)
+            .begin_wait(creation(
+                &context(&controller, &exchange),
+                &exchange,
+                operation,
+            )?)
             .await?;
         let id = wait.question_ids()[0].clone();
         let change = |revision| -> Result<QuestionChange> {
@@ -268,18 +285,29 @@ async fn freeform_prompt_sources_reach_the_question_owner() -> Result<()> {
         let events = controller.exchange_owner.question_events();
         assert!(events.change(change(2)?).await.is_err());
         let answered = events.change(change(1)?).await?;
-        let answer = answered.questions.iter().find(|question| question.id == id)
+        let answer = answered
+            .questions
+            .iter()
+            .find(|question| question.id == id)
             .context("answer lost its question")?;
-        let QuestionResolution::Answered { answer: crate::question::QuestionAnswer::Other { text }, .. } =
-            &answer.resolution else {
-                anyhow::bail!("the question has no freeform answer");
-            };
+        let QuestionResolution::Answered {
+            answer: crate::question::QuestionAnswer::Other { text },
+            ..
+        } = &answer.resolution
+        else {
+            anyhow::bail!("the question has no freeform answer");
+        };
         assert_eq!(text.matches("answer &amp; source.txt").count(), 1);
         assert!(controller.questions.outbox()?.is_empty());
         if operation == "observed-source" {
             let delivered = wait.answers().await?;
             assert_eq!(delivered[0].id, id);
             assert_eq!(delivered[0].discussion[0].text, *text);
+            let outbox = controller.questions.outbox()?;
+            assert_eq!(outbox.len(), 1);
+            assert_eq!(outbox[0].question_id, id);
+            // This fixture has no native tool completion, so acknowledge the held input directly.
+            controller.questions.admitted(&outbox[0].id)?;
         } else {
             drop(wait);
             controller.exchange_owner.reconcile_questions(None).await?;

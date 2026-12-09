@@ -1,6 +1,3 @@
-use crate::exchange::{ExchangeNode, HistoryDisposition};
-use crate::timeline::TimelineEntry;
-use crate::turn::{MessageKind, TurnItem};
 use anyhow::{Result, ensure};
 
 mod isolated;
@@ -113,59 +110,26 @@ impl TextGeneration {
     }
 }
 
-/// Capture recent visible conversation content without reasoning, diffs, or workflow status.
-pub(crate) fn history(entries: &[TimelineEntry]) -> Result<String> {
-    let mut parts = Vec::new();
-    for entry in entries.iter().rev() {
-        let TimelineEntry::Exchange { exchange, .. } = entry else {
-            continue;
-        };
-        if exchange.disposition() != HistoryDisposition::Current {
-            continue;
-        }
-        let mut messages = vec![("User", exchange.prompt.as_str())];
-        for node in &exchange.node_list {
-            match node {
-                ExchangeNode::ExchangeInput { prompt } => messages.push(("User", &prompt.text)),
-                ExchangeNode::TimelineEvent { event } => {
-                    if let crate::timeline::TimelineEvent::Session { event } = event.as_ref()
-                        && let crate::timeline::SessionEventKind::TaskStarted { prompt, .. } =
-                            &event.detail
-                    {
-                        messages.push(("User", prompt));
-                    }
-                }
-                ExchangeNode::TurnContent {
-                    turn_id,
-                    item: TurnItem::Message { id },
-                    ..
-                } => {
-                    if let Some(message) = exchange
-                        .turn
-                        .iter()
-                        .find(|turn| turn.id() == turn_id)
-                        .and_then(|turn| turn.messages().iter().find(|message| message.id() == id))
-                        .filter(|message| message.kind() == MessageKind::Assistant)
-                    {
-                        messages.push(("Assistant", message.text()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (role, text) in messages.into_iter().rev() {
-            parts.push(format!("{role}: {text}"));
-        }
-    }
-    parts.reverse();
-    finish_history(parts)
-}
-
+/// Read the saved conversation subset needed for one isolated generation request.
 pub(crate) fn indexed_history(
+    purpose: TextGeneration,
     store: &crate::storage::SqliteStore,
     session_id: &str,
 ) -> Result<String> {
-    finish_history(store.indexed_conversation_lines(session_id)?)
+    match purpose {
+        TextGeneration::Recap => finish_history(store.indexed_recap_lines(session_id)?),
+        TextGeneration::SessionName => {
+            let lines = store.indexed_session_name_lines(session_id)?;
+            ensure!(
+                !lines.is_empty(),
+                "No saved exchange summaries contain text to name the session"
+            );
+            Ok(lines.join("\n\n"))
+        }
+        TextGeneration::CommitMessage | TextGeneration::PullRequestDescription => {
+            anyhow::bail!("{} requires repository evidence", purpose.name())
+        }
+    }
 }
 
 fn finish_history(parts: Vec<String>) -> Result<String> {

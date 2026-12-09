@@ -340,15 +340,10 @@ impl HarnessBroker {
             ),
             ForegroundSignal::AgentMessageSteered {
                 request,
-                registry,
                 owner,
+                receipt,
                 result,
-            } => self.commit_foreground_agent_message(
-                transaction,
-                request,
-                Some((owner, registry)),
-                result,
-            ),
+            } => self.commit_foreground_agent_message(transaction, request, owner, receipt, result),
             ForegroundSignal::ExecutionControl(control) => {
                 Ok(self.prepare_foreground_control(transaction, control))
             }
@@ -376,8 +371,14 @@ impl HarnessBroker {
             ForegroundSignal::CollectionStarted(disposition) => {
                 admission.begin_owner_collection(disposition)?;
                 if matches!(disposition, ForegroundCollection::Cancel(_)) {
-                    // Saved with the pending collection below, so recovery after a host that ends
-                    // mid-stop, as on an editor exit, settles the exchange cancelled.
+                    if !transaction.state.interaction.is_finished() {
+                        let exchange = &transaction.state.interaction;
+                        self.store.save_resident_stop_cause(
+                            &exchange.session_id,
+                            &exchange.id,
+                            exchange.elapsed(self.clock.now_ms()),
+                        )?;
+                    }
                     transaction.state.interaction.cancellation_requested = true;
                 }
                 transaction.collection_met_parked_result |=
@@ -621,18 +622,8 @@ impl HarnessBroker {
             })
             .map(|question| question.id.as_str().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
-        let waits_changed = exchange.commit_question_waits(
-            &awaited,
-            self.clock.now_ms(),
-            |exchange, previous_clock, previous_questions, previous_blockers| {
-                self.store.save_question_waits(
-                    exchange,
-                    previous_clock,
-                    previous_questions,
-                    previous_blockers,
-                )
-            },
-        )?;
+        let waits_changed =
+            exchange.commit_question_waits(&awaited, self.clock.now_ms(), |_, _, _, _| Ok(()))?;
         if !required_input_stop {
             if !waits_changed {
                 return Ok(ForegroundAction::Wait);
@@ -690,11 +681,9 @@ impl HarnessBroker {
             }
             let mut events = Vec::new();
             let applied = match &observation {
-                crate::provider::session_execution::OwnerObservation::HostFileChange {
-                    binding_id,
-                    scope,
-                    change,
-                } => Some(self.apply_observed_file_change(binding_id, scope, change)?),
+                crate::provider::session_execution::OwnerObservation::HostFileChange { .. } => {
+                    anyhow::bail!("native child file effect has no managed assignment");
+                }
                 crate::provider::session_execution::OwnerObservation::Event(
                     event @ crate::provider::HarnessEvent::Native {
                         event: native_event,
@@ -767,14 +756,12 @@ impl HarnessBroker {
                 events.extend(self.observe_session_event(observation)?);
             }
         }
-        let Some(exchange) = self
-            .store
-            .load_exchange(transaction.state.scope.exchange_id.as_str())?
-        else {
-            return Ok(events);
-        };
+        let original = &transaction.state.interaction;
+        let mut stopped = self
+            .retained_settlement_exchange(&original.id)?
+            .filter(Exchange::is_finished);
         let mut confirmed = false;
-        echoed.retain(|(_, address, _)| exchange.turn_by_address(address).is_some());
+        echoed.retain(|(_, address, _)| original.turn_by_address(address).is_some());
         for (receipt, address, source_item) in &echoed {
             let record = self
                 .submission_store
@@ -792,7 +779,9 @@ impl HarnessBroker {
             let Some(id) = record.input_message_id.as_deref() else {
                 continue;
             };
-            if exchange
+            if stopped
+                .as_ref()
+                .unwrap_or(original)
                 .input_node(id)
                 .is_none_or(|input| !input.consumption.is_consumed())
             {
@@ -803,11 +792,20 @@ impl HarnessBroker {
                     source_item,
                     self.clock.now_ms(),
                 )?;
-                confirmed = true;
+                if let Some(exchange) = stopped.as_mut()
+                    && exchange.input_node(id).is_some_and(|input| {
+                        input.consumption == crate::exchange::InputConsumption::Unconfirmed
+                            && input.restarted_submission.is_none()
+                    })
+                {
+                    exchange.restore_restarted_steering_consumed(id)?;
+                    confirmed = true;
+                }
             }
         }
         if confirmed {
-            let patch = self.refresh_indexed_exchange(&exchange.id)?;
+            let patch =
+                self.present_admitted_interaction(stopped.expect("confirmed resident Stop"))?;
             if !patch.is_empty() {
                 events.push(self.event("document_changed", patch.notification())?);
             }
@@ -894,15 +892,23 @@ impl HarnessBroker {
         &mut self,
         exchange_id: &crate::provider::ExchangeId,
     ) -> Result<()> {
-        let mut exchange = self
-            .store
-            .load_exchange(exchange_id.as_str())?
-            .context("cleanup deadline lost its original exchange")?;
+        let Some(mut exchange) = self.retained_settlement_exchange(exchange_id.as_str())? else {
+            return Ok(());
+        };
         if exchange.is_finished() {
             return Ok(());
         }
         exchange.collection = Some(crate::exchange::ExchangeCollection::TimedOut);
         self.present_clock_stop(&mut exchange)?;
+        if let Some(parked) = self
+            .exchange_runtime
+            .as_mut()
+            .and_then(|runtime| runtime.parked.as_deref_mut())
+            && parked.id == exchange.id
+        {
+            parked.collection = exchange.collection;
+            parked.clock = exchange.clock;
+        }
         Ok(())
     }
 }

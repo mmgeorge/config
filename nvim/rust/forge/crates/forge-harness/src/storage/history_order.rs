@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, ensure};
 
+#[cfg(test)]
 use serde_json::Value;
 
-use crate::exchange::{Exchange, ExchangeNode, ToolClock};
+use crate::exchange::{Exchange, ExchangeNode};
 
 use crate::turn::{Turn, TurnItem};
 
@@ -22,10 +23,7 @@ pub(crate) struct CommittedReadRows {
     pub(crate) exchange_id: String,
     pub(crate) turn_id: String,
     pub(crate) turn_settled: bool,
-    pub(crate) clock: ToolClock,
-    pub(crate) predecessor: Option<String>,
     pub(crate) rows: Vec<ExchangeNode>,
-    pub(crate) elapsed_ms: u64,
 }
 
 struct TurnItemIdentity<'item> {
@@ -58,27 +56,19 @@ impl super::SqliteStore {
         settled_only: bool,
         now_ms: i64,
     ) -> Result<RetainedRead> {
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(session_id) {
+        if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        {
-            return self.save_event_retained_read_rows(
-                session_id,
-                address,
-                evidence,
-                settled_only,
-                now_ms,
-            );
-        }
+        { self.save_event_retained_read_rows(session_id, address, evidence, settled_only, now_ms) }
     }
 
-    /// Append accepted reads after their committed source predecessor and advance elapsed time.
+    /// Retain accepted context reads under their original turn and observation time.
     pub(crate) fn save_addressed_read_rows(
         &mut self,
         exchange: &Exchange,
         address: &crate::provider::TurnAddress,
         source_start: usize,
+        observed_at_ms: i64,
     ) -> Result<bool> {
         let turn = exchange
             .turn_by_address(address)
@@ -87,9 +77,6 @@ impl super::SqliteStore {
         if source_start > source_end {
             return Ok(false);
         }
-        let predecessor = source_start
-            .checked_sub(1)
-            .and_then(|position| exchange.source_node(position));
         let rows = (source_start..source_end)
             .map(|position| exchange.source_node(position).expect("indexed read row"));
         if rows.clone().any(|node| {
@@ -99,9 +86,7 @@ impl super::SqliteStore {
         }) {
             return Ok(false);
         }
-        {
-            return self.save_event_read_rows(exchange, address, predecessor, rows);
-        }
+        { self.save_event_read_rows(exchange, address, observed_at_ms, rows) }
     }
 
     /// Commit a new native item, its source link, and its stream under the admitted turn.
@@ -166,7 +151,6 @@ impl super::SqliteStore {
         if turn_id != turn.id() || source_item != &turn.items()[position] {
             return Ok(false);
         }
-        self.settle_write_behind();
         if let Some(update) = message {
             let message = turn
                 .provider_message(native)
@@ -177,11 +161,11 @@ impl super::SqliteStore {
             self.event_save_message(exchange, update)?;
             return Ok(true);
         }
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
         let tool = tool.context("expected admitted tool")?;
-        self.event_admit_tool(exchange, &tool.call, checklist)?;
+        self.event_admit_tool(exchange, &tool.call, tool.observed_at_ms, checklist)?;
         Ok(true)
     }
 }
@@ -211,7 +195,6 @@ mod tests {
         let scope = address.scope.clone().into();
 
         {
-            store.lock_session(&session.id, "rollback-owner")?;
             store.save_event_exchange_opening(&exchange)?;
             test::seed_event_turn_request(&store, &address.scope, 9)?;
             let event = ProviderEvent::Turn {
@@ -223,17 +206,16 @@ mod tests {
                 .observe_provider_evidence(&scope, &event, 10, Vec::new())?
                 .turn_start
                 .context("missing addressed start")?;
-            assert!(store.save_native_turn_start(&exchange, &start)?);
+            assert!(store.save_native_turn_start(&exchange, &start, &[])?);
             store.connection().execute_batch(
-                "CREATE TEMP TRIGGER forbid_item_header_rewrite BEFORE UPDATE ON exchange
+                "CREATE TRIGGER forbid_item_header_rewrite BEFORE UPDATE ON exchange
                  BEGIN SELECT RAISE(ABORT,'admission rewrote exchange history'); END;",
             )?;
         }
-        let owner = store
-            .load_session(&session.id)?
-            .context("rollback session is unavailable")?;
-        let rollback = store.prepare_rollback(&owner, &[])?;
+        let observed_at_ms = std::cell::Cell::new(11);
         let apply = |exchange: &mut Exchange, item: &ItemId, event| {
+            let timestamp = observed_at_ms.get() + 1;
+            observed_at_ms.set(timestamp);
             exchange.observe_provider_evidence(
                 &scope,
                 &ProviderEvent::Item {
@@ -242,7 +224,7 @@ mod tests {
                     item_id: item.clone(),
                     event,
                 },
-                12,
+                timestamp,
                 Vec::new(),
             )
         };
@@ -265,14 +247,6 @@ mod tests {
             comment_open.message.as_ref(),
             None
         )?);
-        let transaction = store.connection().unchecked_transaction()?;
-        let error = rollback
-            .apply(&transaction)
-            .err()
-            .context("stale chronology was accepted")?;
-        let stale_boundary = { "rollback history or provider boundary changed before commit" };
-        assert!(format!("{error:#}").contains(stale_boundary), "{error:#}");
-        transaction.rollback()?;
 
         let tool_open = apply(
             &mut exchange,
@@ -295,7 +269,7 @@ mod tests {
             )?;
             assert!(initial.tool_output.is_some());
             store.connection().execute_batch(
-                "CREATE TEMP TRIGGER refuse_tool_owner BEFORE INSERT ON content_chunk
+                "CREATE TRIGGER refuse_tool_owner BEFORE INSERT ON content_chunk
                  WHEN CAST(NEW.bytes AS TEXT) = 'initial '
                  BEGIN SELECT RAISE(ABORT,'tool stream unavailable'); END;",
             )?;
@@ -349,15 +323,14 @@ mod tests {
                 event: ToolItemEvent::Output(TextUpdate::Append("bytes".into())),
             },
         )?;
-        store.save_tool_output_delta_behind(
+        store.save_tool_output_delta(
             &exchange,
             &output.tool_output.context("tool output append")?,
         )?;
-        store.settle_write_behind();
-        assert!(store.write_behind_failure("session").is_none());
+        assert!(store.history_write_failure("session").is_none());
 
         let addressed = store
-            .load_provider_exchange("session", &address)?
+            .load_exchange_metadata(&exchange.id)?
             .context("durable owner")?;
         assert_eq!(addressed.id, exchange.id);
         let loaded = {

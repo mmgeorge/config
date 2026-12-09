@@ -1,32 +1,22 @@
-//! Reachability of durable v108 history under session deletion.
+//! Reachability of saved entity rows and their artifacts under session deletion.
 
 use std::collections::{BTreeSet, VecDeque};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params, types::FromSql};
+use rusqlite::{Connection, types::FromSql};
 
-use crate::{
-    storage::objects::ObjectStore,
-    task::{Task, WorkflowSnapshot},
-};
+use crate::task::{Task, WorkflowSnapshot};
 
-use super::super::{
-    artifact::record::ArtifactId,
-    delivery,
-    projection::display::{self, RetainedReference, SavedExchangeDetails},
-    timeline_manifest::{self, TimelineVersion},
-};
+use super::super::{artifact::record::ArtifactId, pending_messages};
 
 /// Identify the history to keep after applying a set of eligible session tombstones.
 #[derive(Default)]
 pub(super) struct RetainedHistory {
     pub(super) sessions: BTreeSet<String>,
-    pub(super) events: BTreeSet<i64>,
     pub(super) exchanges: BTreeSet<i64>,
     pub(super) turns: BTreeSet<i64>,
     pub(super) prompts: BTreeSet<i64>,
     pub(super) checks: BTreeSet<String>,
-    pub(super) checklists: BTreeSet<i64>,
     pub(super) plans: BTreeSet<String>,
     pub(super) plan_revisions: BTreeSet<(String, u32)>,
     pub(super) notices: BTreeSet<i64>,
@@ -34,23 +24,21 @@ pub(super) struct RetainedHistory {
     pub(super) checkpoints: BTreeSet<String>,
     pub(super) artifacts: BTreeSet<ArtifactId>,
     pub(super) streams: BTreeSet<String>,
-    pub(super) tools: BTreeSet<String>,
 }
 
 #[derive(Default)]
 struct PendingHistory {
     sessions: VecDeque<String>,
     exchanges: VecDeque<i64>,
+    plans: VecDeque<String>,
+    prompts: VecDeque<i64>,
     notices: VecDeque<i64>,
     compactions: VecDeque<i64>,
-    visited_manifests: BTreeSet<ArtifactId>,
-    visited_versions: BTreeSet<ArtifactId>,
 }
 
 /// Visit all display and operational evidence reached by retained history.
 pub(super) fn retained_history(
     connection: &Connection,
-    objects: &ObjectStore,
     deleting: &BTreeSet<String>,
 ) -> Result<RetainedHistory> {
     ensure!(
@@ -81,27 +69,23 @@ pub(super) fn retained_history(
                 "SELECT id FROM compaction WHERE session_id = ?1 AND exchange_id IS NULL",
                 [&id],
             )?);
-            history.prompts.extend(values::<i64>(
+            pending.prompts.extend(values::<i64>(
                 connection,
                 "SELECT id FROM prompt WHERE session_id = ?1",
                 [&id],
             )?);
-            history.plans.extend(values::<String>(
+            pending
+                .prompts
+                .extend(pending_messages::authored_prompt_ids(connection, &id)?);
+            pending.plans.extend(values::<String>(
                 connection,
                 "SELECT id FROM plan WHERE session_id = ?1",
                 [&id],
             )?);
-            retain_events(
-                connection,
-                &mut history,
-                &mut pending,
-                "session_id = ?1 AND exchange_id IS NULL",
-                [&id],
-            )?;
         }
     }
 
-    // A snapshot may reach another exchange or standalone row in a tombstoned parent.
+    // Follow references that still reach rows in a tombstoned session.
     loop {
         if let Some(id) = pending.sessions.pop_front() {
             if history.sessions.insert(id.clone()) {
@@ -109,7 +93,21 @@ pub(super) fn retained_history(
             }
         } else if let Some(id) = pending.exchanges.pop_front() {
             if history.exchanges.insert(id) {
-                retain_exchange(connection, objects, &mut history, &mut pending, id)?;
+                retain_exchange(connection, &mut history, &mut pending, id)?;
+            }
+        } else if let Some(id) = pending.plans.pop_front() {
+            if history.plans.insert(id.clone()) {
+                retain_plan(connection, &mut history, &mut pending, &id)?;
+            }
+        } else if let Some(id) = pending.prompts.pop_front() {
+            if history.prompts.insert(id) {
+                let (session, stream): (String, Option<String>) = connection.query_row(
+                    "SELECT session_id, authored_stream_id FROM prompt WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                pending.sessions.push_back(session);
+                history.streams.extend(stream);
             }
         } else if let Some(id) = pending.notices.pop_front() {
             if history.notices.insert(id) {
@@ -122,7 +120,7 @@ pub(super) fn retained_history(
                 if let Some((plan, revision)) = plan.as_ref().zip(revision) {
                     history.plan_revisions.insert((plan.clone(), revision));
                 }
-                history.plans.extend(plan);
+                pending.plans.extend(plan);
                 history.artifacts.extend(artifact);
                 history.streams.extend(stream);
             }
@@ -141,22 +139,6 @@ pub(super) fn retained_history(
             break;
         }
     }
-    history
-        .streams
-        .extend(history.prompts.iter().map(|id| format!("prompt:{id}")));
-    for id in &history.checklists {
-        let owner: i64 = connection
-            .query_row(
-                "SELECT exchange_id FROM checklist WHERE id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .with_context(|| format!("retained Checklist version {id} is missing"))?;
-        ensure!(
-            history.exchanges.contains(&owner),
-            "retained Checklist lost its exchange"
-        );
-    }
     for id in &history.checkpoints {
         let artifact_id = connection
             .query_row(
@@ -168,6 +150,29 @@ pub(super) fn retained_history(
         history.artifacts.insert(artifact_id);
     }
     Ok(history)
+}
+
+fn retain_plan(
+    connection: &Connection,
+    history: &mut RetainedHistory,
+    pending: &mut PendingHistory,
+    id: &str,
+) -> Result<()> {
+    let session =
+        connection.query_row("SELECT session_id FROM plan WHERE id = ?1", [id], |row| {
+            row.get::<_, String>(0)
+        })?;
+    pending.sessions.push_back(session);
+    history.checkpoints.extend(values::<String>(
+        connection,
+        "SELECT baseline_checkpoint_id FROM plan_execution
+         WHERE plan_id = ?1 AND baseline_checkpoint_id IS NOT NULL
+         UNION ALL
+         SELECT observed_checkpoint_id FROM plan_execution
+         WHERE plan_id = ?1 AND observed_checkpoint_id IS NOT NULL",
+        [id],
+    )?);
+    Ok(())
 }
 
 fn retain_session(
@@ -182,48 +187,12 @@ fn retain_session(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     pending.sessions.extend(parent);
-    retain_events(
-        connection,
-        history,
-        pending,
-        "session_id = ?1 AND kind = 'managed_profile_selected'",
-        [id],
-    )?;
     pending.exchanges.extend(values::<i64>(
         connection,
         "SELECT turn.exchange_id FROM fork JOIN turn ON turn.id = fork.source_turn_id
          WHERE fork.session_id = ?1",
         [id],
     )?);
-    if let Some((source, opening, boundary)) = connection.query_row(
-        "SELECT exchange.session_id, exchange.opening_source_event_id, coalesce((
-            SELECT max(event_id) FROM session_event WHERE turn_id = turn.id
-         ), exchange.opening_source_event_id)
-         FROM fork JOIN turn ON turn.id = fork.source_turn_id
-                   JOIN exchange ON exchange.id = turn.exchange_id
-         WHERE fork.session_id = ?1 AND fork.state = 1 AND turn.timeline_snapshot_artifact_id IS NULL",
-        [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
-    ).optional()? {
-        // The selected live turn can still publish the manifest that will replace this prefix pin.
-        pending.exchanges.extend(values::<i64>(
-            connection,
-            "SELECT id FROM exchange WHERE session_id = ?1 AND opening_source_event_id <= ?2
-               AND history_disposition = 0 AND retracted_at_ms IS NULL",
-            params![source, opening],
-        )?);
-        pending.notices.extend(values::<i64>(
-            connection,
-            "SELECT id FROM notice WHERE session_id = ?1 AND exchange_id IS NULL
-               AND introduction_event_id <= ?2 AND retired_at_ms IS NULL",
-            params![source, boundary],
-        )?);
-        pending.compactions.extend(values::<i64>(
-            connection,
-            "SELECT id FROM compaction WHERE session_id = ?1 AND exchange_id IS NULL
-               AND introduction_event_id <= ?2",
-            params![source, boundary],
-        )?);
-    }
     if let Some(task) = task {
         let task: Task = crate::codec::from_str(&task)
             .with_context(|| format!("decode retained task for {id}"))?;
@@ -251,7 +220,6 @@ fn retain_session(
 
 fn retain_exchange(
     connection: &Connection,
-    objects: &ObjectStore,
     history: &mut RetainedHistory,
     pending: &mut PendingHistory,
     id: i64,
@@ -267,7 +235,7 @@ fn retain_exchange(
             .with_context(|| format!("retained exchange {id} is missing"))?;
     pending.sessions.push_back(session);
     pending.exchanges.extend(parent);
-    history.prompts.extend(prompt);
+    pending.prompts.extend(prompt);
     history.streams.extend(opening);
 
     pending.exchanges.extend(values::<i64>(
@@ -282,9 +250,15 @@ fn retain_exchange(
                ON question_message.question_id = question.id WHERE question_message.exchange_id = ?1",
         [id],
     )?);
-    history.prompts.extend(values::<i64>(
+    pending.prompts.extend(values::<i64>(
         connection,
-        "SELECT prompt_id FROM steer WHERE exchange_id = ?1",
+        "SELECT prompt_id FROM steer WHERE exchange_id = ?1
+         UNION SELECT authored_prompt_id FROM turn WHERE exchange_id = ?1 AND authored_prompt_id IS NOT NULL",
+        [id],
+    )?);
+    pending.plans.extend(values::<String>(
+        connection,
+        "SELECT plan_id FROM question WHERE exchange_id = ?1 AND plan_id IS NOT NULL",
         [id],
     )?);
     history.checks.extend(values::<String>(
@@ -297,18 +271,19 @@ fn retain_exchange(
     )?);
     history.checkpoints.extend(values::<String>(
         connection,
-        "SELECT file_checkpoint_before_id FROM exchange_summary
-            WHERE exchange_id = ?1 AND file_checkpoint_before_id IS NOT NULL
-         UNION SELECT file_checkpoint_after_id FROM exchange_summary
-            WHERE exchange_id = ?1 AND file_checkpoint_after_id IS NOT NULL",
+        "SELECT baseline_checkpoint_id FROM exchange WHERE id = ?1 AND baseline_checkpoint_id IS NOT NULL
+         UNION SELECT closing_checkpoint_id FROM exchange WHERE id = ?1 AND closing_checkpoint_id IS NOT NULL",
         [id],
     )?);
     history.streams.extend(values::<String>(
         connection,
         "SELECT response_stream_id FROM exchange_summary WHERE exchange_id = ?1 AND response_stream_id IS NOT NULL
          UNION SELECT stream_id FROM exchange_text WHERE exchange_id = ?1
+         UNION SELECT input_stream_id FROM tool_call WHERE exchange_id = ?1 AND input_stream_id IS NOT NULL
          UNION SELECT output_stream_id FROM tool_call WHERE exchange_id = ?1 AND output_stream_id IS NOT NULL
+         UNION SELECT completion_output_stream_id FROM tool_call WHERE exchange_id = ?1 AND completion_output_stream_id IS NOT NULL
          UNION SELECT file_changes_stream_id FROM tool_call WHERE exchange_id = ?1 AND file_changes_stream_id IS NOT NULL
+         UNION SELECT admitted_input_stream_id FROM turn WHERE exchange_id = ?1 AND admitted_input_stream_id IS NOT NULL
          UNION SELECT stream_id FROM question WHERE exchange_id = ?1
          UNION SELECT message.stream_id FROM question_message AS message
           JOIN question ON question.id = message.question_id WHERE question.exchange_id = ?1",
@@ -324,169 +299,11 @@ fn retain_exchange(
         "SELECT id FROM compaction WHERE exchange_id = ?1",
         [id],
     )?);
-    retain_events(connection, history, pending, "exchange_id = ?1", [id])?;
-
-    let mut turns = connection.prepare_cached(
-        "SELECT id, timeline_snapshot_artifact_id FROM turn WHERE exchange_id = ?1",
-    )?;
-    let mut rows = turns.query([id])?;
-    while let Some(row) = rows.next()? {
-        history.turns.insert(row.get(0)?);
-        if let Some(manifest_id) = row.get::<_, Option<ArtifactId>>(1)?
-            && pending.visited_manifests.insert(manifest_id)
-        {
-            history.artifacts.insert(manifest_id);
-            let manifest = timeline_manifest::read(connection, objects, manifest_id)?;
-            for entry in manifest.entries {
-                retain_version(connection, objects, history, pending, entry)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn retain_version(
-    connection: &Connection,
-    objects: &ObjectStore,
-    history: &mut RetainedHistory,
-    pending: &mut PendingHistory,
-    version: TimelineVersion,
-) -> Result<()> {
-    let artifact_id = match version {
-        TimelineVersion::Exchange { artifact_id, .. }
-        | TimelineVersion::Notice { artifact_id, .. }
-        | TimelineVersion::Compaction { artifact_id, .. } => artifact_id,
-    };
-    if !pending.visited_versions.insert(artifact_id) {
-        return Ok(());
-    }
-    history.artifacts.insert(artifact_id);
-    match version {
-        TimelineVersion::Exchange { exchange_id, .. } => {
-            pending.exchanges.push_back(exchange_id);
-            let saved =
-                display::load_exchange_version(connection, objects, exchange_id, artifact_id)?;
-            saved.visit_retained(|reference| retain_reference(history, pending, reference))?;
-            if let Some(details_id) = saved.details_artifact_id()
-                && pending.visited_versions.insert(details_id)
-            {
-                let details: SavedExchangeDetails =
-                    display::load_version(connection, objects, details_id)?;
-                details.visit_retained(|reference| retain_reference(history, pending, reference));
-            }
-        }
-        TimelineVersion::Notice { notice_id, .. } => {
-            pending.notices.push_back(notice_id);
-            let saved = display::load_version(connection, objects, artifact_id)?;
-            display::visit_notice_references(&saved, |reference| {
-                retain_reference(history, pending, reference)
-            });
-        }
-        TimelineVersion::Compaction { compaction_id, .. } => {
-            pending.compactions.push_back(compaction_id);
-            let saved = display::load_version(connection, objects, artifact_id)?;
-            display::visit_activity_references(&saved, |reference| {
-                retain_reference(history, pending, reference)
-            });
-        }
-    }
-    Ok(())
-}
-
-fn retain_reference(
-    history: &mut RetainedHistory,
-    pending: &mut PendingHistory,
-    reference: RetainedReference<'_>,
-) {
-    match reference {
-        RetainedReference::Stream(id) => {
-            history.streams.insert(id.to_owned());
-        }
-        RetainedReference::Prompt(id) => {
-            history.prompts.insert(id);
-        }
-        RetainedReference::Artifact(id) => {
-            history.artifacts.insert(id);
-        }
-        RetainedReference::Checkpoint(id) => {
-            history.checkpoints.insert(id.to_owned());
-        }
-        RetainedReference::Check(id) => {
-            history.checks.insert(id.to_owned());
-        }
-        RetainedReference::Plan(id, revision) => {
-            history.plans.insert(id.to_owned());
-            history.plan_revisions.insert((id.to_owned(), revision));
-        }
-        RetainedReference::Checklist(id) => {
-            history.checklists.insert(id);
-        }
-        RetainedReference::ChildExchange(id) => pending.exchanges.push_back(id),
-    }
-}
-
-fn retain_events(
-    connection: &Connection,
-    history: &mut RetainedHistory,
-    pending: &mut PendingHistory,
-    predicate: &str,
-    parameters: impl rusqlite::Params,
-) -> Result<()> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT event_id, kind, item_id, stream_id, details FROM session_event WHERE {predicate}",
-    ))?;
-    let mut rows = statement.query(parameters)?;
-    while let Some(row) = rows.next()? {
-        history.events.insert(row.get(0)?);
-        history.streams.extend(row.get::<_, Option<String>>(3)?);
-        let kind: String = row.get(1)?;
-        let item: Option<String> = row.get(2)?;
-        match kind.as_str() {
-            "tool_opened" => history.tools.extend(item),
-            "turn_requested" | "steering_requested" => {
-                #[derive(serde::Deserialize)]
-                struct AuthoredInput {
-                    prompt_id: Option<i64>,
-                }
-                if let Some(details) = row.get::<_, Option<String>>(4)? {
-                    let input: AuthoredInput = serde_json::from_str(&details)?;
-                    history.prompts.extend(input.prompt_id);
-                }
-            }
-            "checkpoint_captured" => {
-                #[derive(serde::Deserialize)]
-                struct Capture {
-                    checkpoint_id: String,
-                }
-                let capture: Capture = serde_json::from_str(&row.get::<_, String>(4)?)?;
-                history.checkpoints.insert(capture.checkpoint_id);
-            }
-            "task_checkpoint" => history.checkpoints.extend(item),
-            "plan_execution_state" => {
-                #[derive(serde::Deserialize)]
-                struct ExecutionCheckpoints {
-                    baseline_checkpoint: Option<String>,
-                    observed_checkpoint: Option<String>,
-                }
-                let execution: ExecutionCheckpoints =
-                    serde_json::from_str(&row.get::<_, String>(4)?)?;
-                history.checkpoints.extend(execution.baseline_checkpoint);
-                history.checkpoints.extend(execution.observed_checkpoint);
-            }
-            "plan_revision_frozen" | "plan_lifecycle" | "plan_amendment_submitted" => {
-                history.plans.extend(item);
-            }
-            "delivery_opened" => {
-                let opening: delivery::Opening = serde_json::from_str(&row.get::<_, String>(4)?)?;
-                if let delivery::Source::ChildReport { child_exchange_id } = opening.source {
-                    pending
-                        .exchanges
-                        .push_back(child_exchange_id.as_str().parse()?);
-                }
-            }
-            _ => {}
-        }
-    }
+    history.turns.extend(values::<i64>(
+        connection,
+        "SELECT id FROM turn WHERE exchange_id = ?1",
+        [id],
+    )?);
     Ok(())
 }
 
@@ -506,10 +323,10 @@ mod tests {
     use super::*;
     use crate::storage::event_store::{
         artifact::record::{artifact_get, artifact_put},
-        exchange_summary::record::CompletedExchangeSummary,
-        notice::{self, NoticeKind, NoticeOwner, NoticePosition, NoticeWrite, RelativePosition},
+        notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite},
         retention::prune::prune_reachable,
     };
+    use crate::storage::objects::ObjectStore;
 
     #[test]
     fn deleted_owner_releases_only_its_artifact_row_and_stream() -> Result<()> {
@@ -522,24 +339,20 @@ mod tests {
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('dead', '.', 'Dead', 0, 'mock', '{}', 1, 1, 1),
                     ('live', '.', 'Live', 0, 'mock', '{}', 0, 1, 1);
-             INSERT INTO prompt (id, recall_eligible, session_id)
-             VALUES (1, 1, 'dead'), (2, 1, 'live');
+             INSERT INTO prompt (id, recall_eligible, session_id, authored_stream_id, authored_text_end_byte)
+             VALUES (1, 1, 'dead', 'prompt-dead', 2), (2, 1, 'live', 'prompt-live', 2);
              INSERT INTO attachment (prompt_id, ordinal, path) VALUES (1, 0, '/source');
-             INSERT INTO content_chunk VALUES ('prompt:1', 0, 0, x'6161'), ('prompt:2', 0, 0, x'6262');",
+             INSERT INTO content_chunk VALUES ('prompt-dead', 0, 0, x'6161'), ('prompt-live', 0, 0, x'6262');",
         )?;
         let first = artifact_put(&transaction, &objects, b"shared body")?;
         let second = artifact_put(&transaction, &objects, b"shared body")?;
-        for (owner, artifact_id, source_event_id) in [("dead", first.id, 1), ("live", second.id, 2)]
-        {
-            notice::insert(
+        for (owner, artifact_id) in [("dead", first.id), ("live", second.id)] {
+            notice::insert_row(
                 &transaction,
-                NoticeWrite {
+                NoticeRowWrite {
                     owner: NoticeOwner::Session(owner),
-                    position: NoticePosition {
-                        source_event_id,
-                        relative: RelativePosition::AtAnchor,
-                        introduction_event_id: source_event_id,
-                    },
+                    item_id: None,
+                    detail_json: None,
                     display_at_ms: 4,
                     heading: "Host files",
                     body: None,
@@ -547,7 +360,7 @@ mod tests {
                 },
             )?;
         }
-        let history = retained_history(&transaction, &objects, &["dead".into()].into())?;
+        let history = retained_history(&transaction, &["dead".into()].into())?;
         prune_reachable(&transaction, &history)?;
         transaction.commit()?;
         assert!(artifact_get(&connection, first.id)?.is_none());
@@ -558,72 +371,134 @@ mod tests {
             b"shared body"
         );
         let streams = values::<String>(&connection, "SELECT stream_id FROM content_chunk", [])?;
-        assert_eq!(streams, ["prompt:2"]);
+        assert_eq!(streams, ["prompt-live"]);
         assert!(values::<i64>(&connection, "SELECT prompt_id FROM attachment", [])?.is_empty());
         Ok(())
     }
 
     #[test]
-    fn live_fork_pins_its_source_turn_manifest_and_its_predecessor_versions() -> Result<()> {
+    fn pending_fork_pins_only_its_selected_exchange_and_releases_it_after_copy() -> Result<()> {
         let mut connection = database()?;
-        let directory = tempfile::tempdir()?;
-        let objects = ObjectStore::open(directory.path())?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Deleted source', 0, NULL, 'mock', '{}', 1, 1, 1),
                     ('fork', '.', 'Live fork', 5, 'source', 'mock', '{}', 0, 3, 3);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id, closed_at_ms)
-             VALUES (1, 'source', 3, 1, 0, 1, 2),
-                    (2, 'source', 3, 2, 0, 2, 3),
-                    (3, 'source', 3, 4, 0, 4, 5);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms)
+             VALUES (1, 'source', 3, 1, 0, 2),
+                    (2, 'source', 3, 2, 0, 3),
+                    (3, 'source', 3, 4, 0, 5);
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
              VALUES (1, 2, 'mock', 2, 2, 3);
              INSERT INTO fork (session_id, state, source_turn_id)
-             VALUES ('fork', 0, 1);",
+             VALUES ('fork', 1, 1);",
         )?;
-        let mut summary =
-            CompletedExchangeSummary::new(1, crate::exchange::ExchangeOutcome::Complete);
-        summary.response_stream_id = Some("pinned-answer".into());
-        summary.response_text_end_byte = Some(2);
-        summary.response_at_ms = Some(2);
-        summary.response_source_event_id = Some(2);
-        summary.write(&transaction)?;
+        let deleting = ["source".into()].into();
+        let waiting = retained_history(&transaction, &deleting)?;
+        assert_eq!(waiting.exchanges, [2].into());
+        assert_eq!(waiting.turns, [1].into());
+        assert!(waiting.artifacts.is_empty());
+
         transaction.execute(
-            "INSERT INTO content_chunk VALUES ('pinned-answer', 0, 0, x'6f6b')",
+            "UPDATE fork SET state = 5, source_turn_id = NULL WHERE session_id = 'fork'",
             [],
         )?;
-        let display = display::saved_exchange(&transaction, "source", 1)?.unwrap();
-        let version = artifact_put(&transaction, &objects, &serde_json::to_vec(&display)?)?;
-        transaction.execute(
-            "UPDATE exchange_summary SET response_stream_id = NULL, response_text_end_byte = NULL,
-                 response_at_ms = NULL, response_source_event_id = NULL WHERE exchange_id = 1",
-            [],
-        )?;
-        let manifest = timeline_manifest::TimelineManifest {
-            entries: vec![TimelineVersion::Exchange {
-                exchange_id: 1,
-                artifact_id: version.id,
-            }],
-        };
-        let snapshot = timeline_manifest::seal(&transaction, &objects, 1, &manifest)?;
-        let history = retained_history(&transaction, &objects, &["source".into()].into())?;
-        assert_eq!(history.exchanges, [1, 2].into());
-        assert_eq!(history.artifacts, [version.id, snapshot].into());
-        prune_reachable(&transaction, &history)?;
+        let copied = retained_history(&transaction, &deleting)?;
+        assert!(copied.exchanges.is_empty());
+        assert!(copied.turns.is_empty());
+        assert!(copied.artifacts.is_empty());
+        assert!(
+            copied.sessions.contains("source"),
+            "the parent remains addressable"
+        );
         transaction.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn retains_admitted_input_tool_streams_and_exchange_checkpoint() -> Result<()> {
+        let mut connection = database()?;
+        let directory = tempfile::tempdir()?;
+        let objects = ObjectStore::open(directory.path())?;
+        let transaction = connection.transaction()?;
+        let manifest = artifact_put(&transaction, &objects, b"checkpoint manifest")?;
+        transaction.execute(
+            "INSERT INTO checkpoint (id, manifest_artifact_id) VALUES ('checkpoint', ?1)",
+            [manifest.id],
+        )?;
+        transaction.execute_batch(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                                  deleted, created_at_ms, updated_at_ms)
+             VALUES ('live', '.', 'Live', 0, 'mock', '{}', 0, 1, 1);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closing_checkpoint_id)
+             VALUES (1, 'live', 3, 1, 0, 'checkpoint');
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
+                               admitted_input_stream_id)
+             VALUES (1, 1, 'mock', 2, 1, 2, 'input');
+             INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind,
+                                    title, input_stream_id, input_end_byte, input_character_end, input_digest,
+                                    output_stream_id, output_end_byte,
+                                    completion_output_stream_id, completion_output_end_byte)
+             VALUES ('live', 1, 1, 'tool', 1, 0, 'Run tool', 'tool-input', 1, 1,
+                     'digest', 'output-new', 1, 'output-pinned', 2);
+             INSERT INTO content_chunk VALUES ('input', 0, 0, x'69'),
+                     ('output-new', 0, 0, x'6e'), ('output-pinned', 0, 0, x'6f6c'),
+                     ('tool-input', 0, 0, x'69'), ('orphan', 0, 0, x'6f');",
+        )?;
+        let retained = retained_history(&transaction, &BTreeSet::new())?;
+        prune_reachable(&transaction, &retained)?;
+        transaction.commit()?;
+
         assert_eq!(
-            timeline_manifest::at_turn(&connection, &objects, 1)?,
-            Some(manifest)
+            values::<String>(
+                &connection,
+                "SELECT stream_id FROM content_chunk ORDER BY stream_id",
+                []
+            )?,
+            ["input", "output-new", "output-pinned", "tool-input"]
         );
-        assert_eq!(
-            values::<i64>(&connection, "SELECT id FROM exchange ORDER BY id", [])?,
-            [1, 2]
-        );
-        assert_eq!(
-            values::<String>(&connection, "SELECT stream_id FROM content_chunk", [])?,
-            ["pinned-answer"]
+        assert!(artifact_get(&connection, manifest.id)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_input_pins_its_authored_prompt_until_acceptance() -> Result<()> {
+        use crate::{
+            provider::ProviderInput,
+            storage::{PromptId, pending_messages::PendingMessage},
+        };
+
+        let mut connection = database()?;
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                                  deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '.', 'Source', 0, 'mock', '{}', 1, 1, 1),
+                    ('recipient', '.', 'Recipient', 0, 'mock', '{}', 0, 1, 1);
+             INSERT INTO prompt (id, recall_eligible, session_id, authored_stream_id, authored_text_end_byte)
+             VALUES (1, 0, 'source', 'authored', 1);
+             INSERT INTO content_chunk VALUES ('authored', 0, 0, x'61');",
+        )?;
+        let input =
+            ProviderInput::from_user_text("a").with_authored_prompt_id(Some(PromptId::new(1)?));
+        let pending = PendingMessage::prepare("pending".into(), "recipient".into(), &input)?;
+        pending_messages::enqueue(&transaction, &pending)?;
+
+        let deleting = ["source".into()].into();
+        let retained = retained_history(&transaction, &deleting)?;
+        assert!(retained.sessions.contains("source"));
+        assert!(retained.prompts.contains(&1));
+        assert!(retained.streams.contains("authored"));
+        prune_reachable(&transaction, &retained)?;
+
+        pending_messages::remove(&transaction, "recipient", "pending")?;
+        let retained = retained_history(&transaction, &deleting)?;
+        prune_reachable(&transaction, &retained)?;
+        transaction.commit()?;
+        assert!(values::<i64>(&connection, "SELECT id FROM prompt", [])?.is_empty());
+        assert!(
+            values::<String>(&connection, "SELECT stream_id FROM content_chunk", [])?.is_empty()
         );
         Ok(())
     }
@@ -635,7 +510,7 @@ mod tests {
         )]
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v109.sql"))?;
+        connection.execute_batch(include_str!("../schema_v110.sql"))?;
         Ok(connection)
     }
 }

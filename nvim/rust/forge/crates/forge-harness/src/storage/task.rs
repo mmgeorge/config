@@ -39,7 +39,6 @@ pub(crate) struct ForegroundCloseCheckpoint<'exchange> {
     pub(crate) checkpoint: &'exchange crate::checkpoint::CheckpointRecord,
     pub(crate) previous_before: Option<&'exchange str>,
     pub(crate) previous_after: Option<&'exchange str>,
-    pub(crate) settlement: Option<crate::exchange::CheckpointSettlement<'exchange>>,
 }
 
 pub(crate) struct ForegroundClose<'exchange> {
@@ -48,48 +47,29 @@ pub(crate) struct ForegroundClose<'exchange> {
 }
 
 impl ForegroundClose<'_> {
-    fn pending(&self, connection: &rusqlite::Connection) -> Result<bool> {
-        use super::event_store::{
-            admission::{read_id, row_id},
-            state_code::StateCode,
-        };
-        use crate::exchange::{ExchangeOutcome, ExchangeState};
-        let exchange_id = row_id(&self.exchange.id)?;
-        let (StateCode(state), closed_at): (StateCode<ExchangeState>, Option<i64>) = connection
+    fn already_retained(&self, connection: &rusqlite::Connection) -> Result<bool> {
+        use super::event_store::{admission::row_id, state_code::StateCode};
+        let retained = connection
             .query_row(
-                "SELECT state, closed_at_ms FROM exchange WHERE id = ?1 AND session_id = ?2",
-                params![exchange_id, self.exchange.session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-        if ExchangeOutcome::try_from(state).is_ok() {
-            ensure!(
-                state == self.exchange.state() && closed_at == self.exchange.completed_at_ms(),
-                "task exchange close does not match the retained close"
-            );
-            return Ok(false);
-        }
-        ensure!(
-            state == ExchangeState::Finalizing,
-            "task exchange is not ready to close"
-        );
-        let retained_turn: Option<String> = connection
-            .query_row(
-                "SELECT id FROM turn WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL
-             ORDER BY id DESC LIMIT 1",
-                [exchange_id],
-                |row| read_id(row, 0),
+                "SELECT state, closed_at_ms, closing_checkpoint_id FROM exchange
+             WHERE id = ?1 AND session_id = ?2",
+                params![row_id(&self.exchange.id)?, self.exchange.session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, StateCode<crate::exchange::ExchangeState>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()?;
-        let closing_turn = self
-            .exchange
-            .turn
-            .last()
-            .map(|turn| turn.provider().scope.turn_id.as_str());
-        ensure!(
-            retained_turn.as_deref() == closing_turn,
-            "task exchange close lost its final native turn"
-        );
-        Ok(true)
+        Ok(
+            retained.is_some_and(|(StateCode(state), closed_at, checkpoint)| {
+                state == self.exchange.state()
+                    && closed_at == self.exchange.completed_at_ms()
+                    && checkpoint == self.exchange.checkpoint_after
+            }),
+        )
     }
 }
 
@@ -110,7 +90,7 @@ pub(crate) struct PlanAmendmentHistory<'exchange> {
 
 /// Implementation report placed at the tail of the settled invocation.
 pub(crate) struct ImplementationReportHistory<'exchange> {
-    pub exchange_id: &'exchange str,
+    pub exchange: &'exchange crate::exchange::Exchange,
     pub turn_id: &'exchange str,
     pub node: &'exchange crate::exchange::ExchangeNode,
 }
@@ -157,43 +137,45 @@ impl SqliteStore {
             exchange,
             checkpoint,
         };
-        if !close.pending(&self.connection)? {
-            return Ok(None);
-        }
         let output = self.commit_task_effects_fenced(
             &exchange.session_id,
             TaskFence::Current,
             now_ms,
             |active| {
-                let (output, mut effects) =
-                    crate::task::settle_automatic_exchange(
-                        active,
-                        exchange,
-                        close.checkpoint.as_ref().map(|_| {
-                            exchange.checkpoint_diff_text.as_deref().is_some_and(|diff| !diff.is_empty())
-                        }),
-                        true,
-                    )?;
+                let (output, mut effects) = crate::task::settle_automatic_exchange(
+                    active,
+                    exchange,
+                    close.checkpoint.as_ref().map(|_| {
+                        exchange
+                            .checkpoint_diff_text
+                            .as_deref()
+                            .is_some_and(|diff| !diff.is_empty())
+                    }),
+                    true,
+                )?;
                 effects.foreground_close = Some(close);
                 Ok((output, effects))
             },
         )?;
+        if output.is_none() {
+            // A prior commit can survive a lost acknowledgement. Restore its task publication.
+            self.publish_admission(&exchange.session_id)?;
+        }
         self.publish_checkpoint_exchange(exchange)?;
         Ok(output.flatten())
     }
 
-    /// Reads the finalized source boundary before admitting its persisted continuation.
-    pub(crate) fn continuation_source_complete(
+    /// Load the task's retained continuation boundary during owner attachment.
+    pub(super) fn read_continuation_source_complete(
         &self,
         session_id: &str,
         turn: &crate::task::TaskTurnId,
     ) -> Result<bool> {
-        return self.connection.query_row(
+        self.connection
+            .query_row(
                 "SELECT EXISTS(
-                    SELECT 1 FROM session_event AS opening
-                    JOIN exchange AS work ON work.id = opening.exchange_id AND work.session_id = opening.session_id
-                    WHERE opening.session_id = ?1 AND json_extract(opening.details, '$.ordinal') = ?2
-                      AND opening.kind = 'exchange_opened' AND work.state = ?4
+                    SELECT 1 FROM exchange AS work
+                    WHERE work.session_id = ?1 AND work.id = ?2 AND work.state = ?4
                       AND work.retracted_at_ms IS NULL AND work.history_disposition = 0
                       AND ?3 = (
                         SELECT count(*) FROM turn
@@ -201,15 +183,20 @@ impl SqliteStore {
                       )
                 )",
                 params![
-                    session_id, i64::try_from(turn.exchange_ordinal)?, i64::try_from(turn.turn_ordinal)?,
-                    super::event_store::state_code::StateCode(crate::exchange::ExchangeState::Complete)
+                    session_id,
+                    i64::try_from(turn.exchange_ordinal)?,
+                    i64::try_from(turn.turn_ordinal)?,
+                    super::event_store::state_code::StateCode(
+                        crate::exchange::ExchangeState::Complete
+                    )
                 ],
                 |row| row.get(0),
-            ).context("read indexed task continuation source boundary");
+            )
+            .context("read indexed task continuation source boundary")
     }
 
     pub(crate) fn load_active_task(&self, session_id: &str) -> Result<Option<Task>> {
-        return self.event_session_task_load(session_id);
+        self.event_session_task_load(session_id)
     }
 
     /// Commits a task change only while the admitting revision remains current.
@@ -297,7 +284,7 @@ impl SqliteStore {
         document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
         change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
-        return self.commit_event_task_effects(session_id, fence, now_ms, document, change);
+        self.commit_event_task_effects(session_id, fence, now_ms, document, change)
     }
 
     /// Hold the same mutation gate for task authority, review artifacts, and publication.
@@ -309,15 +296,12 @@ impl SqliteStore {
         document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
         change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(session_id) {
+        if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        let previous_payload = Self::event_task_payload(&self.connection, session_id)?;
-        let previous: Option<Task> = previous_payload
-            .as_deref()
-            .map(crate::codec::from_str)
-            .transpose()?;
+        let admission = self.session_admission(session_id)?;
+        let runtime = admission.runtime()?;
+        let previous = runtime.active_task.clone();
         fence.validate(previous.as_ref())?;
         let mut active = previous.clone();
         let (output, mut effects) = change(&mut active)?;
@@ -347,19 +331,53 @@ impl SqliteStore {
             match &task.workflow {
                 WorkflowSnapshot::Goal { .. } => {}
                 WorkflowSnapshot::Plan { plan } => {
+                    let selected = effects
+                        .plan
+                        .iter()
+                        .any(|record| record.id == plan.artifact.id);
                     effects.plan.retain(|record| record.id != plan.artifact.id);
-                    effects.plan.push(plan.artifact.clone());
+                    if selected
+                        || saved_value_changed(runtime.active_plan.as_deref(), &plan.artifact)?
+                    {
+                        effects.plan.push(plan.artifact.clone());
+                    }
                 }
                 WorkflowSnapshot::Implement { execution } => {
+                    let selected = effects
+                        .execution
+                        .iter()
+                        .any(|record| record.id == execution.record.id);
                     effects
                         .execution
                         .retain(|record| record.id != execution.record.id);
-                    effects.execution.push(execution.record.clone());
+                    let predecessor = previous.as_ref().and_then(|task| match &task.workflow {
+                        WorkflowSnapshot::Implement { execution } => Some(&execution.record),
+                        _ => None,
+                    });
+                    if selected || saved_value_changed(predecessor, &execution.record)? {
+                        effects.execution.push(execution.record.clone());
+                    }
                 }
             }
         }
+        let retiring_task = previous.as_ref().filter(|previous| {
+            effects.retire_questions
+                || active.as_ref().is_none_or(|task| {
+                    previous.id != task.id
+                        || previous.kind() != task.kind()
+                        || previous.entry.as_ref().map(|entry| &entry.id)
+                            != task.entry.as_ref().map(|entry| &entry.id)
+                })
+        });
+        // Open the writer before taking SQLite's transaction lock, which writer startup also needs.
+        let question_retirement = if let Some(task) = retiring_task {
+            Some((task, self.connection.writer(&self.data_root)?.clone()))
+        } else {
+            None
+        };
         let artifacts = self.event_plan_files()?;
         let mut claimed = Vec::new();
+        let mut committed_plans = Vec::new();
         let result = (|| -> Result<_> {
             for record in &effects.plan {
                 ensure!(
@@ -377,25 +395,25 @@ impl SqliteStore {
             let transaction = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(close) = &effects.foreground_close {
-                if !close.pending(&transaction)? {
-                    return Ok(None);
-                }
-                Self::write_indexed_foreground_close(
+            if let Some(close) = &effects.foreground_close
+                && let Err(error) = Self::write_indexed_foreground_close(
                     &transaction,
                     &self.objects,
                     close.exchange,
                     close.checkpoint.as_ref(),
-                )?;
+                )
+            {
+                // A lost response may repeat the exact close. Drop any staged writes.
+                if close.already_retained(&transaction).unwrap_or(false) {
+                    return Ok(None);
+                }
+                return Err(error);
             }
-            ensure!(
-                Self::event_task_payload(&transaction, session_id)? == previous_payload,
-                "task changed during artifact preparation"
-            );
-            fence.validate(previous.as_ref())?;
-            if let Some(rollback) = &effects.rollback {
-                rollback.apply(&transaction)?;
-            }
+            let rollback_publication = effects
+                .rollback
+                .as_ref()
+                .map(|rollback| rollback.apply(&transaction))
+                .transpose()?;
             for guard in &effects.continuation_guard {
                 Self::event_validate_task_continuation(
                     &transaction,
@@ -426,6 +444,11 @@ impl SqliteStore {
                 )?;
             }
             for exchange in effects.exchange.iter().chain(effects.borrowed_exchange) {
+                if consumes_interaction
+                    && interaction_question.as_deref() == Some(exchange.id.as_str())
+                {
+                    continue;
+                }
                 Self::write_event_task_exchange(&transaction, session_id, exchange, now_ms)?;
             }
             for selection in &effects.source_plan {
@@ -451,18 +474,38 @@ impl SqliteStore {
                     .filter(|event| event.plan_id == record.id)
                     .cloned()
                     .collect::<Vec<_>>();
-                let saved = Self::event_plan_write(&transaction, &artifacts, record, &lifecycle)?;
+                let saved = match runtime
+                    .active_plan
+                    .as_deref()
+                    .filter(|plan| plan.id == record.id)
+                {
+                    Some(predecessor) => Self::event_plan_write_prepared(
+                        &transaction,
+                        &artifacts,
+                        record,
+                        &lifecycle,
+                        predecessor,
+                    )?,
+                    None => Self::event_plan_write(&transaction, &artifacts, record, &lifecycle)?,
+                };
                 if let Some(task) = &mut active {
                     task.edit(|draft| {
                         if let WorkflowSnapshot::Plan { plan } = &mut draft.workflow
                             && plan.artifact.id == saved.id
                         {
-                            plan.artifact = saved;
+                            plan.artifact = saved.clone();
                         }
                         Ok(())
                     })?;
                 }
+                committed_plans.push(saved);
             }
+            let plan_effect_owner = |id: &str| {
+                committed_plans
+                    .iter()
+                    .find(|plan| plan.id == id)
+                    .or_else(|| runtime.active_plan.as_deref().filter(|plan| plan.id == id))
+            };
             for event in effects
                 .lifecycle
                 .iter()
@@ -472,29 +515,24 @@ impl SqliteStore {
                     event.session_id == session_id,
                     "plan lifecycle belongs to another session"
                 );
-                Self::event_plan_append_lifecycle(&transaction, &artifacts, event)?;
+                Self::event_plan_append_lifecycle(
+                    &transaction,
+                    &artifacts,
+                    event,
+                    plan_effect_owner(&event.plan_id),
+                )?;
             }
             if let Some(submission) = &effects.plan_submission {
                 ensure!(
                     submission.lifecycle.session_id == session_id,
                     "plan submission belongs to another session"
                 );
-                Self::event_plan_append_submission(&transaction, &artifacts, submission)?;
-            }
-            for record in &effects.execution {
-                ensure!(
-                    record.session_id == session_id,
-                    "execution belongs to another session"
-                );
-                Self::event_plan_execution_write(&transaction, record, now_ms)?;
-            }
-            if let Some(amendment) = &effects.plan_amendment {
-                let record = effects
-                    .execution
-                    .iter()
-                    .find(|record| record.id == amendment.execution_id)
-                    .context("amendment has no execution in this task commit")?;
-                Self::event_plan_append_amendment(&transaction, &artifacts, record, amendment)?;
+                Self::event_plan_append_submission(
+                    &transaction,
+                    &artifacts,
+                    submission,
+                    plan_effect_owner(&submission.lifecycle.plan_id),
+                )?;
             }
             for checkpoint in &effects.checkpoint {
                 ensure!(
@@ -503,6 +541,35 @@ impl SqliteStore {
                 );
                 Self::event_task_checkpoint(&transaction, &self.objects, checkpoint, now_ms)?;
             }
+            for record in &effects.execution {
+                ensure!(
+                    record.session_id == session_id,
+                    "execution belongs to another session"
+                );
+                let predecessor = previous.as_ref().and_then(|task| match &task.workflow {
+                    crate::task::WorkflowSnapshot::Implement { execution }
+                        if execution.record.id == record.id =>
+                    {
+                        Some(&execution.record)
+                    }
+                    _ => None,
+                });
+                Self::plan_execution_write(&transaction, record, predecessor)?;
+            }
+            if let Some(amendment) = &effects.plan_amendment {
+                let record = effects
+                    .execution
+                    .iter()
+                    .find(|record| record.id == amendment.execution_id)
+                    .context("amendment has no execution in this task commit")?;
+                Self::event_plan_append_amendment(
+                    &transaction,
+                    &artifacts,
+                    record,
+                    amendment,
+                    plan_effect_owner(&record.plan_id),
+                )?;
+            }
             for event in &effects.event {
                 ensure!(
                     event.session_id == session_id,
@@ -510,25 +577,56 @@ impl SqliteStore {
                 );
                 Self::event_task_timeline(&transaction, event)?;
             }
-            let retire = previous.as_ref().is_some_and(|previous| {
-                effects.retire_questions
-                    || active.as_ref().is_none_or(|task| {
-                        previous.id != task.id
-                            || previous.kind() != task.kind()
-                            || previous.entry.as_ref().map(|entry| &entry.id)
-                                != task.entry.as_ref().map(|entry| &entry.id)
-                    })
-            });
-            if retire && let Some(previous) = &previous {
-                Self::event_retire_owned_task_questions(
-                    &transaction,
-                    session_id,
-                    previous.id.as_str(),
-                    now_ms,
-                )?;
-            }
-            Self::event_task_commit(&transaction, session_id, active.as_ref(), now_ms)?;
-            if let Some(mut receipt) = effects.terminal_commit.take() {
+            let (retired_questions, question_retirement) =
+                if let Some((previous, writer)) = question_retirement {
+                    let retired = Self::event_retire_owned_task_questions(
+                        &transaction,
+                        session_id,
+                        previous.id.as_str(),
+                        now_ms,
+                    )?;
+                    (
+                        retired,
+                        Some(crate::question::prepare_task_question_retirement(
+                            writer,
+                            session_id,
+                            previous.id.as_str(),
+                            &transaction,
+                        )?),
+                    )
+                } else {
+                    (super::question::RetiredTaskQuestions::default(), None)
+                };
+            let retired_question_rows = retired_questions.exchanges;
+            let active_plan = match active.as_ref().map(|task| &task.workflow) {
+                Some(WorkflowSnapshot::Plan { plan }) => {
+                    Some(std::sync::Arc::new(plan.artifact.clone()))
+                }
+                Some(WorkflowSnapshot::Implement { execution }) => {
+                    let id = &execution.record.plan_id;
+                    if let Some(saved) = committed_plans.iter().find(|plan| &plan.id == id) {
+                        Some(std::sync::Arc::new(saved.clone()))
+                    } else if let Some(previous) =
+                        runtime.active_plan.as_ref().filter(|plan| &plan.id == id)
+                    {
+                        Some(previous.clone())
+                    } else {
+                        let plan = Self::event_plan_read(&transaction, &artifacts, id)?
+                            .filter(|plan| plan.session_id == session_id)
+                            .context("active task has no owned plan")?;
+                        Some(std::sync::Arc::new(plan))
+                    }
+                }
+                _ => None,
+            };
+            let task_payload = Self::event_task_commit(
+                &transaction,
+                session_id,
+                runtime.task_payload.as_deref(),
+                active.as_ref(),
+                now_ms,
+            )?;
+            let terminal = if let Some(mut receipt) = effects.terminal_commit.take() {
                 if receipt.id.starts_with("plan_acceptance:")
                     && let Some(task) = &active
                     && let Some(result) = receipt.result.as_object_mut()
@@ -541,33 +639,112 @@ impl SqliteStore {
                     result.insert("execution_task_id".into(), serde_json::json!(task.id));
                     result.insert("execution_started".into(), serde_json::json!(executing));
                 }
-                super::terminal::commit_indexed(&transaction, session_id, receipt)?;
-            }
+                super::terminal::commit_indexed(&transaction, session_id, receipt)?
+            } else {
+                None
+            };
             let command_state = effects
                 .owner_task_commit
                 .take()
                 .map(|commit| {
                     crate::exchange::journal::commit_task_command(
-                        &transaction,
                         &self.data_root,
                         session_id,
                         commit,
                     )
                 })
                 .transpose()?;
+            let mut question_refreshes = Vec::new();
+            if let Some(publication) = &rollback_publication {
+                let mut question_sessions: std::collections::BTreeSet<_> = publication
+                    .question_sessions
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                if !retired_question_rows.is_empty() {
+                    question_sessions.insert(session_id);
+                }
+                for session in question_sessions {
+                    if let Some(refresh) = crate::question::prepare_snapshot_refresh(
+                        &self.data_root,
+                        session,
+                        &transaction,
+                    )? {
+                        question_refreshes.push(refresh);
+                    }
+                }
+            } else if !retired_question_rows.is_empty()
+                && let Some(previous) = &previous
+                && let Some(refresh) = crate::question::prepare_task_retirement_snapshot(
+                    &self.data_root,
+                    session_id,
+                    previous.id.as_str(),
+                    &retired_question_rows,
+                )?
+            {
+                question_refreshes.push(refresh);
+            }
+            let interaction_updates =
+                if retired_questions.interactions.is_empty() && !consumes_interaction {
+                    None
+                } else {
+                    let retired = retired_questions.interactions.iter().map(String::as_str);
+                    let consumed = interaction_question
+                        .as_deref()
+                        .filter(|_| consumes_interaction);
+                    crate::question::prepare_interaction_questions(
+                        &self.data_root,
+                        session_id,
+                        retired.chain(consumed).map(|id| (id, None)),
+                    )?
+                };
             transaction.commit()?;
+            if let Some(interaction_updates) = interaction_updates {
+                interaction_updates.publish();
+            }
+            if let Some(retirement) = question_retirement {
+                retirement.publish();
+            }
+            if let Some(publication) = rollback_publication {
+                self.publish_rollback_input_removal(publication.removed_inputs);
+                admission.retire_task_notices(publication.retired_notices)?;
+            }
+            for refresh in question_refreshes {
+                refresh.publish();
+            }
+            if effects.rollback.is_some() {
+                self.refresh_admission_membership(session_id)?;
+            }
+            for exchange in effects.exchange.iter().chain(effects.borrowed_exchange) {
+                self.publish_resident_exchange_membership(exchange)?;
+            }
+            admission.retire_task_question_gates(&retired_question_rows)?;
+            admission.publish_task(
+                active,
+                super::admission::TaskPlanPublication {
+                    active: active_plan,
+                    committed: &committed_plans,
+                    lifecycle: &effects.lifecycle,
+                },
+                task_payload,
+                &effects.event,
+                terminal,
+            )?;
             if let Some(state) = command_state {
                 state.publish();
-            }
-            if retire || consumes_interaction || effects.rollback.is_some() {
-                self.refresh_admission_membership(session_id)?;
-            } else {
-                self.publish_admission(session_id)?;
             }
             Ok(Some(output))
         })();
         for id in claimed {
-            if let Some(committed) = self.event_plan_load(&id)? {
+            let committed = if matches!(&result, Ok(Some(_))) {
+                committed_plans
+                    .iter()
+                    .find(|record| record.id == id)
+                    .cloned()
+            } else {
+                self.event_plan_load(&id)?
+            };
+            if let Some(committed) = committed {
                 match document.filter(|document| document.matches(&committed)) {
                     Some(document) => document.reconcile(&committed)?,
                     None => artifacts.reconcile_plan_artifacts(&committed)?,
@@ -585,6 +762,16 @@ impl SqliteStore {
             }
         }
         result
+    }
+}
+
+fn saved_value_changed<Record: serde::Serialize>(
+    previous: Option<&Record>,
+    current: &Record,
+) -> Result<bool> {
+    match previous {
+        Some(previous) => Ok(!crate::codec::json_eq(previous, current)?),
+        None => Ok(true),
     }
 }
 
@@ -618,12 +805,42 @@ pub(super) fn pause_recovered_task(active: &Task) -> Result<Task> {
         }
     }
     draft.renew(draft.updated_at_ms);
-    Ok(Task::try_from(draft)?)
+    Task::try_from(draft)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_task_change_commits_and_publishes_without_sql_reads() -> Result<()> {
+        use crate::task::{SessionTaskController, TaskChange, TaskStatus};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let (_root, mut store, controller) = SessionTaskController::test_goal();
+        let previous = controller.current()?.unwrap();
+        store.connection.flush_prepared_statement_cache();
+        store
+            .connection
+            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Select => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+
+        let paused =
+            controller.change(&mut store, Some(&previous.revision), TaskChange::Pause, 5)?;
+        let paused = paused.context("pause must keep the active task")?;
+        assert_eq!(paused.status(), TaskStatus::Paused);
+        assert_eq!(controller.current()?.unwrap().revision, paused.revision);
+        store
+            .connection
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        assert_eq!(
+            store.load_active_task("session")?.unwrap().revision,
+            paused.revision
+        );
+        Ok(())
+    }
     use crate::session::{SessionStore, continuation::ContinuationBudget};
 
     #[test]

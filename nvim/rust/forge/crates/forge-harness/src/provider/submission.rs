@@ -99,8 +99,6 @@ pub struct SubmissionRecord {
     pub(crate) task_receipt: Option<crate::task::TaskReceiptPermit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     steering: Option<SteeringReceiptTarget>,
-    #[serde(skip)]
-    turn: Option<AdmittedTurnTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<RetirementIntent>,
     /// Host-generated UUID, also used for native input correlation.
@@ -134,25 +132,9 @@ impl SubmissionRecord {
             .map(|target| (&target.scope, target.delivery))
     }
 
-    /// Get the ordinary turn admitted for this live send attempt.
-    pub(crate) fn turn_scope(&self) -> Option<&forge_provider_api::InvocationScope> {
-        self.turn
-            .as_ref()
-            .filter(|target| target.attempt == self.attempt_id)
-            .map(|target| &target.scope)
-    }
-
     /// Get whether the receipt originated in the steering lane before its current attempt.
     pub(crate) fn has_steering_target(&self) -> bool {
         self.steering.is_some()
-    }
-
-    /// Get the retained admission addressed by this live steering attempt.
-    pub(crate) fn steering_admission_event_id(&self) -> Option<i64> {
-        self.steering
-            .as_ref()
-            .filter(|target| target.attempt == self.attempt_id)
-            .and_then(|target| target.admission_event_id)
     }
 
     /// Check whether retirement committed an instruction to retain the unsent draft.
@@ -191,14 +173,6 @@ struct SteeringReceiptTarget {
     attempt: DeliveryAttemptId,
     scope: forge_provider_api::InvocationScope,
     delivery: super::session_execution::AcceptedInputDelivery,
-    #[serde(skip)]
-    admission_event_id: Option<i64>,
-}
-
-#[derive(Clone, Debug)]
-struct AdmittedTurnTarget {
-    attempt: DeliveryAttemptId,
-    scope: forge_provider_api::InvocationScope,
 }
 
 /// Preserve the author of a logical input independently of its native delivery attempt.
@@ -218,6 +192,10 @@ enum PreparationIdentity {
 }
 
 /// Bind native receipt identity to the host input whose content must survive retries.
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the established variant names identify admitted input sources"
+)]
 pub(crate) enum SubmissionOrigin {
     /// Editable queued input; changed content may replace only a provably unsent receipt.
     QueuedInput(crate::exchange::command::InputId),
@@ -385,7 +363,6 @@ impl SubmissionStore {
             input_message_id,
             task_receipt: None,
             steering: None,
-            turn: None,
             retirement: None,
             id: uuid::Uuid::new_v4().to_string(),
             request: request.invocation_snapshot(),
@@ -602,23 +579,6 @@ impl SubmissionStore {
         )
     }
 
-    /// Construct catalog-only task receipts for existing recovery fixtures.
-    #[cfg(test)]
-    pub(crate) fn prepare_task_input(
-        self: &Arc<Self>,
-        catalog: &super::ProviderCatalogRequest,
-        input: super::ProviderInput,
-        provider: super::ProviderId,
-        id: &crate::task::TaskInputId,
-    ) -> Result<Arc<Submission>> {
-        self.prepare_record(
-            &Self::input_request(catalog, input),
-            provider,
-            Some(id.as_str().into()),
-            PreparationIdentity::Task,
-        )
-    }
-
     /// Build a test request without adding invocation choices to discovery contracts.
     #[cfg(test)]
     fn input_request(
@@ -640,8 +600,8 @@ impl SubmissionStore {
             approval_mode: catalog.approval_mode,
             provider_session_id: catalog.provider_session_id.clone(),
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
@@ -963,27 +923,6 @@ impl Submission {
         operation(self)
     }
 
-    /// Bind an ordinary send to the committed turn before native dispatch.
-    pub(crate) fn bind_turn_scope(
-        &self,
-        attempt: DeliveryAttemptId,
-        scope: forge_provider_api::InvocationScope,
-    ) -> Result<()> {
-        self.update(|record| {
-            record.delivery.require_prepared()?;
-            ensure!(
-                record.attempt_id == attempt
-                    && record.request.owner()? == scope.owner()
-                    && record
-                        .turn_scope()
-                        .is_none_or(|previous| previous == &scope),
-                "send attempt changed its admitted turn"
-            );
-            record.turn = Some(AdmittedTurnTarget { attempt, scope });
-            Ok(())
-        })
-    }
-
     /// Commit recovery authority before the adapter can record acceptance.
     pub(crate) fn bind_steering_scope(
         &self,
@@ -1006,42 +945,11 @@ impl Submission {
                 }),
                 "steering receipt invocation changed"
             );
-            let admission_event_id = record.steering_admission_event_id();
             record.steering = Some(SteeringReceiptTarget {
                 attempt,
                 scope,
                 delivery: super::session_execution::AcceptedInputDelivery::Steering,
-                admission_event_id,
             });
-            Ok(())
-        })
-    }
-
-    /// Bind the committed admission before the adapter observes the native steer.
-    pub(crate) fn bind_steering_admission(
-        &self,
-        attempt: &DeliveryAttemptId,
-        admission_event_id: i64,
-    ) -> Result<()> {
-        self.update(|record| {
-            record.delivery.require_prepared()?;
-            let target = record
-                .steering
-                .as_mut()
-                .context("steering admission lost its turn")?;
-            ensure!(
-                &record.attempt_id == attempt
-                    && &target.attempt == attempt
-                    && target.delivery == super::session_execution::AcceptedInputDelivery::Steering,
-                "steering admission belongs to another attempt"
-            );
-            ensure!(
-                target
-                    .admission_event_id
-                    .is_none_or(|event_id| event_id == admission_event_id),
-                "steering attempt already owns a different admission"
-            );
-            target.admission_event_id = Some(admission_event_id);
             Ok(())
         })
     }
@@ -1070,7 +978,6 @@ impl Submission {
                 attempt,
                 scope,
                 delivery: super::session_execution::AcceptedInputDelivery::TurnPrompt,
-                admission_event_id: None,
             });
             Ok(())
         })
@@ -1207,25 +1114,6 @@ impl Submission {
     pub fn failed(&self, error: String) -> Result<()> {
         self.update(|record| {
             record.error.get_or_insert(error);
-            Ok(())
-        })
-    }
-
-    /// Retire uncertain input at the user's explicit request without replaying it.
-    ///
-    /// A `Sending` record may already be in the provider's conversation, so it becomes the
-    /// terminal `Discarded` state instead of `Cancelled`, which a later preparation of the same
-    /// input identity could revive. Prepared input retires to `Cancelled` as usual, and accepted
-    /// or already discarded input is left unchanged.
-    pub(crate) fn discard(&self) -> Result<()> {
-        self.update(|record| {
-            match record.delivery {
-                SendAttemptState::Sending { .. } => record.delivery = SendAttemptState::Discarded,
-                SendAttemptState::Prepared => record.delivery = SendAttemptState::Cancelled,
-                SendAttemptState::Accepted { .. }
-                | SendAttemptState::Cancelled
-                | SendAttemptState::Discarded => {}
-            }
             Ok(())
         })
     }
@@ -1603,8 +1491,8 @@ mod tests {
             approval_mode: crate::session::ApprovalMode::Ask,
             provider_session_id: None,
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,

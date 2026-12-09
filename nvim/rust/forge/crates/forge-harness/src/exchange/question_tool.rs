@@ -124,17 +124,17 @@ fn validate_new_effect(
             Err(QuestionEventError::ForeignScope)
         };
     };
-    let store = crate::storage::HistoryReader::current(&services.root)
-        .map_err(QuestionEventError::State)?;
-    let source = store
-        .load_exchange(call.scope().exchange_id.as_str())
-        .map_err(QuestionEventError::State)?
+    let presentation = services.presentation.lock().map_err(|_| {
+        QuestionEventError::State(anyhow::anyhow!("session presentation lock poisoned"))
+    })?;
+    let source = presentation
+        .resident_exchange(call.scope().exchange_id.as_str())
         .ok_or(QuestionEventError::TargetMissing)?;
     validate_live_source(
         call.scope(),
         live_scope,
         services.observer.session_id(),
-        &source,
+        source,
     )
 }
 

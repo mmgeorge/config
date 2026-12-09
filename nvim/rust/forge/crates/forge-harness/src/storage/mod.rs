@@ -1,29 +1,29 @@
-use crate::provider::ScopeOwner;
 pub(crate) mod admission;
 mod agent_message;
-mod agent_policy;
 
 pub(crate) mod configuration;
-mod continuation;
 mod current;
 pub mod database;
 mod event_store;
-pub use event_store::IndexedFileChanges;
-pub(crate) use event_store::InheritedForkCheckpoint;
 pub(crate) use event_store::authored_prompt::PromptId;
-pub(crate) use event_store::authored_prompt::{RecallEligibility, insert as authored_insert};
+pub(crate) use event_store::authored_prompt::insert as authored_insert;
 pub(crate) use event_store::checkpoint::EditsSummary;
 pub use event_store::checkpoint::IndexedCheckpointDiff;
 pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
+pub(crate) use event_store::pending_messages;
+pub(crate) use event_store::prepare_pending_steering;
 pub(crate) use event_store::question as event_questions;
 pub(crate) use event_store::{
-    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, IndexedPlanPatch,
+    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
 };
+pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
 mod history_checklist;
 mod history_checkpoint;
 pub(crate) use history_checklist::CommittedChecklist;
 mod history_compaction;
-pub(crate) use history_compaction::RetainedCompaction;
+pub(crate) use history_compaction::{
+    AutomaticCompactionSource, ExistingCompactionOwner, RetainedCompaction,
+};
 mod history_host_effect;
 mod history_input;
 mod history_message;
@@ -43,18 +43,14 @@ pub(crate) mod lifecycle;
 pub(crate) mod model_jumplist;
 pub(crate) mod model_pin;
 pub mod objects;
-mod observed_agent;
-pub(crate) use observed_agent::{
-    ObservedAgentContent, ObservedHostHistoryEdit, ObservedUserMessage, ObservedUserSource,
-};
 mod ownership;
 pub(crate) mod preferences;
 mod question;
 mod reader;
-pub(crate) use ownership::DescendantUnsettled;
+pub(crate) use ownership::{DescendantObligation, DescendantUnsettled};
 pub(crate) use reader::HistoryReader;
 mod recovery;
-pub(crate) use recovery::{DetachedSettlement, interrupt_detached_exchange};
+pub(crate) use recovery::{DetachedExchangeClose, ExchangeCloseIntent};
 pub mod state;
 pub(crate) mod status_question;
 mod task;
@@ -89,6 +85,12 @@ use std::path::Path;
 
 const PREFERENCE_FORMAT_VERSION: u32 = 44;
 const OBJECT_RECLAMATION_PENDING: &str = "object-reclamation.pending";
+
+/// Parent state already held by the live owner when a child settles.
+pub(crate) struct ResidentAssignmentParent {
+    pub(crate) stopped: bool,
+    pub(crate) finished: bool,
+}
 
 /// Reclaim unreachable objects after the initialized host releases its state leases.
 /// An active owner or an interrupted pass leaves the request for a later idle shutdown.
@@ -178,6 +180,7 @@ pub(crate) struct ListedSession {
 /// Bind editor authority to the operating-system lock held by this runtime.
 struct SessionRuntimeOwner {
     client_id: String,
+    name: std::sync::Mutex<Option<String>>,
     _lock: fs::File,
 }
 
@@ -230,6 +233,7 @@ impl SqliteStore {
         let lock = self.acquire_runtime_lock(session_id)?;
         Ok(Some(SessionRuntimeOwner {
             client_id: client_id.to_owned(),
+            name: std::sync::Mutex::new(None),
             _lock: lock,
         }))
     }
@@ -382,25 +386,25 @@ impl SqliteStore {
         session_id: &str,
         client_id: &str,
     ) -> Result<HarnessSession> {
-        return self.event_session_acquire(session_id, client_id);
+        self.event_session_acquire(session_id, client_id)
     }
 
     /// Release one session lease only when the requesting client still owns it.
     pub fn release_session_lease(&mut self, session_id: &str, client_id: &str) -> Result<()> {
-        return self.event_session_release(session_id, client_id);
+        self.event_session_release(session_id, client_id)
     }
 
     /// Save active session state only while the requesting client owns its lease.
     pub fn save_owned_session(&mut self, session: &HarnessSession, client_id: &str) -> Result<()> {
         self.event_session_save_owned(session, client_id)?;
-        return self.publish_admission(&session.id);
+        self.publish_admission(&session.id)
     }
 
-    /// Get the failure that ended this session's saved prefix, if a queued save failed.
-    pub(crate) fn write_behind_failure(
+    /// Get the unresolved failure that fenced this session's writes.
+    pub(crate) fn history_write_failure(
         &self,
         session_id: &str,
-    ) -> Option<writer::WriteBehindFailure> {
+    ) -> Option<writer::HistoryWriteFailure> {
         self.connection
             .started_writer()?
             .failure(&writer::WriteScope::Session(session_id.to_owned()))
@@ -408,20 +412,11 @@ impl SqliteStore {
 
     /// Confirm the ordered history prefix before a committed exchange enters finalization.
     pub(crate) fn verify_committed_exchange(&self, exchange: &Exchange) -> Result<()> {
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        let committed: bool = {
-            exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id)
-                && self.connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM exchange WHERE id=?1 AND session_id=?2)",
-                    params![exchange.id, exchange.session_id],
-                    |row| row.get(0),
-                )?
-        };
         anyhow::ensure!(
-            committed,
+            exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id),
             "native completion has no committed exchange owner"
         );
         Ok(())
@@ -432,38 +427,14 @@ impl SqliteStore {
         self.connection.unordered().is_autocommit()
     }
 
-    /// Wait for the write-behind work this handle queued.
-    pub(super) fn settle_write_behind(&self) {
-        self.connection.settle();
-    }
-
-    /// Borrow SQLite without waiting for queued work, for the writer thread's own handle.
+    /// Borrow the store's SQLite connection.
     fn connection(&self) -> &Connection {
         self.connection.unordered()
     }
 
-    /// Borrow SQLite mutably without waiting for queued work.
+    /// Borrow the store's SQLite connection mutably.
     fn connection_mut(&mut self) -> &mut Connection {
         self.connection.unordered_mut()
-    }
-
-    /// Resolve queued file selections against their owning workspace.
-    pub(crate) fn resolve_steering_attachments(
-        &self,
-        session_id: &str,
-        selections: Vec<crate::attachment::AttachmentSelection>,
-    ) -> Result<Vec<crate::attachment::InputAttachment>> {
-        let workspace: String = self.connection.query_row(
-            "SELECT workspace_path FROM session WHERE id = ?1",
-            [session_id],
-            |row| row.get(0),
-        )?;
-        crate::attachment::resolve_selections(Path::new(&workspace), selections)
-    }
-
-    /// Check the retained parked owner using its source tail, clock, and last turn.
-    pub(crate) fn parked_steering_predecessor_matches(&self, exchange: &Exchange) -> Result<bool> {
-        return self.event_parked_steering_predecessor_matches(exchange);
     }
 
     /// Remove exact queue rows and append their steering to the parked exchange atomically.
@@ -472,16 +443,11 @@ impl SqliteStore {
         exchange: &Exchange,
         transfer: crate::input::SteeringTransfer<'_>,
     ) -> Result<()> {
-        use crate::exchange::ExchangeNode;
-        use std::collections::HashMap;
-
         anyhow::ensure!(
             exchange.is_parked(),
             "steering transfer lost its parked exchange"
         );
-        {
-            return self.transfer_event_exchange_inputs(exchange, transfer);
-        }
+        { self.transfer_event_exchange_inputs(exchange, transfer) }
     }
 
     /// Commit a child identity, causal delegation, exchange, and task before dispatch.
@@ -490,12 +456,9 @@ impl SqliteStore {
         agent: &Agent,
         task: &crate::agent::AgentTask,
         parent: &Exchange,
-        authorization: Option<&forge_provider_api::ExchangeId>,
     ) -> Result<crate::agent::AgentTask> {
         self.verify_agent_admission(agent, task, parent)?;
-        {
-            return self.event_admit_agent_task(agent, task, parent, authorization);
-        }
+        { self.event_admit_agent_task(agent, task, parent) }
     }
 
     fn verify_agent_admission(
@@ -518,8 +481,7 @@ impl SqliteStore {
                     == crate::session::HarnessSession::primary_agent_id(&parent.session_id),
             "only the root can delegate child work"
         );
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&parent.session_id) {
+        if let Some(failure) = self.history_write_failure(&parent.session_id) {
             return Err(failure.into());
         }
         Ok(())
@@ -544,7 +506,7 @@ impl SqliteStore {
         agent: &Agent,
         outcomes: &[(&crate::agent::AgentTask, &Exchange)],
     ) -> Result<()> {
-        self.complete_managed_agent_tasks(agent, outcomes, None)
+        self.complete_managed_agent_tasks(agent, outcomes, &[], &Default::default())
     }
 
     /// Commit the first managed outcome's addressed edits with the agent and any queued outcomes.
@@ -552,10 +514,8 @@ impl SqliteStore {
         &mut self,
         agent: &Agent,
         outcomes: &[(&crate::agent::AgentTask, &Exchange)],
-        settlement: Option<(
-            &crate::exchange::CheckpointSettlement<'_>,
-            &[crate::exchange::HostFileChangeEdit],
-        )>,
+        file_changes: &[crate::exchange::HostFileChangeEdit],
+        parents: &std::collections::HashMap<String, ResidentAssignmentParent>,
     ) -> Result<()> {
         for (task, exchange) in outcomes {
             let owns_exchange = {
@@ -574,27 +534,15 @@ impl SqliteStore {
                 "child completion has inconsistent task and exchange outcomes"
             );
         }
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&agent.session_id) {
+        if let Some(failure) = self.history_write_failure(&agent.session_id) {
             return Err(failure.into());
         }
-        {
-            anyhow::ensure!(
-                settlement.is_none(),
-                "managed checkpoint settlement requires the parent exchange event route"
-            );
-            return self.event_close_managed_tasks(agent, outcomes);
-        }
-    }
-
-    /// Persist a task outcome without changing its admission identity.
-    pub fn save_agent_task(&mut self, task: &crate::agent::AgentTask) -> Result<()> {
-        return self.event_acknowledge_agent_result(task);
+        self.event_close_managed_tasks(agent, outcomes, file_changes, parents)
     }
 
     /// Restore ordered task outcomes within one visible root session.
     pub fn list_agent_task(&self, session_id: &str) -> Result<Vec<crate::agent::AgentTask>> {
-        return self.event_list_agent_tasks(session_id);
+        self.event_list_agent_tasks(session_id)
     }
 
     /// Resolve the original child receipt by its unique session operation identity.
@@ -603,17 +551,17 @@ impl SqliteStore {
         session_id: &str,
         operation_id: &str,
     ) -> Result<Option<crate::agent::AgentTask>> {
-        return self.event_find_agent_task_operation(session_id, operation_id);
+        self.event_find_agent_task_operation(session_id, operation_id)
     }
 
     /// Remove one provisional interaction after its provider turn is retracted.
     pub fn delete_exchange(&mut self, interaction_id: &str) -> Result<()> {
-        return self.retract_event_exchange(interaction_id);
+        self.retract_event_exchange(interaction_id)
     }
 
     /// Load one exchange with its retained tool output.
     pub fn load_exchange(&self, id: &str) -> Result<Option<Exchange>> {
-        return self.load_event_exchange(id);
+        self.load_event_exchange(id)
     }
 
     /// Confirm a known original turn has settled without loading its exchange.
@@ -622,28 +570,19 @@ impl SqliteStore {
         session_id: &str,
         address: &crate::provider::TurnAddress,
     ) -> Result<bool> {
-        return Ok(self
+        Ok(self
             .event_settled_turn_owner(session_id, address)?
-            .is_some());
-    }
-
-    /// Load the owner of a provider turn without hydrating unrelated exchange bodies.
-    pub(crate) fn load_provider_exchange(
-        &self,
-        session_id: &str,
-        address: &crate::provider::TurnAddress,
-    ) -> Result<Option<Exchange>> {
-        return self.load_event_provider_exchange(session_id, address);
+            .is_some())
     }
 
     /// Load interactions in their admitted user-action order.
     pub fn list_exchange(&self, session_id: &str) -> Result<Vec<Exchange>> {
-        return self.list_event_exchanges(session_id);
+        self.list_event_exchanges(session_id)
     }
 
     /// Load the latest interaction ordinal for one session.
     pub fn next_exchange_ordinal(&self, session_id: &str) -> Result<u64> {
-        return self.event_next_exchange_ordinal(session_id);
+        self.event_next_exchange_ordinal(session_id)
     }
 
     /// Commit an approved scope change and its reconciled scheduler together.
@@ -652,32 +591,32 @@ impl SqliteStore {
         deviation: &crate::plan::PlanDeviation,
         execution: &PlanExecutionRecord,
     ) -> Result<()> {
-        return self.event_plan_transition_save(deviation, execution);
+        self.event_plan_transition_save(deviation, execution)
     }
 
     /// Write a plan lifecycle record.
     pub fn save_plan(&mut self, plan: &PlanRecord) -> Result<()> {
-        return self.event_plan_save(plan);
+        self.event_plan_save(plan)
     }
 
     /// Load a plan by stable Harness identifier.
     pub fn load_plan(&self, plan_id: &str) -> Result<Option<PlanRecord>> {
-        return self.event_plan_load(plan_id);
+        self.event_plan_load(plan_id)
     }
 
     /// Load every plan artifact for one session in creation order.
     pub fn list_plan(&self, session_id: &str) -> Result<Vec<PlanRecord>> {
-        return self.event_plan_list(session_id);
+        self.event_plan_list(session_id)
     }
 
     /// Remove one retracted canonical plan record.
     pub fn delete_plan(&mut self, plan_id: &str) -> Result<()> {
-        return self.event_plan_delete(plan_id);
+        self.event_plan_delete(plan_id)
     }
 
     /// Write one immutable plan lifecycle event.
     pub fn save_plan_lifecycle(&mut self, lifecycle: &PlanLifecycleRecord) -> Result<()> {
-        return self.event_plan_save_lifecycle(lifecycle);
+        self.event_plan_save_lifecycle(lifecycle)
     }
 
     /// List the sessions a user resumes or switches to, newest created first.
@@ -685,7 +624,7 @@ impl SqliteStore {
     /// Background conversations and the forked sessions that answer plan review questions
     /// are internal, so they never appear beside the conversations they serve.
     pub(crate) fn list_user_session(&self, workspace: Option<&str>) -> Result<Vec<ListedSession>> {
-        return self.event_user_session_list(workspace);
+        self.event_user_session_list(workspace)
     }
 
     /// Find the current change request if admission has not yet assigned it an exchange.
@@ -694,12 +633,12 @@ impl SqliteStore {
         session_id: &str,
         plan_id: &str,
     ) -> Result<Option<String>> {
-        return self.event_unanchored_revision(session_id, plan_id);
+        self.event_unanchored_revision(session_id, plan_id)
     }
 
     /// Load plan lifecycle events in their insertion order.
     pub fn list_plan_lifecycle(&self, session_id: &str) -> Result<Vec<PlanLifecycleRecord>> {
-        return self.event_plan_lifecycle(session_id);
+        self.event_plan_lifecycle(session_id)
     }
 
     /// Persist a timeline event without changing its admitted owner.
@@ -722,7 +661,7 @@ impl SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             Self::event_task_timeline(&transaction, event)?;
             transaction.commit()?;
-            return Ok(());
+            return self.publish_task_notice(event.clone());
         }
         anyhow::bail!("timeline event kind has no indexed write path")
     }
@@ -735,37 +674,36 @@ impl SqliteStore {
         if let Some(event) = self.event_task_timeline_get(session_id, id)? {
             return Ok(Some(event));
         }
-        return self.read_event_session_compaction_item(session_id, id);
+        self.read_event_session_compaction_item(session_id, id)
     }
 
     /// Load session-level timeline events in their insertion order.
     pub fn list_session_event(&self, session_id: &str) -> Result<Vec<SessionEventRecord>> {
-        return self.event_task_timeline_list(session_id);
+        self.event_task_timeline_list(session_id)
     }
 
     /// Read the start time of the latest running session-level compaction.
     pub(crate) fn latest_session_compaction_start(&self, session_id: &str) -> Result<Option<i64>> {
         let owner = crate::provider::ThreadOwner::root(session_id);
         {
-            return Ok(self
+            Ok(self
                 .connection
                 .query_row(
-                    "WITH latest AS (
-                     SELECT item_id FROM session_event WHERE session_id = ?1 AND exchange_id IS NULL
-                       AND json_extract(details, '$.thread_id') = ?2
-                       AND kind IN ('compaction_started', 'compaction_finished')
-                     ORDER BY event_id DESC LIMIT 1
-                 )
-                 SELECT CASE WHEN json_extract(details, '$.state') = 'running' THEN
-                          coalesce(json_extract(details, '$.started_at_ms'), occurred_at_ms) END
-                 FROM session_event WHERE session_id = ?1 AND item_id = (SELECT item_id FROM latest)
-                   AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                 ORDER BY event_id DESC LIMIT 1",
-                    params![session_id, owner.thread_id().as_str()],
+                    "SELECT CASE WHEN state = ?3 THEN COALESCE(started_at_ms, display_at_ms) END
+                     FROM compaction WHERE session_id = ?1 AND exchange_id IS NULL
+                       AND provider_thread_id = ?2
+                     ORDER BY display_at_ms DESC, id DESC LIMIT 1",
+                    params![
+                        session_id,
+                        owner.thread_id().as_str(),
+                        event_store::state_code::StateCode(
+                            crate::provider::CompactionState::Running
+                        ),
+                    ],
                     |row| row.get::<_, Option<i64>>(0),
                 )
                 .optional()?
-                .flatten());
+                .flatten())
         }
     }
 
@@ -774,47 +712,27 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, crate::plan::PlanElicitation)>> {
-        return self.event_latest_interaction_elicitation(session_id);
+        self.event_latest_interaction_elicitation(session_id)
     }
 
     /// Confirm an approval's exchange belongs to the primary session timeline.
     pub(crate) fn is_root_exchange(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        return Ok(self.connection.query_row(
+        Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM exchange WHERE id = ?1 AND session_id = ?2
-                    AND NOT EXISTS (SELECT 1 FROM session_event
-                        WHERE exchange_id = ?1 AND kind = 'exchange_retracted'))",
+                    AND retracted_at_ms IS NULL)",
             params![exchange_id, session_id],
             |row| row.get(0),
-        )?);
-    }
-
-    /// Preserve native identity whenever this session inherited content or a fork boundary.
-    pub(crate) fn has_fork_lineage(&self, session_id: &str) -> Result<bool> {
-        return self.event_session_has_lineage(session_id);
-    }
-
-    /// Write one accepted-plan execution record.
-    pub fn save_plan_execution(&mut self, execution: &PlanExecutionRecord) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::event_plan_execution_write(
-            &transaction,
-            execution,
-            crate::provider::retry::now_ms(),
-        )?;
-        transaction.commit()?;
-        return self.publish_admission(&execution.session_id);
+        )?)
     }
 
     /// Load one accepted-plan execution by stable identifier.
     pub fn load_plan_execution(&self, execution_id: &str) -> Result<Option<PlanExecutionRecord>> {
-        return self.event_plan_execution_load(execution_id);
+        self.plan_execution_load(execution_id)
     }
 
     /// Load every accepted-plan execution for one session.
     pub fn list_plan_execution(&self, session_id: &str) -> Result<Vec<PlanExecutionRecord>> {
-        return self.event_plan_execution_list(session_id);
+        self.plan_execution_list(session_id)
     }
 
     /// Write one execution-time plan deviation.
@@ -823,12 +741,12 @@ impl SqliteStore {
         session_id: &str,
         deviation: &crate::plan::PlanDeviation,
     ) -> Result<()> {
-        return self.event_plan_deviation_save(session_id, deviation);
+        self.event_plan_deviation_save(session_id, deviation)
     }
 
     /// Load every plan deviation for one session in chronological order.
     pub fn list_plan_deviation(&self, session_id: &str) -> Result<Vec<crate::plan::PlanDeviation>> {
-        return self.event_plan_deviation_list(session_id);
+        self.event_plan_deviation_list(session_id)
     }
 
     /// Write one final accepted-plan audit.
@@ -837,12 +755,12 @@ impl SqliteStore {
         session_id: &str,
         audit: &crate::plan::PlanAudit,
     ) -> Result<()> {
-        return self.event_plan_audit_save(session_id, audit);
+        self.event_plan_audit_save(session_id, audit)
     }
 
     /// Load every plan audit for one session in chronological order.
     pub fn list_plan_audit(&self, session_id: &str) -> Result<Vec<crate::plan::PlanAudit>> {
-        return self.event_plan_audit_list(session_id);
+        self.event_plan_audit_list(session_id)
     }
 
     /// Write one chronological terminal plan resolution.
@@ -850,7 +768,7 @@ impl SqliteStore {
         &mut self,
         resolution: &crate::plan::PlanResolutionRecord,
     ) -> Result<()> {
-        return self.event_plan_resolution_save(resolution);
+        self.event_plan_resolution_save(resolution)
     }
 
     /// Load every terminal plan resolution for one session in chronological order.
@@ -858,12 +776,12 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<crate::plan::PlanResolutionRecord>> {
-        return self.event_plan_resolution_list(session_id);
+        self.event_plan_resolution_list(session_id)
     }
 
     /// Write one immutable workspace checkpoint record and return its database identity.
     pub fn save_checkpoint(&mut self, checkpoint: &CheckpointRecord) -> Result<String> {
-        return self.save_event_checkpoint(checkpoint);
+        self.save_event_checkpoint(checkpoint)
     }
 
     /// Commit the initial checkpoint and check owner without rewriting exchange history.
@@ -878,8 +796,7 @@ impl SqliteStore {
             "initial checkpoint has no open exchange owner"
         );
 
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
         let transaction = self
@@ -894,23 +811,23 @@ impl SqliteStore {
                 check_owner,
             )?;
             transaction.commit()?;
-            return Ok(id);
+            Ok(id)
         }
     }
 
     /// Publish admission after the checkpoint transaction has committed.
     pub(crate) fn publish_checkpoint_exchange(&self, exchange: &Exchange) -> Result<()> {
-        return self.refresh_admission_membership(&exchange.session_id);
+        self.publish_resident_exchange_membership(exchange)
     }
 
     /// Load one workspace checkpoint by content digest.
     pub fn load_checkpoint(&self, checkpoint_id: &str) -> Result<Option<CheckpointRecord>> {
-        return self.load_event_checkpoint(checkpoint_id);
+        self.load_event_checkpoint(checkpoint_id)
     }
 
     /// Resolve the checkpoint identity the active store will save for this capture.
     pub(crate) fn checkpoint_identity(&self, checkpoint: &CheckpointRecord) -> Result<String> {
-        return event_store::checkpoint_identity(checkpoint);
+        event_store::checkpoint_identity(checkpoint)
     }
 
     /// Open the exchange's exact checkpoint boundary under its own session and worktree.
@@ -926,7 +843,7 @@ impl SqliteStore {
             return Ok(None);
         };
         {
-            return self.read_snapshot(|| {
+            self.read_snapshot(|| {
                 event_store::checkpoint::load_for_exchange(
                     &self.connection,
                     &self.objects,
@@ -934,7 +851,7 @@ impl SqliteStore {
                     role,
                     id,
                 )
-            });
+            })
         }
     }
 
@@ -942,30 +859,30 @@ impl SqliteStore {
     pub fn record_prompt_history(
         &mut self,
         session_id: &str,
+        workspace: &Path,
         draft: &crate::attachment::PromptDraft,
-        created_at_ms: i64,
     ) -> Result<()> {
-        return self.remember_event_prompt(session_id, draft);
+        self.remember_event_prompt(session_id, workspace, draft)
     }
 
     /// Load globally shared prompts from newest to oldest.
     pub fn list_prompt_history(&self) -> Result<Vec<crate::attachment::PromptDraft>> {
-        return self.read_snapshot(|| self.list_event_prompts());
+        self.read_snapshot(|| self.list_event_prompts())
     }
 
     /// Write one concrete child-agent run into its owning Harness session.
     pub fn save_agent_run(&mut self, run: &Agent) -> Result<()> {
-        return self.event_save_agent_identity(run);
+        self.event_save_agent_identity(run)
     }
 
     /// Load child-agent runs in creation order for one Harness session.
     pub fn list_agent_run(&self, session_id: &str) -> Result<Vec<Agent>> {
-        return self.event_list_agents(session_id);
+        self.event_list_agents(session_id)
     }
 
     /// Load exchanges in admission order for one child agent.
     pub fn list_agent_exchange(&self, run_id: &str) -> Result<Vec<Exchange>> {
-        return self.read_snapshot(|| {
+        self.read_snapshot(|| {
             let mut query = self.connection.prepare_cached(
                 "SELECT id FROM exchange WHERE session_id = ?1
                      AND assigning_exchange_id IS NOT NULL AND retracted_at_ms IS NULL
@@ -980,7 +897,7 @@ impl SqliteStore {
                         .context("managed exchange opening is unavailable")
                 })
                 .collect()
-        });
+        })
     }
 
     fn load_payload<T: DeserializeOwned, P: rusqlite::Params>(
@@ -994,30 +911,20 @@ impl SqliteStore {
             .optional()?;
         payload.map(|value| decode(&value)).transpose()
     }
-
-    fn list_payload<T: DeserializeOwned, P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        params: P,
-    ) -> Result<Vec<T>> {
-        let mut statement = self.connection.prepare(sql)?;
-        let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
-        rows.map(|row| decode(&row?)).collect()
-    }
 }
 
 impl SessionStore for SqliteStore {
     fn save_session(&mut self, session: &HarnessSession) -> Result<()> {
         self.event_session_save(session)?;
-        return self.publish_admission(&session.id);
+        self.publish_admission(&session.id)
     }
 
     fn load_session(&self, session_id: &str) -> Result<Option<HarnessSession>> {
-        return self.event_session_load(session_id);
+        self.event_session_load(session_id)
     }
 
     fn list_session(&self, workspace: Option<&str>) -> Result<Vec<HarnessSession>> {
-        return self.event_session_list(workspace);
+        self.event_session_list(workspace)
     }
 
     fn delete_session(&mut self, session_id: &str) -> Result<()> {
@@ -1040,6 +947,11 @@ pub(crate) mod test {
     /// Set up connection-local witnesses without changing the committed schema.
     pub(crate) fn execute_fixture_sql(store: &SqliteStore, sql: &str) -> rusqlite::Result<()> {
         store.connection().execute_batch(sql)
+    }
+
+    /// Access an existing owner connection for SQLite instrumentation in host tests.
+    pub(crate) fn fixture_connection(store: &SqliteStore) -> &rusqlite::Connection {
+        store.connection()
     }
 
     /// Open the indexed schema through its ordinary staged storage boundary.
@@ -1140,7 +1052,7 @@ pub(crate) mod test {
             )?
             .turn_start
             .context("checkpoint turn did not begin")?;
-        assert!(store.save_native_turn_start(exchange, &start)?);
+        assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
     }
 
@@ -1249,15 +1161,13 @@ pub(crate) mod test {
             }
             {
                 store.connection.execute_batch(
-                    "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, opening_source_event_id)
-                        VALUES (1, 'session', 3, 10, 50, 0, 1),
-                               (2, 'session', 1, 60, NULL, 0, 2);
+                    "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
+                        VALUES (1, 'session', 3, 10, 50, 0),
+                               (2, 'session', 1, 60, NULL, 0);
                      INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
-                        VALUES (1, 2, 'mock', 2, 60, 70);
-                     INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details)
-                        VALUES ('session', 2, 1, 'turn_finished', 70, json_object('outcome', 'interrupted'));
+                        VALUES (1, 2, 'mock', 4, 60, 70);
                      UPDATE session SET session_type = 5, parent_id = 'session' WHERE id = 'inherited';
-                     INSERT INTO fork (session_id, state, source_turn_id) VALUES ('inherited', 0, 1);
+                     INSERT INTO fork (session_id, state) VALUES ('inherited', 5);
                      INSERT INTO prompt (id, session_id, recall_eligible) VALUES
                         (1, 'queued', 1), (2, 'drained', 1);",
                 )?;
@@ -1293,6 +1203,28 @@ pub(crate) mod test {
     /// It is the only raw history connection the test suites open.
     pub(crate) fn raw_connection(root: &Path) -> rusqlite::Result<rusqlite::Connection> {
         rusqlite::Connection::open(state::database(root))
+    }
+
+    /// Seed a native resume override with the history rewind writer.
+    pub(crate) fn retain_resume_checkpoint(root: &Path, id: &str, checkpoint: &str) -> Result<()> {
+        let mut connection = raw_connection(root)?;
+        let transaction = connection.transaction()?;
+        event_store::session::observation::set_checkpoint(
+            &transaction,
+            id,
+            Some(forge_provider_api::CheckpointId::new(checkpoint)?),
+            crate::provider::retry::now_ms(),
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Commit a fixture notice through the task timeline writer in the caller's transaction.
+    pub(crate) fn write_task_notice(
+        connection: &Connection,
+        event: &SessionEventRecord,
+    ) -> Result<()> {
+        SqliteStore::event_task_timeline(connection, event)
     }
 
     pub(crate) fn session(id: &str, workspace: &str) -> HarnessSession {
@@ -1371,10 +1303,9 @@ pub(crate) mod test {
         };
         let checkpoint_id = { store.checkpoint_identity(&checkpoint)? };
         execute_fixture_sql(&store, {
-            "CREATE TEMP TRIGGER freeze_history BEFORE UPDATE ON session_event
+            "CREATE TEMP TRIGGER freeze_history BEFORE UPDATE ON exchange_text
              BEGIN SELECT RAISE(ABORT,'initial checkpoint rewrote retained history'); END;
-             CREATE TEMP TRIGGER reject_initial_checkpoint BEFORE INSERT ON session_event
-             WHEN NEW.kind='checkpoint_captured'
+             CREATE TEMP TRIGGER reject_initial_checkpoint BEFORE UPDATE OF baseline_checkpoint_id ON exchange
              BEGIN SELECT RAISE(ABORT,'initial checkpoint rejected'); END;"
         })?;
         let error = store
@@ -1412,7 +1343,7 @@ pub(crate) mod test {
         let error = store
             .save_initial_checkpoint(&checkpoint, &exchange, "stale-owner")
             .expect_err("stale baseline must fail");
-        let expected = { "already captured another Initial checkpoint" };
+        let expected = "initial checkpoint conflicts with the committed owner or baseline";
         assert!(format!("{error:#}").contains(expected), "{error:#}");
         assert!(store.load_checkpoint(&stale_id)?.is_none());
         Ok(())
@@ -1467,190 +1398,5 @@ pub(crate) mod test {
                 started_at_ms: 30,
             },
         }
-    }
-
-    #[test]
-    fn recovery_is_atomic_and_preserves_waiting_exchanges() -> Result<()> {
-        use crate::exchange::ExchangeState;
-        let temporary = tempfile::tempdir().unwrap();
-        let mut store = SqliteStore::open(temporary.path()).unwrap();
-        store.save_session(&session("session", "D:/work")).unwrap();
-        {
-            return verify_indexed_recovery_preserves_waiting(&mut store);
-        }
-    }
-
-    fn verify_indexed_recovery_preserves_waiting(store: &mut SqliteStore) -> Result<()> {
-        use crate::exchange::ExchangeState;
-        use crate::question::{QuestionContent, QuestionDelivery, QuestionId, QuestionRequirement};
-
-        store.lock_session("session", "replacement")?;
-        let mut active = running_exchange("1");
-        active.observe_blocker("approval:recovery".into(), true, 70);
-        store.save_event_exchange_opening(&active)?;
-        let address = crate::storage::test::indexed_turn_address(&active, "1");
-        seed_event_turn_request(store, &address.scope, 30)?;
-        let mut waiting = running_exchange("2");
-        waiting.ordinal = 2;
-        waiting.pause(30);
-        store.save_event_exchange_opening(&waiting)?;
-        let transaction = store.connection.transaction()?;
-        event_questions::open(
-            &transaction,
-            "session",
-            &waiting.id,
-            &QuestionId::try_from("waiting-question".to_owned())?,
-            &event_questions::Opening {
-                task_id: None,
-                phase: None,
-                requirement: QuestionRequirement::Required,
-                delivery: QuestionDelivery::Message,
-                content: QuestionContent {
-                    revision: 1,
-                    header: "Scope".into(),
-                    question: "Which part?".into(),
-                    options: Vec::new(),
-                },
-            },
-            31,
-        )?;
-        transaction.commit()?;
-
-        let turn_finished_count = |store: &SqliteStore| -> Result<i64> {
-            Ok(store.connection.query_row(
-                "SELECT count(*) FROM session_event WHERE turn_id = ?1 AND kind = 'turn_finished'",
-                [address.scope.turn_id.as_str()],
-                |row| row.get(0),
-            )?)
-        };
-        store.connection.execute_batch(
-            "CREATE TEMP TRIGGER fail_recovery BEFORE UPDATE ON exchange
-             WHEN NEW.id = 1 AND NEW.state = 2
-             BEGIN SELECT RAISE(ABORT, 'mock recovery commit failure'); END;",
-        )?;
-        let error = store.interrupt_detached_execution("session").unwrap_err();
-        assert!(format!("{error:#}").contains("mock recovery commit failure"));
-        assert_eq!(turn_finished_count(store)?, 0);
-        let retained = store
-            .load_exchange(&active.id)?
-            .context("active exchange was lost")?;
-        assert_eq!(retained.state(), ExchangeState::Running);
-        assert_eq!(retained.elapsed(90_000), 60);
-
-        store
-            .connection
-            .execute_batch("DROP TRIGGER fail_recovery")?;
-        store.interrupt_detached_execution("session")?;
-        let interrupted = store
-            .load_exchange(&active.id)?
-            .context("recovery lost its exchange")?;
-        assert_eq!(interrupted.state(), ExchangeState::Finalizing);
-        assert_eq!(interrupted.elapsed(90_000), 60);
-        let parked = store
-            .load_exchange(&waiting.id)?
-            .context("recovery lost the parked exchange")?;
-        assert_eq!(parked.state(), ExchangeState::Running);
-        assert!(parked.awaiting_input());
-        assert_eq!(parked.elapsed(90_000), 20);
-        assert_eq!(turn_finished_count(store)?, 1);
-
-        let snapshot = serde_json::to_value(store.list_exchange("session")?)?;
-        store.interrupt_detached_execution("session")?;
-        assert_eq!(
-            serde_json::to_value(store.list_exchange("session")?)?,
-            snapshot
-        );
-        assert_eq!(turn_finished_count(store)?, 1);
-        Ok(())
-    }
-
-    /// No provider survives recovery, so every detached branch settles waiting steering, and a
-    /// late acknowledgement of a retained finalizing exchange cannot wait again.
-    #[test]
-    fn recovery_settles_steering_awaiting_consumption() {
-        use crate::exchange::{ExchangeOutcome, ExchangeState, InputConsumption, InputIntent};
-        let temporary = tempfile::tempdir().unwrap();
-        let mut store = SqliteStore::open(temporary.path()).unwrap();
-        store.save_session(&session("session", "D:/work")).unwrap();
-        // Indexed recovery is covered by indexed_recovery_settles_steering_before_finalization.
-        {
-            return;
-        }
-    }
-
-    /// A primary exchange that captured its baseline stays finalizing through recovery, so the
-    /// next owner captures its closing checkpoint. An exchange without a baseline has nothing
-    /// to compare, and no finalizer settles a child exchange, so both finish at once.
-    #[test]
-    fn recovery_defers_a_baselined_exchange_to_finalization() {
-        use crate::exchange::{ExchangeOutcome, ExchangeState};
-        use crate::turn::{TurnOutcome, TurnState};
-        let temporary = tempfile::tempdir().unwrap();
-        let mut store = SqliteStore::open(temporary.path()).unwrap();
-        {
-            verify_indexed_checkpoint_recovery(&mut store).unwrap();
-            return;
-        }
-    }
-
-    fn verify_indexed_checkpoint_recovery(store: &mut SqliteStore) -> Result<()> {
-        use crate::exchange::{ExchangeOutcome, ExchangeState};
-        use crate::turn::{TurnOutcome, TurnState};
-
-        store.save_session(&session("session", "D:/work"))?;
-        store.lock_session("session", "replacement")?;
-        let mut exchange = running_exchange("1");
-        store.save_event_exchange_opening(&exchange)?;
-        let baseline = CheckpointRecord {
-            id: "baseline".into(),
-            session_id: exchange.session_id.clone(),
-            workspace: "D:/work".into(),
-            head: "UNBORN".into(),
-            tree: None,
-            retained: None,
-            file: Vec::new(),
-            deleted: Vec::new(),
-            checkout: Default::default(),
-            excluded: Default::default(),
-            created_at_ms: 24,
-        };
-        let baseline_id =
-            store.save_initial_checkpoint(&baseline, &exchange, "checkpoint-recovery")?;
-        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
-        seed_checkpoint_turn_start(store, &mut exchange, &address, 30)?;
-        store.recover_event_work("session", 90_000)?;
-        let recovered = store
-            .load_exchange(&exchange.id)?
-            .context("missing recovered exchange")?;
-        assert_eq!(recovered.state(), ExchangeState::Finalizing);
-        assert_eq!(
-            recovered.finalization_outcome(),
-            Some(ExchangeOutcome::Interrupted)
-        );
-        assert_eq!(recovered.completed_at_ms(), None);
-        assert_eq!(recovered.execution_started_at_ms(), None);
-        assert_eq!(recovered.elapsed(90_000), 20);
-        assert_eq!(
-            recovered.checkpoint_before.as_deref(),
-            Some(baseline_id.as_str())
-        );
-        assert!(recovered.checkpoint_after.is_none());
-        assert_eq!(
-            recovered.turn[0].state(),
-            TurnState::Finished {
-                outcome: TurnOutcome::Interrupted
-            }
-        );
-        let snapshot = serde_json::to_value(recovered)?;
-        store.recover_event_work("session", 180_000)?;
-        assert_eq!(
-            serde_json::to_value(
-                store
-                    .load_exchange(&exchange.id)?
-                    .context("lost recovered exchange")?
-            )?,
-            snapshot,
-        );
-        Ok(())
     }
 }

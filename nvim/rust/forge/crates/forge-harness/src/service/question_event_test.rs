@@ -11,7 +11,7 @@ pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<Sessi
     Ok((root, controller))
 }
 
-/// Create an unfinished, persisted source for a local waiting question.
+/// Admit an unfinished root exchange to the live presentation used by question intake.
 pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, String)> {
     let (root, controller) = controller_fixture().await?;
     let session = controller.observer.session_id();
@@ -59,31 +59,60 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
     };
     let mut store = SqliteStore::open(&controller.data_root)?;
-    {
-        store.save_event_exchange_opening(&exchange)?;
-    }
-    Ok((root, controller, exchange.id))
+    store.save_event_exchange_opening(&exchange)?;
+    let id = exchange.id.clone();
+    controller
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("question fixture presentation unavailable"))?
+        .update_live(
+            Some(exchange),
+            crate::session::state_machine::SessionPhase::Idle,
+            false,
+        )?;
+    Ok((root, controller, id))
 }
 
 fn settle_fixture(controller: &SessionController, exchange_id: &str) -> Result<()> {
     let mut store = SqliteStore::open(&controller.data_root)?;
-    {
-        let mut exchange = store
-            .load_exchange(exchange_id)?
-            .context("missing question fixture exchange")?;
-        let now = crate::provider::retry::now_ms();
-        let outcome = crate::exchange::ExchangeOutcome::Interrupted;
-        exchange.begin_finalization(outcome, now)?;
-        store.save_event_finalization(&exchange, now)?;
-        exchange.finish(outcome, now)?;
-        store.save_event_exchange_close(&exchange)?;
-    }
+    let exchange = store
+        .load_exchange(exchange_id)?
+        .context("missing question fixture exchange")?;
+    close_fixture_exchange(
+        controller,
+        &mut store,
+        exchange,
+        crate::exchange::ExchangeOutcome::Interrupted,
+    )
+}
+
+fn close_fixture_exchange(
+    controller: &SessionController,
+    store: &mut SqliteStore,
+    mut exchange: crate::exchange::Exchange,
+    outcome: crate::exchange::ExchangeOutcome,
+) -> Result<()> {
+    let now = crate::provider::retry::now_ms();
+    exchange.begin_finalization(outcome, now)?;
+    store.save_event_finalization(&exchange, now)?;
+    exchange.finish(outcome, now)?;
+    store.save_event_exchange_close(&exchange)?;
+    controller
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("question fixture presentation unavailable"))?
+        .update_live(
+            Some(exchange),
+            crate::session::state_machine::SessionPhase::Idle,
+            false,
+        )?;
     Ok(())
 }
 
 #[tokio::test]
 async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let (_root, controller, exchange_id) = fixture().await?;
     let session = controller.observer.session_id();
     let ids = controller.questions.ask(
@@ -111,11 +140,7 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
             },
         })?;
     controller.questions.admitted("automatic-answer")?;
-    let mut store = SqliteStore::open(&controller.data_root)?;
-    {
-        settle_fixture(&controller, &exchange_id)?;
-    }
-    drop(store);
+    settle_fixture(&controller, &exchange_id)?;
     let script = controller
         .provider_handle()
         .mock_response_control()
@@ -138,14 +163,36 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
         while output.recv().await?.is_some() {}
         Ok::<(), anyhow::Error>(())
     });
+    {
+        let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+        let connection = crate::storage::test::fixture_connection(&history);
+        connection.flush_prepared_statement_cache();
+        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "exchange",
+                column_name: "opening_stream_id",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+    }
     controller.attach_input(&sink).await?;
-    script
+    let continued = script
         .dispatch(session, MockResponseCommand::Wait { id: id.clone() })
         .await?;
-    let admitted = controller
-        .coordinator
-        .submissions
-        .owns(&format!("question-continuation:{exchange_id}"))?;
+    assert!(
+        continued["prompt"]
+            .as_str()
+            .is_some_and(|prompt| prompt.contains("Clarify the workspace"))
+    );
+    {
+        let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+        crate::storage::test::fixture_connection(&history)
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    }
+    let admitted = crate::input::has_admitted_input(
+        &controller.coordinator.submissions,
+        &format!("question-continuation:{exchange_id}"),
+    )?;
     script
         .dispatch(session, MockResponseCommand::Release { id })
         .await?;
@@ -168,7 +215,13 @@ async fn explicit_question_continue_dispatches_without_entering_the_user_queue()
     let (_root, controller, exchange_id) = fixture().await?;
     let session = controller.observer.session_id();
     let mut store = SqliteStore::open(&controller.data_root)?;
-    save_question_set(&mut store, &exchange_id, true)?;
+    let source = save_question_set(&controller, &mut store, &exchange_id)?;
+    close_fixture_exchange(
+        &controller,
+        &mut store,
+        source,
+        crate::exchange::ExchangeOutcome::Complete,
+    )?;
     store.answer_question_command(
         session,
         &json!({
@@ -201,13 +254,23 @@ async fn explicit_question_continue_dispatches_without_entering_the_user_queue()
         input_control: InputControl::AtExecution,
     };
     let outcome = controller.execute_command(operation, &sink).await?;
-    let CommandOutcome::Task(TaskCommandOutcome::Continued { input, .. }) = outcome.outcome else {
+    let CommandOutcome::Task(TaskCommandOutcome::Continued { input, scope, .. }) = outcome.outcome
+    else {
         anyhow::bail!(
             "question continuation did not start a provider turn: {:?}",
             outcome.outcome
         );
     };
-    assert!(!controller.coordinator.submissions.owns(input.as_str())?);
+    assert!(!crate::input::has_admitted_input(
+        &controller.coordinator.submissions,
+        input.as_str()
+    )?);
+    assert_ne!(scope.exchange_id.as_str(), exchange_id);
+    let retained = SqliteStore::read_only(&controller.data_root)?
+        .load_exchange(&exchange_id)?
+        .context("missing completed question source after continuation")?;
+    assert_eq!(retained.state(), crate::exchange::ExchangeState::Complete);
+    assert!(retained.elicitation().is_none());
     controller.finish_exchange_owner().await?;
     reader.abort();
     Ok(())
@@ -220,9 +283,9 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
     let (_root, controller, exchange_id) = fixture().await?;
     let session = controller.observer.session_id();
     save_question_set(
+        &controller,
         &mut SqliteStore::open(&controller.data_root)?,
         &exchange_id,
-        false,
     )?;
     let script = controller
         .provider_handle()
@@ -278,7 +341,10 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
             },
         )
         .await?;
-    assert!(!controller.coordinator.submissions.owns("clarify-input")?);
+    assert!(!crate::input::has_admitted_input(
+        &controller.coordinator.submissions,
+        "clarify-input"
+    )?);
     script
         .dispatch(session, MockResponseCommand::Release { id: hold_id })
         .await?;
@@ -289,9 +355,17 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
     Ok(())
 }
 
-fn save_question_set(store: &mut SqliteStore, exchange_id: &str, settled: bool) -> Result<()> {
-    let mut source = store
-        .load_exchange(exchange_id)?
+fn save_question_set(
+    controller: &SessionController,
+    store: &mut SqliteStore,
+    exchange_id: &str,
+) -> Result<crate::exchange::Exchange> {
+    let mut source = controller
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("question fixture presentation unavailable"))?
+        .live_exchange(exchange_id)
+        .cloned()
         .context("missing question source")?;
     source.set_awaiting_input(true);
     source.set_elicitation(Some(crate::plan::PlanElicitation::new(
@@ -302,13 +376,17 @@ fn save_question_set(store: &mut SqliteStore, exchange_id: &str, settled: bool) 
         }))?,
     )));
     store.save_interaction_question(&source, 2)?;
-    if settled {
-        source.finish(crate::exchange::ExchangeOutcome::Complete, 3)?;
-        {
-            store.save_event_exchange_close(&source)?;
-        }
-    }
-    Ok(())
+    controller
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("question fixture presentation unavailable"))?
+        .replace_owned_exchange(
+            source.clone(),
+            crate::session::state_machine::SessionPhase::Idle,
+            false,
+            None,
+        )?;
+    Ok(source)
 }
 
 /// Capture the real owner event handle and task authority used by a tool callback.
@@ -416,7 +494,9 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
         answer["answers"][0]["resolution"]["answer"]["text"],
         "Workspace"
     );
-    assert!(controller.questions.outbox()?.is_empty());
+    let outbox = controller.questions.outbox()?;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].id, "fast-answer");
     assert!(
         controller
             .coordinator

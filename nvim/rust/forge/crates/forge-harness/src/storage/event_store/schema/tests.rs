@@ -1,200 +1,97 @@
 use super::*;
 use crate::storage::{database::HistoryConnection, preferences, state};
+use std::path::Path;
 
-const VERSION: u32 = 109;
+const VERSION: u32 = 110;
 
 #[test]
-fn planned_visibility_and_recovery_reads_use_indexed_seeks() -> Result<()> {
-    let mut connection = Connection::open_in_memory()?;
-    initialize(&mut connection, VERSION)?;
+fn detached_and_explicit_reads_seek_by_entity_owner() -> Result<()> {
+    let connection = history_database()?;
     for (query, index) in [
-        ("SELECT opened.event_id, opened.exchange_id FROM session_event AS opened
-          WHERE opened.session_id = 'source' AND opened.kind = 'exchange_opened' AND opened.event_id <= 100
-            AND NOT EXISTS (
-                SELECT 1 FROM session_event AS retired
-                WHERE retired.exchange_id = opened.exchange_id AND retired.kind = 'exchange_rolled_back'
-                  AND retired.event_id <= 100
-            )
-          ORDER BY opened.event_id DESC LIMIT 1", "event_exchange_opened"),
-        ("SELECT event_id, kind FROM session_event
-          WHERE session_id = 'source' AND event_id <= 100
-            AND kind IN ('exchange_opened', 'compaction_started', 'compaction_finished', 'task_timeline')
-            AND (kind = 'exchange_opened' OR exchange_id IS NULL)
-          ORDER BY event_id DESC LIMIT 21", "event_transcript_root"),
-        ("SELECT kind, occurred_at_ms, details FROM session_event
-          WHERE session_id = 'source' AND exchange_id = 1 AND event_id <= 100
-            AND kind IN ('exchange_started', 'exchange_finalizing', 'exchange_closed')
-          ORDER BY event_id DESC LIMIT 1", "event_exchange_phase"),
-        ("SELECT id FROM exchange WHERE session_id = 'source' AND opening_prompt_id = 2
-          ORDER BY opened_at_ms, id", "exchange_opening_prompt"),
-        ("SELECT details FROM session_event
-          WHERE session_id = 'source' AND kind = 'session_context_usage'
-            AND kind IN ('session_context_usage', 'session_auto_compaction')
-          ORDER BY event_id DESC LIMIT 1", "event_session_observation"),
-        ("SELECT item_id FROM session_event WHERE session_id = 'source' AND exchange_id IS NULL
-           AND json_extract(details, '$.thread_id') = 'thread'
-           AND kind IN ('compaction_started', 'compaction_finished')
-           ORDER BY event_id DESC LIMIT 1", "event_root_compaction"),
-        ("SELECT event_id, turn_id FROM session_event
-          WHERE exchange_id = 1 AND session_id = 'source'
-              AND kind = 'turn_requested' AND event_id <= 100
-          ORDER BY event_id DESC LIMIT 1", "event_turn_requested|event_exchange_kind"),
-        ("SELECT json_extract(details, '$.access_label') FROM session_event
-          WHERE session_id = 'source' AND exchange_id = 1 AND event_id <= 100
-            AND kind = 'turn_timing' AND json_extract(details, '$.native_started_at_ms') IS NOT NULL
-          ORDER BY event_id LIMIT 1", "event_exchange_native_start|event_exchange_kind"),
-        ("SELECT details FROM session_event WHERE exchange_id = 1 AND session_id = 'session'
-            AND kind = 'turn_restart_access' AND CAST(json_extract(details, '$.start_event_id') AS INTEGER) <= 100
-          ORDER BY CAST(json_extract(details, '$.start_event_id') AS INTEGER) DESC LIMIT 21", "event_exchange_restart_access"),
-        ("SELECT event_id, details, stream_id FROM session_event
-          WHERE exchange_id = 1 AND session_id = 'source' AND event_id <= 100
-              AND COALESCE(source_event_id, event_id) BETWEEN 11 AND 100
-              AND (COALESCE(source_event_id, event_id),
-                  source_relative_position,
-                  event_id) < (100, 1, 100)
-              AND (kind IN ('message_opened', 'commentary_opened', 'tool_opened', 'steering_confirmed', 'steering_unconfirmed', 'steering_adopted',
-                  'question_opened', 'question_positioned', 'check_started', 'check_finished', 'compaction_started', 'compaction_finished', 'task_timeline',
-                  'instruction_read', 'skill_read', 'implementation_report_recorded', 'delegation')
-                  OR (kind IN ('plan_lifecycle', 'plan_amendment_submitted') AND stream_id IS NOT NULL))
-          ORDER BY COALESCE(source_event_id, event_id) DESC,
-              source_relative_position DESC,
-              event_id DESC LIMIT 21", "event_display"),
-        ("SELECT event_id, kind FROM session_event
-          WHERE exchange_id = 1 AND event_id <= 100
-            AND COALESCE(source_event_id, event_id) BETWEEN 11 AND 99
-            AND (COALESCE(source_event_id, event_id),
-                source_relative_position,
-                event_id) < (99, 1, 99)
-            AND (kind IN ('commentary_opened', 'steering_confirmed', 'question_opened', 'question_positioned', 'turn_requested', 'implementation_report_recorded', 'delegation')
-                OR (kind IN ('plan_lifecycle', 'plan_amendment_submitted') AND stream_id IS NOT NULL))
-          ORDER BY COALESCE(source_event_id, event_id) DESC,
-              source_relative_position DESC,
-              event_id DESC LIMIT 1", "event_group_boundary"),
-        ("SELECT event_id, kind FROM session_event WHERE exchange_id = 1 AND session_id = 'source'
-          AND (kind IN ('message_opened', 'commentary_opened', 'tool_opened', 'delegation',
-                'steering_confirmed', 'steering_unconfirmed', 'steering_adopted', 'compaction_started',
-                'compaction_finished', 'instruction_read', 'skill_read', 'implementation_report_recorded')
-               OR (kind IN ('prompt_accepted', 'plan_lifecycle', 'plan_amendment_submitted') AND stream_id IS NOT NULL))
-          ORDER BY COALESCE(source_event_id, event_id) DESC,
-              source_relative_position DESC,
-              event_id DESC LIMIT 1", "event_exchange_source_tail"),
-        ("SELECT stream_id FROM session_event
-          WHERE session_id = 'source' AND item_id = 'tool' AND kind = 'tool_output'
-          ORDER BY event_id DESC LIMIT 1", "event_tool_output"),
-        ("SELECT EXISTS(SELECT 1 FROM session_event AS result
-          WHERE exchange_id = (SELECT exchange_id FROM session_event WHERE event_id = 1)
-            AND session_id = (SELECT session_id FROM session_event WHERE event_id = 1)
-            AND item_id = 'run' AND kind = 'check_result_delivered'
-            AND source_event_id > 6
-            AND source_event_id < 9
-            AND CAST(json_extract(details, '$.acknowledgement_event_id') AS INTEGER) <= 10)", "event_check_result_delivery"),
-        ("SELECT event_id FROM session_event
-          WHERE session_id = 'source' AND item_id = 'notice'
-            AND kind = 'task_timeline_retired' AND event_id <= 100 LIMIT 1", "event_task_notice_retired"),
-        ("SELECT event_id FROM session_event WHERE session_id = 'source'
-           AND kind IN ('task_timeline', 'task_timeline_retired', 'task_terminal_disposition')
-          ORDER BY event_id DESC LIMIT 1", "event_task_notice_change"),
-        ("SELECT item_id, kind FROM session_event WHERE session_id = 'source' AND event_id > 100
-           AND kind IN ('task_timeline', 'task_timeline_retired', 'task_terminal_disposition')", "event_task_notice_change"),
-        ("SELECT item_id FROM session_event WHERE session_id = 'source' AND exchange_id = 1
-           AND exchange_id IS NOT NULL AND kind = 'task_timeline'", "event_task_notice_owner|event_exchange_kind"),
-        ("SELECT details FROM session_event WHERE session_id = 'source' AND item_id = 'notice'
-           AND kind = 'task_timeline' ORDER BY event_id DESC LIMIT 1", "event_task_notice_item"),
-        ("SELECT details FROM session_event
-          WHERE session_id = 'source' AND item_id = 'decision'
-            AND kind = 'task_terminal_disposition' AND event_id <= 100
-          ORDER BY event_id DESC LIMIT 1", "event_task_terminal_disposition"),
-        ("SELECT EXISTS (SELECT 1 FROM session_event AS observed
-          WHERE observed.session_id = 'source' AND observed.exchange_id = 1 AND observed.exchange_id IS NOT NULL
-            AND observed.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-            AND json_extract(observed.details, '$.state') IN ('running', 'completed')
-            AND observed.event_id = (SELECT latest.event_id FROM session_event AS latest
-                WHERE latest.session_id = 'source' AND latest.item_id = observed.item_id
-                  AND latest.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                ORDER BY latest.event_id DESC LIMIT 1))", "event_exchange_compaction"),
-        ("SELECT character_offset FROM content_chunk WHERE stream_id = 'stream' AND character_offset <= 100
-          ORDER BY character_offset DESC LIMIT 1", "content_chunk_character"),
-        ("SELECT id FROM exchange WHERE session_id = 'source' AND state IN (0, 1, 2)",
-            "exchange_session_state"),
+        (
+            "SELECT id FROM exchange WHERE session_id = 'source' AND state IN (0, 1)",
+            "exchange_session_state",
+        ),
+        (
+            "SELECT id FROM exchange WHERE assigning_exchange_id = 5 AND state = 1
+             ORDER BY opened_at_ms, id",
+            "exchange_assigning",
+        ),
+        (
+            "SELECT id FROM turn WHERE exchange_id = 1 AND state = 1 ORDER BY id",
+            "turn_exchange_state",
+        ),
+        (
+            "SELECT id FROM tool_call WHERE exchange_id = 1 AND outcome IS NULL ORDER BY id",
+            "tool_call_exchange_outcome",
+        ),
+        (
+            "SELECT id FROM tool_call WHERE session_id = 'source' AND background = 1 AND outcome IS NULL",
+            "tool_call_background_owner",
+        ),
+        (
+            "SELECT id FROM question WHERE exchange_id = 1 AND state = 0 ORDER BY id",
+            "question_exchange_state",
+        ),
+        (
+            "SELECT id, recipient_session_id, payload FROM pending_messages
+             WHERE recipient_session_id = 'source' ORDER BY rowid",
+            "pending_messages_recipient",
+        ),
+        (
+            "SELECT command_id FROM command_receipt
+             WHERE session_id = 'source' AND state = 'committed' AND acceptance_key = 'accepted'",
+            "command_receipt_committed_acceptance",
+        ),
+        (
+            "SELECT id FROM plan_execution WHERE plan_id = 'plan' ORDER BY created_at_ms, id",
+            "plan_execution_plan_created",
+        ),
     ] {
-        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
-        let steps: Vec<String> = statement.query_map([], |row| row.get(3))?
-            .collect::<rusqlite::Result<_>>()?;
-        assert!(
-            index.split('|').any(|name| steps.iter().any(|step| step.contains(name))),
-            "expected {index}, got {steps:?}",
-        );
-        assert!(steps.iter().all(|step| !step.contains("USE TEMP B-TREE")), "unexpected sort for {index}: {steps:?}");
+        assert_indexed(&connection, query, index)?;
     }
     Ok(())
 }
 
 #[test]
 fn older_and_newer_databases_keep_their_version() -> Result<()> {
-    for existing_version in [108, 110] {
+    for existing_version in [109, 111] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
         connection.pragma_update(None, "user_version", existing_version)?;
+        let expected = schema_objects(&connection)?;
         let message = format!("schema version {existing_version} is incompatible");
-        for open in [
-            HistoryConnection::open_attaching(root, preferences::attach),
-            HistoryConnection::read_only(root),
-        ] {
-            let error = open.err().context("incompatible history was admitted")?;
-            assert!(error.to_string().contains(&message), "{error}");
-        }
+        assert_rejects_both_open_modes(root, &message)?;
         let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         assert_eq!(version, existing_version);
+        assert_eq!(schema_objects(&connection)?, expected);
     }
     Ok(())
 }
 
 #[test]
-fn event_ids_remain_increasing_after_cleanup() -> Result<()> {
-    let mut connection = Connection::open_in_memory()?;
-    initialize(&mut connection, VERSION)?;
-    connection.execute_batch(
-        "INSERT INTO session (
-            id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms
-         ) VALUES ('source', '/workspace', 'Source', 0, 'mock', '{}', 0, 0, 0);
-         INSERT INTO session_event (session_id, kind, occurred_at_ms)
-         VALUES ('source', 'session_created', 0);",
-    )?;
-    let initial = connection.last_insert_rowid();
-    connection.execute_batch(
-        "DELETE FROM session_event;
-         INSERT INTO session_event (session_id, kind, occurred_at_ms)
-         VALUES ('source', 'session_updated', 0);",
-    )?;
-    assert!(connection.last_insert_rowid() > initial);
-    Ok(())
-}
-
-#[test]
 fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() -> Result<()> {
-    for table in ["content_chunk", "exchange_summary", "session_recovery"] {
+    for (statement, table) in [
+        ("DROP TABLE pending_messages", "pending_messages"),
+        (
+            "DROP TABLE pending_messages;
+             CREATE TABLE pending_messages (id TEXT PRIMARY KEY, payload TEXT)",
+            "pending_messages",
+        ),
+        ("ALTER TABLE subagent DROP COLUMN instructions", "subagent"),
+        ("ALTER TABLE exchange DROP COLUMN close_cause", "exchange"),
+        ("ALTER TABLE turn DROP COLUMN provider_boundary_id", "turn"),
+    ] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
-        connection.execute_batch(&format!("DROP TABLE {table}"))?;
-        for replacement in [
-            String::new(),
-            format!("CREATE TABLE {table} (incomplete TEXT)"),
-        ] {
-            connection.execute_batch(&replacement)?;
-            for open in [
-                HistoryConnection::open_attaching(root, preferences::attach),
-                HistoryConnection::read_only(root),
-            ] {
-                let error = open.err().context("incompatible history was admitted")?;
-                assert!(
-                    error
-                        .to_string()
-                        .contains(&format!("Required table {table}"))
-                );
-            }
-        }
+        connection.execute_batch(statement)?;
+        let expected = schema_objects(&connection)?;
+        assert_rejects_both_open_modes(root, &format!("Required table {table}"))?;
+        let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, VERSION, "{statement}");
+        assert_eq!(schema_objects(&connection)?, expected, "{statement}");
     }
     Ok(())
 }
@@ -204,38 +101,38 @@ fn matching_version_rejects_a_missing_index_on_both_open_modes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
-    connection.execute_batch("DROP INDEX prompt_recall")?;
-    for open in [
-        HistoryConnection::open_attaching(root, preferences::attach),
-        HistoryConnection::read_only(root),
-    ] {
-        let error = open.err().context("incompatible history was admitted")?;
-        assert!(
-            error.to_string().contains("Required index prompt_recall"),
-            "{error}",
-        );
-    }
-    Ok(())
+    connection.execute_batch("DROP INDEX pending_messages_recipient")?;
+    assert_rejects_both_open_modes(root, "Required index pending_messages_recipient")
 }
 
 #[test]
 fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let older = state::StateLease::open_version(root, 108)?;
-    let older_directory = state::version_directory(root, 108);
+    let older = state::StateLease::open_version(root, 109)?;
+    let older_directory = state::version_directory(root, 109);
     let older_database = older_directory.join("state.sqlite3");
     #[expect(
         clippy::disallowed_methods,
-        reason = "create a retired version marker without the retired store implementation"
+        reason = "create a retired history fixture without the retired store implementation"
     )]
     let marker = Connection::open(&older_database)?;
-    marker.pragma_update(None, "user_version", 108)?;
+    marker.pragma_update(None, "application_id", APPLICATION_ID)?;
+    marker.pragma_update(None, "user_version", 109)?;
+    marker.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY);
+         INSERT INTO session VALUES ('retired-session');",
+    )?;
     drop(marker);
     let older_contents = std::fs::read(&older_database)?;
+    let older_plan = older_directory.join("plan-workspaces/retired-session/draft/docs");
+    std::fs::create_dir_all(&older_plan)?;
+    let older_plan = older_plan.join("overview.md");
+    std::fs::write(&older_plan, "Retained plan")?;
     preferences::host_set(root, "shared-setting", &"retained")?;
+
     let current = HistoryConnection::open_attaching(root, preferences::attach)?;
-    assert_eq!(state::database(root), root.join("state/v109/state.sqlite3"));
+    assert_eq!(state::database(root), root.join("state/v110/state.sqlite3"));
     let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, VERSION);
     let session_count: i64 =
@@ -249,11 +146,21 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
             .any(|failure| failure.path == older_directory)
     );
     assert_eq!(std::fs::read(&older_database)?, older_contents);
+    assert_eq!(std::fs::read_to_string(&older_plan)?, "Retained plan");
 
     drop(older);
     let report = state::clear(root)?;
     assert!(report.removed.contains(&older_directory));
+    assert!(!older_directory.exists());
     assert!(state::database(root).is_file());
+    assert!(root.join("settings.db").is_file());
+    let settings_tables: i64 = current.query_row(
+        "SELECT count(*) FROM preferences.sqlite_schema
+         WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(settings_tables, 9);
     let shared: String = current.query_row(
         "SELECT payload FROM preferences.host_preference WHERE name = 'shared-setting'",
         [],
@@ -264,7 +171,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
 }
 
 #[test]
-fn v109_declares_the_required_history_store() -> Result<()> {
+fn v110_declares_exactly_the_entity_history_tables() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let writer = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -272,7 +179,7 @@ fn v109_declares_the_required_history_store() -> Result<()> {
     let connection = HistoryConnection::read_only(root)?;
     let tables = connection
         .prepare(
-            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'
              ORDER BY name",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -287,6 +194,7 @@ fn v109_declares_the_required_history_store() -> Result<()> {
             "checklist",
             "checklist_item",
             "checkpoint",
+            "command_receipt",
             "compaction",
             "content_chunk",
             "exchange",
@@ -295,14 +203,15 @@ fn v109_declares_the_required_history_store() -> Result<()> {
             "fork",
             "instruction_read",
             "notice",
+            "pending_messages",
             "plan",
+            "plan_execution",
             "prompt",
             "question",
             "question_message",
+            "question_operation",
             "question_option",
             "session",
-            "session_event",
-            "session_recovery",
             "skill_read",
             "steer",
             "subagent",
@@ -310,23 +219,39 @@ fn v109_declares_the_required_history_store() -> Result<()> {
             "turn",
         ],
     );
+
+    let retired_columns: Vec<(String, String)> = connection
+        .prepare(
+            "SELECT history.name, field.name FROM main.sqlite_schema AS history
+             JOIN pragma_table_info(history.name) AS field WHERE history.type = 'table'
+               AND field.name IN ('timeline_snapshot_artifact_id', 'opening_source_event_id',
+                                  'source_event_id', 'source_relative_position',
+                                  'introduction_event_id', 'response_source_event_id')",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert!(retired_columns.is_empty(), "{retired_columns:?}");
     Ok(())
 }
 
 #[test]
-fn v108_accepts_a_future_enum_code_and_checks_ownership() -> Result<()> {
-    let connection = v108_connection()?;
+fn entity_rows_enforce_ownership_and_accept_future_enum_codes() -> Result<()> {
+    let connection = history_database()?;
     connection.execute_batch(
         "INSERT INTO session (
             id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms
-         ) VALUES ('source', '/workspace', 'Source', 256, 'mock', '{}', 0, 0, 0);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_source_event_id, opening_kind)
-         VALUES (1, 'source', 0, 0, 1, 0), (2, 'source', 0, 1, 2, 0);
+         ) VALUES ('source', '/workspace', 'Source', 256, 'mock', '{}', 0, 0, 0),
+                  ('another', '/workspace', 'Another owner', 0, 'mock', '{}', 0, 0, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (1, 'source', 0, 0, 0), (2, 'another', 0, 1, 0), (3, 'source', 0, 1, 0);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
          VALUES (1, 1, 'mock', 0, 0);",
     )?;
-    let stored_code: i64 =
-        connection.query_row("SELECT session_type FROM session", [], |row| row.get(0))?;
+    let stored_code: i64 = connection.query_row(
+        "SELECT session_type FROM session WHERE id = 'source'",
+        [],
+        |row| row.get(0),
+    )?;
     assert_eq!(stored_code, 256);
     for statement in [
         "UPDATE session SET session_type = -1",
@@ -334,24 +259,27 @@ fn v108_accepts_a_future_enum_code_and_checks_ownership() -> Result<()> {
         "UPDATE session SET session_type = 4",
         "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
          VALUES ('source', 0, 0, 3)",
-        "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms)
-         VALUES ('source', 2, 1, 'turn_requested', 0)",
-        "INSERT INTO session_event (session_id, turn_id, kind, occurred_at_ms)
-         VALUES ('source', 1, 'turn_requested', 0)",
+        "INSERT INTO notice (session_id, exchange_id, turn_id, display_at_ms, kind, heading)
+         VALUES ('source', 3, 1, 0, 1, 'wrong exchange for turn')",
+        "INSERT INTO notice (session_id, exchange_id, display_at_ms, kind, heading)
+         VALUES ('source', 2, 0, 1, 'wrong session for exchange')",
+        "INSERT INTO notice (session_id, turn_id, display_at_ms, kind, heading)
+         VALUES ('source', 1, 0, 1, 'missing exchange')",
+        "INSERT INTO pending_messages VALUES ('pending', 'missing', X'12')",
     ] {
         let error = connection.execute_batch(statement).unwrap_err();
         assert_eq!(
             error.sqlite_error_code(),
             Some(rusqlite::ErrorCode::ConstraintViolation),
-            "{statement}",
+            "{statement}"
         );
     }
     Ok(())
 }
 
 #[test]
-fn v108_cascades_prompt_paths_without_reusing_prompt_identity() -> Result<()> {
-    let connection = v108_connection()?;
+fn prompt_ids_increase_after_deletion_and_cascade_attachments() -> Result<()> {
+    let connection = history_database()?;
     connection.execute_batch(
         "INSERT INTO session (
             id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms
@@ -376,23 +304,23 @@ fn v108_cascades_prompt_paths_without_reusing_prompt_identity() -> Result<()> {
 }
 
 #[test]
-fn v108_reads_display_rows_and_recall_in_index_order() -> Result<()> {
-    let connection = v108_connection()?;
+fn saved_display_rows_and_prompt_recall_use_index_order() -> Result<()> {
+    let connection = history_database()?;
     for (query, index) in [
         (
-            "SELECT id FROM exchange WHERE session_id = 'source' AND opening_source_event_id < 50
-             ORDER BY opening_source_event_id DESC LIMIT 20",
+            "SELECT id FROM exchange WHERE session_id = 'source' AND (opened_at_ms, id) < (50, 6)
+             ORDER BY opened_at_ms DESC, id DESC LIMIT 20",
             "exchange_session_opening",
         ),
         (
             "SELECT item_id, title FROM tool_call WHERE exchange_id = 1
-             ORDER BY source_event_id, source_relative_position, introduction_event_id",
+             ORDER BY display_at_ms, id",
             "tool_call_exchange_position",
         ),
         (
             "SELECT heading FROM notice WHERE session_id = 'source'
              AND exchange_id IS NULL AND retired_at_ms IS NULL
-             ORDER BY source_event_id, source_relative_position, introduction_event_id",
+             ORDER BY display_at_ms, id",
             "notice_session_position",
         ),
         (
@@ -400,25 +328,41 @@ fn v108_reads_display_rows_and_recall_in_index_order() -> Result<()> {
             "prompt_recall",
         ),
     ] {
-        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
-        let steps = statement
-            .query_map([], |row| row.get::<_, String>(3))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert!(
-            steps.iter().any(|step| step.contains(index)),
-            "expected {index}, got {steps:?}",
-        );
-        assert!(
-            steps.iter().all(|step| !step.contains("USE TEMP B-TREE")),
-            "unexpected sort for {index}: {steps:?}",
-        );
+        assert_indexed(&connection, query, index)?;
     }
     Ok(())
 }
 
-fn v108_connection() -> Result<Connection> {
+fn history_database() -> Result<Connection> {
     let mut connection = Connection::open_in_memory()?;
     connection.pragma_update(None, "foreign_keys", true)?;
-    initialize(&mut connection, VERSION)?;
+    initialize_current(&mut connection)?;
     Ok(connection)
+}
+
+fn assert_rejects_both_open_modes(root: &Path, message: &str) -> Result<()> {
+    for open in [
+        HistoryConnection::open_attaching(root, preferences::attach),
+        HistoryConnection::read_only(root),
+    ] {
+        let error = open.err().context("incompatible history was admitted")?;
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    Ok(())
+}
+
+fn assert_indexed(connection: &Connection, query: &str, index: &str) -> Result<()> {
+    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+    let steps = statement
+        .query_map([], |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(
+        steps.iter().any(|step| step.contains(index)),
+        "expected {index}, got {steps:?}"
+    );
+    assert!(
+        steps.iter().all(|step| !step.contains("USE TEMP B-TREE")),
+        "unexpected sort for {index}: {steps:?}",
+    );
+    Ok(())
 }

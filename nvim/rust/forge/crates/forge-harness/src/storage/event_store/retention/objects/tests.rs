@@ -25,7 +25,8 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
     fs::write(&source, b"file selected but not submitted")?;
     let file = store.objects.put(b"indirect checkpoint file")?;
     let checkpoint = store.save_event_checkpoint(&manifest(&file))?;
-    let manifest_id = artifact::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
+    let manifest_id =
+        artifact::record::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
     let orphan = store
         .objects
         .path(&store.objects.put(b"unreferenced content")?)?;
@@ -66,9 +67,7 @@ fn defers_while_an_owner_holds_the_version_lease() -> Result<()> {
 
 #[test]
 fn object_sweep_keeps_bytes_until_the_last_artifact_owner_is_deleted() -> Result<()> {
-    use crate::storage::event_store::notice::{
-        self, NoticeKind, NoticeOwner, NoticePosition, NoticeWrite,
-    };
+    use crate::storage::event_store::notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite};
 
     let root = tempfile::tempdir()?;
     let bytes = b"body retained by two sessions";
@@ -82,11 +81,12 @@ fn object_sweep_keeps_bytes_until_the_last_artifact_owner_is_deleted() -> Result
             [session],
         )?;
         let artifact = artifact_put(&transaction, &store.objects, bytes)?;
-        notice::insert(
+        notice::insert_row(
             &transaction,
-            NoticeWrite {
+            NoticeRowWrite {
                 owner: NoticeOwner::Session(session),
-                position: NoticePosition::at(event_id),
+                item_id: None,
+                detail_json: None,
                 display_at_ms: event_id,
                 heading: "Host file changes",
                 body: None,
@@ -122,7 +122,8 @@ fn preserves_every_blob_if_a_manifest_cannot_be_marked() -> Result<()> {
     let mut store = SqliteStore::open(root.path())?;
     let file = store.objects.put(b"indirect checkpoint file")?;
     let checkpoint = store.save_event_checkpoint(&manifest(&file))?;
-    let manifest_id = artifact::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
+    let manifest_id =
+        artifact::record::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
     let retained = artifact_get(&store.connection, manifest_id)?.unwrap();
     let path = store.objects.path(&retained.content.object_key)?;
     let original = fs::read(&path)?;
@@ -302,8 +303,8 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
     let mut store = SqliteStore::open(root.path())?;
     store.save_session(&crate::storage::test::session("session", "workspace"))?;
     store.connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id)
-         VALUES (1, 'session', 1, 1, 0, 1)",
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (1, 'session', 1, 1, 0)",
         [],
     )?;
     let cancellation = store.objects.put(b"cancelled check input")?;
@@ -330,7 +331,7 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
         "preparation": { "state": "captured", "before": manifest(&before), "after": manifest(&after) }
     });
     run.commands.push(crate::codec::from_value(command)?);
-    assert!(store.event_check_write(&run, None)?);
+    assert!(store.event_check_write(&run, None)?.is_some());
     drop(store);
 
     assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(1));

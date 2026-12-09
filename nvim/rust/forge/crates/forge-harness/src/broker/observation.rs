@@ -21,9 +21,9 @@ impl InputReadiness {
 
 /// Shares durable queries and published transient state without acquiring the execution owner.
 pub(crate) struct BrokerObserver {
-    pub(super) task_notice_frontier: Option<i64>,
+    pub(super) presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     pub(crate) input: Arc<crate::input::SessionInputQueue>,
-    pub(crate) check_inbox: Arc<crate::input::SessionInputQueue>,
+    pub(crate) pending: Arc<crate::storage::pending_messages::PendingInbox>,
     pub(crate) activity: RwLock<crate::exchange::ActivitySnapshot>,
     pub(crate) questions: Arc<crate::question::QuestionController>,
     pub(crate) admission: Arc<crate::storage::admission::SessionAdmission>,
@@ -43,6 +43,7 @@ pub(crate) struct BrokerObserver {
     pub(super) runtime_epoch: String,
     pub(super) snapshot_revision: AtomicU64,
     pub(super) metadata: RwLock<ObservationMetadata>,
+    pub(super) opening_projection: RwLock<Option<Arc<OpeningProjection>>>,
     pub(crate) plan_file: Arc<PlanFileStore>,
     pub(super) permission_coordinator: Arc<PermissionCoordinator>,
     pub(super) permission_store: Arc<RwLock<PermissionStore>>,
@@ -58,21 +59,84 @@ pub(super) struct ObservationMetadata {
     pub manifest: Option<forge_provider_api::CapabilityManifest>,
     pub active_wait: Option<ActiveWait>,
     pub no_checkpoint: bool,
+    pub context_usage: Option<crate::session::ContextUsage>,
+    pub compaction_started_at_ms: Option<i64>,
+}
+
+/// Retain the catalogs and preferences carried by a live opening's execution state.
+#[derive(Clone)]
+pub(super) struct OpeningProjection {
+    revision: u64,
+    agent_revision: u64,
+    settings: crate::settings::PortableSettings,
+    ask_model: crate::settings::AskModel,
+    access_preference: Option<crate::session::AccessPolicy>,
+    artifacts: Vec<ArtifactSummary>,
+    agent_summary: std::collections::HashMap<String, Value>,
 }
 
 enum SnapshotSource<'exchange> {
-    Timeline {
-        retained: &'exchange [String],
-    },
-    OwnedTimeline {
-        retained: &'exchange [String],
-        notice_frontier: Option<i64>,
-    },
+    Timeline { retained: &'exchange [String] },
+    OwnedTimeline { retained: &'exchange [String] },
     Opening(&'exchange Exchange),
+    Resident,
     ClientState,
 }
 
 impl BrokerObserver {
+    /// Read the portable choices carried by this session's execution state.
+    pub(super) fn resident_settings(&self) -> Result<crate::settings::PortableSettings> {
+        self.opening_projection
+            .read()
+            .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?
+            .as_ref()
+            .map(|projection| projection.settings.clone())
+            .context("session opening projection has not been initialized")
+    }
+
+    /// Read the most recent context measurement published by this runtime owner.
+    pub(crate) fn context_usage(&self) -> Result<Option<crate::session::ContextUsage>> {
+        let metadata = self
+            .metadata
+            .read()
+            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+        Ok(metadata.context_usage.clone())
+    }
+
+    /// Publish context without acquiring the storage writer or rebuilding the timeline.
+    pub(super) fn record_context_usage(
+        &self,
+        session_id: &str,
+        usage: Option<&crate::session::ContextUsage>,
+    ) -> Result<()> {
+        if self.session_id != session_id {
+            return Ok(());
+        }
+        let mut metadata = self
+            .metadata
+            .write()
+            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+        metadata.context_usage = usage.cloned();
+        Ok(())
+    }
+
+    /// Publish the current standalone root compaction clock to live status readers.
+    pub(super) fn record_compaction_start(
+        &self,
+        session_id: &str,
+        started_at_ms: Option<i64>,
+    ) -> Result<()> {
+        if self.session_id != session_id {
+            return Ok(());
+        }
+        let mut metadata = self
+            .metadata
+            .write()
+            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+        metadata.compaction_started_at_ms = started_at_ms;
+        Ok(())
+    }
+
     /// Read negotiated native steering support without querying or configuring a provider.
     ///
     /// Steering is a provider fact; Harness admits steering of an active task of any kind
@@ -151,7 +215,6 @@ impl BrokerObserver {
     /// would never clear.
     pub(crate) fn hand_off_phase(
         &self,
-        store: &SqliteStore,
         task: Option<&crate::task::Task>,
         status: crate::session::state_machine::SessionPhase,
     ) -> Result<crate::session::state_machine::SessionPhase> {
@@ -163,13 +226,7 @@ impl BrokerObserver {
         if matches!(status, SessionPhase::AwaitingPlanReview { .. })
             && let Some(task) = task
             && (crate::task::command::SessionCommand::recorded_acceptance(task).is_some()
-                || store
-                    .pending_terminal_requests(&self.session_id)?
-                    .iter()
-                    .any(|(id, owner)| {
-                        id.starts_with("plan_acceptance:")
-                            && owner.as_deref() == Some(task.id.as_str())
-                    }))
+                || self.admission.acceptance_pending(&task.id)?)
         {
             return Ok(SessionPhase::Working {
                 duration_ms: 0,
@@ -218,7 +275,7 @@ impl BrokerObserver {
             &input,
             &self.questions,
             gates,
-            |turn| store.continuation_source_complete(&self.session_id, turn),
+            |turn| self.admission.task_source_complete(turn),
         )?;
         let activity = match task_successor {
             Some(crate::exchange::TaskSuccessor::Turn) => WorkflowActivity::HandingOff,
@@ -388,6 +445,16 @@ impl BrokerObserver {
                 ..Default::default()
             },
         )?;
+        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut projection = self
+            .opening_projection
+            .write()
+            .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?;
+        if let Some(projection) = projection.as_mut() {
+            let projection = Arc::make_mut(projection);
+            projection.revision = revision;
+            projection.settings.tui_test = Some(enabled);
+        }
         Ok(enabled)
     }
 
@@ -399,23 +466,6 @@ impl BrokerObserver {
     /// Read client state while the execution broker may be busy.
     pub(crate) fn client_snapshot(&self) -> Result<BrokerSnapshot> {
         self.read_snapshot(SnapshotSource::ClientState)
-    }
-
-    /// Read the owner lane for task state published outside the broker lock.
-    pub(crate) fn owned_snapshot<T>(
-        &self,
-        retained: &[String],
-        project: impl FnOnce(&SqliteStore, BrokerSnapshot) -> Result<T>,
-    ) -> Result<T> {
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let snapshot = self.read_snapshot_from(
-            &store,
-            SnapshotSource::OwnedTimeline {
-                retained,
-                notice_frontier: self.task_notice_frontier,
-            },
-        )?;
-        project(&store, snapshot)
     }
 
     fn read_snapshot(&self, source: SnapshotSource<'_>) -> Result<BrokerSnapshot> {
@@ -430,7 +480,7 @@ impl BrokerObserver {
     ) -> Result<BrokerSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         store.read_snapshot(|| {
-            let session = store
+            let mut session = store
                 .load_session(&self.session_id)?
                 .context("observed session is missing")?;
             let metadata = self
@@ -438,8 +488,9 @@ impl BrokerObserver {
                 .read()
                 .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?
                 .clone();
+            session.context_usage = metadata.context_usage.clone();
             let agents = load_agent_registry(store, &session.id)?.list();
-            self.build(store, &session, &metadata, agents, revision, source)
+            self.build(store, &session, &metadata, agents, None, revision, source)
         })
     }
 
@@ -451,13 +502,24 @@ impl BrokerObserver {
     pub(super) fn agent_snapshot(&self, broker: &HarnessBroker) -> Result<AgentSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let run = broker.agent_registry.list();
-        let exchanges = broker
-            .store
-            .list_session_agent_exchange_metadata(&broker.session.id, &run)?;
+        let summary = broker
+            .agent_exchange_catalog
+            .summaries(&run, &broker.child_exchange_runtime_by_agent);
+        let mut projection = self
+            .opening_projection
+            .write()
+            .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?;
+        if let Some(projection) = projection.as_mut()
+            && projection.agent_revision < revision
+        {
+            let projection = Arc::make_mut(projection);
+            projection.agent_revision = revision;
+            projection.agent_summary.clone_from(&summary);
+        }
         Ok(AgentSnapshot {
             revision,
             runtime_epoch: self.runtime_epoch.clone(),
-            summary: agent_summaries(&run, &exchanges),
+            summary,
             run,
         })
     }
@@ -480,19 +542,18 @@ impl BrokerObserver {
         self.publish_snapshot(broker, SnapshotSource::Opening(opening))
     }
 
+    /// Publish committed session state during a resident execution transition.
+    pub(crate) fn publish_resident(&self, broker: &HarnessBroker) -> Result<BrokerSnapshot> {
+        self.publish_snapshot(broker, SnapshotSource::Resident)
+    }
+
     /// Refresh the local exchanges already attached to the live timeline.
     pub(super) fn reconcile(
         &self,
         broker: &HarnessBroker,
         retained: &[String],
     ) -> Result<BrokerSnapshot> {
-        self.publish_snapshot(
-            broker,
-            SnapshotSource::OwnedTimeline {
-                retained,
-                notice_frontier: self.task_notice_frontier,
-            },
-        )
+        self.publish_snapshot(broker, SnapshotSource::OwnedTimeline { retained })
     }
 
     fn publish_snapshot(
@@ -508,13 +569,29 @@ impl BrokerObserver {
             active_wait: broker.active_wait_projection.clone(),
             no_checkpoint: !broker.session.git_checkpoints_enabled()
                 || matches!(broker.workspace_kind, WorkspaceKind::Untracked(_)),
+            context_usage: broker.session.context_usage.clone(),
+            compaction_started_at_ms: broker.standalone_compaction_start(),
         };
-        let session = broker.session_view()?;
+        let session = if matches!(
+            source,
+            SnapshotSource::Opening(_) | SnapshotSource::Resident
+        ) {
+            broker.resident_session_view()?
+        } else {
+            broker.session_view()?
+        };
+        let agents = broker.agent_registry.list();
+        let summary = (broker.session.id == self.session_id).then(|| {
+            broker
+                .agent_exchange_catalog
+                .summaries(&agents, &broker.child_exchange_runtime_by_agent)
+        });
         let result = self.build(
             &broker.store,
             &session,
             &metadata,
-            broker.agent_registry.list(),
+            agents,
+            summary,
             revision,
             source,
         )?;
@@ -529,46 +606,73 @@ impl BrokerObserver {
         }
         Ok(result)
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One snapshot combines a shared session source, exact revision, and independently captured agent state."
+    )]
     fn build(
         &self,
         store: &SqliteStore,
         source_session: &HarnessSession,
         metadata: &ObservationMetadata,
         agent_run_list: Vec<Agent>,
+        resident_agent_summary: Option<std::collections::HashMap<String, Value>>,
         revision: u64,
         source: SnapshotSource<'_>,
     ) -> Result<BrokerSnapshot> {
-        let (opening, retained, include_timeline, notice_frontier) = match source {
-            SnapshotSource::Timeline { retained } => (None, retained, true, None),
-            SnapshotSource::OwnedTimeline {
-                retained,
-                notice_frontier,
-            } => (None, retained, true, notice_frontier),
-            SnapshotSource::Opening(opening) => (Some(opening), &[][..], false, None),
-            SnapshotSource::ClientState => (None, &[][..], !true, None),
+        let (opening, retained, include_timeline, owned_timeline) = match source {
+            SnapshotSource::Timeline { retained } => (None, retained, true, false),
+            SnapshotSource::OwnedTimeline { retained } => (None, retained, true, true),
+            SnapshotSource::Opening(opening) => (Some(opening), &[][..], false, false),
+            SnapshotSource::Resident | SnapshotSource::ClientState => (None, &[][..], false, false),
+        };
+        let resident = if matches!(
+            source,
+            SnapshotSource::Opening(_) | SnapshotSource::Resident
+        ) {
+            Some(
+                self.opening_projection
+                    .read()
+                    .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?
+                    .clone()
+                    .context("session opening projection has not been initialized")?,
+            )
+        } else {
+            None
         };
         let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
         let mut session = source_session.clone();
-        let settings_store = crate::settings::SettingsStore::read_only(&self.data_root)?;
-        let snapshot = settings_store.get(&session.workspace, &session.id, &session.provider)?;
-        // The Permissions tab shows this session's own choice: its session layer, or the access
-        // it opened with. Another editor's change to the defaults never reaches it.
-        let access_preference = settings_store
-            .layer_settings(
-                crate::settings::SettingScope::Session,
-                &session.workspace,
-                &session.id,
-            )?
-            .access
-            .unwrap_or_else(|| session.access.clone());
-        let ask_model = snapshot.ask_model()?;
-        let settings = snapshot.desired;
+        let (settings, ask_model, access_preference) = if let Some(projection) = &resident {
+            (
+                projection.settings.clone(),
+                projection.ask_model.clone(),
+                projection.access_preference.clone(),
+            )
+        } else {
+            let store = crate::settings::SettingsStore::read_only(&self.data_root)?;
+            let snapshot = store.get(&session.workspace, &session.id, &session.provider)?;
+            let ask_model = snapshot.ask_model()?;
+            // The Permissions tab shows the session's own choice or the access it opened with.
+            let access = store
+                .layer_settings(
+                    crate::settings::SettingScope::Session,
+                    &session.workspace,
+                    &session.id,
+                )?
+                .access;
+            (snapshot.desired, ask_model, access)
+        };
         let check_timing = settings.check_timing.unwrap_or_default();
         let automatic_checks = settings.automatic_checks_enabled();
         session.approval_timeout = self.permission_coordinator.approval_timeout(&session.id)?;
         let task = source_session.active_task.as_ref();
         let active_plan = match task.map(|task| &task.workflow) {
             Some(crate::task::WorkflowSnapshot::Plan { plan }) => Some(plan.artifact.clone()),
+            Some(crate::task::WorkflowSnapshot::Implement { .. })
+                if source_session.id == self.session_id =>
+            {
+                self.admission.runtime()?.active_plan.as_deref().cloned()
+            }
             Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
                 store.load_plan(&execution.record.plan_id)?
             }
@@ -590,25 +694,46 @@ impl BrokerObserver {
             .and_then(crate::checks::CheckStatus::first_running)
             .map(|run| run.run_id.clone());
         let mut interaction = Vec::new();
-        if opening.is_none() {
+        if resident.is_none() {
+            let acknowledged_stop = |id: &str| -> Result<Option<Exchange>> {
+                if source_session.id != self.session_id {
+                    return Ok(None);
+                }
+                Ok(self
+                    .presentation
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .resident_exchange(id)
+                    .filter(|exchange| {
+                        exchange.cancellation_requested
+                            && exchange.state() == ExchangeState::Cancelled
+                    })
+                    .cloned())
+            };
             {
                 // Rebuild active owners. A settled root is represented by its durable summary.
                 for id in retained {
                     if store.is_root_exchange(&source_session.id, id)?
                         && !store.has_exchange_summary(&source_session.id, id)?
-                        && let Some(exchange) = store.load_event_exchange_with_message_nodes(id)?
                     {
-                        interaction.push(exchange);
+                        // Child publication can run between Stop acknowledgement and the closing checkpoint.
+                        let exchange = match acknowledged_stop(id)? {
+                            Some(exchange) => Some(exchange),
+                            None => store.load_event_exchange_with_message_nodes(id)?,
+                        };
+                        interaction.extend(exchange);
                     }
                 }
                 if let Some((id, ExchangeState::Running | ExchangeState::Finalizing)) =
                     store.compaction_status_root(&source_session.id)?
                     && !interaction.iter().any(|exchange| exchange.id == id)
                 {
-                    let exchange = if include_timeline {
-                        store.load_event_exchange_with_message_nodes(&id)?
-                    } else {
-                        store.load_exchange_metadata(&id)?
+                    let exchange = match acknowledged_stop(&id)? {
+                        Some(exchange) => Some(exchange),
+                        None if include_timeline => {
+                            store.load_event_exchange_with_message_nodes(&id)?
+                        }
+                        None => store.load_exchange_metadata(&id)?,
                     };
                     if let Some(exchange) = exchange {
                         interaction.push(exchange);
@@ -643,35 +768,25 @@ impl BrokerObserver {
                             elicitation,
                         })
                 })
-            })
-            .or_else(|| {
-                interaction
-                    .iter()
-                    .rev()
-                    .filter(|interaction| interaction.awaiting_input())
-                    .find_map(|interaction| {
-                        interaction
-                            .elicitation()
-                            .cloned()
-                            .map(|elicitation| ActiveElicitation {
-                                owner: ElicitationOwner::Interaction,
-                                plan_id: active_plan.as_ref().map(|plan| plan.id.clone()),
-                                exchange_id: Some(interaction.id.clone()),
-                                elicitation,
-                            })
-                    })
             });
-        if (true) && active_elicitation.is_none() {
-            active_elicitation = store.latest_exchange_elicitation(&source_session.id)?.map(
-                |(exchange_id, elicitation)| ActiveElicitation {
-                    owner: ElicitationOwner::Interaction,
-                    plan_id: active_plan.as_ref().map(|plan| plan.id.clone()),
-                    exchange_id: Some(exchange_id),
-                    elicitation,
-                },
-            );
+        if active_elicitation.is_none() {
+            let interaction = if source_session.id == self.session_id {
+                self.questions.latest_interaction()
+            } else {
+                store.latest_exchange_elicitation(&source_session.id)?
+            };
+            active_elicitation = interaction.map(|(exchange_id, elicitation)| ActiveElicitation {
+                owner: ElicitationOwner::Interaction,
+                plan_id: active_plan.as_ref().map(|plan| plan.id.clone()),
+                exchange_id: Some(exchange_id),
+                elicitation,
+            });
         }
-        let plan_list = store.list_plan(&source_session.id)?;
+        let plan_list = if resident.is_some() {
+            Vec::new()
+        } else {
+            store.list_plan(&source_session.id)?
+        };
         let goal_execution = match task.map(|task| &task.workflow) {
             Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
                 Some(execution.record.clone())
@@ -679,14 +794,23 @@ impl BrokerObserver {
             _ => None,
         };
         let active_wait = metadata.active_wait.clone();
-        let mut session_event_list = if include_timeline && notice_frontier.is_none() {
+        let mut session_event_list = if include_timeline && !owned_timeline {
             store.list_session_event(&source_session.id)?
         } else {
             Vec::new()
         };
         // Queued exchanges can be newer than the exchange that owns execution. Match the
         // live-update path so a full refresh cannot briefly replace Working with Idle.
-        let status_exchange = opening.or_else(|| {
+        let current = if matches!(source, SnapshotSource::Resident) {
+            self.presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .unfinished_exchange()
+                .cloned()
+        } else {
+            None
+        };
+        let status_exchange = opening.or(current.as_ref()).or_else(|| {
             interaction
                 .iter()
                 .rev()
@@ -698,13 +822,40 @@ impl BrokerObserver {
                 })
                 .or_else(|| interaction.last())
         });
-        let mut status = crate::session::state_machine::SessionPhase::resolve(
-            active_plan.as_ref(),
-            active_wait.as_ref(),
-            status_exchange,
-        );
+        let mut status = {
+            // Use the owner's live clock for the selected exchange. A resident projection
+            // that has yet to observe a committed close must not override that close.
+            let presentation = if opening.is_none()
+                && status_exchange.is_some()
+                && source_session.id == self.session_id
+            {
+                Some(
+                    self.presentation
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?,
+                )
+            } else {
+                None
+            };
+            let exchange = status_exchange.map(|saved| {
+                presentation
+                    .as_ref()
+                    .and_then(|projection| projection.live_exchange(&saved.id))
+                    .filter(|live| live.state() == saved.state())
+                    .unwrap_or(saved)
+            });
+            crate::session::state_machine::SessionPhase::resolve(
+                active_plan.as_ref(),
+                active_wait.as_ref(),
+                exchange,
+            )
+        };
         let running_children = self.agent_coordinator.visible_active_count();
-        if status == crate::session::state_machine::SessionPhase::Idle && running_children > 0 {
+        if status == crate::session::state_machine::SessionPhase::Idle
+            && running_children > 0
+            && !status_exchange
+                .is_some_and(|exchange| exchange.is_finished() && exchange.cancellation_requested)
+        {
             status = crate::session::state_machine::SessionPhase::WaitingForAgent {
                 agent_count: running_children,
             };
@@ -720,7 +871,11 @@ impl BrokerObserver {
         if let Some(execution) = goal_execution.as_ref() {
             status.apply_execution(execution);
         }
-        let compaction_started_at = { store.latest_session_compaction_start(&source_session.id)? };
+        let compaction_started_at = if source_session.id == self.session_id {
+            metadata.compaction_started_at_ms
+        } else {
+            store.latest_session_compaction_start(&source_session.id)?
+        };
         if let Some(started_at_ms) = compaction_started_at {
             status = crate::session::state_machine::SessionPhase::Compacting {
                 started_at_ms,
@@ -750,7 +905,7 @@ impl BrokerObserver {
             };
         }
         let status = self
-            .hand_off_phase(store, task, status)?
+            .hand_off_phase(task, status)?
             .blocked_by(task)
             .preparing_fork(&source_session.provider_fork_state);
         self.trace.record(
@@ -759,8 +914,11 @@ impl BrokerObserver {
             json!({ "session_id": source_session.id, "status": status }),
         );
 
-        let agent_exchange_list =
-            store.list_session_agent_exchange_metadata(&source_session.id, &agent_run_list)?;
+        let agent_exchange_list = if resident.is_some() {
+            Vec::new()
+        } else {
+            store.list_session_agent_exchange_metadata(&source_session.id, &agent_run_list)?
+        };
         {
             session_event_list.retain(|event| {
                 event.owner.exchange_id().is_none_or(|owner| {
@@ -771,22 +929,26 @@ impl BrokerObserver {
                 })
             });
         }
-        let continuation_source = interaction
-            .iter()
-            .map(|exchange| {
-                ExchangeContinuationSource::capture(exchange, session.active_task.as_ref())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let agent_summary = agent_summaries(&agent_run_list, &agent_exchange_list);
+        let agent_summary = resident_agent_summary.unwrap_or_else(|| {
+            let mut summary = agent_summaries(&agent_run_list, &agent_exchange_list);
+            if let Some(projection) = &resident {
+                for (id, facts) in &mut summary {
+                    if let Some(previous) = projection.agent_summary.get(id) {
+                        facts.clone_from(previous);
+                    }
+                }
+            }
+            summary
+        });
         let exchange_id: std::collections::HashSet<_> = interaction
             .iter()
             .chain(&agent_exchange_list)
             .map(|exchange| exchange.id.as_str())
             .collect();
         let mut retired_task_notices = Vec::new();
-        if let Some(frontier) = notice_frontier {
-            (session_event_list, retired_task_notices) =
-                store.owned_task_notices(&source_session.id, &exchange_id, frontier)?;
+        if owned_timeline {
+            session_event_list = self.admission.task_notices(&exchange_id)?;
+            retired_task_notices = self.admission.retired_task_notices()?;
         }
         let pending_approval = self.permission_coordinator.pending_presentations()?;
         let mut approval = Vec::new();
@@ -795,7 +957,9 @@ impl BrokerObserver {
                 continue;
             };
             if exchange_id.contains(id)
-                || ((true) && store.is_root_exchange(&source_session.id, id)?)
+                || (resident.is_some()
+                    && candidate.execution_owner.session_id().as_str() == source_session.id)
+                || (resident.is_none() && store.is_root_exchange(&source_session.id, id)?)
             {
                 approval.push(candidate);
             }
@@ -826,13 +990,7 @@ impl BrokerObserver {
                 session_event_list,
                 plan_file: &self.plan_file,
             })?;
-            let timeline = TimelineProjector::with_history(timeline, check_history, &retired)?;
-            let timeline = { timeline };
-            let mut timeline = TimelineProjector::with_observed_agents(
-                timeline,
-                store.list_observed_agents(&source_session.id)?,
-                &retired,
-            )?;
+            let mut timeline = TimelineProjector::with_history(timeline, check_history, &retired)?;
             let agents = crate::timeline::running_agents(&timeline, status_thoughts);
             timeline.push(TimelineEntry::Status {
                 checks,
@@ -847,6 +1005,51 @@ impl BrokerObserver {
             Vec::new()
         };
         let prompt_recall = true;
+        // Cancelled and rejected plans remain accessible from their transcript rows.
+        let artifact: Vec<_> = if let Some(projection) = &resident {
+            let mut artifacts = projection.artifacts.clone();
+            self.admission.project_plan_artifacts(&mut artifacts)?;
+            artifacts
+        } else {
+            plan_list
+                .iter()
+                .filter(|plan| {
+                    !plan.working_path.is_empty()
+                        && !matches!(plan.state, PlanState::Cancelled | PlanState::Rejected)
+                })
+                .map(ArtifactSummary::from)
+                .collect()
+        };
+        if resident.is_none() && source_session.id == self.session_id {
+            let mut projection = self
+                .opening_projection
+                .write()
+                .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?;
+            if projection
+                .as_ref()
+                .is_none_or(|current| current.revision < revision)
+            {
+                let agent_revision = projection
+                    .as_ref()
+                    .map_or(revision, |current| current.agent_revision.max(revision));
+                let summary = projection
+                    .as_ref()
+                    .filter(|current| current.agent_revision > revision)
+                    .map_or_else(
+                        || agent_summary.clone(),
+                        |current| current.agent_summary.clone(),
+                    );
+                *projection = Some(Arc::new(OpeningProjection {
+                    revision,
+                    agent_revision,
+                    settings: settings.clone(),
+                    ask_model: ask_model.clone(),
+                    access_preference: access_preference.clone(),
+                    artifacts: artifact.clone(),
+                    agent_summary: summary,
+                }));
+            }
+        }
         Ok(BrokerSnapshot {
             activity: self
                 .activity
@@ -855,7 +1058,7 @@ impl BrokerObserver {
                 .clone(),
             questions: self.questions.snapshot()?,
             ask_model,
-            access_preference,
+            access_preference: access_preference.unwrap_or_else(|| session.access.clone()),
             access_abbreviation: session.access.abbreviation().into(),
             subagent_tools: self.agent_coordinator.enabled(),
             subagent_limit: self.agent_coordinator.subagent_limit(),
@@ -874,7 +1077,6 @@ impl BrokerObserver {
             checks_deferred: self.completion_queue.deferred()?,
             active_check_run,
             session,
-            continuation_source,
             capability: metadata.capability.clone(),
             no_checkpoint: metadata.no_checkpoint,
             // A restore still running owns its incomplete journal; only a stopped one needs recovery.
@@ -885,23 +1087,13 @@ impl BrokerObserver {
             .map(|progress| json!({"applied":progress.applied,"files":progress.files})),
             active_plan,
             active_elicitation,
-            // A cancelled or rejected plan is no longer current work; its transcript rows
-            // still open it by identity.
-            artifact: plan_list
-                .iter()
-                .filter(|plan| {
-                    !plan.working_path.is_empty()
-                        && !matches!(plan.state, PlanState::Cancelled | PlanState::Rejected)
-                })
-                .map(ArtifactSummary::from)
-                .collect(),
+            artifact,
             timeline,
             retired_task_notices,
             status,
             timeline_revision: check_snapshot.revision,
             active_wait,
             prompt_recall,
-            prompt_history: { None },
             agent: AgentSnapshot {
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
@@ -909,7 +1101,7 @@ impl BrokerObserver {
                 run: agent_run_list,
             },
             approval,
-            observed_agents: store.list_observed_agents(&source_session.id)?,
+            observed_agents: Vec::new(),
         })
     }
 
@@ -954,9 +1146,7 @@ impl BrokerObserver {
             RuntimeMethod::SessionExchangeAnswerGet => self.exchange_answer(&params)?,
             RuntimeMethod::SessionStatusQuestionList => self.status_question_list(params)?,
             RuntimeMethod::SessionStatusQuestionSave => self.status_question_save(params)?,
-            RuntimeMethod::SessionPromptHistoryRecord => {
-                self.record_prompt_history(params, SystemClock.now_ms())?.0
-            }
+            RuntimeMethod::SessionPromptHistoryRecord => self.record_prompt_history(params)?.0,
             RuntimeMethod::SessionPromptHistoryRecall => self.recall_prompt_history(params)?,
             RuntimeMethod::PermissionsDocumentOpen => self.open_permission_document()?.0,
             RuntimeMethod::PermissionsDocumentSave => self.save_permission_document(params)?.0,
@@ -1145,17 +1335,8 @@ impl BrokerObserver {
                         continue;
                     }
                     let turn_id = turn.provider().scope.turn_id.as_str();
-                    let mut unavailable = provider.fork_turn_unavailable(
-                        &interaction_list,
-                        exchange,
-                        turn,
-                        store.fork_checkpoint_available(&exchange.id, turn_id)?,
-                    );
-                    if unavailable.is_none()
-                        && !store.fork_manifest_available(&exchange.id, turn_id)?
-                    {
-                        unavailable = Some("The selected turn has no saved timeline snapshot");
-                    }
+                    let unavailable =
+                        provider.fork_turn_unavailable(&interaction_list, exchange, turn);
                     choices.push(crate::exchange::rollback::ForkTurnReview {
                         id: &exchange.id,
                         ordinal: exchange.ordinal,
@@ -1184,11 +1365,10 @@ impl BrokerObserver {
     pub(super) fn record_prompt_history(
         &self,
         params: Value,
-        now_ms: i64,
     ) -> Result<(Value, Vec<SessionEvent>)> {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
         let draft: crate::attachment::PromptDraft = serde_json::from_value(params)?;
-        store.record_prompt_history(&self.session_id, &draft, now_ms)?;
+        store.record_prompt_history(&self.session_id, self.input.workspace(), &draft)?;
         let result = { json!({ "recorded": true }) };
         Ok((result, Vec::new()))
     }
@@ -1445,11 +1625,11 @@ mod tests {
         broker.store.save_session_event(&notice)?;
         broker.store.record_prompt_history(
             &broker.session.id,
+            std::path::Path::new(&broker.session.workspace),
             &crate::attachment::PromptDraft {
                 text: "Recalled prompt".into(),
                 attachments: Vec::new(),
             },
-            20,
         )?;
 
         let full = broker.observer.snapshot()?;
@@ -1458,8 +1638,8 @@ mod tests {
         let full_published = broker.snapshot()?;
         let client = broker.observer.client_snapshot()?;
         let published = broker.observer.publish_client_snapshot(&broker)?;
-        assert_eq!(client.timeline.is_empty(), true);
-        assert_eq!(published.timeline.is_empty(), true);
+        assert!(client.timeline.is_empty());
+        assert!(published.timeline.is_empty());
         let full = serde_json::to_value(full)?;
         let client = serde_json::to_value(client)?;
         let published = serde_json::to_value(published)?;

@@ -17,8 +17,8 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
         ..PortableSettings::default()
     };
     patch_overrides(&transaction, &source.id, &first)?;
-    begin_application(&transaction, &source.id, "application", 3, 2)?;
-    confirm_application(&transaction, &source.id, "application", 3, first, 3)?;
+    begin_application(&transaction, &source.id, "application", 3)?;
+    confirm_application(&transaction, &source.id, "application", 3, first)?;
     transaction.commit()?;
 
     source.model = "new-provider-model".into();
@@ -49,13 +49,18 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
         Some(patch_overrides),
     )?;
     assert_eq!(revision(&connection)?, revision_before + 2);
-    assert!(recover_effect(&mut connection, root.path(), &source.id, 5)?);
-    assert!(!recover_effect(
-        &mut connection,
-        root.path(),
-        &source.id,
-        6
-    )?);
+    let mut conflicting = intent.clone();
+    conflicting.provider_setting = Some(serde_json::json!({"effort": "low"}));
+    assert!(
+        SettingsStore::recover_configuration_with_session_layer(
+            &mut connection,
+            &conflicting,
+            Some(patch_overrides),
+        )
+        .is_err()
+    );
+    assert!(recover_effect(&mut connection, root.path(), &source.id)?);
+    assert!(!recover_effect(&mut connection, root.path(), &source.id,)?);
     assert_eq!(revision(&connection)?, revision_before + 2);
     assert!(pending_effect(&connection, &source.id)?.is_none());
 
@@ -76,7 +81,8 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
             &child,
             Some(session::ForkLineage {
                 parent_id: source.id.clone(),
-                event_id: None,
+                source_turn_id: None,
+                copied_native_history: false,
                 state: None,
             }),
         ),
@@ -102,13 +108,13 @@ fn stale_application_cannot_replace_the_last_confirmed_settings() -> Result<()> 
         &transaction,
         &session::SessionRow::from_session(&source, None),
     )?;
-    begin_application(&transaction, &source.id, "first", 1, 2)?;
+    begin_application(&transaction, &source.id, "first", 1)?;
     let first = PortableSettings {
         lsp_tools: Some(true),
         ..PortableSettings::default()
     };
-    confirm_application(&transaction, &source.id, "first", 1, first, 3)?;
-    begin_application(&transaction, &source.id, "second", 2, 4)?;
+    confirm_application(&transaction, &source.id, "first", 1, first)?;
+    begin_application(&transaction, &source.id, "second", 2)?;
     assert!(
         confirm_application(
             &transaction,
@@ -116,7 +122,6 @@ fn stale_application_cannot_replace_the_last_confirmed_settings() -> Result<()> 
             "first",
             1,
             PortableSettings::default(),
-            5,
         )
         .is_err()
     );
@@ -135,7 +140,7 @@ fn stale_application_cannot_replace_the_last_confirmed_settings() -> Result<()> 
 }
 
 #[test]
-fn ordinary_settings_and_configuration_apis_use_event_session_state() -> Result<()> {
+fn ordinary_settings_and_configuration_apis_use_session_row() -> Result<()> {
     use crate::{
         session::SessionStore,
         storage::{SqliteStore, database::HistoryConnection},
@@ -194,8 +199,8 @@ fn ordinary_settings_and_configuration_apis_use_event_session_state() -> Result<
         provider_setting: None,
     };
     history.commit_configuration_intent(&session, "editor", None, &intent)?;
-    assert!(history.recover_configuration_intent(root.path(), &session.id)?);
-    assert!(!history.recover_configuration_intent(root.path(), &session.id)?);
+    assert!(history.recover_configuration_intent(&session.id)?);
+    assert!(!history.recover_configuration_intent(&session.id)?);
     assert_eq!(
         history
             .load_session(&session.id)?
@@ -231,7 +236,7 @@ fn revision(connection: &Connection) -> Result<i64> {
 fn database(root: &Path) -> Result<Connection> {
     let mut connection = Connection::open_in_memory()?;
     connection.pragma_update(None, "foreign_keys", true)?;
-    super::super::schema::initialize(&mut connection, 107)?;
+    super::super::schema::initialize_current(&mut connection)?;
     preferences::attach_writable(&connection, root)?;
     Ok(connection)
 }

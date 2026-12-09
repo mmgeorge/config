@@ -1,10 +1,13 @@
-//! Persist immutable Checklist display versions independently of provider receipts.
+//! Persist the current checklist and its ordered items under the owning exchange.
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{exchange::ChecklistSnapshot, provider::ChecklistStatus};
+use crate::{
+    exchange::{ChecklistItem, ChecklistSnapshot},
+    provider::ChecklistStatus,
+};
 
 use super::super::state_code::StateCode;
 
@@ -24,74 +27,185 @@ pub(in crate::storage::event_store) struct ChecklistDisplayItem {
     pub(in crate::storage::event_store) state: ChecklistStatus,
 }
 
-/// Preserve an ordered version in the transaction that publishes its provider observation.
-///
-/// A repeated observation with identical display facts reuses the latest version for the exchange.
+/// Commit a prepared checklist revision and its changed items under the stable exchange key.
 pub(in crate::storage::event_store) fn write(
     transaction: &Connection,
     exchange_id: i64,
+    previous: Option<&ChecklistSnapshot>,
     snapshot: &ChecklistSnapshot,
-) -> Result<i64> {
+) -> Result<()> {
     ensure!(
         !transaction.is_autocommit(),
         "checklist writes require an owner transaction"
     );
-    let name = snapshot.heading_name();
-    let items: Vec<_> = snapshot
-        .current
-        .iter()
-        .chain(&snapshot.superseded)
-        .map(|item| ChecklistDisplayItem {
-            id: item.id.clone(),
-            title: item.title.trim().to_owned(),
-            state: item.status,
-        })
-        .collect();
+    let previous_revision = previous.map(|previous| previous.revision);
+    ensure!(
+        previous_revision.unwrap_or_default().checked_add(1) == Some(snapshot.revision),
+        "checklist update does not advance its original revision"
+    );
+    let next_items = indexed_items(snapshot);
+    ensure!(
+        next_items.len() == snapshot.current.len() + snapshot.superseded.len(),
+        "checklist revision repeats an item identity"
+    );
 
-    if let Some(id) = latest_id(transaction, exchange_id)?
-        && let Some(latest) = read(transaction, exchange_id, id)?
-        && latest.name.as_deref() == name
-        && latest.items == items
-    {
-        return Ok(id);
+    // Guard the accepted predecessor before writing its item changes.
+    let changed = if let Some(previous_revision) = previous_revision {
+        transaction.execute(
+            "UPDATE checklist SET scope_id = ?2, name = ?3, revision = ?4, complete = ?5
+             WHERE id = ?1 AND exchange_id = ?1 AND revision = ?6",
+            params![
+                exchange_id,
+                snapshot.scope_id,
+                snapshot.name,
+                snapshot.revision,
+                snapshot.complete,
+                previous_revision
+            ],
+        )?
+    } else {
+        transaction.execute(
+            "INSERT INTO checklist (id, exchange_id, scope_id, name, revision, complete)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO NOTHING",
+            params![
+                exchange_id,
+                snapshot.scope_id,
+                snapshot.name,
+                snapshot.revision,
+                snapshot.complete
+            ],
+        )?
+    };
+    ensure!(changed == 1, "checklist predecessor changed");
+
+    let previous_items = previous.map(indexed_items).unwrap_or_default();
+
+    // Free moved ordinals before inserting their replacement ordering.
+    let mut delete = transaction
+        .prepare_cached("DELETE FROM checklist_item WHERE checklist_id = ?1 AND item_id = ?2")?;
+    for (id, (ordinal, _, _)) in &previous_items {
+        if next_items
+            .get(id)
+            .is_none_or(|(next, _, _)| next != ordinal)
+        {
+            delete.execute(params![exchange_id, id])?;
+        }
     }
-
-    let id = transaction.query_row(
-        "INSERT INTO checklist (exchange_id, name) VALUES (?1, ?2) RETURNING id",
-        params![exchange_id, name],
-        |row| row.get(0),
+    let mut upsert = transaction.prepare_cached(
+        "INSERT INTO checklist_item
+            (checklist_id, item_id, ordinal, title, state, provider_id, priority,
+             provider_ordinal, attributed, superseded)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(checklist_id, item_id) DO UPDATE SET
+            title = excluded.title, state = excluded.state, provider_id = excluded.provider_id,
+            priority = excluded.priority, provider_ordinal = excluded.provider_ordinal,
+            attributed = excluded.attributed, superseded = excluded.superseded",
     )?;
-    let mut insert = transaction.prepare_cached(
-        "INSERT INTO checklist_item (checklist_id, item_id, ordinal, title, state)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    for (ordinal, item) in items.iter().enumerate() {
-        insert.execute(params![
+    for (id, next) in next_items {
+        if previous_items.get(id) == Some(&next) {
+            continue;
+        }
+        let (ordinal, item, superseded) = next;
+        upsert.execute(params![
+            exchange_id,
             id,
-            item.id,
             i64::try_from(ordinal)?,
             item.title,
-            StateCode(item.state)
+            StateCode(item.status),
+            item.provider_id,
+            item.priority,
+            i64::try_from(item.provider_ordinal)?,
+            item.attributed,
+            superseded
         ])?;
     }
-    Ok(id)
+    Ok(())
 }
 
-/// Get the last saved Checklist version for a closing or forked exchange.
+fn indexed_items(
+    snapshot: &ChecklistSnapshot,
+) -> std::collections::HashMap<&str, (usize, &ChecklistItem, bool)> {
+    snapshot
+        .current
+        .iter()
+        .map(|item| (item, false))
+        .chain(snapshot.superseded.iter().map(|item| (item, true)))
+        .enumerate()
+        .map(|(ordinal, (item, superseded))| (item.id.as_str(), (ordinal, item, superseded)))
+        .collect()
+}
+
+/// Get the stable checklist key when the exchange has a saved revision.
 pub(in crate::storage::event_store) fn latest_id(
     connection: &Connection,
     exchange_id: i64,
 ) -> Result<Option<i64>> {
     Ok(connection
         .query_row(
-            "SELECT id FROM checklist WHERE exchange_id = ?1 ORDER BY id DESC LIMIT 1",
+            "SELECT id FROM checklist WHERE exchange_id = ?1 AND id = ?1",
             [exchange_id],
             |row| row.get(0),
         )
         .optional()?)
 }
 
-/// Resolve the exact Checklist version selected by its owning exchange.
+/// Read the current revision and its reconciliation metadata for a cold owner.
+pub(super) fn snapshot(
+    connection: &Connection,
+    exchange_id: i64,
+) -> Result<Option<ChecklistSnapshot>> {
+    let Some(mut snapshot) = connection.query_row(
+        "SELECT scope_id, name, revision, complete FROM checklist WHERE id = ?1 AND exchange_id = ?1",
+        [exchange_id],
+        |row| Ok(ChecklistSnapshot {
+            scope_id: row.get(0)?,
+            name: row.get(1)?,
+            revision: row.get(2)?,
+            complete: row.get(3)?,
+            current: Vec::new(),
+            superseded: Vec::new(),
+        }),
+    ).optional()? else {
+        return Ok(None);
+    };
+    let mut statement = connection.prepare_cached(
+        "SELECT item_id, provider_id, title, priority, provider_ordinal, attributed, state, superseded
+         FROM checklist_item WHERE checklist_id = ?1 ORDER BY ordinal",
+    )?;
+    let items = statement.query_map([exchange_id], |row| {
+        let StateCode(status) = row.get(6)?;
+        Ok((
+            ChecklistItem {
+                id: row.get(0)?,
+                provider_id: row.get(1)?,
+                title: row.get(2)?,
+                priority: row.get(3)?,
+                provider_ordinal: usize::try_from(row.get::<_, i64>(4)?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Integer,
+                        Box::new(error),
+                    )
+                })?,
+                attributed: row.get(5)?,
+                status,
+            },
+            row.get::<_, bool>(7)?,
+        ))
+    })?;
+    for item in items {
+        let (item, superseded) = item?;
+        if superseded {
+            snapshot.superseded.push(item);
+        } else {
+            snapshot.current.push(item);
+        }
+    }
+    Ok(Some(snapshot))
+}
+
+/// Resolve a saved checklist by its owning exchange and stable display key.
 pub(in crate::storage::event_store) fn read(
     connection: &Connection,
     exchange_id: i64,
@@ -101,7 +215,7 @@ pub(in crate::storage::event_store) fn read(
         .query_row(
             "SELECT name FROM checklist WHERE exchange_id = ?1 AND id = ?2",
             params![exchange_id, checklist_id],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
     else {
@@ -115,14 +229,16 @@ pub(in crate::storage::event_store) fn read(
             let StateCode(state) = row.get(2)?;
             Ok(ChecklistDisplayItem {
                 id: row.get(0)?,
-                title: row.get(1)?,
+                title: row.get::<_, String>(1)?.trim().to_owned(),
                 state,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Some(ChecklistDisplay {
         id: checklist_id,
-        name,
+        name: name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty()),
         items,
     }))
 }
@@ -135,23 +251,30 @@ mod tests {
     use crate::exchange::ChecklistItem;
 
     #[test]
-    fn saved_versions_preserve_order_and_ownership_without_events() -> Result<()> {
-        #[expect(clippy::disallowed_methods, reason = "load a disposable v108 schema")]
+    fn prepared_checklists_preserve_order_and_ownership_without_selects() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        #[expect(clippy::disallowed_methods, reason = "load a disposable entity schema")]
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v109.sql"))?;
+        connection.execute_batch(include_str!("../schema_v110.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider,
                                   settings, deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Source', 0, 'mock', '{}', 0, 0, 0);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
-                                   opening_source_event_id)
-             VALUES (1, 'source', 1, 1, 0, 1), (2, 'source', 1, 1, 0, 2);",
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+             VALUES (1, 'source', 1, 1, 0), (2, 'source', 1, 1, 0);",
         )?;
-        let transaction = connection.transaction()?;
-        let mut snapshot = ChecklistSnapshot {
+        connection.authorizer(Some(|context: AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Select) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))?;
+        let previous = ChecklistSnapshot {
             scope_id: "main".into(),
-            name: Some("Release".into()),
+            name: Some(" Release ".into()),
             revision: 1,
             complete: false,
             current: vec![
@@ -160,42 +283,34 @@ mod tests {
             ],
             superseded: vec![item("draft", ChecklistStatus::Superseded)],
         };
-        let first = write(&transaction, 1, &snapshot)?;
-        assert_eq!(write(&transaction, 1, &snapshot)?, first);
-        snapshot.current[0].status = ChecklistStatus::Completed;
-        let second = write(&transaction, 1, &snapshot)?;
+        let transaction = connection.transaction()?;
+        write(&transaction, 1, None, &previous)?;
+        let mut next = previous.clone();
+        next.revision += 1;
+        next.current.swap(0, 1);
+        next.current[1].status = ChecklistStatus::Completed;
+        next.current[1].priority = Some("primary".into());
+        next.current[1].attributed = true;
+        write(&transaction, 1, Some(&previous), &next)?;
+        assert!(write(&transaction, 1, Some(&previous), &next).is_err());
         transaction.commit()?;
 
-        let denied = |context: rusqlite::hooks::AuthContext<'_>| {
-            use rusqlite::hooks::{AuthAction, Authorization};
-            if matches!(
-                context.action,
-                AuthAction::Read {
-                    table_name: "session_event",
-                    ..
-                }
-            ) {
-                Authorization::Deny
-            } else {
-                Authorization::Allow
-            }
-        };
-        connection.authorizer(Some(denied))?;
-        assert!(read(&connection, 2, second)?.is_none());
-        assert_eq!(latest_id(&connection, 1)?, Some(second));
-        let first = read(&connection, 1, first)?.context("first Checklist version")?;
-        let second = read(&connection, 1, second)?.context("second Checklist version")?;
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        assert!(read(&connection, 2, 1)?.is_none());
+        assert_eq!(latest_id(&connection, 1)?, Some(1));
+        assert_eq!(snapshot(&connection, 1)?, Some(next));
+        let saved = read(&connection, 1, 1)?.context("saved Checklist")?;
+        assert_eq!(saved.name.as_deref(), Some("Release"));
         assert_eq!(
-            first
+            saved
                 .items
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["verify", "build", "draft"]
+            ["build", "verify", "draft"],
         );
-        assert_eq!(first.items[0].state, ChecklistStatus::Pending);
-        assert_eq!(second.items[0].state, ChecklistStatus::Completed);
-        assert_eq!(second.items[2].state, ChecklistStatus::Superseded);
+        assert_eq!(saved.items[1].state, ChecklistStatus::Completed);
+        assert_eq!(saved.items[2].state, ChecklistStatus::Superseded);
         Ok(())
     }
 

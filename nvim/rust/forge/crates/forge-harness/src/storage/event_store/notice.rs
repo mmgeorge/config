@@ -23,6 +23,8 @@ pub(super) enum StatusNotice {
     TurnTokenLimit,
     TurnRequestLimit,
     ApprovalTimeout,
+    /// Retain the resolved approval for explicit inspection without a timeline row.
+    ApprovalDecision,
 }
 
 stored_state!(StatusNotice {
@@ -36,6 +38,7 @@ stored_state!(StatusNotice {
     TurnTokenLimit = 7,
     TurnRequestLimit = 8,
     ApprovalTimeout = 17,
+    ApprovalDecision = 21,
 });
 
 /// Identify the activity that opens an exact saved plan revision.
@@ -46,6 +49,12 @@ pub(super) enum PlanNotice {
     Accepted,
     Rejected,
     RevisionStopped,
+    /// Retained workflow evidence for a question with its own display row.
+    QuestionAsked,
+    /// Retained workflow evidence for an answer with its own display row.
+    QuestionAnswered,
+    /// Retained workflow evidence for a withdrawal with its own display row.
+    QuestionWithdrawn,
 }
 
 stored_state!(PlanNotice {
@@ -54,6 +63,9 @@ stored_state!(PlanNotice {
     Accepted = 12,
     Rejected = 13,
     RevisionStopped = 14,
+    QuestionAsked = 18,
+    QuestionAnswered = 19,
+    QuestionWithdrawn = 20,
 });
 
 /// Couple each notice family to its historical action data.
@@ -81,37 +93,6 @@ struct StoredNoticeKind<'notice> {
     artifact_id: Option<ArtifactId>,
 }
 
-/// Locate the notice in transcript source order.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub(super) struct NoticePosition {
-    pub(super) source_event_id: i64,
-    pub(super) relative: RelativePosition,
-    pub(super) introduction_event_id: i64,
-}
-
-/// Position the notice before its anchor or at the anchor.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub(super) enum RelativePosition {
-    BeforeAnchor,
-    AtAnchor,
-}
-
-stored_state!(RelativePosition {
-    BeforeAnchor = 0,
-    AtAnchor = 1,
-});
-
-impl NoticePosition {
-    /// Locate a standalone publication at its introducing event.
-    pub(super) fn at(event_id: i64) -> Self {
-        Self {
-            source_event_id: event_id,
-            relative: RelativePosition::AtAnchor,
-            introduction_event_id: event_id,
-        }
-    }
-}
-
 /// Address a notice within its session, exchange, and optional turn.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum NoticeOwner<'session> {
@@ -120,6 +101,13 @@ pub(super) enum NoticeOwner<'session> {
         session_id: &'session str,
         exchange_id: i64,
         turn_id: Option<i64>,
+    },
+    /// Attach a notice to a tool within its original turn.
+    Tool {
+        session_id: &'session str,
+        exchange_id: i64,
+        turn_id: i64,
+        tool_item_id: &'session str,
     },
 }
 
@@ -151,21 +139,162 @@ pub(super) struct Notice {
     pub(super) id: i64,
     pub(super) exchange_id: Option<i64>,
     pub(super) turn_id: Option<i64>,
-    pub(super) position: NoticePosition,
+    /// Tool group that owns this notice, when present.
+    #[serde(default)]
+    pub(super) tool_item_id: Option<String>,
     pub(super) display_at_ms: i64,
     pub(super) heading: String,
     pub(super) body: Option<NoticeBody>,
     pub(super) kind: NoticeKind,
 }
 
-/// Supply the display data introduced by the owning history write.
-pub(super) struct NoticeWrite<'notice> {
+/// Prepare one notice owned by a session or exchange in entity history.
+pub(super) struct NoticeRowWrite<'notice> {
+    /// Session and optional exchange and turn that own the row.
     pub(super) owner: NoticeOwner<'notice>,
-    pub(super) position: NoticePosition,
+    /// Domain identity used for exact retries within the session.
+    pub(super) item_id: Option<&'notice str>,
+    /// Structured task detail retained for explicit workflow inspection.
+    pub(super) detail_json: Option<&'notice str>,
+    /// Timestamp used to order saved display rows.
     pub(super) display_at_ms: i64,
+    /// User-visible heading.
     pub(super) heading: &'notice str,
+    /// Optional body range with chunks committed by the owning transaction.
     pub(super) body: Option<&'notice NoticeBody>,
+    /// Display kind and historical action data.
     pub(super) kind: NoticeKind,
+}
+
+/// Write a notice with its durable owner and optional replay identity.
+///
+/// The caller supplies an existing write transaction. An identical keyed retry
+/// returns the original row ID. A conflicting retry fails without changing
+/// the saved notice.
+pub(super) fn insert_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<i64> {
+    Ok(write_row(connection, notice)?.0)
+}
+
+/// Save a timed-out approval and its body under the exact original tool.
+pub(super) fn record_approval_timeout(
+    connection: &Connection,
+    owner: NoticeOwner<'_>,
+    request_id: &str,
+    display_at_ms: i64,
+    heading: &str,
+    detail: &str,
+) -> Result<()> {
+    let NoticeOwner::Tool { exchange_id, .. } = owner else {
+        bail!("an approval timeout notice requires a tool owner");
+    };
+    let key = format!("approval-timeout:{exchange_id}:{request_id}");
+    let body = NoticeBody {
+        stream_id: key.clone(),
+        end_byte: u64::try_from(detail.len())?,
+    };
+    let (_, inserted) = write_row(
+        connection,
+        NoticeRowWrite {
+            owner,
+            item_id: Some(&key),
+            detail_json: None,
+            display_at_ms,
+            heading,
+            body: (!detail.is_empty()).then_some(&body),
+            kind: NoticeKind::Status(StatusNotice::ApprovalTimeout),
+        },
+    )?;
+    if inserted && !detail.is_empty() {
+        super::content::append_prepared(connection, &body.stream_id, 0, 0, detail)?;
+    }
+    Ok(())
+}
+
+fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<(i64, bool)> {
+    ensure!(
+        !connection.is_autocommit(),
+        "notice writes require an owner transaction"
+    );
+    let (session_id, exchange_id, turn_id, tool_item_id) = match notice.owner {
+        NoticeOwner::Session(session_id) => (session_id, None, None, None),
+        NoticeOwner::Exchange {
+            session_id,
+            exchange_id,
+            turn_id,
+        } => (session_id, Some(exchange_id), turn_id, None),
+        NoticeOwner::Tool {
+            session_id,
+            exchange_id,
+            turn_id,
+            tool_item_id,
+        } => (
+            session_id,
+            Some(exchange_id),
+            Some(turn_id),
+            Some(tool_item_id),
+        ),
+    };
+    let kind = notice.kind.columns();
+    let stream = notice.body.map(|body| body.stream_id.as_str());
+    let end_byte = notice
+        .body
+        .map(|body| i64::try_from(body.end_byte))
+        .transpose()?;
+    let inserted = connection.query_row(
+        "INSERT INTO notice (
+            session_id, exchange_id, turn_id, display_at_ms, kind, heading, body_stream_id,
+            body_end_byte, path, plan_id, plan_revision, artifact_id, item_id, detail_json, tool_item_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(session_id, item_id) WHERE item_id IS NOT NULL DO NOTHING
+         RETURNING id",
+        params![session_id, exchange_id, turn_id, notice.display_at_ms, kind.code, notice.heading,
+            stream, end_byte, kind.path, kind.plan_id, kind.plan_revision, kind.artifact_id,
+            notice.item_id, notice.detail_json, tool_item_id],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(id) = inserted {
+        if let Some(exchange_id) = exchange_id
+            && !matches!(kind.code, 18..=21)
+        {
+            connection.execute(
+                "UPDATE exchange_summary SET timeline_has_notices = 1 WHERE exchange_id = ?1",
+                [exchange_id],
+            )?;
+        }
+        return Ok((id, true));
+    }
+
+    // A keyed replay cannot change the original data or reactivate a retired row.
+    let id = connection
+        .query_row(
+            "UPDATE notice SET item_id = ?13 WHERE session_id = ?1 AND item_id = ?13
+           AND (exchange_id IS ?2 OR (?5 = 11 AND ?2 IS NULL AND projected_detail_json IS NOT NULL))
+           AND turn_id IS ?3 AND (display_at_ms = ?4 OR (?5 = 0 AND ?3 IS NOT NULL)) AND kind = ?5
+           AND (detail_json IS NOT NULL OR heading = ?6) AND body_stream_id IS ?7
+           AND body_end_byte IS ?8 AND path IS ?9 AND plan_id IS ?10 AND plan_revision IS ?11
+           AND artifact_id IS ?12 AND detail_json IS ?14 AND tool_item_id IS ?15 RETURNING id",
+            params![
+                session_id,
+                exchange_id,
+                turn_id,
+                notice.display_at_ms,
+                kind.code,
+                notice.heading,
+                stream,
+                end_byte,
+                kind.path,
+                kind.plan_id,
+                kind.plan_revision,
+                kind.artifact_id,
+                notice.item_id,
+                notice.detail_json,
+                tool_item_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("notice retry conflicts with its saved row")?;
+    Ok((id, false))
 }
 
 /// Save the exact review discussion associated with a displayed plan revision.
@@ -175,6 +304,9 @@ pub(super) struct PlanReviewDetail {
     annotation: Vec<crate::plan::PlanAnnotation>,
     /// Keep the exact patch the provider submitted for this revision.
     pub(super) artifact: Option<crate::exchange::ArtifactChange>,
+    /// Exact resolved comments captured when this revision was submitted.
+    #[serde(default)]
+    pub(super) resolution: Option<crate::exchange::PlanCommentResolution>,
 }
 
 impl PlanReviewDetail {
@@ -186,6 +318,11 @@ impl PlanReviewDetail {
             .chain(
                 self.annotation
                     .iter()
+                    .chain(
+                        self.resolution
+                            .iter()
+                            .flat_map(|resolution| &resolution.annotation),
+                    )
                     .map(|annotation| format!("{}\n{}", annotation.label, annotation.body)),
             )
             .collect::<Vec<_>>()
@@ -204,16 +341,17 @@ pub(super) fn read_plan_review(
     Ok(serde_json::from_slice(&artifact.read(objects, None)?)?)
 }
 
-/// Write a plan lifecycle notice with the exact revision and its captured review details.
-pub(super) fn record_plan(
+/// Write a lifecycle notice addressed by plan revision and lifecycle record identity.
+pub(super) fn record_plan_row(
     connection: &Connection,
     data_root: &Path,
-    event_id: i64,
     turn_id: Option<i64>,
     title: &str,
     event: &crate::plan::PlanLifecycleRecord,
-    submission: Option<&crate::exchange::ArtifactChange>,
+    submission: Option<&crate::exchange::PlanSubmissionNodes>,
 ) -> Result<()> {
+    let artifact = submission.map(|nodes| &nodes.artifact);
+    let resolution = submission.and_then(|nodes| nodes.resolution.as_ref());
     use crate::plan::PlanLifecycleKind;
     let activity = match event.kind {
         PlanLifecycleKind::Created | PlanLifecycleKind::RevisionCreated => PlanNotice::Submitted,
@@ -221,9 +359,9 @@ pub(super) fn record_plan(
         PlanLifecycleKind::Accepted => PlanNotice::Accepted,
         PlanLifecycleKind::Cancelled => PlanNotice::Rejected,
         PlanLifecycleKind::RevisionStopped => PlanNotice::RevisionStopped,
-        PlanLifecycleKind::QuestionAsked
-        | PlanLifecycleKind::QuestionAnswered
-        | PlanLifecycleKind::QuestionWithdrawn => return Ok(()),
+        PlanLifecycleKind::QuestionAsked => PlanNotice::QuestionAsked,
+        PlanLifecycleKind::QuestionAnswered => PlanNotice::QuestionAnswered,
+        PlanLifecycleKind::QuestionWithdrawn => PlanNotice::QuestionWithdrawn,
     };
     let owner = if let Some(anchor) = &event.anchor {
         NoticeOwner::Exchange {
@@ -237,11 +375,13 @@ pub(super) fn record_plan(
     let review = if event.overall_comment.is_some()
         || !event.annotation.is_empty()
         || submission.is_some()
+        || resolution.is_some()
     {
         let detail = PlanReviewDetail {
             overall_comment: event.overall_comment.clone(),
             annotation: event.annotation.clone(),
-            artifact: submission.cloned(),
+            artifact: artifact.cloned(),
+            resolution: resolution.cloned(),
         };
         let objects = ObjectStore::open(data_root)?;
         Some(artifact_put(connection, &objects, &serde_json::to_vec(&detail)?)?.id)
@@ -254,12 +394,17 @@ pub(super) fn record_plan(
         PlanNotice::Accepted => "Plan accepted",
         PlanNotice::Rejected => "Plan rejected",
         PlanNotice::RevisionStopped => "Plan revision stopped",
+        PlanNotice::QuestionAsked => "Plan question asked",
+        PlanNotice::QuestionAnswered => "Plan question answered",
+        PlanNotice::QuestionWithdrawn => "Plan question withdrawn",
     };
-    insert(
+    let detail = crate::codec::to_string(event)?;
+    insert_row(
         connection,
-        NoticeWrite {
+        NoticeRowWrite {
             owner,
-            position: NoticePosition::at(event_id),
+            item_id: Some(&event.id),
+            detail_json: Some(&detail),
             display_at_ms: event.created_at_ms,
             heading: &format!("{label}: {title} · revision {}", event.model_revision),
             body: None,
@@ -274,11 +419,10 @@ pub(super) fn record_plan(
     Ok(())
 }
 
-/// Record the exact plan revision and patch submitted from an implementation turn.
-pub(super) fn record_amendment(
+/// Write the saved notice for an amendment submitted from a particular turn.
+pub(super) fn record_amendment_row(
     connection: &Connection,
     data_root: &Path,
-    event_id: i64,
     session_id: &str,
     revision: &u32,
     amendment: &crate::storage::PlanAmendmentHistory<'_>,
@@ -297,14 +441,17 @@ pub(super) fn record_amendment(
         overall_comment: None,
         annotation: Vec::new(),
         artifact: Some(amendment.artifact.clone()),
+        resolution: None,
     };
     let objects = ObjectStore::open(data_root)?;
     let review = artifact_put(connection, &objects, &serde_json::to_vec(&detail)?)?;
-    insert(
+    let item_id = format!("plan-amendment:{}:{revision}", declaration.plan_id);
+    insert_row(
         connection,
-        NoticeWrite {
+        NoticeRowWrite {
             owner: NoticeOwner::invocation(session_id, &anchor.exchange_id, amendment.turn_id)?,
-            position: NoticePosition::at(event_id),
+            item_id: Some(&item_id),
+            detail_json: None,
             display_at_ms: amendment.lifecycle.occurred_at_ms,
             heading: &format!("Plan revision requested · revision {revision}"),
             body: None,
@@ -319,156 +466,56 @@ pub(super) fn record_amendment(
     Ok(())
 }
 
-/// Insert a notice and refresh its exchange heading flag in the same transaction.
-pub(super) fn insert(connection: &Connection, notice: NoticeWrite<'_>) -> Result<i64> {
-    ensure!(
-        !connection.is_autocommit(),
-        "notice writes require an owner transaction"
-    );
-    let (session_id, exchange_id, turn_id) = match notice.owner {
-        NoticeOwner::Session(session_id) => (session_id, None, None),
-        NoticeOwner::Exchange {
-            session_id,
-            exchange_id,
-            turn_id,
-        } => (session_id, Some(exchange_id), turn_id),
-    };
-    let kind = notice.kind.columns();
-    let stream = notice.body.map(|body| &body.stream_id);
-    let end_byte = notice
-        .body
-        .map(|body| i64::try_from(body.end_byte))
-        .transpose()?;
-    let id = connection.query_row(
-        "INSERT INTO notice (
-            session_id, exchange_id, turn_id, display_at_ms, kind, heading,
-            body_stream_id, body_end_byte, path, plan_id, plan_revision, artifact_id,
-            source_event_id, source_relative_position, introduction_event_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-         RETURNING id",
-        params![
-            session_id,
-            exchange_id,
-            turn_id,
-            notice.display_at_ms,
-            kind.code,
-            notice.heading,
-            stream,
-            end_byte,
-            kind.path,
-            kind.plan_id,
-            kind.plan_revision,
-            kind.artifact_id,
-            notice.position.source_event_id,
-            notice.position.relative.storage_code(),
-            notice.position.introduction_event_id,
-        ],
-        |row| row.get(0),
-    )?;
-    if let Some(exchange_id) = exchange_id {
-        refresh_exchange_summary(connection, exchange_id)?;
-    }
-    Ok(id)
-}
-
-/// Retire the prior implementation report in the replacement transaction.
-pub(super) fn retire_implementation_report(
-    connection: &Connection,
-    exchange_id: i64,
-    retired_at_ms: i64,
-) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "notice writes require an owner transaction"
-    );
-    connection.execute(
-        "UPDATE notice SET retired_at_ms = ?1
-         WHERE exchange_id = ?2 AND kind = 15 AND retired_at_ms IS NULL",
-        params![retired_at_ms, exchange_id],
-    )?;
-    refresh_exchange_summary(connection, exchange_id)
-}
-
 /// Retire standalone task notices displaced by an undo boundary.
 pub(super) fn retire_standalone_tasks(
     connection: &Connection,
     session_id: &str,
-    first_removed_opening: i64,
+    first_removed_at_ms: i64,
     retired_at_ms: i64,
-) -> Result<()> {
+) -> Result<Vec<(i64, String)>> {
     ensure!(
         !connection.is_autocommit(),
         "notice writes require an owner transaction"
     );
-    connection.execute(
+    let mut statement = connection.prepare_cached(
         "UPDATE notice SET retired_at_ms = ?3
-         WHERE session_id = ?1 AND exchange_id IS NULL AND source_event_id >= ?2
-           AND kind IN (0, 1, 2, 3) AND retired_at_ms IS NULL",
-        params![session_id, first_removed_opening, retired_at_ms],
+         WHERE session_id = ?1 AND exchange_id IS NULL AND display_at_ms >= ?2
+           AND kind IN (0, 1, 2, 3) AND item_id IS NOT NULL AND retired_at_ms IS NULL
+         RETURNING id, item_id",
     )?;
-    Ok(())
+    Ok(statement
+        .query_map(
+            params![session_id, first_removed_at_ms, retired_at_ms],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Place same-turn plan submissions before the response produced by that turn.
-pub(super) fn place_turn_results(
-    connection: &Connection,
-    exchange_id: i64,
-    response_source_event_id: Option<i64>,
-) -> Result<()> {
-    let Some(response) = response_source_event_id else {
-        return Ok(());
-    };
-    ensure!(
-        !connection.is_autocommit(),
-        "notice writes require an owner transaction"
-    );
-    connection.execute(
-        "UPDATE notice SET source_event_id = ?2, source_relative_position = 0
-         WHERE exchange_id = ?1 AND kind = 10
-           AND turn_id = (SELECT turn_id FROM session_event WHERE event_id = ?2 AND exchange_id = ?1)
-           AND introduction_event_id >= ?2 AND retired_at_ms IS NULL",
-        params![exchange_id, response],
-    )?;
-    Ok(())
-}
-
-/// Publish one terminal notice, reusing the row already written for its source event.
-pub(super) fn record_turn_status(
+/// Write one status notice using an identity from the originating operation.
+pub(super) fn record_turn_status_row(
     connection: &Connection,
     owner: NoticeOwner<'_>,
-    event_id: i64,
+    item_id: &str,
     display_at_ms: i64,
     kind: StatusNotice,
     heading: &str,
 ) -> Result<()> {
-    let NoticeOwner::Exchange {
-        session_id,
-        exchange_id,
-        ..
-    } = owner
-    else {
-        bail!("terminal notice requires a turn owner");
-    };
-    let previous: Option<String> = connection
-        .query_row(
-            "SELECT heading FROM notice WHERE session_id = ?1 AND exchange_id = ?2
-           AND introduction_event_id = ?3 AND kind = ?4",
-            params![session_id, exchange_id, event_id, kind.storage_code()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(previous) = previous {
-        ensure!(
-            previous == heading,
-            "terminal notice changed its saved headline"
-        );
-        return Ok(());
-    }
-    insert(
-        connection,
-        NoticeWrite {
+    ensure!(
+        matches!(
             owner,
-            position: NoticePosition::at(event_id),
+            NoticeOwner::Exchange {
+                turn_id: Some(_),
+                ..
+            }
+        ),
+        "terminal notice requires a turn owner"
+    );
+    insert_row(
+        connection,
+        NoticeRowWrite {
+            owner,
+            item_id: Some(item_id),
+            detail_json: None,
             display_at_ms,
             heading,
             body: None,
@@ -478,21 +525,98 @@ pub(super) fn record_turn_status(
     Ok(())
 }
 
-/// Persist a task headline and optional body at its retained source boundary.
-pub(super) fn record_task(
+/// Commit the task record and its addressed display row in the caller's transaction.
+pub(super) fn record_task_row(
     connection: &Connection,
-    event_id: i64,
     turn_id: Option<i64>,
     event: &crate::timeline::SessionEventRecord,
 ) -> Result<()> {
+    write_task_row(connection, turn_id, event)?;
+    Ok(())
+}
+
+/// Record the accepted task input at its original durable turn boundary.
+///
+/// An identical retry preserves the original visible timestamp. Report whether
+/// this transaction introduced the task record.
+pub(super) fn record_task_acceptance_row(
+    connection: &Connection,
+    turn_id: i64,
+    event: &crate::timeline::SessionEventRecord,
+) -> Result<bool> {
+    ensure!(
+        matches!(
+            event.detail,
+            crate::timeline::SessionEventKind::TaskStarted { .. }
+        ),
+        "task acceptance requires a task start notice"
+    );
+    write_task_row(connection, Some(turn_id), event)
+}
+
+fn write_task_row(
+    connection: &Connection,
+    turn_id: Option<i64>,
+    event: &crate::timeline::SessionEventRecord,
+) -> Result<bool> {
+    ensure!(
+        event.owner.session_id() == event.session_id,
+        "task notice crosses session ownership"
+    );
+    let owner = match event.owner.exchange_id() {
+        Some(exchange_id) => NoticeOwner::Exchange {
+            session_id: &event.session_id,
+            exchange_id: super::admission::row_id(exchange_id)?,
+            turn_id,
+        },
+        None => {
+            ensure!(
+                turn_id.is_none(),
+                "a standalone task notice cannot own a turn"
+            );
+            NoticeOwner::Session(&event.session_id)
+        }
+    };
+    let (kind, heading, body_text) = task_notice_parts(&event.detail)?;
+    let body_text = body_text.filter(|body| !body.trim().is_empty());
+    let body = body_text
+        .map(|body| -> Result<_> {
+            Ok(NoticeBody {
+                stream_id: format!(
+                    "notice-task:{}:{}:{}",
+                    event.session_id.len(),
+                    event.session_id,
+                    event.id
+                ),
+                end_byte: u64::try_from(body.len())?,
+            })
+        })
+        .transpose()?;
+    let detail = crate::codec::to_string(&event.detail)?;
+    let (_, inserted) = write_row(
+        connection,
+        NoticeRowWrite {
+            owner,
+            item_id: Some(&event.id),
+            detail_json: Some(&detail),
+            display_at_ms: event.created_at_ms,
+            heading: &heading,
+            body: body.as_ref(),
+            kind: NoticeKind::Status(kind),
+        },
+    )?;
+    if inserted && let Some((body, body_text)) = body.as_ref().zip(body_text) {
+        super::content::append_prepared(connection, &body.stream_id, 0, 0, body_text)?;
+    }
+    Ok(inserted)
+}
+
+fn task_notice_parts(
+    detail: &crate::timeline::SessionEventKind,
+) -> Result<(StatusNotice, String, Option<&str>)> {
     use crate::timeline::SessionEventKind;
 
-    let exchange_id = event
-        .owner
-        .exchange_id()
-        .map(super::admission::row_id)
-        .transpose()?;
-    let (kind, text, body) = match &event.detail {
+    let parts = match detail {
         SessionEventKind::TaskStarted { start, prompt } => (
             StatusNotice::TaskStarted,
             start.heading(),
@@ -512,53 +636,91 @@ pub(super) fn record_task(
                 TaskOutcomeState::Complete => StatusNotice::TaskCompleted,
                 TaskOutcomeState::Cancelled => StatusNotice::TaskCancelled,
             };
-            let mut text = crate::buffer::projection::session_event_text(&event.detail);
-            if let Some(newline) = text.find('\n') {
-                text.truncate(newline);
+            let mut heading = crate::buffer::projection::session_event_text(detail);
+            if let Some(newline) = heading.find('\n') {
+                heading.truncate(newline);
             }
-            (kind, text, Some(outcome.summary.as_str()))
+            (kind, heading, Some(outcome.summary.as_str()))
         }
         _ => bail!("task notice requires a task event"),
     };
-    let owner = match exchange_id {
-        Some(exchange_id) => NoticeOwner::Exchange {
-            session_id: &event.session_id,
-            exchange_id,
-            turn_id,
-        },
-        None if kind == StatusNotice::TaskCancelled => NoticeOwner::Session(&event.session_id),
-        None => return Ok(()),
-    };
-    let body = body
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| -> Result<_> {
-            let stream_id = format!("notice-body:{event_id}");
-            super::content::append(connection, &stream_id, 0, text)?;
-            Ok(NoticeBody {
-                stream_id,
-                end_byte: u64::try_from(text.len())?,
-            })
-        })
-        .transpose()?;
-    insert(
-        connection,
-        NoticeWrite {
-            owner,
-            position: NoticePosition::at(event_id),
-            display_at_ms: event.created_at_ms,
-            heading: &text,
-            body: body.as_ref(),
-            kind: NoticeKind::Status(kind),
-        },
-    )?;
-    Ok(())
+    Ok(parts)
 }
 
-/// Refresh or retire an already displayed task approval after its terminal decision.
-pub(super) fn apply_task_disposition(
+/// Read the visible task notice detail for its session-local identity.
+pub(super) fn task_row(
     connection: &Connection,
-    event_id: i64,
-    exchange_id: i64,
+    session_id: &str,
+    item_id: &str,
+) -> Result<Option<crate::timeline::SessionEventRecord>> {
+    let mut rows = read_task_rows(
+        connection,
+        "item_id = ?2",
+        params![session_id, item_id],
+        session_id,
+    )?;
+    Ok(rows.pop())
+}
+
+/// Read task records for a session or for one of its exchanges in display order.
+pub(super) fn task_rows(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: Option<i64>,
+) -> Result<Vec<crate::timeline::SessionEventRecord>> {
+    match exchange_id {
+        Some(exchange_id) => read_task_rows(
+            connection,
+            "exchange_id = ?2",
+            params![session_id, exchange_id],
+            session_id,
+        ),
+        None => read_task_rows(connection, "1", [session_id], session_id),
+    }
+}
+
+fn read_task_rows(
+    connection: &Connection,
+    owner: &str,
+    parameters: impl rusqlite::Params,
+    session_id: &str,
+) -> Result<Vec<crate::timeline::SessionEventRecord>> {
+    use crate::timeline::{SessionEventRecord, TimelineOwner};
+
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT item_id, exchange_id, display_at_ms, coalesce(projected_detail_json, detail_json) FROM notice
+         WHERE session_id = ?1 AND {owner} AND kind IN (0, 1, 2, 3)
+           AND detail_json IS NOT NULL AND item_id IS NOT NULL AND retired_at_ms IS NULL
+         ORDER BY display_at_ms, id"
+    ))?;
+    let mut rows = statement.query(parameters)?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        let exchange_id: Option<i64> = row.get(1)?;
+        let owner = match exchange_id {
+            Some(exchange_id) => TimelineOwner::Exchange {
+                session_id: session_id.to_owned(),
+                exchange_id: exchange_id.to_string(),
+                node_count: 0,
+            },
+            None => TimelineOwner::session(session_id),
+        };
+        events.push(SessionEventRecord {
+            id: row.get(0)?,
+            session_id: session_id.to_owned(),
+            owner,
+            created_at_ms: row.get(2)?,
+            detail: crate::codec::from_str(&row.get::<_, String>(3)?)?,
+        });
+    }
+    Ok(events)
+}
+
+/// Update or retire the saved heading for the exact task operation.
+pub(super) fn apply_task_row_disposition(
+    connection: &Connection,
+    session_id: &str,
+    item_id: &str,
     at_ms: i64,
     detail: Option<&crate::timeline::SessionEventKind>,
 ) -> Result<()> {
@@ -567,20 +729,21 @@ pub(super) fn apply_task_disposition(
         "notice writes require an owner transaction"
     );
     if let Some(detail) = detail {
-        let heading = crate::buffer::projection::session_event_text(detail);
+        let (_, heading, _) = task_notice_parts(detail)?;
+        let projected = crate::codec::to_string(detail)?;
         connection.execute(
-            "UPDATE notice SET heading = ?3
-             WHERE exchange_id = ?1 AND introduction_event_id = ?2 AND kind = 1 AND retired_at_ms IS NULL",
-            params![exchange_id, event_id, heading],
+            "UPDATE notice SET heading = ?3, projected_detail_json = ?4
+             WHERE session_id = ?1 AND item_id = ?2 AND kind = 1 AND retired_at_ms IS NULL",
+            params![session_id, item_id, heading, projected],
         )?;
     } else {
         connection.execute(
-            "UPDATE notice SET retired_at_ms = ?3
-             WHERE exchange_id = ?1 AND introduction_event_id = ?2 AND kind = 1 AND retired_at_ms IS NULL",
-            params![exchange_id, event_id, at_ms],
+            "UPDATE notice SET retired_at_ms = ?3 WHERE session_id = ?1 AND item_id = ?2
+               AND kind = 1 AND retired_at_ms IS NULL",
+            params![session_id, item_id, at_ms],
         )?;
     }
-    refresh_exchange_summary(connection, exchange_id)
+    Ok(())
 }
 
 /// Read current exchange notices in source order within each requested exchange.
@@ -629,18 +792,6 @@ pub(super) fn current_for_session_by_id(
     Ok(rows.pop())
 }
 
-fn refresh_exchange_summary(connection: &Connection, exchange_id: i64) -> Result<()> {
-    connection.execute(
-        "UPDATE exchange_summary
-         SET timeline_has_notices = EXISTS (
-             SELECT 1 FROM notice WHERE exchange_id = ?1 AND retired_at_ms IS NULL
-         )
-         WHERE exchange_id = ?1",
-        [exchange_id],
-    )?;
-    Ok(())
-}
-
 fn read_current(
     connection: &Connection,
     owner: &str,
@@ -648,10 +799,10 @@ fn read_current(
 ) -> Result<Vec<Notice>> {
     let mut statement = connection.prepare_cached(&format!(
         "SELECT id, exchange_id, turn_id, display_at_ms, kind, heading, body_stream_id,
-                body_end_byte, path, plan_id, plan_revision, artifact_id, source_event_id,
-                source_relative_position, introduction_event_id
+                body_end_byte, path, plan_id, plan_revision, artifact_id, tool_item_id
          FROM notice WHERE {owner} AND retired_at_ms IS NULL
-         ORDER BY exchange_id, source_event_id, source_relative_position, introduction_event_id, id"
+           AND kind NOT BETWEEN 18 AND 21 AND (exchange_id IS NOT NULL OR kind NOT IN (0, 1, 2))
+         ORDER BY exchange_id, display_at_ms, kind, id"
     ))?;
     let mut rows = statement.query(parameters)?;
     let mut notices = Vec::new();
@@ -666,16 +817,14 @@ fn read_current(
             (None, None) => None,
             _ => bail!("notice has an incomplete body range"),
         };
+        let id = row.get(0)?;
+        let display_at_ms = row.get(3)?;
         notices.push(Notice {
-            id: row.get(0)?,
+            id,
             exchange_id: row.get(1)?,
             turn_id: row.get(2)?,
-            position: NoticePosition {
-                source_event_id: row.get(12)?,
-                relative: RelativePosition::decode_storage_code(row.get(13)?)?,
-                introduction_event_id: row.get(14)?,
-            },
-            display_at_ms: row.get(3)?,
+            tool_item_id: row.get(12)?,
+            display_at_ms,
             heading: row.get(5)?,
             body,
             kind: NoticeKind::from_row(row)?,
@@ -729,7 +878,7 @@ impl NoticeKind {
         let revision = row.get::<_, Option<u32>>(10)?;
         let artifact = row.get::<_, Option<ArtifactId>>(11)?;
         let kind = match code {
-            0..=8 | 17
+            0..=8 | 17 | 21
                 if path.is_none()
                     && plan_id.is_none()
                     && revision.is_none()
@@ -740,7 +889,7 @@ impl NoticeKind {
             9 if plan_id.is_none() && revision.is_none() && artifact.is_none() => Self::File {
                 path: path.context("file notice is missing its path")?,
             },
-            10..=14 if path.is_none() => Self::Plan {
+            10..=14 | 18..=20 if path.is_none() => Self::Plan {
                 activity: PlanNotice::decode_storage_code(code)?,
                 plan_id: plan_id.context("plan notice is missing its plan")?,
                 revision: revision.context("plan notice is missing its revision")?,
@@ -754,7 +903,7 @@ impl NoticeKind {
                     Self::HostFileChange(id)
                 }
             }
-            0..=17 => bail!("invalid notice payload for code {code}"),
+            0..=21 => bail!("invalid notice payload for code {code}"),
             _ => return Err(UnknownStateCode::new("notice kind", code).into()),
         };
         Ok(kind)
@@ -764,126 +913,52 @@ impl NoticeKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     #[test]
-    fn replacement_report_updates_the_summary_and_preserves_the_old_artifact_reference()
-    -> Result<()> {
+    fn keyed_notice_replays_without_selecting_and_reads_in_display_order() -> Result<()> {
         let mut connection = database()?;
-        let transaction = connection.transaction()?;
-        let detail = transaction.query_row(
-            "INSERT INTO artifact (storage_kind, object_key, byte_length)
-             VALUES ('object', 'stored', 0) RETURNING id",
-            [],
-            |row| row.get(0),
-        )?;
-        let owner = NoticeOwner::Exchange {
-            session_id: "parent",
-            exchange_id: 1,
-            turn_id: None,
-        };
-        let first = insert(
-            &transaction,
-            NoticeWrite {
-                owner,
-                position: at(20),
-                display_at_ms: 51,
-                heading: "First report",
-                body: None,
-                kind: NoticeKind::ImplementationReport(detail),
-            },
-        )?;
-        assert!(has_notices(&transaction)?);
-        retire_implementation_report(&transaction, 1, 52)?;
-        assert!(!has_notices(&transaction)?);
-        assert!(current_for_exchanges(&transaction, &[1])?.is_empty());
-        let second = insert(
-            &transaction,
-            NoticeWrite {
-                owner,
-                position: at(30),
-                display_at_ms: 52,
-                heading: "Second report",
-                body: None,
-                kind: NoticeKind::ImplementationReport(detail),
-            },
-        )?;
-        transaction.commit()?;
-        assert!(has_notices(&connection)?);
-        let current = current_for_exchanges(&connection, &[1])?;
-        assert_eq!(current.len(), 1);
-        assert_eq!(current[0].id, second);
-        assert_eq!(current[0].kind, NoticeKind::ImplementationReport(detail));
-        let retired: (i64, ArtifactId) = connection.query_row(
-            "SELECT retired_at_ms, artifact_id FROM notice WHERE id = ?1",
-            [first],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        assert_eq!(retired, (52, detail));
-        Ok(())
-    }
-
-    #[test]
-    fn standalone_notices_sort_by_source_position_without_event_rows() -> Result<()> {
-        let mut connection = database()?;
-        let transaction = connection.transaction()?;
         let owner = NoticeOwner::Session("parent");
-        let file = insert(
-            &transaction,
-            NoticeWrite {
-                owner,
-                position: at(40),
-                display_at_ms: 3,
-                heading: "settings.toml",
-                body: None,
-                kind: NoticeKind::File {
-                    path: "settings.toml".into(),
-                },
-            },
-        )?;
-        let body = NoticeBody {
-            stream_id: "status:39".into(),
-            end_byte: 9,
+        let notice = |item_id, heading, display_at_ms| NoticeRowWrite {
+            owner,
+            item_id: Some(item_id),
+            detail_json: None,
+            display_at_ms,
+            heading,
+            body: None,
+            kind: NoticeKind::Status(StatusNotice::TaskCancelled),
         };
-        let status = insert(
-            &transaction,
-            NoticeWrite {
-                owner,
-                position: NoticePosition {
-                    source_event_id: 40,
-                    relative: RelativePosition::BeforeAnchor,
-                    introduction_event_id: 42,
-                },
-                display_at_ms: 4,
-                heading: "Task started",
-                body: Some(&body),
-                kind: NoticeKind::Status(StatusNotice::TaskStarted),
-            },
-        )?;
-        transaction.commit()?;
-        let standalone = current_for_session(&connection, "parent")?;
+        connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
+            AuthAction::Select => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        let transaction = connection.transaction()?;
+        let recent = insert_row(&transaction, notice("later", "Recent", 20))?;
+        let first = insert_row(&transaction, notice("earlier", "First", 10))?;
+        let second = insert_row(&transaction, notice("tie", "Second", 10))?;
         assert_eq!(
-            standalone
-                .iter()
-                .map(|notice| notice.id)
-                .collect::<Vec<_>>(),
-            [status, file]
+            insert_row(&transaction, notice("earlier", "First", 10))?,
+            first
         );
-        assert_eq!(standalone[0].body, Some(body));
-        assert!(current_for_exchanges(&connection, &[1])?.is_empty());
+        assert!(insert_row(&transaction, notice("earlier", "Changed", 10)).is_err());
+        transaction.commit()?;
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        let rows = current_for_session(&connection, "parent")?;
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [first, second, recent]
+        );
         Ok(())
     }
 
     #[test]
     fn saved_notice_rejects_unknown_storage_code() -> Result<()> {
-        let mut connection = database()?;
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO notice (session_id, display_at_ms, kind, heading, source_event_id,
-                                 source_relative_position, introduction_event_id)
-             VALUES ('parent', 1, 513, 'Future notice', 1, 1, 1)",
+        let connection = database()?;
+        connection.execute(
+            "INSERT INTO notice (session_id, display_at_ms, kind, heading)
+             VALUES ('parent', 1, 513, 'Future notice')",
             [],
         )?;
-        transaction.commit()?;
         let error = current_for_session(&connection, "parent").unwrap_err();
         assert_eq!(
             error.downcast_ref::<UnknownStateCode>(),
@@ -892,99 +967,18 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn plan_submission_anchors_to_its_own_turn_response() -> Result<()> {
-        let mut connection = database()?;
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "INSERT INTO plan (id, session_id, title, state, draft_revision)
-             VALUES ('plan', 'parent', 'Plan', 3, 1);
-             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-             VALUES (1, 1, 'mock', 1, 3), (2, 1, 'mock', 1, 3);
-             INSERT INTO session_event (event_id, session_id, exchange_id, turn_id, kind, occurred_at_ms)
-             VALUES (10, 'parent', 1, 1, 'message_opened', 4);",
-        )?;
-        for (turn, event_id, revision) in [(1, 11, 1), (2, 12, 2)] {
-            insert(
-                &transaction,
-                NoticeWrite {
-                    owner: NoticeOwner::Exchange {
-                        session_id: "parent",
-                        exchange_id: 1,
-                        turn_id: Some(turn),
-                    },
-                    position: NoticePosition::at(event_id),
-                    display_at_ms: 4,
-                    heading: "Plan submitted",
-                    body: None,
-                    kind: NoticeKind::Plan {
-                        activity: PlanNotice::Submitted,
-                        plan_id: "plan".into(),
-                        revision,
-                        review: None,
-                    },
-                },
-            )?;
-        }
-        place_turn_results(&transaction, 1, Some(10))?;
-        transaction.commit()?;
-        let notices = current_for_exchanges(&connection, &[1])?;
-        assert_eq!(
-            notices[0].position,
-            NoticePosition {
-                source_event_id: 10,
-                relative: RelativePosition::BeforeAnchor,
-                introduction_event_id: 11
-            },
-        );
-        assert_eq!(notices[1].position, NoticePosition::at(12));
-        assert!(matches!(
-            notices[0].kind,
-            NoticeKind::Plan { revision: 1, .. }
-        ));
-        assert!(matches!(
-            notices[1].kind,
-            NoticeKind::Plan { revision: 2, .. }
-        ));
-        Ok(())
-    }
-
-    fn at(id: i64) -> NoticePosition {
-        NoticePosition {
-            source_event_id: id,
-            relative: RelativePosition::AtAnchor,
-            introduction_event_id: id,
-        }
-    }
-
-    fn has_notices(connection: &Connection) -> Result<bool> {
-        Ok(connection.query_row(
-            "SELECT timeline_has_notices FROM exchange_summary WHERE exchange_id = 1",
-            [],
-            |row| row.get(0),
-        )?)
-    }
-
     fn database() -> Result<Connection> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "exercise the disposable entity schema"
+        )]
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("schema_v109.sql"))?;
+        connection.execute_batch(include_str!("schema_v110.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)
-             VALUES ('parent', 'workspace', 'Notice session', 0, 'mock', '{}', 0, 1, 2);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_source_event_id,
-                                   closed_at_ms, opening_kind)
-             VALUES (1, 'parent', 3, 1, 1, 2, 0);
-             INSERT INTO exchange_summary (
-                 exchange_id, exchange_outcome, thinking_has_detail, tool_count,
-                 tool_success_count, tool_failure_count, tool_denial_count, check_has_detail,
-                 check_run_count, check_definition_count, check_definition_passed_count,
-                 check_case_count, check_case_passed_count, agent_count, agent_completed_count,
-                 agent_tool_count, agent_tool_success_count, agent_tool_denial_count,
-                 checklist_item_count, checklist_completed_count, checklist_superseded_count,
-                 timeline_has_notices
-             ) VALUES (1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+             VALUES ('parent', 'workspace', 'Notice session', 0, 'mock', '{}', 0, 1, 2);",
         )?;
         Ok(connection)
     }

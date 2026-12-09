@@ -350,7 +350,6 @@ impl BackgroundManager {
                             Some(
                                 crate::provider::session_execution::ObservationEnd::Collected {
                                     reason,
-                                    ..
                                 },
                             ) => {
                                 let reason = match reason { crate::provider::session_execution::OwnerCloseReason::Shutdown => "shutdown" };
@@ -366,7 +365,6 @@ impl BackgroundManager {
                             }
                             Some(crate::provider::session_execution::ObservationEnd::Lost {
                                 failure,
-                                ..
                             }) => Ok(Err(crate::provider::ProviderError::Observation(failure))),
                             None => Ok(Ok(None)),
                         }

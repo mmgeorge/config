@@ -32,7 +32,7 @@ fn deleted_session_requests_reclamation_until_the_idle_sweep_finishes() -> Resul
 fn matching_version_rejects_changed_structure() -> Result<()> {
     let alterations = [
         "DROP INDEX session_workspace_activity",
-        "DROP INDEX event_exchange_opened",
+        "DROP INDEX exchange_session_opening",
         "DROP TABLE checkpoint; CREATE TABLE checkpoint(id TEXT PRIMARY KEY,manifest_artifact_id TEXT)",
     ];
     for alteration in alterations {
@@ -106,7 +106,7 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
             !table_exists,
             "opening must not repair incompatible disposable state"
         );
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -138,6 +138,6 @@ fn newer_databases_are_preserved_and_obsolete_history_is_deleted() -> Result<()>
             version
         );
         assert!(store.load_session("session")?.is_some());
-        return Ok(());
+        Ok(())
     }
 }

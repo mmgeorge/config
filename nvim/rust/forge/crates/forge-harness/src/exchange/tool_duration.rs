@@ -39,6 +39,21 @@ impl ToolInterval {
             wall: Interval::of(call.started_at_ms, call.completed_at_ms, running),
         })
     }
+
+    /// Get the final interval of a tool affected by an accepted turn receipt.
+    pub(crate) fn after_finish(finish: &crate::turn::ToolTurnFinish) -> Option<Self> {
+        if matches!(
+            finish.outcome,
+            forge_provider_api::ToolOutcome::Denied { .. }
+        ) || (finish.started_active_ms.is_none() && finish.started_at_ms.is_none())
+        {
+            return None;
+        }
+        Some(Self {
+            active: Interval::of(finish.started_active_ms, finish.completed_active_ms, false),
+            wall: Interval::of(finish.started_at_ms, finish.completed_at_ms, false),
+        })
+    }
 }
 
 impl Interval {

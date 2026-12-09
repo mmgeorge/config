@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::CheckpointId;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -8,26 +10,30 @@ use crate::{
     session::HarnessSession,
     storage::{
         SqliteStore,
-        ownership::{DescendantObligation, DescendantUnsettled, IndexedRollback},
+        ownership::{
+            DescendantObligation, DescendantUnsettled, IndexedRollback, RemovedRollbackInput,
+            RollbackPublication,
+        },
     },
 };
 
 use super::super::{
     admission::{read_id, row_id},
-    delivery, notice, question,
+    notice, pending_messages, question,
     session::observation,
     state_code::StateCode,
 };
 use super::ExchangeOwner;
 
-/// Freeze the owning exchange and its last event so a late result invalidates the prepared rollback.
+/// Freeze the owning exchange and row facts that can invalidate a prepared rollback.
 #[derive(Debug, Serialize)]
 pub(in crate::storage) struct RollbackExchange {
     session_id: String,
     id: String,
     root: usize,
     created_at_ms: i64,
-    frontier: i64,
+    disposition: HistoryDisposition,
+    frontier: String,
 }
 
 impl SqliteStore {
@@ -67,21 +73,33 @@ impl SqliteStore {
                  SELECT child.id, tree.root
                  FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
              ), unique_scope AS (SELECT id, min(root) AS root FROM tree GROUP BY id)
-             SELECT scope.id, scope.root, work.session_id, work.state,
-                    opened.occurred_at_ms,
-                    (SELECT max(event_id) FROM session_event WHERE exchange_id = work.id),
-                    EXISTS (
-                        SELECT 1 FROM session_event AS requested
-                        WHERE requested.exchange_id = work.id AND requested.kind = 'turn_requested'
-                          AND NOT EXISTS (SELECT 1 FROM session_event AS finished
-                             WHERE finished.session_id = requested.session_id
-                               AND finished.exchange_id = requested.exchange_id
-                               AND finished.turn_id = requested.turn_id AND finished.kind = 'turn_finished')
-                    )
+             SELECT scope.id, scope.root, work.session_id, work.state, work.opened_at_ms,
+                    work.history_disposition,
+                    json_array(
+                        work.closed_at_ms, work.close_cause, work.close_intent_json,
+                        work.retracted_at_ms, work.baseline_checkpoint_id, work.closing_checkpoint_id,
+                        (SELECT json_group_array(json_array(id, state, finished_at_ms, provider_boundary_id,
+                                                           interruption_cause, input_tokens, output_tokens)
+                                                 ORDER BY id)
+                         FROM turn WHERE exchange_id = work.id),
+                        (SELECT json_group_array(json_array(id, outcome, output_stream_id, output_end_byte,
+                                                           output_digest, completion_output_stream_id,
+                                                           completion_output_end_byte, file_changes_stream_id)
+                                                 ORDER BY id)
+                         FROM tool_call WHERE exchange_id = work.id),
+                        (SELECT json_group_array(json_array(id, kind, stream_id, text_end_byte) ORDER BY id)
+                         FROM exchange_text WHERE exchange_id = work.id),
+                        (SELECT json_group_array(json_array(id, state, result_artifact_id) ORDER BY id)
+                         FROM \"check\" WHERE exchange_id = work.id),
+                        (SELECT json_group_array(json_array(id, state, revision) ORDER BY id)
+                         FROM question WHERE exchange_id = work.id),
+                        (SELECT json_group_array(json_array(id, kind, artifact_id, retired_at_ms) ORDER BY id)
+                         FROM notice WHERE exchange_id = work.id)
+                    ),
+                    EXISTS (SELECT 1 FROM turn
+                            WHERE exchange_id = work.id AND finished_at_ms IS NULL)
              FROM unique_scope AS scope LEFT JOIN exchange AS work ON work.id = scope.id
-             LEFT JOIN session_event AS opened ON opened.exchange_id = work.id
-                  AND opened.session_id = work.session_id AND opened.kind = 'exchange_opened'
-             ORDER BY scope.root, opened.event_id, scope.id",
+             ORDER BY scope.root, work.opened_at_ms, scope.id",
         )?;
         let root_rows = roots
             .iter()
@@ -96,7 +114,7 @@ impl SqliteStore {
             let state = row
                 .get::<_, Option<StateCode<ExchangeState>>>(3)?
                 .map(|code| code.0);
-            let obligation = match (&owner, state, row.get::<_, bool>(6)?) {
+            let obligation = match (&owner, state, row.get::<_, bool>(7)?) {
                 (None, _, _) => Some(DescendantObligation::Missing),
                 (Some(owner), _, _) if roots[root] == id && owner != session_id => {
                     Some(DescendantObligation::OwnerMismatch)
@@ -125,7 +143,8 @@ impl SqliteStore {
                 id,
                 root,
                 created_at_ms: row.get(4)?,
-                frontier: row.get(5)?,
+                disposition: row.get::<_, StateCode<HistoryDisposition>>(5)?.0,
+                frontier: row.get(6)?,
             });
         }
         for root in roots {
@@ -148,12 +167,9 @@ impl SqliteStore {
         self.read_snapshot(|| {
             let scope = Self::indexed_rollback_scope(&self.connection, &session.id, roots)?;
             if let Some(root) = roots.first() {
-                let owner = ExchangeOwner {
-                    session_id: &session.id,
-                    exchange_id: root,
-                };
                 ensure!(
-                    owner.disposition(&self.connection, i64::MAX)? == HistoryDisposition::Current,
+                    scope.iter().any(|entry| &entry.id == root
+                        && entry.disposition == HistoryDisposition::Current),
                     "rollback exchange has already been retired"
                 );
             }
@@ -170,7 +186,11 @@ impl SqliteStore {
     pub(in crate::storage) fn apply_indexed_rollback(
         connection: &Connection,
         rollback: &IndexedRollback,
-    ) -> Result<()> {
+    ) -> Result<RollbackPublication> {
+        ensure!(
+            !connection.is_autocommit(),
+            "rollback requires a write transaction"
+        );
         let session = &rollback.replacement;
         let scope = Self::indexed_rollback_scope(connection, &session.id, &rollback.roots)?;
         ensure!(
@@ -183,7 +203,7 @@ impl SqliteStore {
                 session_id: &entry.session_id,
                 exchange_id: &entry.id,
             };
-            if owner.disposition(connection, i64::MAX)? != HistoryDisposition::Current {
+            if entry.disposition != HistoryDisposition::Current {
                 continue;
             }
             let disposition = if entry.root == 0 {
@@ -191,29 +211,14 @@ impl SqliteStore {
             } else {
                 HistoryDisposition::Superseded
             };
-            owner.record_rollback(connection, now, disposition)?;
+            owner.record_rollback(connection, disposition)?;
         }
-        retire_pending_work(connection, &scope, now)?;
+        let mut publication = retire_pending_work(connection, &scope)?;
         if let Some(root) = rollback.roots.first()
             && let Some(first) = scope.iter().find(|entry| entry.id == *root)
         {
-            let opening: i64 = connection.query_row(
-                "SELECT opening_source_event_id FROM exchange WHERE id = ?1",
-                [row_id(&first.id)?],
-                |row| row.get(0),
-            )?;
-            notice::retire_standalone_tasks(connection, &session.id, opening, now)?;
-            // The task timeline keeps the source event identity, including through historical cutoffs.
-            connection.execute(
-                "INSERT INTO session_event (session_id,exchange_id,item_id,kind,occurred_at_ms,details)
-                 SELECT session_id,?2,item_id,'task_timeline_retired',?3,json_object('source_event_id',event_id)
-                 FROM session_event WHERE session_id = ?1 AND kind = 'task_timeline'
-                   AND exchange_id IS NULL AND occurred_at_ms >= ?4
-                   AND NOT EXISTS (SELECT 1 FROM session_event AS retired
-                     WHERE retired.session_id = ?1 AND retired.item_id = session_event.item_id
-                       AND retired.kind = 'task_timeline_retired')",
-                params![session.id, first.id, now, first.created_at_ms],
-            )?;
+            publication.retired_notices =
+                notice::retire_standalone_tasks(connection, &session.id, first.created_at_ms, now)?;
         }
         let updated = connection.execute(
             "UPDATE session SET updated_at_ms = max(updated_at_ms,?4)
@@ -235,7 +240,8 @@ impl SqliteStore {
             .map(CheckpointId::new)
             .transpose()?;
         observation::set_checkpoint(connection, &session.id, checkpoint, now)?;
-        observation::retain(connection, session)
+        observation::set_compaction_attempt(connection, &session.id, None)?;
+        Ok(publication)
     }
 }
 
@@ -249,7 +255,18 @@ fn snapshot(
                 (SELECT json_array(state, source_turn_id, provider_session_id, provider_checkpoint_id, error)
                  FROM fork WHERE session_id = ?1),
                 task, settings, deleted, created_at_ms, updated_at_ms,
-                (SELECT max(event_id) FROM session_event WHERE session_id = ?1))
+                question_revision, provider_resume_json, auto_compaction_attempt_turn_id,
+                (SELECT json_group_array(json_array(id, state, history_disposition, retracted_at_ms,
+                                                    baseline_checkpoint_id, closing_checkpoint_id)
+                                         ORDER BY id)
+                 FROM exchange WHERE session_id = ?1),
+                (SELECT json_group_array(json_array(turn.id, turn.state, turn.provider_boundary_id)
+                                         ORDER BY turn.id)
+                 FROM exchange JOIN turn ON turn.exchange_id = exchange.id
+                 WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0),
+                (SELECT json_group_array(json_array(id, state, started_at_ms, completed_at_ms)
+                                         ORDER BY id)
+                 FROM compaction WHERE session_id = ?1))
          FROM session WHERE id = ?1 AND deleted = 0",
         [session_id], |row| row.get(0),
     ).optional()?;
@@ -262,62 +279,49 @@ fn snapshot(
 fn retire_pending_work(
     connection: &Connection,
     scope: &[RollbackExchange],
-    now: i64,
-) -> Result<()> {
-    let mut sessions = std::collections::BTreeSet::new();
+) -> Result<RollbackPublication> {
+    let mut recipients = BTreeSet::new();
+    let mut removed_exchanges = BTreeSet::new();
     for entry in scope {
-        if !sessions.insert(&entry.session_id) {
-            continue;
-        }
-        let close = super::latest_local_close(connection, &entry.session_id)?;
-        for pending in question::recover(connection, &entry.session_id, close.as_ref())? {
-            if scope.iter().any(|entry| entry.id == pending.exchange_id) {
-                question::withdraw(
-                    connection,
-                    &entry.session_id,
-                    &pending.id,
-                    pending.content.revision,
-                    crate::question::QuestionResolution::Retired {
-                        reason: "The owning exchange was rolled back".into(),
-                    },
-                    now,
-                )?;
-            }
-        }
-        let boundary = close.as_ref().map(|close| delivery::RecoveryBoundary {
-            event_id: close.event_id,
-            pending: &close.details.pending_deliveries,
-        });
-        for pending in delivery::recover(connection, &entry.session_id, boundary)? {
-            let original = pending.original_exchange_id.as_deref();
-            let attached = match &pending.route {
-                delivery::Route::Inbox => None,
-                delivery::Route::Attached(exchange) => Some(exchange.as_str()),
-            };
-            if scope.iter().any(|entry| {
-                original == Some(entry.id.as_str()) || attached == Some(entry.id.as_str())
-            }) {
-                let key = delivery::RecipientDelivery {
-                    session_id: &entry.session_id,
-                    delivery_id: &pending.identity.delivery_id,
-                };
-                key.transition(
-                    connection,
-                    now,
-                    pending.latest_event_id,
-                    delivery::Transition::Retire,
-                )?;
+        question::retire_for_exchange(
+            connection,
+            ExchangeOwner {
+                session_id: &entry.session_id,
+                exchange_id: &entry.id,
+            },
+            "The owning exchange was rolled back.",
+        )?;
+        recipients.insert(entry.session_id.as_str());
+        removed_exchanges.insert(entry.id.as_str());
+    }
+    let mut removed = Vec::new();
+    for &recipient in &recipients {
+        for pending in pending_messages::load_for_recipient(connection, recipient)? {
+            if pending
+                .decode()?
+                .invalidated_by(connection, recipient, &removed_exchanges)?
+            {
+                pending_messages::remove(connection, recipient, &pending.id)?;
+                removed.push(RemovedRollbackInput {
+                    recipient_session_id: pending.recipient_session_id,
+                    id: pending.id,
+                });
             }
         }
     }
-    Ok(())
+    Ok(RollbackPublication {
+        removed_inputs: removed,
+        question_sessions: recipients.into_iter().map(str::to_owned).collect(),
+        retired_notices: Vec::new(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::ProviderInput;
     use crate::session::SessionStore;
-    use crate::storage::test::{running_exchange, session};
+    use crate::storage::test::session;
 
     #[test]
     fn rollback_requires_the_prepared_frontier_and_commits_the_rewind_with_history() -> Result<()> {
@@ -325,17 +329,32 @@ mod tests {
         let mut store = SqliteStore::open(directory.path())?;
         store.save_session(&session("session", "workspace"))?;
         let mut replacement = store.acquire_session_lease("session", "test-owner")?;
-        let mut exchange = running_exchange("work");
-        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-        exchange.finish(ExchangeOutcome::Complete, 15)?;
-        store.save_event_exchange_close(&exchange)?;
-        let roots = [exchange.id.clone()];
+        let transaction = store.connection.transaction()?;
+        transaction.execute_batch(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
+               VALUES (1, 'session', 3, 1, 3, 0), (2, 'session', 3, 4, 15, 0);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
+               VALUES (1, 2, 'codex', 2, 5, 14);
+             INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title,
+                                    outcome, output_stream_id, output_end_byte)
+               VALUES ('session', 2, 1, 'tool', 6, 0, 'Command', 0, 'output', 3);",
+        )?;
+        for (id, owner) in [("kept-report", "1"), ("removed-report", "2")] {
+            let input = pending_messages::PendingMessage::prepare_child_report(
+                id.to_owned(),
+                "session".to_owned(),
+                &ProviderInput::from_user_text("Report"),
+                owner,
+            )?;
+            pending_messages::enqueue(&transaction, &input)?;
+        }
+        transaction.commit()?;
+        let roots = ["2".to_owned()];
         replacement.updated_at_ms = 18;
         replacement.provider_checkpoint_id = Some("rewound".into());
         let prepared = store.prepare_rollback(&replacement, &roots)?;
         store.connection.execute(
-            "INSERT INTO session_event (session_id, kind, occurred_at_ms)
-             VALUES ('session', 'intervening_observation', 17)",
+            "UPDATE tool_call SET output_end_byte = 5 WHERE exchange_id = 2 AND item_id = 'tool'",
             [],
         )?;
         let transaction = store.connection.transaction()?;
@@ -346,20 +365,30 @@ mod tests {
                 .contains("rollback history or provider boundary changed")
         );
         transaction.rollback()?;
+        let owner = ExchangeOwner {
+            session_id: "session",
+            exchange_id: "2",
+        };
         assert_eq!(
-            store
-                .load_event_exchange(&exchange.id)?
-                .unwrap()
-                .disposition(),
+            owner.disposition(&store.connection)?,
             HistoryDisposition::Current
+        );
+        assert_eq!(
+            pending_messages::load_for_recipient(&store.connection, "session")?.len(),
+            2
         );
         store.record_rollback(&replacement, &roots)?;
         assert_eq!(
-            store
-                .load_event_exchange(&exchange.id)?
-                .unwrap()
-                .disposition(),
+            owner.disposition(&store.connection)?,
             HistoryDisposition::RolledBack
+        );
+        let pending = pending_messages::load_for_recipient(&store.connection, "session")?;
+        assert_eq!(
+            pending
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["kept-report"]
         );
         let loaded = store.acquire_session_lease("session", "test-owner")?;
         assert_eq!(loaded.provider_checkpoint_id.as_deref(), Some("rewound"));

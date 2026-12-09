@@ -1,168 +1,307 @@
-use crate::storage::event_store::schema;
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{
+    Connection,
+    hooks::{AuthAction, AuthContext, Authorization},
+    params,
+};
+
+use crate::{
+    exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition},
+    storage::event_store::{
+        activity::TextKind,
+        content,
+        exchange_summary::record::CompletedExchangeSummary,
+        schema,
+        state_code::{OpeningKind, StateCode},
+    },
+};
 
 #[test]
-fn conversation_text_reads_current_local_prose_in_display_order() -> Result<()> {
+fn recap_uses_only_main_prompts_and_responses() -> Result<()> {
     let mut connection = database()?;
-    session(&connection, "parent", None, None)?;
-    let before_fork = exchange(&connection, "parent", "1")?;
-    session(&connection, "child", Some("parent"), Some(before_fork))?;
-    let opening = exchange(&connection, "child", "2")?;
-    exchange(&connection, "child", "3")?;
-    event(
-        &connection,
-        "child",
-        "3",
-        "exchange_rolled_back",
-        None,
-        None,
-    )?;
     let transaction = connection.transaction()?;
-    for (stream, text) in [
-        ("prompt", "Original"),
-        ("assistant", "Reply"),
-        ("steer", "Follow up"),
-    ] {
-        super::super::content::append(&transaction, stream, 0, text)?;
-    }
-    transaction.execute(
-        "UPDATE session_event SET stream_id = 'prompt' WHERE event_id = ?1",
-        [opening],
-    )?;
-    let reply = event(
+    let completed = exchange(
         &transaction,
-        "child",
-        "2",
-        "message_opened",
-        Some("assistant"),
-        Some("assistant"),
+        "session",
+        "opening",
+        "Main prompt",
+        ExchangeState::Complete,
+    )?;
+    let turn_id = turn(&transaction, completed)?;
+    text(
+        &transaction,
+        completed,
+        turn_id,
+        "earlier",
+        "Earlier answer",
+        1,
+        TextKind::EarlierAnswer,
+    )?;
+    text(
+        &transaction,
+        completed,
+        turn_id,
+        "commentary",
+        "Progress update",
+        2,
+        TextKind::Commentary,
+    )?;
+    let selected = "Selected answer";
+    text(
+        &transaction,
+        completed,
+        turn_id,
+        "selected",
+        selected,
+        3,
+        TextKind::EarlierAnswer,
+    )?;
+    summary(
+        &transaction,
+        completed,
+        "Main prompt".len(),
+        Some(("selected", selected.len())),
+    )?;
+
+    let hidden = exchange(
+        &transaction,
+        "session",
+        "hidden",
+        "Hidden prompt",
+        ExchangeState::Complete,
     )?;
     transaction.execute(
-        "UPDATE session_event SET details = ?1 WHERE event_id = ?2",
-        params![serde_json::json!({
-            "native_item_id":"assistant", "kind":"assistant", "classification":{"kind":"unclassified"},
-            "pending_check_ids":[], "body":{"byte_end":5}
-        }).to_string(), reply],
+        "UPDATE exchange SET history_disposition = ?2 WHERE id = ?1",
+        params![hidden, StateCode(HistoryDisposition::RolledBack)],
     )?;
-    super::super::content::append(&transaction, "assistant", 5, " with detail")?;
-    let appended = event(
+    let task = exchange(
         &transaction,
-        "child",
-        "2",
-        "message_text",
-        Some("assistant"),
-        Some("assistant"),
+        "session",
+        "task",
+        "Internal task instructions",
+        ExchangeState::Running,
     )?;
     transaction.execute(
-        "UPDATE session_event SET details = '{\"byte_end\":17}' WHERE event_id = ?1",
-        [appended],
+        "UPDATE exchange SET opening_kind = ?2, opening_task_title = 'Continue' WHERE id = ?1",
+        params![task, StateCode(OpeningKind::TaskContinuation)],
     )?;
-    let confirmed = event(
+    let running = exchange(
         &transaction,
-        "child",
-        "2",
-        "steering_confirmed",
-        Some("steer"),
-        Some("steer"),
+        "session",
+        "running",
+        "Another prompt",
+        ExchangeState::Running,
     )?;
-    transaction.execute(
-        "UPDATE session_event SET details = ?1, source_event_id = ?2,
-                                  source_relative_position = 0 WHERE event_id = ?3",
-        params![
-            serde_json::json!({"prompt_id":"steer"}).to_string(),
-            reply,
-            confirmed
-        ],
-    )?;
-    event(
+    text(
         &transaction,
-        "child",
-        "2",
-        "tool_opened",
-        Some("tool"),
-        None,
+        running,
+        turn(&transaction, running)?,
+        "committed",
+        "Committed reply",
+        5,
+        TextKind::EarlierAnswer,
     )?;
+    exchange(
+        &transaction,
+        "session",
+        "pending",
+        "Open prompt",
+        ExchangeState::Running,
+    )?;
+    exchange(
+        &transaction,
+        "other",
+        "other",
+        "Unrelated prompt",
+        ExchangeState::Running,
+    )?;
+    transaction.commit()?;
+
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "session_event" | "notice" | "steer" | "tool_call",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
     assert_eq!(
-        super::local_conversation_lines(&transaction, "child")?,
+        super::recap_lines(&connection, "session")?,
         [
-            "User: Original",
-            "User: Follow up",
-            "Assistant: Reply with detail"
+            "User: Main prompt",
+            "Assistant: Earlier answer",
+            "Assistant: Selected answer",
+            "User: Another prompt",
+            "Assistant: Committed reply",
+            "User: Open prompt",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn session_name_uses_only_saved_exchange_summaries() -> Result<()> {
+    let mut connection = database()?;
+    let transaction = connection.transaction()?;
+    let completed = exchange(
+        &transaction,
+        "session",
+        "opening",
+        "Main prompt plus extra text",
+        ExchangeState::Complete,
+    )?;
+    content::append_prepared(&transaction, "answer", 0, 0, "Final answer plus extra text")?;
+    summary(
+        &transaction,
+        completed,
+        "Main prompt".len(),
+        Some(("answer", "Final answer".len())),
+    )?;
+    let turn_id = turn(&transaction, completed)?;
+    text(
+        &transaction,
+        completed,
+        turn_id,
+        "earlier",
+        "Earlier answer",
+        1,
+        TextKind::EarlierAnswer,
+    )?;
+
+    let retracted = exchange(
+        &transaction,
+        "session",
+        "removed",
+        "Removed prompt",
+        ExchangeState::Complete,
+    )?;
+    summary(&transaction, retracted, "Removed prompt".len(), None)?;
+    transaction.execute(
+        "UPDATE exchange SET retracted_at_ms = 1 WHERE id = ?1",
+        [retracted],
+    )?;
+    let later = exchange(
+        &transaction,
+        "session",
+        "later",
+        "Next subject",
+        ExchangeState::Complete,
+    )?;
+    summary(&transaction, later, "Next subject".len(), None)?;
+    exchange(
+        &transaction,
+        "session",
+        "pending",
+        "Open prompt",
+        ExchangeState::Running,
+    )?;
+    exchange(
+        &transaction,
+        "other",
+        "other",
+        "Unrelated prompt",
+        ExchangeState::Running,
+    )?;
+    transaction.commit()?;
+
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "session_event" | "exchange_text",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    assert_eq!(
+        super::session_name_lines(&connection, "session")?,
+        [
+            "User: Main prompt",
+            "Assistant: Final answer",
+            "User: Next subject"
+        ],
+    );
+    assert!(super::session_name_lines(&connection, "other")?.is_empty());
     Ok(())
 }
 
 fn database() -> Result<Connection> {
     let mut connection = Connection::open_in_memory()?;
     schema::initialize_current(&mut connection)?;
+    connection.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                              deleted, created_at_ms, updated_at_ms)
+         VALUES ('session', '.', '', 0, 'codex', '{}', 0, 0, 0),
+                ('other', '.', '', 0, 'codex', '{}', 0, 0, 0);",
+    )?;
     Ok(connection)
 }
 
-fn session(
+fn exchange(
     connection: &Connection,
-    id: &str,
-    parent: Option<&str>,
-    cutoff: Option<i64>,
+    session: &str,
+    stream: &str,
+    prompt: &str,
+    state: ExchangeState,
+) -> Result<i64> {
+    content::append_prepared(connection, stream, 0, 0, prompt)?;
+    let closed = (state == ExchangeState::Complete).then_some(4);
+    Ok(connection.query_row(
+        "INSERT INTO exchange (
+             session_id, state, opening_kind, opened_at_ms, opening_stream_id, opening_text_end_byte,
+             closed_at_ms
+         ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6) RETURNING id",
+        params![session, StateCode(state), StateCode(OpeningKind::User), stream, prompt.len(), closed],
+        |row| row.get(0),
+    )?)
+}
+
+fn turn(connection: &Connection, exchange: i64) -> Result<i64> {
+    Ok(connection.query_row(
+        "INSERT INTO turn (exchange_id, provider, state, requested_at_ms, finished_at_ms)
+         VALUES (?1, 'codex', 2, 0, 4) RETURNING id",
+        [exchange],
+        |row| row.get(0),
+    )?)
+}
+
+fn text(
+    connection: &Connection,
+    exchange_id: i64,
+    turn_id: i64,
+    stream: &str,
+    body: &str,
+    timestamp: i64,
+    kind: TextKind,
 ) -> Result<()> {
-    let session_type = if parent.is_some() { 5 } else { 0 };
+    content::append_prepared(connection, stream, 0, 0, body)?;
     connection.execute(
-        "INSERT INTO session (id, workspace_path, name, session_type, parent_id,
-                             provider, settings, deleted, created_at_ms, updated_at_ms)
-         VALUES (?1, '.', ?1, ?2, ?3, 'codex', '{}', 0, 0, 0)",
-        params![id, session_type, parent],
+        "INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id, display_at_ms,
+             kind, content_json, pending_check_ids_json, state, finished_at_ms, stream_id,
+             text_end_byte, text_end_character, append_sequence)
+         VALUES (?1, ?2, ?3, ?3, ?4, ?5, 'null', '[]', 1, ?4, ?3, ?6, ?7, 0)",
+        params![
+            exchange_id,
+            turn_id,
+            stream,
+            timestamp,
+            StateCode(kind),
+            body.len(),
+            body.chars().count()
+        ],
     )?;
-    if let Some(cutoff) = cutoff {
-        let (owner, exchange_id): (String, i64) = connection.query_row(
-            "SELECT session_id, exchange_id FROM session_event WHERE event_id = ?1",
-            [cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let turn_id: i64 = connection.query_row(
-            "INSERT INTO turn (exchange_id, provider, state, requested_at_ms, finished_at_ms)
-             VALUES (?1, 'codex', 2, 0, 0) RETURNING id",
-            [exchange_id],
-            |row| row.get(0),
-        )?;
-        connection.execute(
-            "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms)
-             VALUES (?1, ?2, ?3, 'turn_finished', 0)",
-            params![owner, exchange_id, turn_id],
-        )?;
-        connection.execute(
-            "INSERT INTO fork (session_id, state, source_turn_id) VALUES (?1, 0, ?2)",
-            params![id, turn_id],
-        )?;
-    }
     Ok(())
 }
 
-fn exchange(connection: &Connection, owner: &str, id: &str) -> Result<i64> {
-    connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opening_kind, opened_at_ms) VALUES (?1, ?2, 1, 0, 0)",
-        params![id, owner],
-    )?;
-    let opening = event(connection, owner, id, "exchange_opened", None, None)?;
-    connection.execute(
-        "UPDATE exchange SET opening_source_event_id = ?1 WHERE id = ?2",
-        params![opening, id],
-    )?;
-    Ok(opening)
-}
-
-fn event(
+fn summary(
     connection: &Connection,
-    owner: &str,
-    exchange: &str,
-    kind: &str,
-    item: Option<&str>,
-    stream: Option<&str>,
-) -> Result<i64> {
-    Ok(connection.query_row(
-        "INSERT INTO session_event (session_id, exchange_id, kind, item_id, stream_id, occurred_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0) RETURNING event_id",
-        params![owner, exchange, kind, item, stream],
-        |row| row.get(0),
-    )?)
+    exchange: i64,
+    opening_end: usize,
+    response: Option<(&str, usize)>,
+) -> Result<()> {
+    let mut summary = CompletedExchangeSummary::new(exchange, ExchangeOutcome::Complete);
+    summary.opening_text_end_byte = Some(u64::try_from(opening_end)?);
+    if let Some((stream, end_byte)) = response {
+        summary.response_stream_id = Some(stream.to_owned());
+        summary.response_text_end_byte = Some(u64::try_from(end_byte)?);
+        summary.response_at_ms = Some(3);
+    }
+    summary.write(connection)
 }

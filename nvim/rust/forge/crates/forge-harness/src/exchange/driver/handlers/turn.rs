@@ -312,6 +312,25 @@ impl ExchangeDriver {
                         }
                     }
                 }
+                if stop.is_some() && broker.lock().await.stopped_close_pending() {
+                    let checkpoint = broker.lock().await.prepare_stopped_checkpoint();
+                    let captured = match checkpoint {
+                        Ok(Some(job)) => Some(job.run().await),
+                        Ok(None) => None,
+                        Err(error) => Some(Err(error)),
+                    };
+                    let result = broker.lock().await.finish_stopped_close(captured);
+                    match result {
+                        Ok(events) => {
+                            if let Err(error) = services.publications.publish_batch(events) {
+                                tracing::error!(session_id, %error, "could not publish stopped exchange");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(session_id, %error, "could not settle stopped exchange");
+                        }
+                    }
+                }
                 publish_updates(
                     deferred_publications,
                     &mut self.commands,

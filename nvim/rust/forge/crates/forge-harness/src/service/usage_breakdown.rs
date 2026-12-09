@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -10,6 +10,7 @@ use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use super::SessionController;
+use crate::session::SessionStore;
 use crate::storage::{HistoryReader, ReportedTokenAmount, TokenAmount};
 
 #[derive(Clone, Copy, Deserialize)]
@@ -240,81 +241,6 @@ impl Breakdown {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_breakdown_matches_editor_recording() {
-        fn counts(input: u128, output: u128) -> Counts {
-            [input, output, input / 2, output / 2, input, input / 2]
-                .map(|value| (Some(value), false))
-        }
-        fn native(amount: f64, model: &str, split: [f64; 2]) -> NativeUsageBreakdown {
-            let credits = CreditSubtotal {
-                amount: Some(amount),
-                complete: true,
-            };
-            NativeUsageBreakdown {
-                models: BTreeMap::from([(model.into(), credits.clone())]),
-                credits,
-                cache_writes: Some(10),
-                token_credits: Some(split),
-            }
-        }
-        fn report(view: View) -> Report {
-            let mut usage = Breakdown::default();
-            for (id, profile, model, tokens, amount, split) in [
-                (
-                    "root",
-                    None,
-                    "model-a",
-                    counts(300, 200),
-                    24.10,
-                    [6.0, 17.0],
-                ),
-                (
-                    "child-a",
-                    Some("explore"),
-                    "model-a",
-                    counts(80, 40),
-                    6.0,
-                    [1.5, 4.0],
-                ),
-                (
-                    "child-b",
-                    Some("explore"),
-                    "model-b",
-                    counts(120, 60),
-                    6.24,
-                    [1.58, 4.44],
-                ),
-            ] {
-                usage.owners.insert(
-                    id.into(),
-                    Owner {
-                        profile: profile.map(str::to_owned),
-                        ..Owner::default()
-                    },
-                );
-                usage.add_tokens(id, profile, Some(model), tokens);
-                let owner = usage.owners.remove(id).unwrap();
-                usage.add_native(view, owner, native(amount, model, split));
-            }
-            usage.report(view, vec![])
-        }
-        let profile = report(View::Profile);
-        assert_eq!(profile.rows.len(), 1);
-        assert_eq!(profile.rows[0].name, "explore");
-        assert_eq!(profile.rows[0].credits.amount, Some(12.24));
-        forge_recorded_fixtures::assert_matches_recording(
-            "session-usage-breakdown.json",
-            &serde_json::json!({
-                "model": report(View::Model), "profile": profile, "token_type": report(View::TokenType)
-            }),
-        );
-    }
-}
 /// Read one breakdown without entering the prompt queue or opening child conversations.
 pub(super) async fn respond(
     controller: &SessionController,
@@ -345,21 +271,17 @@ pub(super) async fn respond(
                 turn.session_id,
                 turn.profile.as_deref(),
                 turn.model.as_deref(),
-                turn.metrics.turn_breakdown(&turn.id),
+                turn.breakdown,
             );
             Ok(())
         })?;
-        if !usage.owners.contains_key(&session_id) {
-            use crate::session::SessionStore;
-            if let Some(session) = history.load_session(&session_id)? {
-                usage.owners.insert(
-                    session_id,
-                    Owner {
-                        copilot: session.provider == "copilot",
-                        ..Owner::default()
-                    },
-                );
-            }
+        if let Entry::Vacant(owner) = usage.owners.entry(session_id)
+            && let Some(session) = history.load_session(owner.key())?
+        {
+            owner.insert(Owner {
+                copilot: session.provider == "copilot",
+                ..Owner::default()
+            });
         }
         Ok(usage)
     })
@@ -438,4 +360,80 @@ pub(super) async fn respond(
     sink.send_response(Response::success(request.id, usage.report(view, notices))?)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_breakdown_matches_editor_recording() {
+        fn counts(input: u128, output: u128) -> Counts {
+            [input, output, input / 2, output / 2, input, input / 2]
+                .map(|value| (Some(value), false))
+        }
+        fn native(amount: f64, model: &str, split: [f64; 2]) -> NativeUsageBreakdown {
+            let credits = CreditSubtotal {
+                amount: Some(amount),
+                complete: true,
+            };
+            NativeUsageBreakdown {
+                models: BTreeMap::from([(model.into(), credits.clone())]),
+                credits,
+                cache_writes: Some(10),
+                token_credits: Some(split),
+            }
+        }
+        fn report(view: View) -> Report {
+            let mut usage = Breakdown::default();
+            for (id, profile, model, tokens, amount, split) in [
+                (
+                    "root",
+                    None,
+                    "model-a",
+                    counts(300, 200),
+                    24.10,
+                    [6.0, 17.0],
+                ),
+                (
+                    "child-a",
+                    Some("explore"),
+                    "model-a",
+                    counts(80, 40),
+                    6.0,
+                    [1.5, 4.0],
+                ),
+                (
+                    "child-b",
+                    Some("explore"),
+                    "model-b",
+                    counts(120, 60),
+                    6.24,
+                    [1.58, 4.44],
+                ),
+            ] {
+                usage.owners.insert(
+                    id.into(),
+                    Owner {
+                        profile: profile.map(str::to_owned),
+                        ..Owner::default()
+                    },
+                );
+                usage.add_tokens(id, profile, Some(model), tokens);
+                let owner = usage.owners.remove(id).unwrap();
+                usage.add_native(view, owner, native(amount, model, split));
+            }
+            usage.report(view, vec![])
+        }
+        let profile = report(View::Profile);
+        assert_eq!(profile.rows.len(), 1);
+        assert_eq!(profile.rows[0].name, "explore");
+        assert_eq!(profile.rows[0].credits.amount, Some(12.24));
+        forge_recorded_fixtures::assert_matches_recording(
+            "session-usage-breakdown.json",
+            &serde_json::json!({
+                "model": report(View::Model), "profile": profile, "token_type": report(View::TokenType)
+            }),
+        );
+    }
 }

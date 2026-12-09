@@ -1,4 +1,3 @@
-use crate::provider::ScopeOwner;
 /// Host retry schedule for one admitted provider request.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub struct ProviderRetry {
@@ -436,6 +435,8 @@ fn author_continuation(request: &mut ProviderRequest) {
     request.submission = None;
     request.dispatch = super::DispatchTracker::default();
     request.recovered_input = Default::default();
+    request.pending_inputs = Default::default();
+    request.pending_message_ids.clear();
     if let Some(context) = request.control_context.as_mut() {
         context.task_start = None;
     }
@@ -498,6 +499,7 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::ScopeOwner;
     use crate::provider::session_execution::OwnerObservation;
     use crate::provider::test_support::retry_prompt as prompt;
     use crate::provider::{HarnessEvent, HostEvent, RetryEvent};
@@ -632,8 +634,8 @@ mod tests {
             approval_mode: crate::session::ApprovalMode::Ask,
             provider_session_id: None,
             submission: None,
-            acknowledged_child_reports: Vec::new(),
-            child_report_delivery_ids: Vec::new(),
+            pending_inputs: Default::default(),
+            pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,

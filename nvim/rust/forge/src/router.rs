@@ -1396,7 +1396,10 @@ impl HostRouter {
                     .map(|value| value.as_bool().context("services_only must be a boolean"))
                     .transpose()?
                     .unwrap_or(false);
-                let reopening = request.params.get("session_id").is_some_and(Value::is_string);
+                let reopening = request
+                    .params
+                    .get("session_id")
+                    .is_some_and(Value::is_string);
                 let initialize = serde_json::from_value(request.params)?;
                 let response = if services_only {
                     self.host

@@ -1,34 +1,10 @@
-use super::test::{completed_interaction, git_repository, planning_question_broker};
+use super::test::{git_repository, planning_question_broker};
 use super::*;
-use crate::exchange::{ExchangeOutcome, ExchangePhase};
+use crate::exchange::ExchangeOutcome;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     width::WidthProfile,
 };
-
-async fn initial(broker: &mut HarnessBroker) -> crate::checkpoint::CheckpointRecord {
-    let checkpoint = broker
-        .checkpoint
-        .as_ref()
-        .unwrap()
-        .capture(
-            &broker.store.objects,
-            &broker.repositories,
-            &broker.session.id,
-            1,
-        )
-        .await
-        .unwrap();
-    broker.store.save_checkpoint(&checkpoint).unwrap();
-    checkpoint
-}
-
-fn running(broker: &HarnessBroker, before: &str) -> Exchange {
-    let mut exchange = completed_interaction("capture", &broker.session.id, Vec::new());
-    exchange.phase = ExchangePhase::Running;
-    exchange.checkpoint_before = Some(before.into());
-    exchange
-}
 
 fn complete_indexed_turn(broker: &mut HarnessBroker, exchange: &mut Exchange) -> Result<()> {
     let address = exchange
@@ -57,7 +33,7 @@ fn complete_indexed_turn(broker: &mut HarnessBroker, exchange: &mut Exchange) ->
         },
     );
     assert!(matches!(
-        broker.commit_terminal_evidence(exchange, &observation)?,
+        broker.commit_terminal_evidence(exchange, &observation, &[])?,
         Some(AddressedTerminal::Committed(_))
     ));
     Ok(())
@@ -200,8 +176,7 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
     }
 }
 
-/// Recover a baselined exchange whose host stopped mid-turn, run the finalization that session
-/// start runs, and return the restored transcript.
+/// Recover a baselined exchange whose host stopped mid-turn and return its restored transcript.
 async fn recovered_transcript(edited: bool) -> String {
     let repository = git_repository();
     let data = tempfile::tempdir().unwrap();
@@ -219,7 +194,7 @@ async fn recovered_transcript(edited: bool) -> String {
         .store
         .interrupt_detached_execution(&broker.session.id)
         .unwrap();
-    broker.settle_recovered_finalization().await;
+    broker.settle_recovered_finalization().await.unwrap();
 
     let restored = broker.store.load_exchange(&exchange.id).unwrap().unwrap();
     assert_eq!(restored.state(), ExchangeState::Interrupted);
@@ -238,13 +213,13 @@ async fn recovered_transcript(edited: bool) -> String {
         let rendered = snapshot_rows(&snapshot);
         assert!(rendered.contains("Interrupted"), "{rendered}");
         assert!(!rendered.contains("Edits unavailable"), "{rendered}");
-        return rendered;
+        rendered
     }
 }
 
 /// A host that stops mid-turn leaves a baselined exchange without its closing checkpoint.
-/// Recovery keeps that exchange finalizing, and the finalization that session start runs
-/// captures the workspace, so an edit made before the stop appears as Edits.
+/// Session startup finishes the saved close intent and captures the workspace, so an edit made
+/// before the stop appears as Edits.
 #[tokio::test]
 async fn recovered_exchange_reports_edits_made_before_the_stop() {
     let rendered = recovered_transcript(true).await;

@@ -5,10 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use forge_provider_api::SubmissionId;
 use futures_util::StreamExt;
 
-use super::{
-    command::{InputId, InputRevision},
-    services::OwnerServices,
-};
+use super::{command::InputRevision, services::OwnerServices};
 use crate::{
     input::{
         InputDelivery, InputDeliveryGuard, InputMessage, InputPurpose, InputRoute, InputUpdate,
@@ -162,8 +159,7 @@ impl InputReceipts {
             message.clone()
         } else {
             services
-                .input_store(input.id.as_str())
-                .map_err(InputReceiptError::Queue)?
+                .input
                 .snapshot()
                 .map_err(InputReceiptError::Queue)?
                 .messages
@@ -264,8 +260,7 @@ impl InputReceipts {
                     );
                 }
                 services
-                    .input_store(input.id.as_str())
-                    .map_err(InputReceiptError::Queue)?
+                    .input
                     .delivery_if_current(
                         input.id.as_str(),
                         InputDeliveryGuard::Claimed(input.revision),
@@ -329,7 +324,7 @@ impl InputReceipts {
                     .pending
                     .get_mut(&submission)
                     .ok_or(InputReceiptError::Unknown)?;
-                if tracked.retired_by_stop(services)? {
+                if tracked.retired_by_stop()? {
                     self.pending.remove(&submission);
                     return Ok(None);
                 }
@@ -444,7 +439,7 @@ impl InputReceipts {
                     .pending
                     .get_mut(&submission)
                     .ok_or(InputReceiptError::Unknown)?;
-                if tracked.retired_by_stop(services)? {
+                if tracked.retired_by_stop()? {
                     self.pending.remove(&submission);
                     return Ok(None);
                 }
@@ -503,8 +498,7 @@ impl InputReceipts {
                     && retirement == SubmissionRetirement::Cancelled
                 {
                     services
-                        .input_store(tracked.input.id.as_str())
-                        .map_err(InputReceiptError::Queue)?
+                        .input
                         .follow_up_if_current(tracked.input.id.as_str(), tracked.guard())
                         .map_err(InputReceiptError::Queue)?
                         .ok_or(InputReceiptError::StaleInput)?
@@ -627,8 +621,7 @@ impl InputReceipts {
             message.clone()
         } else {
             services
-                .input_store(input.id.as_str())
-                .map_err(InputReceiptError::Queue)?
+                .input
                 .snapshot()
                 .map_err(InputReceiptError::Queue)?
                 .messages
@@ -668,6 +661,7 @@ impl InputReceipts {
         self.pending.insert(
             id.clone(),
             TrackedInput {
+                persisted_pending: direct.is_some() && services.pending.contains(input.id.as_str()),
                 input,
                 purpose: message.purpose,
                 direct: direct.map(|(message, _)| message),
@@ -739,6 +733,7 @@ fn captured_task_receipt_authority(
 
 /// Retain the exact task purpose selected before native dispatch.
 struct TrackedInput {
+    persisted_pending: bool,
     input: InputRevision,
     purpose: InputPurpose,
     direct: Option<InputMessage>,
@@ -772,7 +767,7 @@ enum ReceiptBinding {
 
 impl TrackedInput {
     /// A transport worker can finish after Stop has retired its queue authority.
-    fn retired_by_stop(&self, services: &OwnerServices) -> Result<bool, InputReceiptError> {
+    fn retired_by_stop(&self) -> Result<bool, InputReceiptError> {
         match self.purpose {
             // A Stop removes a task input it retired, so no queue entry is left to settle.
             InputPurpose::User
@@ -782,16 +777,6 @@ impl TrackedInput {
                 .record()
                 .map_err(InputReceiptError::Receipt)?
                 .retired_for_stop()),
-            InputPurpose::CheckResult { .. } => {
-                let snapshot = services
-                    .check_inbox
-                    .snapshot()
-                    .map_err(InputReceiptError::Queue)?;
-                Ok(snapshot
-                    .messages
-                    .iter()
-                    .all(|message| message.id != self.input.id.as_str()))
-            }
             _ => Ok(false),
         }
     }
@@ -816,8 +801,7 @@ impl TrackedInput {
         error: Option<String>,
     ) -> Result<InputUpdate, InputReceiptError> {
         let update = services
-            .input_store(self.input.id.as_str())
-            .map_err(InputReceiptError::Queue)?
+            .input
             .delivery_if_current(
                 self.input.id.as_str(),
                 self.guard(),
@@ -837,8 +821,7 @@ impl TrackedInput {
         services: &OwnerServices,
     ) -> Result<InputUpdate, InputReceiptError> {
         let update = services
-            .input_store(self.input.id.as_str())
-            .map_err(InputReceiptError::Queue)?
+            .input
             .retract(self.input.id.as_str(), self.guard())
             .map_err(InputReceiptError::Queue)?
             .ok_or(InputReceiptError::StaleInput)?;
@@ -867,16 +850,16 @@ impl TrackedInput {
         {
             return Ok(());
         }
-        if self.direct.is_some() {
+        if self.persisted_pending && self.route == InputRoute::Steering {
+            let session_id = services.observer.session_id().to_owned();
+            let input_id = self.input.id.as_str().to_owned();
+            services
+                .history
+                .commit(move |transaction| transaction.remove_pending(&session_id, &input_id))
+                .map_err(InputReceiptError::Queue)?;
+        }
+        if self.direct.is_some() && !self.persisted_pending {
             match &self.purpose {
-                InputPurpose::Question { .. } => services
-                    .questions
-                    .admitted(self.input.id.as_str())
-                    .map_err(InputReceiptError::Queue)?,
-                InputPurpose::Clarification { .. } => services
-                    .questions
-                    .retire_targeted_clarification(self.input.id.as_str())
-                    .map_err(InputReceiptError::Queue)?,
                 InputPurpose::QuestionContinuation { exchange_id } => services
                     .questions
                     .chat_continuation_admitted(exchange_id)
@@ -986,10 +969,6 @@ pub(super) fn fail_direct_source(
         InputPurpose::ExplicitQuestionContinuation { .. } => services
             .questions
             .retire_explicit_continuation(id)
-            .map_err(InputReceiptError::Queue),
-        InputPurpose::Clarification { .. } => services
-            .questions
-            .retire_targeted_clarification(id)
             .map_err(InputReceiptError::Queue),
         _ => TrackedInput::pause_task_input(services, purpose),
     }

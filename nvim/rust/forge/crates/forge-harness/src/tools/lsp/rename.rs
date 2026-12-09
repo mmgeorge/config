@@ -211,7 +211,6 @@ pub(super) async fn execute(
         serde_json::from_value(prepared).map_err(MutationError::Json)?;
     let publication = runtime.context.provider_completion.clone();
     let live = runtime.context.live_host_effects.clone();
-    let observed = runtime.context.observed_file_changes.clone();
     let repository_scope = runtime.context.repository_access.clone();
     let live_scope = original_scope.clone();
     let live_call = call_id.clone();
@@ -248,13 +247,7 @@ pub(super) async fn execute(
             },
         )
         .await?;
-    if let Some(observed) = observed {
-        for change in batch.completion.host_file_changes {
-            observed
-                .send_host_file_change(change)
-                .map_err(|error| MutationError::Publication(error.into()))?;
-        }
-    } else if let Some(live) = live {
+    if let Some(live) = live {
         live.commit(live_scope, live_call, batch)
             .await
             .map_err(MutationError::Publication)?;

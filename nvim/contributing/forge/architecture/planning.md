@@ -10,23 +10,17 @@ This chapter follows a plan from authoring through acceptance and completion. [P
 
 ## Plan documents
 
-On indexed history, the session's task slot identifies the active workflow and any pending entry input. The task mutation gate checks the previous revision before artifact preparation and again inside the SQLite transaction. Harness commits the task slot, plan metadata, lifecycle events, and terminal receipt together, then publishes the new revision to the live owner. Recovery keeps the task and its entry identity while renewing the revision that authorizes work.
+The session task slot identifies the active workflow and its pending entry input. The task mutation gate checks the previous revision during artifact preparation and before committing the update. Harness commits the task slot, plan changes, notices, and any terminal receipt together. The live owner publishes the acknowledged revision.
 
-The plan row records the draft, submitted, and accepted revisions. A submitted revision points to the existing immutable plan files, and the review reads that revision only after its frozen-revision event commits. The accepted revision continues to authorize implementation during review of an amendment.
+The plan row holds current review state, draft and acceptance pointers, and the document version of each frozen revision. Review opens the immutable file after its version has committed on the plan. The accepted revision continues to authorize implementation during amendment review. Retention preserves the submitted and accepted revisions of retained plans, revisions addressed by retained notices, and files held by artifact journals. Deletion retries from the marker and any remaining files.
 
-Deletion checks submitted revisions against every surviving fork's cutoff. When a fork still holds the source session, cleanup preserves the revisions those forks can read and the submitted and accepted revisions named by retained plan rows. It can reclaim the other submitted files with a committed frozen-revision event. An artifact journal keeps its revisions available for recovery. An interrupted sweep retries from the deletion marker and any remaining files.
+A submission commits a notice under its submitting turn and links the review artifact to that notice. The artifact holds the declaration diff and resolved review comments for expansion. An implementation amendment uses the same ownership. Its transaction commits the amended frozen revision, execution update, and review notice together.
 
-An indexed submission commits its lifecycle event and transcript source with the frozen revision. That event identifies the submitting turn and retains the submitted diff and any resolved review comments in a content stream. The indexed transcript preserves the submission's position and stable action references in the exchange. Expansion reads the saved details.
+When a change request opens a revision exchange, the transaction also attaches the existing review notice to that exchange. The row keeps the original decision and its display timestamp. Admission updates only an unanchored decision, so a repeated attempt rolls back the duplicate exchange opening.
 
-An implementation amendment commits its artifact diff and review row under the submitting turn in the transaction that updates execution and freezes the amended revision. The artifact retains the reason and declaration delta from submission.
+Each accepted execution has one row under its plan. The row holds state, checkpoint references, and workflow evidence. Deviations, audits, and terminal resolutions update their original evidence keys. Explicit history reads walk runs owned by the session and return the latest record at each key.
 
-When a change request starts a revision, indexed history commits the new exchange and a review anchor in one transaction. The anchor refers to the original decision and places it in the new exchange. A second admission for the same decision fails and rolls back its opening.
-
-Indexed history stores deviations, audits, and terminal resolutions as typed
-session events under the session that owns the plan. A record keeps its plan
-and execution identity across updates. Repeating the current record adds no
-event. Session reads present the latest record for each identity in its
-original admission order.
+A terminal command stores its original request and disposition under the session and command ID. A retry with a new plan acceptance command ID finds the original committed result through an index over a digest of the plan ID, frozen revision, review digest, and normalized request. A rolled-back task transaction leaves its receipt pending. Recovery rejects pending terminal intent when the lost invocation can no longer authorize it.
 
 Periodic execution scans report progress while a turn is live. Harness suspends
 these scans while completion is pending or the turn is settling. At Info level,

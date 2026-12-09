@@ -54,7 +54,7 @@ pub async fn run(
             let coverage = options
                 .recovered
                 .iter()
-                .map(|input| input.covered_input.clone())
+                .filter_map(|input| input.covered_input.clone())
                 .chain(std::iter::once(forge_provider_api::CoveredInput::new(
                     submission.clone(),
                     receipt.attempt_id()?,
@@ -253,13 +253,12 @@ pub async fn run(
                             receipt.clone(),
                         )?))
                         .await
-                        .map_err(|error| {
+                        .inspect_err(|error| {
                             options.delivery_trace.failure(
                                 super::input::DeliveryStage::AcceptanceReceipt,
-                                super::error::trace_failure_kind(&error),
+                                super::error::trace_failure_kind(error),
                                 None,
                             );
-                            error
                         })?;
                 }
                 Ok(receipt)

@@ -9,63 +9,96 @@ impl HarnessBroker {
         if self.task_controller.current()?.is_some() || admission.agent_run_id.is_some() {
             return Ok(None);
         }
-        let current = self.store.current_exchange_state(&self.session.id)?;
-        let Some(previous) = current.latest.as_ref() else {
+        let active = self.owner_current_exchange()?;
+        let presentation = self
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+        let previous = active
+            .as_ref()
+            .or_else(|| presentation.latest_resident_exchange());
+        let setup = match previous {
+            Some(exchange)
+                if !exchange.cancellation_requested
+                    && exchange.state() != ExchangeState::Cancelled
+                    && exchange.disposition() == crate::exchange::HistoryDisposition::Current =>
+            {
+                exchange
+                    .check_setup
+                    .map(|setup| (setup, exchange.created_at_ms))
+            }
+            Some(_) => None,
+            None => self.cold_check_setup,
+        };
+        let Some((setup, created_at_ms)) = setup else {
             return Ok(None);
         };
-        if previous.state == ExchangeState::Cancelled
-            || previous.disposition != crate::exchange::HistoryDisposition::Current
-        {
-            return Ok(None);
-        }
-        let Some(setup) = previous.check_setup else {
-            return Ok(None);
-        };
+        drop(presentation);
         let published = self
             .check_runner
-            .has_configuration_evidence(previous.created_at_ms, None)?;
+            .has_configuration_evidence(created_at_ms, None)?;
         Ok((!published).then_some(setup))
     }
 
-    /// Starts the retained plan only after this session records a matching configuration publication.
-    pub(super) async fn advance_configured_plan(
-        &mut self,
-        result: (Value, Vec<SessionEvent>),
-    ) -> Result<(Value, Vec<SessionEvent>)> {
-        self.advance_configured_plan_now(result)
+    pub(super) fn plan_is_configuring_checks(&self) -> Result<bool> {
+        Ok(self.task_controller.current()?.is_some_and(|task| {
+            matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
+                if plan.artifact.state == PlanState::ConfiguringChecks)
+        }))
     }
 
+    /// Start the retained plan once this session publishes the matching configuration.
     pub(super) fn advance_configured_plan_now(
         &mut self,
-        result: (Value, Vec<SessionEvent>),
-    ) -> Result<(Value, Vec<SessionEvent>)> {
-        let Some(plan_id) = self.current_plan_id()? else {
-            return Ok(result);
+        owning_turn: Option<crate::task::TaskTurnId>,
+    ) -> Result<bool> {
+        let Some(task) = self.task_controller.current()? else {
+            return Ok(false);
         };
-        let Some(mut plan) = self.store.load_plan(&plan_id)? else {
-            return Ok(result);
+        let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow else {
+            return Ok(false);
         };
-        if plan.state != PlanState::ConfiguringChecks
-            || self.task_controller.current()?.is_none_or(|task| {
-                !matches!(
-                    task.status(),
-                    crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
-                )
-            })
-            || self.find_active_interaction_elicitation()?.is_some()
+        if plan.artifact.state != PlanState::ConfiguringChecks
+            || !matches!(
+                task.status(),
+                crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
+            )
+            || self.questions.snapshot()?.required_pending()
         {
-            return Ok(result);
+            return Ok(false);
         }
         let Ok(snapshot) = crate::checks::ConfigSnapshot::load(Path::new(&self.session.workspace))
         else {
-            return Ok(result);
+            return Ok(false);
         };
         let published = self
             .check_runner
-            .has_configuration_evidence(plan.created_at_ms, Some(&snapshot.digest))?;
+            .has_configuration_evidence(plan.artifact.created_at_ms, Some(&snapshot.digest))?;
         if !published {
-            return Ok(result);
+            return Ok(false);
         }
+        let turn_id = match owning_turn {
+            Some(turn_id) => turn_id,
+            None => {
+                let active = self.owner_current_exchange()?;
+                let presentation = self
+                    .presentation
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                active
+                    .as_ref()
+                    .or_else(|| presentation.latest_resident_exchange())
+                    .map(|exchange| crate::task::TaskTurnId {
+                        exchange_ordinal: exchange.ordinal,
+                        turn_ordinal: exchange.turn.len(),
+                    })
+                    .or_else(|| task.turn.as_ref().map(|turn| turn.id.clone()))
+                    .or_else(|| task.observed_turn.clone())
+                    .context("check setup exchange is missing")?
+            }
+        };
+        let mut plan = plan.artifact.clone();
+        let plan_id = plan.id.clone();
         let mut document = self
             .plan_file
             .read_working_document(&self.session.id, &plan_id)?;
@@ -90,10 +123,6 @@ impl HarnessBroker {
                 .authoring_create(&self.session.id, &document)?;
         }
         PlanStateMachine::apply(&mut plan, PlanEvent::ChecksConfigured, self.clock.now_ms())?;
-        let task = self
-            .task_controller
-            .current()?
-            .context("pending plan task is missing")?;
         let now_ms = self.clock.now_ms();
         // The plan task section names the request; the step only says that setup finished.
         let instruction = PlanPrompt::checks_saved(&snapshot.digest);
@@ -108,17 +137,10 @@ impl HarnessBroker {
             .task_controller
             .current()?
             .context("pending plan task is missing")?;
-        let exchange = self
-            .store
-            .latest_exchange(&self.session.id)?
-            .context("check setup exchange is missing")?;
         self.task_controller.reserve_continuation(
             &mut self.store,
             &task.permit(),
-            crate::task::TaskTurnId {
-                exchange_ordinal: exchange.ordinal,
-                turn_ordinal: exchange.turn.len(),
-            },
+            turn_id,
             instruction,
             crate::task::TaskContinuationNotice {
                 reason: "Project check setup completed".into(),
@@ -126,7 +148,7 @@ impl HarnessBroker {
             },
             now_ms,
         )?;
-        Ok(result)
+        Ok(true)
     }
 
     pub(super) async fn project_checks(

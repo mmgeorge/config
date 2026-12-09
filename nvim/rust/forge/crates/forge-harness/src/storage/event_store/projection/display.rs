@@ -12,7 +12,6 @@ use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::WidthProfile;
 use forge_provider_api::{ServiceTier, usage::TokenUsage};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
 
 use crate::buffer::identity::DisplayRegistry;
 use crate::buffer::projection::{
@@ -26,18 +25,16 @@ use crate::storage::objects::ObjectStore;
 use crate::task::TaskKind;
 
 use super::super::{
-    activity::{self, Activity, ActivityRow},
-    artifact::record::{ArtifactId, artifact_get},
-    check::record::{self as saved_check, SavedCheck},
+    activity::{self, Activity, DisplayKind, DisplayOrder},
+    artifact::record::ArtifactId,
+    check::record as saved_check,
     checklist::record::{self as saved_checklist, ChecklistDisplay},
     checkpoint::IndexedCheckpointDiff,
     exchange::ExchangeOwner,
     exchange_summary::record::CompletedExchangeSummary,
-    notice::{self, Notice, NoticeKind, NoticePosition, RelativePosition, StatusNotice},
+    notice::{self, Notice, NoticeKind, PlanNotice, StatusNotice},
     question::display::{self as saved_question, SavedQuestion, SavedQuestionDetails},
     state_code::{OpeningKind, StateCode},
-    timeline_manifest::{self, TimelineVersion},
-    transcript::SourcePosition,
 };
 use super::{
     Body, DocumentBodyPage, DocumentTextBody, DocumentTextRole, deferred_block,
@@ -45,13 +42,14 @@ use super::{
 };
 
 mod activity_render;
+pub(crate) use activity_render::render_resident_compaction;
 mod open;
 mod question_render;
 
 pub(super) use open::unfinished_preview;
 
 const OPENING_COLUMNS: &str = "
-    owner.session_id, owner.opening_source_event_id, owner.opening_kind, owner.opening_input_id, owner.opening_prompt_id,
+    owner.session_id, owner.opened_at_ms, owner.opening_kind, owner.opening_input_id,
            owner.opening_task_kind, owner.opening_task_title, owner.opening_stream_id,
            owner.state, question.question_set_id,
            CASE WHEN question.id IS NOT NULL THEN (
@@ -71,7 +69,7 @@ struct TextRange<'stream> {
 
 type TextPrefixBatch<'source> = HashMap<(&'source str, u64), Arc<[u8]>>;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 enum Opening {
     Prompt { input_id: Option<String> },
     AnsweredQuestions { set_id: String, count: u64 },
@@ -79,28 +77,26 @@ enum Opening {
     TaskContinuation { reason: String },
 }
 
-/// Width-independent exchange display facts that can also be sealed in a fork manifest.
-#[derive(Debug, Deserialize, Serialize)]
+/// Width-independent display facts for one local exchange.
+#[derive(Debug)]
 pub(in crate::storage::event_store) struct SavedExchange {
     session_id: String,
-    opening_event_id: i64,
+    opened_at_ms: i64,
     opening: Opening,
-    opening_prompt_id: Option<i64>,
     opening_stream_id: Option<String>,
     summary: DisplaySummary,
     notices: Vec<Notice>,
     questions: Vec<SavedQuestion>,
-    details_artifact_id: Option<ArtifactId>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 enum DisplaySummary {
     Closed(Box<CompletedExchangeSummary>),
-    Open(OpenExchangeSummary),
+    Open(Box<OpenExchangeSummary>),
 }
 
 /// Captured display facts for an exchange that remains open after its source turn settles.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub(in crate::storage::event_store) struct OpenExchangeSummary {
     /// Owning exchange.
     pub(in crate::storage::event_store) exchange_id: i64,
@@ -121,130 +117,14 @@ pub(in crate::storage::event_store) struct OpenExchangeSummary {
 }
 
 /// Pin a visible response in a partial exchange at a turn boundary.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub(in crate::storage::event_store) struct SavedResponse {
     pub(in crate::storage::event_store) stream_id: String,
     pub(in crate::storage::event_store) text_end_byte: u64,
     pub(in crate::storage::event_store) at_ms: i64,
-    pub(in crate::storage::event_store) source_event_id: i64,
 }
 
-/// Lazily loaded facts for the folds available in a saved exchange version.
-#[derive(Debug, Deserialize, Serialize)]
-pub(in crate::storage::event_store) struct SavedExchangeDetails {
-    activity: Vec<ActivityRow>,
-    checks: Vec<SavedCheck>,
-    checklist: Option<ChecklistDisplay>,
-    questions: Vec<(SavedQuestion, SavedQuestionDetails)>,
-    agents: Vec<SavedAgentResult>,
-}
-
-/// An independently stored object reached by a sealed display version.
-pub(in crate::storage::event_store) enum RetainedReference<'snapshot> {
-    /// Content chunk stream reached by a pinned body.
-    Stream(&'snapshot str),
-    /// Authored prompt and ordered attachment paths.
-    Prompt(i64),
-    /// Content-addressed object row.
-    Artifact(ArtifactId),
-    /// File checkpoint manifest.
-    Checkpoint(&'snapshot str),
-    /// Saved check and its owned log references.
-    Check(&'snapshot str),
-    /// Saved plan revision and review documents.
-    Plan(&'snapshot str, u32),
-    /// Immutable provider Checklist version.
-    Checklist(i64),
-    /// Exact child exchange opened from an Agents result.
-    ChildExchange(i64),
-}
-
-impl SavedExchangeDetails {
-    /// Visit the streams, objects, and owners reachable from this sealed detail version.
-    pub(in crate::storage::event_store) fn visit_retained<'snapshot>(
-        &'snapshot self,
-        mut visit: impl FnMut(RetainedReference<'snapshot>),
-    ) {
-        for row in &self.activity {
-            visit_activity_references(row, &mut visit);
-        }
-        for check in &self.checks {
-            visit(RetainedReference::Check(&check.id));
-            if let Some(result) = &check.result {
-                visit(RetainedReference::Artifact(result.artifact_id));
-            }
-        }
-        if let Some(checklist) = &self.checklist {
-            visit(RetainedReference::Checklist(checklist.id));
-        }
-        for agent in &self.agents {
-            visit(RetainedReference::ChildExchange(agent.exchange_id));
-        }
-        for (question, details) in &self.questions {
-            visit(RetainedReference::Stream(&question.wording.stream_id));
-            for message in &details.messages {
-                visit(RetainedReference::Stream(&message.text.stream_id));
-            }
-        }
-    }
-}
-
-/// Visit the content and artifact records needed to reopen a sealed notice.
-pub(in crate::storage::event_store) fn visit_notice_references<'snapshot>(
-    notice: &'snapshot Notice,
-    mut visit: impl FnMut(RetainedReference<'snapshot>),
-) {
-    if let Some(body) = &notice.body {
-        visit(RetainedReference::Stream(&body.stream_id));
-    }
-    match &notice.kind {
-        NoticeKind::ImplementationReport(id) | NoticeKind::HostFileChange(id) => {
-            visit(RetainedReference::Artifact(*id));
-        }
-        NoticeKind::Plan {
-            plan_id,
-            revision,
-            review,
-            ..
-        } => {
-            visit(RetainedReference::Plan(plan_id, *revision));
-            if let Some(review) = review {
-                visit(RetainedReference::Artifact(*review));
-            }
-        }
-        NoticeKind::Status(_) | NoticeKind::File { .. } => {}
-    }
-}
-
-/// Visit the immutable streams and prompt records used by a sealed activity row.
-pub(in crate::storage::event_store) fn visit_activity_references<'snapshot>(
-    activity: &'snapshot ActivityRow,
-    mut visit: impl FnMut(RetainedReference<'snapshot>),
-) {
-    match &activity.activity {
-        Activity::Tool(tool) => {
-            if let Some(output) = &tool.output {
-                visit(RetainedReference::Stream(&output.stream_id));
-            }
-            if let Some(changes) = &tool.file_changes {
-                visit(RetainedReference::Stream(&changes.stream_id));
-            }
-        }
-        Activity::Text(text) => visit(RetainedReference::Stream(&text.body.stream_id)),
-        Activity::Steer(steer) => visit(RetainedReference::Prompt(steer.prompt_id)),
-        Activity::Compaction(compaction) => {
-            for range in [&compaction.detail, &compaction.summary]
-                .into_iter()
-                .flatten()
-            {
-                visit(RetainedReference::Stream(&range.stream_id));
-            }
-        }
-        Activity::Instruction { .. } | Activity::Skill(_) => {}
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 struct SavedAgentResult {
     exchange_id: i64,
     session_id: String,
@@ -262,43 +142,6 @@ struct SavedAgentResult {
     usage: TokenUsage,
     response_duration_ms: Option<u64>,
     response_timing_complete: bool,
-}
-
-/// Capture the detail version referenced by one exchange snapshot.
-pub(in crate::storage::event_store) fn capture_details(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: i64,
-) -> Result<SavedExchangeDetails> {
-    let exchange = exchange_id.to_string();
-    let owner = ExchangeOwner {
-        session_id,
-        exchange_id: &exchange,
-    };
-    let checklist = saved_checklist::latest_id(connection, exchange_id)?
-        .map(|id| saved_checklist::read(connection, exchange_id, id))
-        .transpose()?
-        .flatten();
-    Ok(SavedExchangeDetails {
-        activity: activity::exchange(connection, exchange_id)?,
-        checks: saved_check::runs_in_order(connection, owner)?,
-        checklist,
-        questions: capture_question_details(connection, exchange_id)?,
-        agents: saved_agents(connection, exchange_id)?,
-    })
-}
-
-fn capture_question_details(
-    connection: &Connection,
-    exchange_id: i64,
-) -> Result<Vec<(SavedQuestion, SavedQuestionDetails)>> {
-    saved_question::list(connection, &[exchange_id])?
-        .into_iter()
-        .map(|question| {
-            let details = saved_question::details(connection, &question)?;
-            Ok((question, details))
-        })
-        .collect()
 }
 
 #[derive(Default)]
@@ -323,7 +166,7 @@ pub(super) struct DisplayReader<'snapshot> {
 
 /// Width and permissions for projecting one viewer's saved timeline.
 pub(super) struct DisplayView<'viewer> {
-    /// Session whose local or inherited history grants visibility of actions.
+    /// Session whose saved rows grant visibility of actions.
     pub(super) session_id: &'viewer str,
     /// Presentation profile for the active document.
     pub(super) width: &'viewer WidthProfile,
@@ -331,8 +174,9 @@ pub(super) struct DisplayView<'viewer> {
     pub(super) show_token_usage: bool,
 }
 
-struct OrderedThoughtRow {
-    position: SourcePosition,
+struct OrderedThoughtRow<'question> {
+    position: DisplayOrder,
+    question_id: Option<&'question str>,
     after_tool: bool,
     kind: ThoughtRowKind,
     rows: Vec<ProjectedEntry>,
@@ -346,59 +190,8 @@ enum ThoughtRowKind {
 }
 
 impl SavedExchange {
-    /// Attach the immutable detail version pinned by the fork manifest.
-    pub(in crate::storage::event_store) fn pin_details(&mut self, artifact_id: ArtifactId) {
-        self.details_artifact_id = Some(artifact_id);
-    }
-
-    /// Get the lazy detail version already retained by this snapshot.
-    pub(in crate::storage::event_store) fn details_artifact_id(&self) -> Option<ArtifactId> {
-        self.details_artifact_id
-    }
-
-    /// Get the immutable source position of the exchange opening.
-    pub(in crate::storage::event_store) fn opening_event_id(&self) -> i64 {
-        self.opening_event_id
-    }
-
-    /// Visit the opening, response, summary targets, and lazy detail object retained by this version.
-    pub(in crate::storage::event_store) fn visit_retained<'snapshot>(
-        &'snapshot self,
-        mut visit: impl FnMut(RetainedReference<'snapshot>),
-    ) -> Result<()> {
-        if let Some(stream) = &self.opening_stream_id {
-            visit(RetainedReference::Stream(stream));
-        }
-        if let Some(prompt) = self.opening_prompt_id {
-            visit(RetainedReference::Prompt(prompt));
-        }
-        if let Some((range, _)) = self.response_body()? {
-            visit(RetainedReference::Stream(range.stream_id));
-        }
-        if let Some(summary) = self.closed() {
-            for checkpoint in [
-                &summary.file_checkpoint_before_id,
-                &summary.file_checkpoint_after_id,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                visit(RetainedReference::Checkpoint(checkpoint));
-            }
-        }
-        if let Some(checklist) = self.checklist_id() {
-            visit(RetainedReference::Checklist(checklist));
-        }
-        if let Some(artifact) = self.details_artifact_id {
-            visit(RetainedReference::Artifact(artifact));
-        }
-        for question in &self.questions {
-            visit(RetainedReference::Stream(&question.wording.stream_id));
-        }
-        for notice in &self.notices {
-            visit_notice_references(notice, &mut visit);
-        }
-        Ok(())
+    fn display_order(&self) -> DisplayOrder {
+        DisplayOrder(self.opened_at_ms, DisplayKind::Exchange, self.id())
     }
 
     fn id(&self) -> i64 {
@@ -451,13 +244,9 @@ impl SavedExchange {
                     summary.response_stream_id.as_deref(),
                     summary.response_text_end_byte,
                 )?;
-                match (
-                    range,
-                    summary.response_at_ms,
-                    summary.response_source_event_id,
-                ) {
-                    (Some(range), Some(_), Some(event)) => Ok(Some((range, event))),
-                    (None, None, None) => Ok(None),
+                match (range, summary.response_at_ms) {
+                    (Some(range), Some(at_ms)) => Ok(Some((range, at_ms))),
+                    (None, None) => Ok(None),
                     _ => anyhow::bail!(
                         "exchange {} has an incomplete response reference",
                         self.id()
@@ -470,7 +259,7 @@ impl SavedExchange {
                         stream_id: &response.stream_id,
                         byte_end: response.text_end_byte,
                     },
-                    response.source_event_id,
+                    response.at_ms,
                 )
             })),
         }
@@ -500,14 +289,12 @@ pub(in crate::storage::event_store) fn capture_open_exchange(
     );
     Ok(Some(SavedExchange {
         session_id: session_id.to_owned(),
-        opening_event_id: row.get("opening_source_event_id")?,
+        opened_at_ms: row.get("opened_at_ms")?,
         opening: read_opening(row)?,
-        opening_prompt_id: row.get("opening_prompt_id")?,
         opening_stream_id: row.get("opening_stream_id")?,
-        summary: DisplaySummary::Open(summary),
+        summary: DisplaySummary::Open(Box::new(summary)),
         notices: notice::current_for_exchanges(connection, &[exchange_id])?,
         questions: saved_question::list(connection, &[exchange_id])?,
-        details_artifact_id: None,
     }))
 }
 
@@ -519,11 +306,13 @@ pub(super) fn collapsed_exchanges(
     session_id: &str,
     width: &WidthProfile,
     show_token_usage: bool,
-) -> Result<Vec<(i64, ProjectedEntry)>> {
+) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
     let sql = format!(
-        "SELECT {OPENING_COLUMNS}, saved.* FROM exchange AS owner
+        "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
+                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
          JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-         {VISIBLE_OPENINGS} ORDER BY owner.opening_source_event_id"
+         {VISIBLE_OPENINGS} ORDER BY owner.opened_at_ms, owner.id"
     );
     let mut statement = connection.prepare_cached(&sql)?;
     let mut rows = statement.query([session_id])?;
@@ -566,7 +355,7 @@ pub(super) fn collapsed_exchanges(
                 Some(&prefixes),
                 session_id,
             )?;
-            Ok((exchange.opening_event_id, entry))
+            Ok((exchange.display_order(), entry))
         })
         .collect()
 }
@@ -650,12 +439,12 @@ pub(super) fn collapsed_exchange(
     exchange_id: i64,
     width: &WidthProfile,
     show_token_usage: bool,
-) -> Result<Option<(i64, ProjectedEntry)>> {
+) -> Result<Option<(DisplayOrder, ProjectedEntry)>> {
     let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
         return Ok(None);
     };
     let entry = render_exchange(connection, width, &exchange, show_token_usage)?;
-    Ok(Some((exchange.opening_event_id, entry)))
+    Ok(Some((exchange.display_order(), entry)))
 }
 
 /// Load the display facts for one visible local exchange without reading its text bytes.
@@ -665,7 +454,9 @@ pub(in crate::storage::event_store) fn saved_exchange(
     exchange_id: i64,
 ) -> Result<Option<SavedExchange>> {
     let sql = format!(
-        "SELECT {OPENING_COLUMNS}, saved.* FROM exchange AS owner
+        "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
+                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
          JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
          {VISIBLE_OPENINGS} AND owner.id = ?2"
     );
@@ -693,20 +484,13 @@ pub(in crate::storage::event_store) fn standalone_notices(
     connection: &Connection,
     session_id: &str,
     width: &WidthProfile,
-) -> Result<Vec<(SourcePosition, ProjectedEntry)>> {
+) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
     let renderer = TranscriptRenderer::new(width)?;
     notice::current_for_session(connection, session_id)?
         .into_iter()
         .map(|notice| {
             let entry = render_notice(width, &renderer, session_id, None, &notice)?;
-            let position = SourcePosition::from_display_parts(
-                notice.position.source_event_id,
-                match notice.position.relative {
-                    RelativePosition::BeforeAnchor => 0,
-                    RelativePosition::AtAnchor => 1,
-                },
-                notice.position.introduction_event_id,
-            )?;
+            let position = DisplayOrder(notice.display_at_ms, DisplayKind::Notice, notice.id);
             Ok((position, entry))
         })
         .collect()
@@ -717,14 +501,14 @@ pub(in crate::storage::event_store) fn standalone_compactions(
     connection: &Connection,
     session_id: &str,
     width: &WidthProfile,
-) -> Result<Vec<(SourcePosition, ProjectedEntry)>> {
+) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
     let mut entries = Vec::new();
     for row in activity::standalone_compactions(connection, session_id)? {
         if let Activity::Compaction(compaction) = &row.activity
             && let Some(entry) =
                 activity_render::render_compaction(width, None, row.id, compaction)?
         {
-            entries.push((row.position, entry));
+            entries.push((row.display_order(), entry));
         }
     }
     Ok(entries)
@@ -753,158 +537,41 @@ pub(super) fn standalone_compaction(
 pub(super) fn has_preceding_entry(
     connection: &Connection,
     session_id: &str,
-    opening_event_id: i64,
+    opening: DisplayOrder,
 ) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fork WHERE session_id = ?1)
-             OR EXISTS(SELECT 1 FROM exchange
-                       WHERE session_id = ?1 AND opening_source_event_id < ?2
+        "SELECT EXISTS(SELECT 1 FROM exchange
+                       WHERE session_id = ?1 AND (opened_at_ms, id) < (?2, ?3)
                          AND history_disposition = 0 AND retracted_at_ms IS NULL)
              OR EXISTS(SELECT 1 FROM notice
                        WHERE session_id = ?1 AND exchange_id IS NULL
-                         AND (source_event_id, source_relative_position, introduction_event_id) < (?2, 1, ?2)
+                         AND display_at_ms < ?2 AND kind NOT IN (0, 1, 2, 18, 19, 20)
                          AND retired_at_ms IS NULL)
              OR EXISTS(SELECT 1 FROM compaction
                        WHERE session_id = ?1 AND exchange_id IS NULL
-                         AND (source_event_id, source_relative_position, introduction_event_id) < (?2, 1, ?2)
-                         AND state IN (1, 2, 3))",
-        params![session_id, opening_event_id],
+                         AND display_at_ms < ?2 AND visible = 1 AND state IN (1, 2, 3))",
+        params![session_id, opening.0, opening.2],
         |row| row.get(0),
     )?)
 }
 
-/// Project inherited versions in the source ordering already sealed by the manifest.
-pub(in crate::storage::event_store) fn inherited_entries(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    width: &WidthProfile,
-    show_token_usage: bool,
-) -> Result<Vec<(ProjectedEntry, bool)>> {
-    let Some(manifest) = timeline_manifest::inherited(connection, objects, session_id)? else {
-        return Ok(Vec::new());
-    };
-    let renderer = TranscriptRenderer::new(width)?;
-    let mut entries = Vec::new();
-    for version in manifest.entries {
-        match version {
-            TimelineVersion::Exchange {
-                exchange_id,
-                artifact_id,
-            } => {
-                let exchange =
-                    load_exchange_version(connection, objects, exchange_id, artifact_id)?;
-                let entry = render_exchange_with_sections(
-                    connection,
-                    width,
-                    &exchange,
-                    show_token_usage,
-                    ExpandedSections::default(),
-                    None,
-                    session_id,
-                )?;
-                entries.push((entry, true));
-            }
-            TimelineVersion::Notice {
-                notice_id,
-                artifact_id,
-            } => {
-                let notice: Notice = load_version(connection, objects, artifact_id)?;
-                ensure!(
-                    notice.id == notice_id,
-                    "timeline version contains a different notice"
-                );
-                let entry = render_notice(width, &renderer, session_id, None, &notice)?;
-                entries.push((entry, false));
-            }
-            TimelineVersion::Compaction {
-                compaction_id,
-                artifact_id,
-            } => {
-                let row: ActivityRow = load_version(connection, objects, artifact_id)?;
-                ensure!(
-                    row.id == compaction_id,
-                    "timeline version contains a different compaction"
-                );
-                let Activity::Compaction(compaction) = row.activity else {
-                    anyhow::bail!("timeline compaction version contains another activity kind")
-                };
-                if let Some(entry) =
-                    activity_render::render_compaction(width, None, row.id, &compaction)?
-                {
-                    entries.push((entry, false));
-                }
-            }
-        }
-    }
-    Ok(entries)
-}
-
-/// Read and render an exchange at the version inherited by this session.
-pub(super) fn inherited_exchange(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    exchange_id: i64,
-    width: &WidthProfile,
-    show_token_usage: bool,
-) -> Result<Option<ProjectedEntry>> {
-    let Some(exchange) = saved_inherited_exchange(connection, objects, session_id, exchange_id)?
-    else {
-        return Ok(None);
-    };
-    let mut entry = render_exchange_with_sections(
-        connection,
-        width,
-        &exchange,
-        show_token_usage,
-        ExpandedSections::default(),
-        None,
-        session_id,
-    )?;
-    super::prepend_exchange_separator(width, &mut entry)?;
-    Ok(Some(entry))
-}
-
-/// Render selected saved folds from their own rows or the exact inherited detail version.
+/// Render selected saved folds from the exchange's own rows.
 pub(super) fn expanded_exchange(
     reader: DisplayReader<'_>,
     view: DisplayView<'_>,
     exchange_id: i64,
     folds: &HashSet<FoldId>,
 ) -> Result<Option<ProjectedEntry>> {
-    let DisplayReader {
-        connection,
-        objects,
-        root: _,
-    } = reader;
+    let connection = reader.connection;
     let DisplayView {
         session_id,
         width,
         show_token_usage,
     } = view;
-    let (exchange, inherited) =
-        if let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? {
-            (exchange, false)
-        } else if let Some(exchange) =
-            saved_inherited_exchange(connection, objects, session_id, exchange_id)?
-        {
-            (exchange, true)
-        } else {
-            return Ok(None);
-        };
-    let version: Option<SavedExchangeDetails> = exchange
-        .details_artifact_id
-        .map(|artifact_id| load_version(connection, objects, artifact_id))
-        .transpose()?;
-    let sections = render_expanded_sections(
-        &reader,
-        &view,
-        &exchange,
-        folds,
-        version.as_ref(),
-        inherited,
-    )?;
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
+        return Ok(None);
+    };
+    let sections = render_expanded_sections(&reader, &view, &exchange, folds)?;
     let mut entry = render_exchange_with_sections(
         connection,
         width,
@@ -914,7 +581,7 @@ pub(super) fn expanded_exchange(
         None,
         session_id,
     )?;
-    if inherited || has_preceding_entry(connection, session_id, exchange.opening_event_id)? {
+    if has_preceding_entry(connection, session_id, exchange.display_order())? {
         super::prepend_exchange_separator(width, &mut entry)?;
     }
     Ok(Some(entry))
@@ -925,8 +592,6 @@ fn render_expanded_sections(
     view: &DisplayView<'_>,
     exchange: &SavedExchange,
     folds: &HashSet<FoldId>,
-    version: Option<&SavedExchangeDetails>,
-    inherited: bool,
 ) -> Result<ExpandedSections> {
     let DisplayReader {
         connection,
@@ -967,40 +632,35 @@ fn render_expanded_sections(
         }
     }
     if folds.contains(&FoldId(format!("{key}:agents"))) {
-        let local;
-        let agents = if let Some(version) = version {
-            &version.agents
-        } else {
-            ensure!(!inherited, "inherited Agents has no saved detail version");
-            local = saved_agents(connection, exchange_id)?;
-            &local
-        };
-        sections.agents = Some(render_agent_results(width, &key, agents, show_token_usage)?);
+        let agents = saved_agents(connection, exchange_id)?;
+        sections.agents = Some(render_agent_results(
+            width,
+            &key,
+            &agents,
+            show_token_usage,
+        )?);
     }
-    let questions = render_question_groups(connection, width, exchange, folds, version, inherited)?;
+    let questions = render_question_groups(connection, width, exchange, folds)?;
     if folds.contains(&FoldId(format!("{key}:exchange"))) && exchange.has_thought() {
-        let local;
-        let rows = if let Some(version) = version {
-            &version.activity
-        } else {
-            ensure!(!inherited, "inherited Thought has no saved detail version");
-            local = activity::exchange(connection, exchange_id)?;
-            &local
-        };
-        let mut approval_timeouts = HashMap::<i64, Vec<&Notice>>::new();
+        let rows = activity::exchange(connection, exchange_id)?;
+        let tool_positions: HashMap<_, _> = rows
+            .iter()
+            .filter(|row| matches!(row.activity, Activity::Tool(_)))
+            .map(|row| (row.id, row.display_order()))
+            .collect();
+        let mut approval_timeouts = HashMap::<(i64, &str), Vec<&Notice>>::new();
         for notice in exchange
             .notices
             .iter()
             .filter(|notice| approval_timeout_notice(notice))
         {
-            approval_timeouts
-                .entry(notice.position.source_event_id)
-                .or_default()
-                .push(notice);
+            if let Some(owner) = notice.turn_id.zip(notice.tool_item_id.as_deref()) {
+                approval_timeouts.entry(owner).or_default().push(notice);
+            }
         }
         let renderer = TranscriptRenderer::new(width)?;
         let mut entries = Vec::new();
-        for row in rows {
+        for row in &rows {
             let projected =
                 activity_render::render(connection, root, &exchange.session_id, &key, width, row)?;
             let kind = if matches!(row.activity, Activity::Tool(_)) {
@@ -1008,37 +668,48 @@ fn render_expanded_sections(
             } else {
                 ThoughtRowKind::Direct
             };
-            let group_notices = approval_timeouts
-                .remove(&row.position.introduction_id())
-                .into_iter()
-                .flatten()
-                .map(|notice| {
-                    render_notice(width, &renderer, viewing_session_id, Some(&key), notice)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let group_notices = match &row.activity {
+                Activity::Tool(tool) => row
+                    .turn_id
+                    .and_then(|turn| approval_timeouts.remove(&(turn, tool.item_id.as_str()))),
+                _ => None,
+            }
+            .into_iter()
+            .flatten()
+            .map(|notice| render_notice(width, &renderer, viewing_session_id, Some(&key), notice))
+            .collect::<Result<Vec<_>>>()?;
+            let owning_tool = match &row.activity {
+                Activity::Skill(skill) => tool_positions.get(&skill.tool_call_id).copied(),
+                _ => None,
+            };
             entries.push(OrderedThoughtRow {
-                position: row.position,
-                after_tool: false,
+                position: owning_tool.unwrap_or_else(|| row.display_order()),
+                question_id: None,
+                after_tool: owning_tool.is_some(),
                 kind,
                 rows: projected,
                 group_notices,
             });
         }
         for (question, entry) in questions {
-            let tool = question.asking_tool_call_id.and_then(|id| {
-                rows.iter()
-                    .find(|row| row.id == id && matches!(row.activity, Activity::Tool(_)))
-            });
-            let position = tool.map_or(question.position, |row| row.position);
+            let tool = question
+                .asking_tool_call_id
+                .and_then(|id| tool_positions.get(&id).copied());
+            let position = tool.unwrap_or(DisplayOrder(
+                question.display_at_ms,
+                DisplayKind::Question,
+                0,
+            ));
             entries.push(OrderedThoughtRow {
                 position,
+                question_id: Some(question.id.as_str()),
                 after_tool: tool.is_some(),
                 kind: ThoughtRowKind::Direct,
                 rows: vec![entry],
                 group_notices: Vec::new(),
             });
         }
-        entries.sort_by_key(|row| (row.position, row.after_tool));
+        entries.sort_by_key(|row| (row.position, row.after_tool, row.question_id));
         sections.thought = Some(group_thought_tools(width, &key, entries)?);
     } else {
         sections.questions = Some(questions.into_iter().map(|(_, entry)| entry).collect());
@@ -1048,14 +719,7 @@ fn render_expanded_sections(
             .closed()
             .is_some_and(|summary| summary.check_has_detail)
     {
-        let local;
-        let checks = if let Some(version) = version {
-            &version.checks
-        } else {
-            ensure!(!inherited, "inherited Checks has no saved detail version");
-            local = saved_check::runs_in_order(connection, owner)?;
-            &local
-        };
+        let checks = saved_check::runs_in_order(connection, owner)?;
         let mut runs = Vec::new();
         for check in checks {
             if let Some(run) = check.load_result(connection, objects, owner)? {
@@ -1076,26 +740,16 @@ fn render_expanded_sections(
                 false,
                 &HashMap::new(),
                 &HashMap::new(),
-                &mut DisplayRegistry::for_history(exchange.opening_event_id),
+                &mut DisplayRegistry::for_history(exchange.opened_at_ms),
             )?);
         }
     }
     if folds.contains(&FoldId(format!("{key}:provider-checklist")))
         && let Some(checklist_id) = exchange.checklist_id()
     {
-        let local;
-        let checklist = if let Some(version) = version {
-            version.checklist.as_ref()
-        } else {
-            ensure!(
-                !inherited,
-                "inherited Checklist has no saved detail version"
-            );
-            local = saved_checklist::read(connection, exchange_id, checklist_id)?;
-            local.as_ref()
-        }
-        .context("saved Checklist version is missing")?;
-        sections.checklist = render_checklist(width, &key, checklist)?;
+        let checklist = saved_checklist::read(connection, exchange_id, checklist_id)?
+            .context("saved Checklist is missing")?;
+        sections.checklist = render_checklist(width, &key, &checklist)?;
     }
     Ok(sections)
 }
@@ -1153,7 +807,7 @@ fn render_plan_patches(
 fn group_thought_tools(
     width: &WidthProfile,
     exchange_id: &str,
-    ordered: Vec<OrderedThoughtRow>,
+    ordered: Vec<OrderedThoughtRow<'_>>,
 ) -> Result<Vec<ProjectedEntry>> {
     let mut output = Vec::new();
     let mut entries = ordered.into_iter().peekable();
@@ -1176,7 +830,7 @@ fn group_thought_tools(
         output.push(ProjectedEntry::retained_tool_group(
             width,
             exchange_id,
-            position.introduction_id(),
+            position.2,
             rows,
         )?);
         output.extend(group_notices);
@@ -1189,8 +843,6 @@ fn render_question_groups<'source>(
     width: &WidthProfile,
     exchange: &'source SavedExchange,
     folds: &HashSet<FoldId>,
-    version: Option<&SavedExchangeDetails>,
-    inherited: bool,
 ) -> Result<Vec<(&'source SavedQuestion, ProjectedEntry)>> {
     let mut groups = Vec::<Vec<&SavedQuestion>>::new();
     let mut group_index = HashMap::<&str, usize>::new();
@@ -1217,8 +869,7 @@ fn render_question_groups<'source>(
                 &exchange_id,
                 &first.question_set_id,
             ));
-            let local = if expanded && version.is_none() {
-                ensure!(!inherited, "inherited question has no saved detail version");
+            let details = if expanded {
                 group
                     .iter()
                     .map(|question| saved_question::details(connection, question))
@@ -1229,22 +880,7 @@ fn render_question_groups<'source>(
             let rows = group
                 .into_iter()
                 .enumerate()
-                .map(|(index, question)| {
-                    let details = expanded
-                        .then(|| {
-                            version
-                                .and_then(|version| {
-                                    version
-                                        .questions
-                                        .iter()
-                                        .find(|(source, _)| source.id == question.id)
-                                        .map(|(_, details)| details)
-                                })
-                                .or_else(|| local.get(index))
-                        })
-                        .flatten();
-                    (question, details)
-                })
+                .map(|(index, question)| (question, details.get(index)))
                 .collect::<Vec<_>>();
             Ok((
                 first,
@@ -1293,63 +929,6 @@ fn render_checklist(
     Ok(Some(entry))
 }
 
-fn saved_inherited_exchange(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    exchange_id: i64,
-) -> Result<Option<SavedExchange>> {
-    let Some(manifest) = timeline_manifest::inherited(connection, objects, session_id)? else {
-        return Ok(None);
-    };
-    manifest
-        .entries
-        .into_iter()
-        .find_map(|entry| match entry {
-            TimelineVersion::Exchange {
-                exchange_id: id,
-                artifact_id,
-            } if id == exchange_id => Some(load_exchange_version(
-                connection,
-                objects,
-                exchange_id,
-                artifact_id,
-            )),
-            TimelineVersion::Exchange { .. }
-            | TimelineVersion::Notice { .. }
-            | TimelineVersion::Compaction { .. } => None,
-        })
-        .transpose()
-}
-
-/// Read an exact exchange display version referenced by a manifest entry.
-pub(in crate::storage::event_store) fn load_exchange_version(
-    connection: &Connection,
-    objects: &ObjectStore,
-    exchange_id: i64,
-    artifact_id: ArtifactId,
-) -> Result<SavedExchange> {
-    let exchange: SavedExchange = load_version(connection, objects, artifact_id)?;
-    ensure!(
-        exchange.id() == exchange_id,
-        "timeline version contains a different exchange"
-    );
-    Ok(exchange)
-}
-
-/// Load and verify one typed saved display artifact.
-pub(in crate::storage::event_store) fn load_version<Display: serde::de::DeserializeOwned>(
-    connection: &Connection,
-    objects: &ObjectStore,
-    artifact_id: ArtifactId,
-) -> Result<Display> {
-    let object = artifact_get(connection, artifact_id)?
-        .with_context(|| format!("timeline version artifact {artifact_id} is missing"))?;
-    let bytes = object.read(objects, None)?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("decode timeline version artifact {artifact_id}"))
-}
-
 /// Read a deferred body through its visible saved row and pinned content references.
 pub(super) fn body_page(
     connection: &Connection,
@@ -1364,7 +943,7 @@ pub(super) fn body_page(
         .strip_prefix("notice:")
         .and_then(|id| id.parse().ok())
     {
-        let Some(notice) = visible_notice(connection, objects, session_id, notice_id)? else {
+        let Some(notice) = visible_notice(connection, session_id, notice_id)? else {
             return Ok(None);
         };
         if let NoticeKind::ImplementationReport(artifact_id) = notice.kind {
@@ -1407,7 +986,8 @@ pub(super) fn body_page(
         .strip_prefix("compaction:")
         .and_then(|id| id.parse().ok())
     {
-        let Some(compaction) = visible_compaction(connection, objects, session_id, compaction_id)?
+        let Some(compaction) =
+            activity::visible_local_compaction_by_id(connection, session_id, compaction_id)?
         else {
             return Ok(None);
         };
@@ -1422,16 +1002,12 @@ pub(super) fn body_page(
     if !matches!(suffix, "prompt" | "start" | "origin") {
         return Ok(None);
     }
-    let exchange = match saved_exchange(connection, session_id, exchange_id)? {
-        Some(exchange) => Some(exchange),
-        None => saved_inherited_exchange(connection, objects, session_id, exchange_id)?,
-    };
-    let Some(exchange) = exchange else {
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
         return Ok(None);
     };
     if let Opening::AnsweredQuestions { ref set_id, .. } = exchange.opening {
         return Ok(Some(answered_opening_page(
-            connection, objects, &exchange, set_id, offset, limit,
+            connection, &exchange, set_id, offset, limit,
         )?));
     }
     exchange
@@ -1448,10 +1024,9 @@ pub(super) fn body_page(
         .transpose()
 }
 
-/// Read a historical question target using the current or inherited display version.
+/// Read the addressed question from its session's saved display rows.
 pub(in crate::storage::event_store) fn saved_question_set(
     connection: &Connection,
-    objects: &ObjectStore,
     viewing_session: &str,
     exchange_id: i64,
     set_id: &str,
@@ -1477,22 +1052,7 @@ pub(in crate::storage::event_store) fn saved_question_set(
             })
             .collect();
     }
-    let Some(exchange) =
-        saved_inherited_exchange(connection, objects, viewing_session, exchange_id)?
-    else {
-        return Ok(Vec::new());
-    };
-    let detail_id = exchange
-        .details_artifact_id
-        .context("inherited question target has no detail version")?;
-    let details: SavedExchangeDetails = load_version(connection, objects, detail_id)?;
-    let answer_opening = matches!(exchange.opening, Opening::AnsweredQuestions { set_id: ref target, .. } if target == set_id)
-        .then_some(exchange_id);
-    Ok(details
-        .questions
-        .into_iter()
-        .filter(|(question, _)| reaches_question(question, set_id, answer_opening))
-        .collect())
+    Ok(Vec::new())
 }
 
 fn reaches_question(question: &SavedQuestion, set_id: &str, answer_opening: Option<i64>) -> bool {
@@ -1503,23 +1063,17 @@ fn reaches_question(question: &SavedQuestion, set_id: &str, answer_opening: Opti
 
 fn answered_opening_page(
     connection: &Connection,
-    objects: &ObjectStore,
     exchange: &SavedExchange,
     set_id: &str,
     offset: usize,
     limit: usize,
 ) -> Result<DocumentBodyPage> {
     let mut markdown = String::new();
-    let questions = match exchange.details_artifact_id {
-        Some(artifact_id) => {
-            load_version::<SavedExchangeDetails>(connection, objects, artifact_id)?.questions
-        }
-        None => capture_question_details(connection, exchange.id())?,
-    };
-    for (question, details) in questions {
+    for question in saved_question::list(connection, &[exchange.id()])? {
         if !reaches_question(&question, set_id, Some(exchange.id())) {
             continue;
         }
+        let details = saved_question::details(connection, &question)?;
         let saved_question::Resolution::Answered {
             answer_message_id,
             opening_exchange_id,
@@ -1566,169 +1120,16 @@ fn range_page(
     Ok(DocumentBodyPage {
         bytes: page.content,
         next_offset: page.next_offset,
-        total_bytes: page.total,
     })
 }
 
-/// Read the authorized local or fork-pinned version of a notice.
+/// Read an addressed notice visible in the session.
 pub(in crate::storage::event_store) fn visible_notice(
     connection: &Connection,
-    objects: &ObjectStore,
     session_id: &str,
     notice_id: i64,
 ) -> Result<Option<Notice>> {
-    if let Some(notice) = notice::current_for_session_by_id(connection, session_id, notice_id)? {
-        return Ok(Some(notice));
-    }
-    let Some(manifest) = timeline_manifest::inherited(connection, objects, session_id)? else {
-        return Ok(None);
-    };
-    for version in manifest.entries {
-        match version {
-            TimelineVersion::Notice {
-                notice_id: id,
-                artifact_id,
-            } if id == notice_id => {
-                let notice: Notice = load_version(connection, objects, artifact_id)?;
-                ensure!(
-                    notice.id == notice_id,
-                    "timeline version contains a different notice"
-                );
-                return Ok(Some(notice));
-            }
-            TimelineVersion::Exchange {
-                exchange_id,
-                artifact_id,
-            } => {
-                let exchange =
-                    load_exchange_version(connection, objects, exchange_id, artifact_id)?;
-                if let Some(notice) = exchange
-                    .notices
-                    .into_iter()
-                    .find(|notice| notice.id == notice_id)
-                {
-                    return Ok(Some(notice));
-                }
-            }
-            TimelineVersion::Notice { .. } | TimelineVersion::Compaction { .. } => {}
-        }
-    }
-    Ok(None)
-}
-
-fn visible_compaction(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    compaction_id: i64,
-) -> Result<Option<activity::Compaction>> {
-    if let Some(compaction) =
-        activity::visible_local_compaction_by_id(connection, session_id, compaction_id)?
-    {
-        return Ok(Some(compaction));
-    }
-    let Some(manifest) = timeline_manifest::inherited(connection, objects, session_id)? else {
-        return Ok(None);
-    };
-    for version in manifest.entries {
-        match version {
-            TimelineVersion::Compaction {
-                compaction_id: id,
-                artifact_id,
-            } if id == compaction_id => {
-                let row = load_version(connection, objects, artifact_id)?;
-                return Ok(select_compaction(vec![row], compaction_id));
-            }
-            TimelineVersion::Exchange {
-                exchange_id,
-                artifact_id,
-            } => {
-                let exchange =
-                    load_exchange_version(connection, objects, exchange_id, artifact_id)?;
-                if let Some(artifact_id) = exchange.details_artifact_id {
-                    let details: SavedExchangeDetails =
-                        load_version(connection, objects, artifact_id)?;
-                    if let Some(compaction) = select_compaction(details.activity, compaction_id) {
-                        return Ok(Some(compaction));
-                    }
-                }
-            }
-            TimelineVersion::Notice { .. } | TimelineVersion::Compaction { .. } => {}
-        }
-    }
-    Ok(None)
-}
-
-/// Read a saved tool's current or inherited output prefix without resolving an event address.
-pub(super) fn tool_output(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    tool_call_id: i64,
-    limit: u64,
-) -> Result<super::IndexedToolOutput> {
-    let tool = visible_tool(connection, objects, session_id, tool_call_id)?
-        .context("tool call is outside the visible transcript")?;
-    let Some(range) = tool.output else {
-        return Ok(super::IndexedToolOutput {
-            stream_id: None,
-            bytes: Vec::new(),
-            total: 0,
-        });
-    };
-    let page = range_page(
-        connection,
-        &range.stream_id,
-        range.end_byte,
-        0,
-        usize::try_from(limit)?,
-    )?;
-    Ok(super::IndexedToolOutput {
-        stream_id: Some(range.stream_id),
-        bytes: page.bytes,
-        total: u64::try_from(page.total_bytes)?,
-    })
-}
-
-fn visible_tool(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    tool_call_id: i64,
-) -> Result<Option<activity::ToolCall>> {
-    if let Some(tool) = activity::visible_local_tool_by_id(connection, session_id, tool_call_id)? {
-        return Ok(Some(tool));
-    }
-    let Some(manifest) = timeline_manifest::inherited(connection, objects, session_id)? else {
-        return Ok(None);
-    };
-    for version in manifest.entries {
-        if let TimelineVersion::Exchange {
-            exchange_id,
-            artifact_id,
-        } = version
-        {
-            let exchange = load_exchange_version(connection, objects, exchange_id, artifact_id)?;
-            if let Some(detail_id) = exchange.details_artifact_id {
-                let details: SavedExchangeDetails = load_version(connection, objects, detail_id)?;
-                for row in details.activity {
-                    if row.id == tool_call_id
-                        && let Activity::Tool(tool) = row.activity
-                    {
-                        return Ok(Some(tool));
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn select_compaction(rows: Vec<ActivityRow>, id: i64) -> Option<activity::Compaction> {
-    rows.into_iter().find_map(|row| match row.activity {
-        Activity::Compaction(compaction) if row.id == id => Some(compaction),
-        _ => None,
-    })
+    notice::current_for_session_by_id(connection, session_id, notice_id)
 }
 
 fn compaction_page(
@@ -1794,7 +1195,6 @@ fn compaction_page(
     Ok(DocumentBodyPage {
         bytes,
         next_offset: (page_end < total).then_some(page_end),
-        total_bytes: total,
     })
 }
 
@@ -1819,14 +1219,12 @@ fn read_exchange(row: &Row<'_>) -> Result<SavedExchange> {
     );
     Ok(SavedExchange {
         session_id: row.get("session_id")?,
-        opening_event_id: row.get("opening_source_event_id")?,
+        opened_at_ms: row.get("opened_at_ms")?,
         opening: read_opening(row)?,
-        opening_prompt_id: row.get("opening_prompt_id")?,
         opening_stream_id: row.get("opening_stream_id")?,
         summary: DisplaySummary::Closed(Box::new(summary)),
         notices: Vec::new(),
         questions: Vec::new(),
-        details_artifact_id: None,
     })
 }
 
@@ -1864,7 +1262,7 @@ fn text_range(stream_id: Option<&str>, byte_end: Option<u64>) -> Result<Option<T
     }
 }
 
-/// Project saved or inherited display facts with their pinned text ranges.
+/// Project saved display facts with their pinned text ranges.
 pub(in crate::storage::event_store) fn render_exchange(
     connection: &Connection,
     width: &WidthProfile,
@@ -1907,7 +1305,7 @@ fn render_exchange_with_sections(
         entry.retain_rows(questions);
     } else if !thought_expanded {
         entry.retain_rows(
-            render_question_groups(connection, width, exchange, &HashSet::new(), None, false)?
+            render_question_groups(connection, width, exchange, &HashSet::new())?
                 .into_iter()
                 .map(|(_, entry)| entry),
         );
@@ -1947,13 +1345,18 @@ fn render_exchange_with_sections(
         .filter(|notice| !approval_timeout_notice(notice))
         .partition::<Vec<_>, _>(|notice| {
             !terminal_notice(&notice.kind)
-                && response.as_ref().is_none_or(|(_, event_id)| {
-                    notice.position
-                        < NoticePosition {
-                            source_event_id: *event_id,
-                            relative: RelativePosition::AtAnchor,
-                            introduction_event_id: *event_id,
-                        }
+                && response.as_ref().is_none_or(|(body, at_ms)| {
+                    let response_turn = super::super::message::display_address(body.stream_id)
+                        .and_then(|(turn, _)| turn.parse::<i64>().ok());
+                    notice.display_at_ms < *at_ms
+                        || matches!(
+                            notice.kind,
+                            NoticeKind::Plan {
+                                activity: PlanNotice::Submitted,
+                                ..
+                            }
+                        ) && response_turn.is_some()
+                            && notice.turn_id == response_turn
                 })
         });
     for notice in before_response {
@@ -1966,8 +1369,8 @@ fn render_exchange_with_sections(
             notice_patches.remove(&notice.id),
         )?]);
     }
-    if let Some((response, event_id)) = response {
-        let block_id = message_block_id(response.stream_id, || format!("history-event:{event_id}"));
+    if let Some((response, _)) = response {
+        let block_id = message_block_id(response.stream_id, || format!("{id}:response"));
         let body = read_text(connection, &response, DocumentTextRole::Response, prefixes)?;
         entry.retain_rows([retained_text(body, &renderer, block_id, &id, width)?]);
     }
@@ -2014,7 +1417,9 @@ fn open_checklist_heading(
         item_count,
         completed,
         superseded,
-        name.as_deref(),
+        name.as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty()),
     ))
 }
 

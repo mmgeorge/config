@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::broker::{Clock, SystemClock};
 use crate::storage::configuration::event_settings;
 
 const SETTINGS_FORMAT_VERSION: u32 = 5;
@@ -458,7 +457,7 @@ impl SettingsStore {
                     ON CONFLICT(scope,identity) DO UPDATE SET payload=excluded.payload;
                  END;",
             )?;
-        return Ok(Self { connection });
+        Ok(Self { connection })
     }
 
     /// Register the physical dotfiles root without importing native preference state.
@@ -785,17 +784,23 @@ impl SettingsStore {
     ) -> Result<()> {
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let recorded: Option<String> = transaction
+        let recorded: Option<(String, String)> = transaction
             .query_row(
-                "SELECT session_id FROM setting_operation WHERE id=?1",
+                "SELECT session_id, payload FROM setting_operation WHERE id=?1",
                 [&intent.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(owner) = recorded {
+        if let Some((owner, encoded_receipt)) = recorded {
             ensure!(
                 owner == intent.session,
                 "settings operation belongs to another session"
+            );
+            let receipt = SettingsRecord::<SettingsReceipt>::decode(&encoded_receipt)?
+                .context("configuration operation has no saved receipt")?;
+            ensure!(
+                receipt.request == serde_json::to_value(intent)?,
+                "settings operation payload conflicts with the committed request"
             );
             return Ok(());
         }
@@ -1314,7 +1319,7 @@ impl SettingsStore {
 
     /// Read confirmed configuration without treating newly saved preferences as applied.
     pub fn application(&self, session: &str) -> Result<SettingsApplication> {
-        return event_settings::application(&self.connection, session);
+        event_settings::application(&self.connection, session)
     }
 
     /// Record an operation phase without clearing the previously confirmed configuration.
@@ -1323,15 +1328,7 @@ impl SettingsStore {
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        {
-            event_settings::begin_application(
-                &transaction,
-                session,
-                operation,
-                revision,
-                SystemClock.now_ms(),
-            )?;
-        }
+        event_settings::begin_application(&transaction, session, operation, revision)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1348,16 +1345,7 @@ impl SettingsStore {
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        {
-            event_settings::confirm_application(
-                &transaction,
-                session,
-                operation,
-                revision,
-                effective,
-                SystemClock.now_ms(),
-            )?;
-        }
+        event_settings::confirm_application(&transaction, session, operation, revision, effective)?;
         transaction.commit()?;
         Ok(())
     }

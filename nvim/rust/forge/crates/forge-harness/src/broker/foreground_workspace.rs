@@ -221,16 +221,22 @@ impl HarnessBroker {
                 };
                 let checkpoint = checkpoint?;
                 let checkpoint_id = self.store.checkpoint_identity(&checkpoint)?;
+                let event = event(checkpoint_id.clone());
+                let committed = Arc::new(crate::checkpoint::CheckpointRecord {
+                    id: checkpoint_id,
+                    ..checkpoint.clone()
+                });
                 self.task_controller.apply_with_effects(
                     &mut self.store,
                     &permit,
-                    event(checkpoint_id),
+                    event,
                     crate::storage::TaskEffects {
                         checkpoint: vec![checkpoint],
                         ..Default::default()
                     },
                     self.clock.now_ms(),
                 )?;
+                self.resident_task_checkpoint = Some(committed);
                 admission.workspace_prepared = true;
                 Ok(())
             }

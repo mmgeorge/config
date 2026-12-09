@@ -745,7 +745,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     );
     let weak_provider = Arc::downgrade(&provider);
     let shutdown_recorded = recorded.clone();
-    provider.with_shutdown(move || {
+    provider.with_session_close(move |_| {
         let provider = weak_provider
             .upgrade()
             .expect("fixture remains alive during shutdown");
@@ -809,34 +809,47 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
                 )),
             },
         })?;
-    let exchange_id = async {
+    let exchange_id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let scope = recorded.lock().unwrap().clone();
-            // The owner commits its settlement ticket through the broker after the exchange
-            // reaches Complete; shutdown must not start while that commit is still pending.
+            // Native completion does not close the exchange while a certified terminal lives.
             if let Some(scope) = scope
-                && controller.coordinator.execution.available_permits() > 0
-                && SqliteStore::read_only(&data_root)?
-                    .load_exchange(scope.exchange_id.as_str())?
-                    .is_some_and(|exchange| {
-                        exchange.state() == crate::exchange::ExchangeState::Complete
-                    })
+                && let Some(exchange) =
+                    SqliteStore::read_only(&data_root)?.load_exchange(scope.exchange_id.as_str())?
+                && exchange
+                    .turn
+                    .iter()
+                    .any(|turn| turn.completed_at_ms().is_some())
             {
+                assert_eq!(exchange.state(), crate::exchange::ExchangeState::Running);
                 break Ok::<_, anyhow::Error>(scope.exchange_id.as_str().to_owned());
             }
             tokio::task::yield_now().await;
         }
-    }
-    .await?;
+    })
+    .await
+    .context("background exchange's native turn did not settle")??;
+    use crate::exchange::command::{CancellationOutcome, Command, CommandOutcome};
+    let stopped = controller
+        .exchange_owner
+        .execute_command(Command::CancelExchange(Default::default()))
+        .await?;
+    assert!(
+        matches!(stopped.outcome, CommandOutcome::Cancelled(CancellationOutcome::Cancelled { exchange })
+        if exchange.as_str() == exchange_id)
+    );
+    let released = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        controller.coordinator.execution.clone().acquire_owned(),
+    )
+    .await
+    .context("native Stop did not release its exchange")??;
+    drop(released);
     let broker_guard = controller.broker.lock().await;
     let shutdown_controller = controller.clone();
+    let shutdown_owner = ThreadOwner::root(&session_id);
     let shutdown = tokio::spawn(async move {
-        execution.begin_orderly_shutdown().await?;
-        let native_shutdown = crate::provider::operation::OperationControl::fresh(
-            forge_provider_api::ProviderOperation::Shutdown,
-        )?;
-        provider.shutdown(native_shutdown.context()).await?;
-        execution.close().await?;
+        execution.retire_for_shutdown(&shutdown_owner).await?;
         shutdown_controller.finish_session_events().await?;
         shutdown_controller.broker.lock().await.release_lease()?;
         Ok::<_, anyhow::Error>(())
@@ -863,8 +876,498 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     let tool = saved.tools().next().unwrap().1;
     assert_eq!(tool.state(), crate::turn::ToolState::Interrupted);
     assert_eq!(tool.output, "BEGIN\nSTOPPED\n");
-    assert_eq!(saved.state(), crate::exchange::ExchangeState::Complete);
+    assert_eq!(saved.state(), crate::exchange::ExchangeState::Cancelled);
     reader.abort();
     assert!(!store.session_owner_live(&session_id)?);
     Ok(())
+}
+
+struct BackgroundTerminalFixture {
+    _workspace: tempfile::TempDir,
+    controller: Arc<SessionController>,
+    native: Arc<crate::provider::test_support::EventFixtureProvider>,
+    finish_first_turn: Arc<Notify>,
+    calls: tokio::sync::mpsc::UnboundedReceiver<crate::provider::InvocationScope>,
+    sink: forge_protocol::outbound::MessageSender,
+    reader: tokio::task::JoinHandle<Result<()>>,
+    errors: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl BackgroundTerminalFixture {
+    async fn open() -> Result<Self> {
+        use forge_provider_api::{
+            AdapterActivity, InspectableArguments, ItemEvent, ItemId, ItemStart, TextUpdate,
+            ToolDescriptor, ToolItemEvent, tool::ToolSemantics,
+        };
+
+        let workspace = tempfile::tempdir()?;
+        crate::checks::configure_fixture(workspace.path());
+        let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
+            "workspace": workspace.path(), "data_root": workspace.path().join("data"),
+            "client_id": "background-retention", "provider": {"kind":"mock","command":[]},
+        }))?)?;
+        let first = Arc::new(AtomicBool::new(true));
+        let finish_first_turn = Arc::new(Notify::new());
+        let release = finish_first_turn.clone();
+        let (sent, calls) = tokio::sync::mpsc::unbounded_channel();
+        let native = crate::provider::test_support::EventFixtureProvider::new(
+            observation_descriptor(),
+            move |request, sink, start, _| {
+                let is_first = first.swap(false, Ordering::AcqRel);
+                let release = release.clone();
+                let sent = sent.clone();
+                async move {
+                    start.observed(1).await?;
+                    let _ = sent.send(request.scope.clone());
+                    if is_first {
+                        for id in ["terminal-a", "terminal-b"] {
+                            for event in [
+                                ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
+                                    name: "exec".into(),
+                                    title: id.into(),
+                                    semantics: ToolSemantics::Other,
+                                    arguments: InspectableArguments::new(Value::Null),
+                                })),
+                                ItemEvent::Tool {
+                                    event: ToolItemEvent::ExecutionStarted,
+                                },
+                                ItemEvent::Tool {
+                                    event: ToolItemEvent::Output(TextUpdate::Append(
+                                        "BEGIN\n".into(),
+                                    )),
+                                },
+                                ItemEvent::Tool {
+                                    event: ToolItemEvent::Backgrounded,
+                                },
+                            ] {
+                                sink.send_wait(AdapterActivity::Item {
+                                    thread_id: request.thread_id.clone(),
+                                    turn_id: request.turn_id.clone(),
+                                    item_id: ItemId::new(id).expect("fixture item ID"),
+                                    event,
+                                })
+                                .await?;
+                            }
+                        }
+                        release.notified().await;
+                    }
+                    Ok(crate::provider::test_support::native_result(
+                        &request,
+                        forge_provider_api::turn::TurnOutcome::Completed {
+                            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                        },
+                    ))
+                }
+            },
+        );
+        install_observation_provider(&mut broker, &native);
+        let controller = SessionController::new(broker).await?;
+        let (sink, mut output) = forge_protocol::outbound::channel();
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reported_errors = errors.clone();
+        let reader = tokio::spawn(async move {
+            while let Some(frame) = output.recv().await? {
+                let message: Value = serde_json::from_slice(frame.bytes())?;
+                if message["error"].is_object() || message["payload"]["kind"] == "error" {
+                    reported_errors
+                        .lock()
+                        .expect("fixture error list")
+                        .push(message);
+                }
+            }
+            Ok(())
+        });
+        controller.attach_session_events(&sink).await?;
+        controller.attach_input(&sink).await?;
+        Ok(Self {
+            _workspace: workspace,
+            controller,
+            native,
+            finish_first_turn,
+            calls,
+            sink,
+            reader,
+            errors,
+        })
+    }
+
+    fn submit(&self, id: &str) -> Result<()> {
+        let control_revision = self
+            .controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .control_revision;
+        self.controller
+            .coordinator
+            .submissions
+            .apply(crate::input::InputOperation {
+                id: id.into(),
+                control_revision,
+                after_control: None,
+                action: crate::input::InputAction::Submit {
+                    message: Box::new(crate::input::InputMessage::queued(
+                        crate::input::InputDraft {
+                            id: id.into(),
+                            text: id.into(),
+                            purpose: crate::input::InputPurpose::User,
+                            intent: crate::input::InputIntent::Queue,
+                            attachments: Vec::new(),
+                            config: None,
+                        },
+                    )),
+                },
+            })?;
+        Ok(())
+    }
+
+    async fn next_call(&mut self, expected: &str) -> Result<crate::provider::InvocationScope> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.calls.recv())
+            .await
+            .with_context(|| {
+                let errors = self.errors.lock().expect("fixture error list");
+                format!("native call for {expected} did not arrive, errors {errors:?}")
+            })?
+            .context("native call stream closed")
+    }
+
+    async fn exchange_when(
+        &self,
+        scope: &crate::provider::InvocationScope,
+        expected: &str,
+        ready: impl Fn(&crate::exchange::Exchange) -> bool,
+    ) -> Result<crate::exchange::Exchange> {
+        let store = SqliteStore::read_only(&self.controller.data_root)?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(exchange) = store.load_exchange(scope.exchange_id.as_str())?
+                    && ready(&exchange)
+                {
+                    return Ok(exchange);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .with_context(|| {
+            let result = store.load_exchange(scope.exchange_id.as_str());
+            let state = result
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|exchange| {
+                    (
+                        exchange.state(),
+                        exchange
+                            .turn
+                            .iter()
+                            .map(|turn| turn.state())
+                            .collect::<Vec<_>>(),
+                        exchange
+                            .tools()
+                            .map(|(_, tool)| (&tool.title, tool.state()))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+            let errors = self.errors.lock().expect("fixture error list");
+            format!(
+                "background exchange did not reach {expected}, state {state:?}, errors {errors:?}"
+            )
+        })?
+    }
+
+    async fn tool_event(
+        &self,
+        scope: &crate::provider::InvocationScope,
+        id: &str,
+        event: forge_provider_api::ItemEvent,
+    ) -> Result<()> {
+        self.native
+            .invocation_sink(scope)
+            .await?
+            .send_wait(forge_provider_api::AdapterActivity::Item {
+                thread_id: scope.owner().thread_id(),
+                turn_id: scope.turn_id().context("fixture has no native turn")?,
+                item_id: forge_provider_api::ItemId::new(id)?,
+                event,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn deny_exchange_hydration(&self) -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        fn install(connection: &rusqlite::Connection) -> Result<()> {
+            connection.flush_prepared_statement_cache();
+            let selecting = AtomicBool::new(false);
+            connection.authorizer(Some(move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::Select => selecting.store(true, Ordering::Relaxed),
+                    AuthAction::Insert { .. }
+                    | AuthAction::Update { .. }
+                    | AuthAction::Delete { .. } => {
+                        selecting.store(false, Ordering::Relaxed);
+                    }
+                    AuthAction::Read {
+                        table_name: "exchange_text",
+                        ..
+                    } if selecting.load(Ordering::Relaxed) => {
+                        return Authorization::Deny;
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        }
+
+        {
+            let broker = self.controller.broker.lock().await;
+            install(crate::broker::test::owner_fixture_connection(&broker))?;
+        }
+        let writer = crate::storage::writer::HistoryWriter::for_root(&self.controller.data_root)?;
+        let connection = writer.connection()?;
+        install(&connection)?;
+        drop(connection);
+        let reader = crate::storage::HistoryReader::current(&self.controller.data_root)?;
+        install(crate::storage::test::fixture_connection(&reader))?;
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<()> {
+        self.controller.finish_exchange_owner().await?;
+        self.reader.abort();
+        Ok(())
+    }
+}
+
+fn successful_terminal_exit() -> forge_provider_api::ItemEvent {
+    forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::CommandExecution(
+        forge_provider_api::ToolCompletion {
+            outcome: forge_provider_api::ToolOutcome::Succeeded,
+            descriptor: None,
+            output: None,
+            changes: Default::default(),
+        },
+    ))
+}
+
+#[tokio::test]
+async fn background_terminals_keep_their_exchange_open() -> Result<()> {
+    let mut fixture = BackgroundTerminalFixture::open().await?;
+    fixture.submit("open-background-terminals")?;
+    let first = fixture.next_call("opening the first exchange").await?;
+    let exchange = fixture
+        .exchange_when(&first, "two admitted terminals", |exchange| {
+            exchange.tools().count() == 2
+        })
+        .await?;
+    let finish_check = crate::checks::hold_tool_check(
+        fixture.controller.checks.clone(),
+        &exchange,
+        &first,
+        "background-owed-check",
+    )?;
+    fixture.submit("next-user-prompt")?;
+    fixture.finish_first_turn.notify_one();
+    let parked = fixture
+        .exchange_when(&first, "the first native completion", |exchange| {
+            exchange
+                .turn
+                .last()
+                .is_some_and(|turn| turn.completed_at_ms().is_some())
+        })
+        .await?;
+    assert_eq!(parked.state(), crate::exchange::ExchangeState::Running);
+
+    let execution = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture
+            .controller
+            .coordinator
+            .execution
+            .clone()
+            .acquire_owned(),
+    )
+    .await
+    .context("the completed native turn did not release check continuation")??;
+    assert_eq!(
+        fixture.controller.broker.lock().await.parked_exchange_id(),
+        Some(first.exchange_id.as_str()),
+    );
+    finish_check()?;
+    let writer = crate::storage::writer::HistoryWriter::for_root(&fixture.controller.data_root)?;
+    let pending = writer
+        .pending(first.owner().session_id().as_str())
+        .context("check recipient")?;
+    assert!(pending.contains("check-result:background-owed-check"));
+    drop(execution);
+    fixture
+        .controller
+        .exchange_owner
+        .input_ready(fixture.sink.clone())
+        .await?;
+    let check_continuation = fixture.next_call("the owed check continuation").await?;
+    assert_eq!(check_continuation.exchange_id, first.exchange_id);
+    fixture
+        .exchange_when(
+            &first,
+            "the check continuation's native completion",
+            |exchange| {
+                exchange.turn.len() == 2
+                    && exchange
+                        .turn
+                        .iter()
+                        .all(|turn| turn.completed_at_ms().is_some())
+            },
+        )
+        .await?;
+
+    fixture.deny_exchange_hydration().await?;
+    fixture
+        .tool_event(&first, "terminal-a", successful_terminal_exit())
+        .await?;
+    let waiting = fixture
+        .exchange_when(&first, "the first terminal exit", |exchange| {
+            exchange.tools().any(|(_, tool)| {
+                tool.title == "terminal-a" && tool.state() == crate::turn::ToolState::Completed
+            })
+        })
+        .await?;
+    assert_eq!(waiting.state(), crate::exchange::ExchangeState::Running);
+    assert!(fixture.calls.try_recv().is_err());
+
+    fixture
+        .tool_event(&first, "terminal-b", successful_terminal_exit())
+        .await?;
+    let next = fixture
+        .next_call("the queued prompt after both exits")
+        .await?;
+    assert_ne!(next.exchange_id, first.exchange_id);
+    let finished = fixture
+        .exchange_when(&first, "the original exchange close", |exchange| {
+            exchange.is_finished()
+        })
+        .await?;
+    assert_eq!(
+        finished.state(),
+        crate::exchange::ExchangeState::Complete,
+        "close diagnostic {:?}, host errors {:?}",
+        finished.finalization_error,
+        fixture.errors.lock().expect("fixture error list"),
+    );
+    assert_eq!(finished.turn.len(), 2);
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn stop_releases_background_terminal_wait() -> Result<()> {
+    use crate::exchange::command::{
+        CancelExchangeRequest, CancellationOutcome, Command, CommandOutcome,
+    };
+    use forge_provider_api::{ItemEvent, TextUpdate, ToolItemEvent};
+
+    let mut fixture = BackgroundTerminalFixture::open().await?;
+    let interrupt_started = Arc::new(Notify::new());
+    let interrupt_release = Arc::new(Notify::new());
+    let (started, release) = (interrupt_started.clone(), interrupt_release.clone());
+    fixture.native.with_interrupt_settlement(move |_| {
+        let (started, release) = (started.clone(), release.clone());
+        async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(())
+        }
+    });
+    fixture.submit("stop-background-terminals")?;
+    let first = fixture.next_call("opening the exchange to Stop").await?;
+    fixture.finish_first_turn.notify_one();
+    fixture
+        .exchange_when(&first, "native completion before Stop", |exchange| {
+            exchange
+                .turn
+                .last()
+                .is_some_and(|turn| turn.completed_at_ms().is_some())
+        })
+        .await?;
+    fixture
+        .tool_event(&first, "terminal-a", successful_terminal_exit())
+        .await?;
+    let waiting = fixture
+        .exchange_when(&first, "the terminal exit before Stop", |exchange| {
+            exchange.tools().any(|(_, tool)| {
+                tool.title == "terminal-a" && tool.state() == crate::turn::ToolState::Completed
+            })
+        })
+        .await?;
+    assert!(waiting.has_running_background_terminals());
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture
+            .controller
+            .exchange_owner
+            .execute_command(Command::CancelExchange(CancelExchangeRequest::default())),
+    )
+    .await
+    .context("Stop waited for its outstanding native interrupt")??;
+    assert!(
+        matches!(result.outcome, CommandOutcome::Cancelled(CancellationOutcome::Cancelled { ref exchange })
+        if exchange == &first.exchange_id)
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        interrupt_started.notified(),
+    )
+    .await
+    .context("Stop skipped the provider's native interrupt")?;
+    assert_eq!(
+        fixture
+            .exchange_when(&first, "the committed Stop", |exchange| exchange
+                .is_finished())
+            .await?
+            .state(),
+        crate::exchange::ExchangeState::Cancelled
+    );
+    interrupt_release.notify_one();
+
+    fixture.deny_exchange_hydration().await?;
+    fixture
+        .tool_event(
+            &first,
+            "terminal-b",
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append("LATE\n".into())),
+            },
+        )
+        .await?;
+    fixture
+        .tool_event(&first, "terminal-b", successful_terminal_exit())
+        .await?;
+    let stopped = fixture
+        .exchange_when(&first, "the surviving terminal's late exit", |exchange| {
+            exchange.tools().any(|(_, tool)| {
+                tool.title == "terminal-b" && tool.state() == crate::turn::ToolState::Completed
+            })
+        })
+        .await?;
+    let survivor = stopped
+        .tools()
+        .find(|(_, tool)| tool.title == "terminal-b")
+        .context("surviving terminal")?
+        .1;
+    assert_eq!(survivor.output, "BEGIN\nLATE\n");
+    let database = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+    let pinned: i64 = database.query_row(
+        "SELECT completion_output_end_byte FROM tool_call WHERE exchange_id = ?1 AND item_id = 'terminal-a'",
+        [first.exchange_id.as_str()], |row| row.get(0),
+    )?;
+    assert_eq!(pinned, 6);
+    let survivor_pinned: i64 = database.query_row(
+        "SELECT completion_output_end_byte FROM tool_call WHERE exchange_id = ?1 AND item_id = 'terminal-b'",
+        [first.exchange_id.as_str()], |row| row.get(0),
+    )?;
+    assert_eq!(survivor_pinned, 11);
+    fixture.finish().await
 }

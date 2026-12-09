@@ -29,8 +29,6 @@ pub(crate) use input_readiness::{
 };
 #[cfg(test)]
 pub(crate) use input_receipts::InputReceiptFact;
-#[cfg(test)]
-pub(crate) use input_receipts::{InputDispatchActivity, InputExecutionResult};
 mod services;
 mod task_command;
 mod task_input;
@@ -87,8 +85,8 @@ pub(crate) use lifecycle::{ExchangeClock, ExchangePhase, ExchangeQuestion, ToolC
 pub use metrics::ExchangeMetrics;
 pub(crate) use metrics::UserWait;
 pub(crate) use metrics::{
-    AccountingFingerprint, RetainedUsage, ToolTiming, UsageCompletion, UsageMutation,
-    WaitBlockerState, close_activity_interval,
+    SettledAgentMeasurements, ThreadUsageBaseline, ToolTiming, UsageBreakdown, UsageCompletion,
+    UsageMutation, WaitBlockerState,
 };
 pub(crate) use node::PlanSubmissionNodes;
 pub use node::{
@@ -96,22 +94,21 @@ pub use node::{
     InputIntent, PlanCommentResolution, QuestionInput, VerificationResult,
 };
 pub use opening::{ExchangeOpening, TaskStart};
+pub(crate) use record::ActiveExchange;
 pub(crate) use record::tool_event;
 pub(crate) use record::{
     AcceptedInputSourceEdit, ApprovalObservationEdit, CheckpointSettlement,
-    ChildSettlementProjection, CommittedBackgroundTool, CommittedInputPlacement,
-    CommittedObservedApproval, CommittedObservedTool, InputSourceAnchor, InputSourceGap,
-    MessageAppend, MessageUpdate, NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart,
-    PreparedInput, ProjectedInput, TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate,
+    ChildSettlementProjection, CommittedBackgroundTool, CommittedInputPlacement, MessageAppend,
+    MessageUpdate, NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart, PreparedInput,
+    ProjectedInput, TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate,
     ToolMetadataUpdate, ToolOutputAppend, ToolOutputReplacement,
 };
-pub(crate) use record::{ActiveExchange, CompletedExchange, ExchangeCompletionFailure};
 pub(crate) use record::{CompactionPredecessor, ExchangeActivity, ExchangeResumePredecessor};
 pub use record::{
     Exchange, ExchangeCollection, ExchangeComment, ExchangeOutcome, ExchangeState,
     HistoryDisposition,
 };
-pub(crate) use record::{HostFileChangeEdit, MessagePredecessor};
+pub(crate) use record::{HostFileChangeEdit, MessagePredecessor, StopSettlement};
 pub(crate) use thought::{
     CommentaryView, EntryPart, ExchangeContentView, ThoughtCall, ThoughtGroup,
 };

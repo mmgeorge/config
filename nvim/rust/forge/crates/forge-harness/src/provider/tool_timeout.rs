@@ -214,13 +214,14 @@ impl ToolTimeout {
     }
 
     /// Describe the expiry durably on the exchange that owned the invocation.
-    pub(crate) fn record(&self) -> ToolTimeoutRecord {
+    pub(crate) fn record(&self, observed_at_ms: i64) -> ToolTimeoutRecord {
         ToolTimeoutRecord {
             thread_id: self.address.turn.thread_id.clone(),
             turn_id: self.address.turn.turn_id.clone(),
             item_id: self.address.item_id.clone(),
             title: self.title.clone(),
             timeout_ms: u64::try_from(self.duration.as_millis()).unwrap_or(u64::MAX),
+            observed_at_ms,
         }
     }
 }
@@ -237,6 +238,7 @@ pub struct ToolTimeoutRecord {
     pub item_id: forge_provider_api::ItemId,
     pub title: String,
     pub timeout_ms: u64,
+    pub observed_at_ms: i64,
 }
 
 impl ToolTimeoutRecord {
@@ -1056,7 +1058,7 @@ mod tests {
             }
             tokio::time::advance(Duration::from_secs(2)).await;
             let expired = watchdog.expired().await?.unwrap();
-            assert_eq!(expired.record().title, "sleep 45sec", "armed by {early}");
+            assert_eq!(expired.record(0).title, "sleep 45sec", "armed by {early}");
         }
         Ok(())
     }

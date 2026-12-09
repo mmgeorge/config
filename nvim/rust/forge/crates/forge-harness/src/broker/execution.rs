@@ -7,7 +7,11 @@ use crate::plan::{PlanExecutionPromptKind, PlanExecutionRecord, PlanExecutionSta
 use crate::timeline::stream::TimelinePatch;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Explain the reduced progress evidence when no repository baseline exists.
 pub(super) const CHECKPOINT_WARNING: &str =
@@ -59,6 +63,7 @@ pub(crate) struct ExecutionControlEvidence {
     job: ExecutionControlJob,
     progress: SemanticProgress,
     files: CompletionFiles,
+    baseline: Option<Arc<crate::checkpoint::CheckpointRecord>>,
 }
 
 /// A proposed transition held while its implementation report is captured.
@@ -81,12 +86,14 @@ pub(super) struct ExecutionControlProposal {
     phase_completion: bool,
     #[serde(default)]
     files: CompletionFiles,
+    #[serde(skip)]
+    baseline: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     now_ms: i64,
 }
 
 /// The synchronous phase either completes or yields an owned report capture.
 pub(super) enum ExecutionControlStage {
-    Complete(CommittedExecutionControl),
+    Complete(Box<CommittedExecutionControl>),
     Pending(Box<PendingExecutionPhase>),
     Report(Box<ExecutionControlReportJob>),
 }
@@ -131,51 +138,55 @@ impl PendingExecutionPhase {
     }
 }
 
-    /// Record versions of candidate files without storing their contents.
-    #[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
-    struct CompletionFiles(BTreeMap<String, Option<crate::storage::objects::FileStamp>>);
+/// Record versions of candidate files without storing their contents.
+#[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(super) struct CompletionFiles(BTreeMap<String, Option<crate::storage::objects::FileStamp>>);
 
-    impl CompletionFiles {
-        fn read(
-            initial: Option<&crate::checkpoint::CheckpointRecord>,
-            workspace: &Path,
-            data_root: &Path,
-        ) -> Result<Self> {
-            let Some(initial) = initial else { return Ok(Self::default()); };
-            let paths = initial.worktree_candidates(workspace, data_root)?;
-            let mut files = BTreeMap::new();
-            for path in paths {
-                let target = workspace.join(&path);
-                let stamp = match std::fs::symlink_metadata(&target) {
-                    Ok(metadata) if metadata.is_file() => Some(crate::storage::objects::source_stamp(&target)?),
-                    Ok(_) => None,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error).with_context(|| format!("inspect {path}")),
-                };
-                files.insert(path, stamp);
-            }
-            Ok(Self(files))
+impl CompletionFiles {
+    fn read(
+        initial: Option<&crate::checkpoint::CheckpointRecord>,
+        workspace: &Path,
+        data_root: &Path,
+    ) -> Result<Self> {
+        let Some(initial) = initial else {
+            return Ok(Self::default());
+        };
+        let paths = initial.worktree_candidates(workspace, data_root)?;
+        let mut files = BTreeMap::new();
+        for path in paths {
+            let target = workspace.join(&path);
+            let stamp = match std::fs::symlink_metadata(&target) {
+                Ok(metadata) if metadata.is_file() => {
+                    Some(crate::storage::objects::source_stamp(&target)?)
+                }
+                Ok(_) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).with_context(|| format!("inspect {path}")),
+            };
+            files.insert(path, stamp);
         }
+        Ok(Self(files))
     }
+}
 
-    /// Revalidate a pending completion under shared source access.
-    pub(crate) struct PlanCompletionWorkspace {
-        workspace: PathBuf,
-        data_root: PathBuf,
-        initial: Option<crate::checkpoint::CheckpointRecord>,
-        expected: CompletionFiles,
-    }
+/// Revalidate a pending completion under shared source access.
+pub(crate) struct PlanCompletionWorkspace {
+    workspace: PathBuf,
+    data_root: PathBuf,
+    initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
+    expected: CompletionFiles,
+}
 
-    impl PlanCompletionWorkspace {
-        /// Check versions without capturing the workspace, and hold access through commit.
-        pub(super) async fn run(self) -> Result<crate::checks::CheckReservation> {
-            tokio::task::spawn_blocking(move || {
+impl PlanCompletionWorkspace {
+    /// Check versions without capturing the workspace, and hold access through commit.
+    pub(super) async fn run(self) -> Result<crate::checks::CheckReservation> {
+        tokio::task::spawn_blocking(move || {
                 let reservation = crate::checks::CheckReservation::acquire(
                     &self.data_root,
                     &self.workspace,
                     crate::checks::CheckPurpose::Verify,
                 )?;
-                if self.expected != CompletionFiles::read(self.initial.as_ref(), &self.workspace, &self.data_root)? {
+                if self.expected != CompletionFiles::read(self.initial.as_deref(), &self.workspace, &self.data_root)? {
                     return Err(CompletionRefused(
                         "Workspace changed after completion was requested. Compare the current source before requesting completion again.".into(),
                     ).into());
@@ -183,8 +194,8 @@ impl PendingExecutionPhase {
                 Ok(reservation)
             })
             .await?
-        }
     }
+}
 
 /// Capture the report independently while retaining its uncommitted proposal.
 pub(crate) struct ExecutionControlReportJob {
@@ -209,6 +220,7 @@ impl ExecutionControlReportJob {
 impl ExecutionControlJob {
     /// Collect phase evidence without holding a broker guard.
     pub(super) async fn run(mut self) -> Result<ExecutionControlEvidence> {
+        let baseline = self.evidence.as_ref().and_then(|job| job.initial.clone());
         let (progress, files) = match self.evidence.take() {
             Some(job) => job.run().await?,
             None => Default::default(),
@@ -217,6 +229,7 @@ impl ExecutionControlJob {
             job: self,
             progress,
             files,
+            baseline,
         })
     }
 }
@@ -314,7 +327,7 @@ impl WorkspaceCaptureJob {
 /// Own the accepted design and baseline needed for an unlocked conformance scan.
 pub(super) struct ExecutionConformanceJob {
     design: crate::plan::DeclarationDesign,
-    initial: Option<crate::checkpoint::CheckpointRecord>,
+    initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     workspace: PathBuf,
     data_root: PathBuf,
     objects: crate::storage::objects::ObjectStore,
@@ -323,7 +336,7 @@ pub(super) struct ExecutionConformanceJob {
 /// Own the immutable inputs needed to capture an implementation report.
 pub(super) struct ImplementationReportJob {
     original: crate::plan::DeclarationDesign,
-    initial: Option<crate::checkpoint::CheckpointRecord>,
+    initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     workspace: PathBuf,
     objects: crate::storage::objects::ObjectStore,
     paths: BTreeSet<String>,
@@ -351,7 +364,7 @@ impl ImplementationReportJob {
         let (report, digests) = tokio::task::spawn_blocking(move || {
             report.inspect(
                 &original,
-                initial.as_ref(),
+                initial.as_deref(),
                 &objects,
                 &workspace,
                 paths,
@@ -365,9 +378,7 @@ impl ImplementationReportJob {
 
 impl ExecutionConformanceJob {
     /// Compare the accepted design and captured workspace without borrowing broker state.
-    pub(super) async fn run(
-        self,
-    ) -> Result<(SemanticProgress, CompletionFiles)> {
+    pub(super) async fn run(self) -> Result<(SemanticProgress, CompletionFiles)> {
         let Self {
             design,
             initial,
@@ -377,11 +388,11 @@ impl ExecutionConformanceJob {
         } = self;
         tokio::task::spawn_blocking(move || {
             let source_at = |path: &str| crate::plan::workspace_source(&workspace, path);
-            let mut progress = SemanticProgress::scan_sources(&design, &workspace, &source_at)?;
+            let mut progress = SemanticProgress::scan_sources(&design, &workspace, source_at)?;
             let Some(initial) = initial else {
                 return Ok((progress, Default::default()));
             };
-            let files = CompletionFiles::read(Some(&initial), &workspace, &data_root)?;
+            let files = CompletionFiles::read(Some(initial.as_ref()), &workspace, &data_root)?;
             let accepted_paths = design
                 .baseline
                 .keys()
@@ -392,7 +403,10 @@ impl ExecutionConformanceJob {
                 if !forge_diff::syntax::DeclarationOverview::supports(path) {
                     continue;
                 }
-                if accepted_paths.iter().any(|accepted| accepted.as_str() == path) {
+                if accepted_paths
+                    .iter()
+                    .any(|accepted| accepted.as_str() == path)
+                {
                     continue;
                 }
                 let expected = initial.read(&objects, path)?;
@@ -506,21 +520,10 @@ impl HarnessBroker {
         &self,
         pending: &PendingExecutionPhase,
     ) -> Result<PlanCompletionWorkspace> {
-        let initial = pending
-            .proposal
-            .execution
-            .baseline_checkpoint
-            .as_ref()
-            .map(|id| {
-                self.store
-                    .load_checkpoint(id)?
-                    .context("original execution checkpoint is missing")
-            })
-            .transpose()?;
         Ok(PlanCompletionWorkspace {
             workspace: PathBuf::from(&self.session.workspace),
             data_root: self.data_root.clone(),
-            initial,
+            initial: pending.proposal.baseline.clone(),
             expected: pending.proposal.files.clone(),
         })
     }
@@ -550,14 +553,17 @@ impl HarnessBroker {
         if execution.record.baseline_checkpoint.is_some() {
             return Ok(());
         }
-        let baseline = self.prepare_workspace_capture().run().await?;
+        let mut baseline = self.prepare_workspace_capture().run().await?;
         let checkpoint_id = self.store.save_checkpoint(&baseline)?;
+        baseline.id.clone_from(&checkpoint_id);
         self.task_controller.apply(
             &mut self.store,
             &task.permit(),
             crate::task::TaskEvent::ExecutionBaselineCaptured(checkpoint_id),
             self.clock.now_ms(),
-        )
+        )?;
+        self.resident_task_checkpoint = Some(Arc::new(baseline));
+        Ok(())
     }
 
     /// Capture the execution record and its update permit from the same selected task revision.
@@ -585,15 +591,7 @@ impl HarnessBroker {
         execution: &PlanExecutionRecord,
         design: &crate::plan::DeclarationDesign,
     ) -> Result<ExecutionConformanceJob> {
-        let initial = execution
-            .baseline_checkpoint
-            .as_ref()
-            .map(|id| {
-                self.store
-                    .load_checkpoint(id)?
-                    .context("original execution checkpoint is missing")
-            })
-            .transpose()?;
+        let initial = self.execution_baseline(execution)?.cloned();
         Ok(ExecutionConformanceJob {
             design: design.clone(),
             initial,
@@ -708,11 +706,7 @@ impl HarnessBroker {
         scope: &crate::provider::InvocationScope,
     ) -> Result<ExecutionControlJob> {
         use crate::plan::execution::ExecutionOperation;
-        task_permit.validate(self.task_controller.current()?.as_ref())?;
-        let execution = self
-            .store
-            .load_plan_execution(execution_id)?
-            .context("execution is missing")?;
+        let (execution, plan) = self.execution_control_authority(execution_id, task_permit)?;
         anyhow::ensure!(
             execution.generation == generation && execution.state == PlanExecutionState::Active,
             "execution state changed: {}",
@@ -731,10 +725,6 @@ impl HarnessBroker {
             !self.turn_cancellation.is_requested(),
             "execution interrupted"
         );
-        let plan = self
-            .store
-            .load_plan(&execution.plan_id)?
-            .context("execution plan is missing")?;
         let evidence = if matches!(&operation, ExecutionOperation::Complete { .. }) {
             anyhow::ensure!(
                 execution.pending_revision_reason.is_none()
@@ -766,7 +756,7 @@ impl HarnessBroker {
             operation: Box::new(operation),
             exchange: ExecutionControlExchange::capture(interaction, scope),
             execution_digest: control_fence_digest(&execution)?,
-            plan_digest: crate::plan::digest(&serde_json::to_vec(&plan)?),
+            plan_digest: crate::plan::digest(&serde_json::to_vec(plan.as_ref())?),
             evidence,
         })
     }
@@ -801,7 +791,10 @@ impl HarnessBroker {
                     pending.request_id(),
                     &pending,
                 )?;
-                let workspace = self.prepare_plan_completion_workspace(&pending)?.run().await?;
+                let workspace = self
+                    .prepare_plan_completion_workspace(&pending)?
+                    .run()
+                    .await?;
                 self.commit_execution_control(
                     *pending.proposal,
                     pending.report,
@@ -820,7 +813,10 @@ impl HarnessBroker {
                     )?;
                 }
                 let pending = self.defer_execution_control_report(captured);
-                let workspace = self.prepare_plan_completion_workspace(&pending)?.run().await?;
+                let workspace = self
+                    .prepare_plan_completion_workspace(&pending)?
+                    .run()
+                    .await?;
                 self.commit_execution_control(
                     *pending.proposal,
                     pending.report,
@@ -841,6 +837,7 @@ impl HarnessBroker {
             job,
             progress,
             files,
+            baseline,
         } = evidence;
         let ExecutionControlJob {
             execution_id,
@@ -858,33 +855,19 @@ impl HarnessBroker {
             exchange.still_current(current_interaction),
             "exchange changed during execution control"
         );
-        let captured_execution = self
-            .store
-            .load_plan_execution(execution_id)?
-            .context("execution is missing")?;
-        let captured_plan = self
-            .store
-            .load_plan(&captured_execution.plan_id)?
-            .context("execution plan is missing")?;
+        let (mut execution, current_plan) =
+            self.execution_control_authority(execution_id, task_permit)?;
         anyhow::ensure!(
-            control_fence_digest(&captured_execution)? == execution_digest
-                && crate::plan::digest(&serde_json::to_vec(&captured_plan)?) == plan_digest,
+            control_fence_digest(&execution)? == execution_digest
+                && crate::plan::digest(&serde_json::to_vec(current_plan.as_ref())?) == plan_digest,
             "execution or accepted plan changed during control validation"
         );
         use crate::plan::execution::ExecutionOperation;
-        task_permit.validate(self.task_controller.current()?.as_ref())?;
         let mut nodes = Vec::new();
-        let mut execution = self
-            .store
-            .load_plan_execution(execution_id)?
-            .context("execution is missing")?;
         let loaded_progress = execution.progress.clone();
         let mut revised_manual = Vec::new();
         let goal = self.active_goal()?;
-        let mut plan = self
-            .store
-            .load_plan(&execution.plan_id)?
-            .context("execution plan is missing")?;
+        let mut plan = (*current_plan).clone();
         anyhow::ensure!(
             execution.generation == generation
                 && execution.state == crate::plan::PlanExecutionState::Active
@@ -1024,7 +1007,11 @@ impl HarnessBroker {
                 execution.state,
                 PlanExecutionState::Complete | PlanExecutionState::Blocked
             ) {
-            Some(self.prepare_implementation_report(&execution, files.0.keys().cloned().collect())?)
+            Some(self.prepare_implementation_report(
+                &execution,
+                baseline.clone(),
+                files.0.keys().cloned().collect(),
+            )?)
         } else {
             None
         };
@@ -1043,6 +1030,7 @@ impl HarnessBroker {
             title: title.into(),
             phase_completion,
             files,
+            baseline,
             now_ms,
         };
         match report {
@@ -1058,9 +1046,9 @@ impl HarnessBroker {
                     report: None,
                 },
             ))),
-            None => Ok(ExecutionControlStage::Complete(
+            None => Ok(ExecutionControlStage::Complete(Box::new(
                 self.commit_execution_control(proposal, None, current_interaction, None)?,
-            )),
+            ))),
         }
     }
 
@@ -1082,11 +1070,18 @@ impl HarnessBroker {
         reservation: &crate::checks::CheckReservation,
         interaction: &mut Exchange,
     ) -> Result<Value> {
-        if let Some(crate::storage::TerminalDisposition::Committed { result }) = self
-            .store
-            .terminal_disposition(&self.session.id, pending.request_id())?
+        if let Err(error) = pending
+            .proposal
+            .permit
+            .validate(self.task_controller.current()?.as_ref())
         {
-            return Ok(result);
+            if let Some(crate::storage::TerminalDisposition::Committed { result }) = self
+                .store
+                .terminal_disposition(&self.session.id, pending.request_id())?
+            {
+                return Ok(result);
+            }
+            return Err(error);
         }
         anyhow::ensure!(
             crate::task::latest_turn_completed_normally(interaction)
@@ -1163,21 +1158,14 @@ impl HarnessBroker {
             title,
             phase_completion,
             files: _,
+            baseline: _,
             now_ms,
         } = proposal;
-        permit.validate(self.task_controller.current()?.as_ref())?;
-        let current = self
-            .store
-            .load_plan_execution(&execution_id)?
-            .context("execution is missing")?;
-        let current_plan = self
-            .store
-            .load_plan(&current.plan_id)?
-            .context("execution plan is missing")?;
+        let (current, current_plan) = self.execution_control_authority(&execution_id, &permit)?;
         anyhow::ensure!(
             exchange.still_current(current_interaction)
                 && control_fence_digest(&current)? == execution_digest
-                && crate::plan::digest(&serde_json::to_vec(&current_plan)?) == plan_digest,
+                && crate::plan::digest(&serde_json::to_vec(current_plan.as_ref())?) == plan_digest,
             "execution control changed before commit"
         );
         // A scan that committed after this control was proposed owns the newer progress unless
@@ -1287,6 +1275,14 @@ impl HarnessBroker {
                 )
             })?;
         if phase_completion {
+            if execution.state == PlanExecutionState::Complete
+                && let Some(lifecycle) = execution.lifecycle.last().cloned()
+                && let Some((exchange_id, event)) =
+                    crate::timeline::execution_event(&execution.id, lifecycle)
+                && exchange_id == current_interaction.id
+            {
+                current_interaction.append_projected_plan_event(std::sync::Arc::new(event));
+            }
             let task = self.task_controller.current()?;
             self.trace.record_info(&self.session.id, "execution.phase_committed", &json!({
                 "operation":"plan_complete", "request_id":request_id, "task_id":permit.task_id(),
@@ -1311,13 +1307,40 @@ impl HarnessBroker {
         };
         let value =
             if !phase_completion && execution.state == crate::plan::PlanExecutionState::Active {
-                self.revision_review_response(&execution_id)?
+                self.revision_review_response(&execution)?
             } else {
                 let mut response = execution.response();
                 response["result"] = json!("completed");
                 response
             };
         Ok(CommittedExecutionControl { value, projection })
+    }
+
+    /// Read the execution and accepted plan published under the same task revision.
+    fn execution_control_authority(
+        &self,
+        execution_id: &str,
+        permit: &crate::task::TaskPermit,
+    ) -> Result<(PlanExecutionRecord, Arc<crate::plan::PlanRecord>)> {
+        let runtime = self.observer.admission.runtime()?;
+        permit.validate(runtime.active_task.as_ref())?;
+        let task = runtime
+            .active_task
+            .as_ref()
+            .context("execution has no active task")?;
+        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
+            anyhow::bail!("the active task does not own an execution");
+        };
+        anyhow::ensure!(
+            execution.record.id == execution_id,
+            "control belongs to another execution"
+        );
+        let plan = runtime
+            .active_plan
+            .as_ref()
+            .filter(|plan| plan.id == execution.record.plan_id)
+            .context("execution plan is missing")?;
+        Ok((execution.record.clone(), Arc::clone(plan)))
     }
 
     /// Publish one committed amendment with the status of its owning exchange.
@@ -1348,6 +1371,7 @@ impl HarnessBroker {
     pub(super) fn prepare_implementation_report(
         &self,
         execution: &PlanExecutionRecord,
+        initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
         paths: BTreeSet<String>,
     ) -> Result<ImplementationReportJob> {
         let original = self
@@ -1359,12 +1383,6 @@ impl HarnessBroker {
             )?
             .design
             .context("original accepted design is missing")?;
-        let initial = execution
-            .baseline_checkpoint
-            .as_ref()
-            .map(|id| self.store.load_checkpoint(id))
-            .transpose()?
-            .flatten();
         Ok(ImplementationReportJob {
             original,
             initial,
@@ -1419,14 +1437,12 @@ impl HarnessBroker {
         })
     }
 
-    pub(super) fn revision_review_response(&self, execution_id: &str) -> Result<Value> {
-        let execution = self
-            .store
-            .load_plan_execution(execution_id)?
-            .context("review execution is missing")?;
-        let plan = self
-            .store
-            .load_plan(&execution.plan_id)?
+    fn revision_review_response(&self, execution: &PlanExecutionRecord) -> Result<Value> {
+        let runtime = self.observer.admission.runtime()?;
+        let plan = runtime
+            .active_plan
+            .as_deref()
+            .filter(|plan| plan.id == execution.plan_id)
             .context("review plan is missing")?;
         let mut response = execution.response();
         response["result"] = json!("reviewed");
@@ -1466,18 +1482,9 @@ impl HarnessBroker {
         &self,
         execution: &PlanExecutionRecord,
     ) -> Result<crate::plan::PlanAuthoringScope> {
-        let baseline = execution
-            .baseline_checkpoint
-            .as_ref()
-            .map(|id| -> Result<_> {
-                Ok((
-                    self.store
-                        .load_checkpoint(id)?
-                        .context("implementation baseline disappeared")?,
-                    self.store.objects.clone(),
-                ))
-            })
-            .transpose()?;
+        let baseline = self
+            .execution_baseline(execution)?
+            .map(|checkpoint| (checkpoint.as_ref().clone(), self.store.objects.clone()));
         crate::plan::PlanAuthoringScope::amendment(
             self.plan_file.clone(),
             &self.session.id,
@@ -1488,16 +1495,37 @@ impl HarnessBroker {
         )
     }
 
+    fn execution_baseline(
+        &self,
+        execution: &PlanExecutionRecord,
+    ) -> Result<Option<&Arc<crate::checkpoint::CheckpointRecord>>> {
+        execution
+            .baseline_checkpoint
+            .as_ref()
+            .map(|id| {
+                self.resident_task_checkpoint
+                    .as_ref()
+                    .filter(|checkpoint| checkpoint.id == *id)
+                    .context("implementation baseline is not resident")
+            })
+            .transpose()
+    }
+
     /// Build the standing task from the accepted revision.
     pub(super) fn execution_task_instructions(
         &self,
     ) -> Result<Option<crate::provider::TaskInstructions>> {
-        let Some(execution) = self.current_execution()? else {
+        let runtime = self.observer.admission.runtime()?;
+        let Some(crate::task::WorkflowSnapshot::Implement { execution }) =
+            runtime.active_task.as_ref().map(|task| &task.workflow)
+        else {
             return Ok(None);
         };
-        let plan = self
-            .store
-            .load_plan(&execution.plan_id)?
+        let execution = &execution.record;
+        let plan = runtime
+            .active_plan
+            .as_deref()
+            .filter(|plan| plan.id == execution.plan_id)
             .context("accepted plan record is missing")?;
         let accepted_revision = plan
             .accepted_revision

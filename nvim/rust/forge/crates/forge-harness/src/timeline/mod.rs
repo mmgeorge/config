@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod ownership;
 mod planning;
-pub(crate) use planning::{execution_event, lifecycle_event};
+pub(crate) use planning::execution_event;
 mod status_agent;
 pub mod stream;
 pub use ownership::{TimelineEvent, TimelineOwner};
@@ -51,16 +51,6 @@ pub enum SessionEventKind {
     Renamed {
         name: String,
     },
-    Forked {
-        source_session_id: String,
-        source_session_name: String,
-        /// The source was executing, so its unfinished exchange is absent from this session.
-        #[serde(default)]
-        unfinished_exchange_omitted: bool,
-        /// Display ordinal of an explicitly selected exchange in the source timeline.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retained_ordinal: Option<u64>,
-    },
 }
 
 /// Retains a session action and the timeline boundary that owns its presentation.
@@ -76,7 +66,7 @@ pub struct SessionEventRecord {
 
 /// Owns one projected timeline entry and the exchanges placed beneath it.
 /// Live patches identify this entry so the renderer can borrow it from its owner.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineEntry {
     /// Retains a fork-time view without admitting its source exchanges as child execution state.
@@ -132,11 +122,6 @@ struct ExchangeLocation {
     entry: usize,
     route: Box<[AgentBranch]>,
     slot: ExchangeSlot,
-}
-
-struct ObservedAgentLocation {
-    entry: usize,
-    route: Box<[AgentBranch]>,
 }
 
 #[derive(Clone)]
@@ -212,17 +197,6 @@ impl ExchangeLocation {
         (exchange.id == id).then_some(exchange)
     }
 
-    fn observed_agent_mut<'entry>(
-        &self,
-        entry: &'entry mut TimelineEntry,
-        identity: &str,
-    ) -> Option<&'entry mut crate::agent::ObservedAgent> {
-        match self.target_entry_mut(entry)? {
-            TimelineEntry::ObservedAgent { id, agent, .. } if id == identity => Some(agent),
-            _ => None,
-        }
-    }
-
     fn replace_exchange(
         &self,
         entry: &mut TimelineEntry,
@@ -239,19 +213,6 @@ impl ExchangeLocation {
         self.exchange_mut(entry, &replacement.id)
             .map(|current| project_replacement(current, replacement, questions.take()))
             .transpose()
-    }
-}
-
-impl ObservedAgentLocation {
-    fn agent_mut<'entry>(
-        &self,
-        entry: &'entry mut TimelineEntry,
-        identity: &str,
-    ) -> Option<&'entry mut crate::agent::ObservedAgent> {
-        match target_agent_entry_mut(entry, &self.route)? {
-            TimelineEntry::ObservedAgent { id, agent, .. } if id == identity => Some(agent),
-            _ => None,
-        }
     }
 }
 
@@ -277,33 +238,6 @@ fn target_agent_entry_mut<'entry>(
 }
 
 impl TimelineEntry {
-    pub(crate) fn restore_reports(&mut self, plan_file: &PlanFileStore) {
-        match self {
-            Self::Inherited { entry, .. } => entry.restore_reports(plan_file),
-            Self::Exchange {
-                exchange,
-                agent_by_id,
-                ..
-            } => {
-                restore_exchange_reports(exchange, plan_file);
-                for agent in agent_by_id.values_mut() {
-                    agent.restore_reports(plan_file);
-                }
-            }
-            Self::AgentLifecycle {
-                exchange, agent, ..
-            } => {
-                for exchange in exchange {
-                    restore_exchange_reports(exchange, plan_file);
-                }
-                for agent in agent {
-                    agent.restore_reports(plan_file);
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Return the stable identity used by incremental timeline reconciliation.
     pub fn id(&self) -> String {
         self.id_ref().to_owned()
@@ -324,54 +258,6 @@ impl TimelineEntry {
     /// Index each contained exchange by its retained top-level presentation owner.
     fn index_exchanges(&self, owner: usize, index: &mut HashMap<String, ExchangeLocation>) {
         self.index_exchange_paths(owner, &mut Vec::new(), index);
-    }
-
-    fn index_observed_agents(
-        &self,
-        entry: usize,
-        index: &mut HashMap<String, ObservedAgentLocation>,
-    ) {
-        self.visit_observed_paths(&mut Vec::new(), &mut |id, route| {
-            index.insert(
-                id.to_owned(),
-                ObservedAgentLocation {
-                    entry,
-                    route: route.into(),
-                },
-            );
-        });
-    }
-
-    fn visit_observed_paths(
-        &self,
-        route: &mut Vec<AgentBranch>,
-        visit: &mut impl FnMut(&str, &[AgentBranch]),
-    ) {
-        match self {
-            Self::Exchange { agent_by_id, .. } => {
-                for (key, agent) in agent_by_id {
-                    route.push(AgentBranch::Delegation(key.as_str().into()));
-                    agent.visit_observed_paths(route, visit);
-                    route.pop();
-                }
-            }
-            Self::AgentLifecycle { agent, .. } => {
-                for (position, agent) in agent.iter().enumerate() {
-                    route.push(AgentBranch::Managed(position));
-                    agent.visit_observed_paths(route, visit);
-                    route.pop();
-                }
-            }
-            Self::ObservedAgent { id, children, .. } => {
-                visit(id, route);
-                for (position, child) in children.iter().enumerate() {
-                    route.push(AgentBranch::Observed(position));
-                    child.visit_observed_paths(route, visit);
-                    route.pop();
-                }
-            }
-            _ => {}
-        }
     }
 
     fn index_exchange_paths(
@@ -532,27 +418,6 @@ fn project_replacement(
     Ok(true)
 }
 
-/// Build one native child subtree without rebinding unresolved ancestors to the current root.
-fn observed_entry(
-    index: usize,
-    agents: &mut [Option<crate::agent::ObservedAgent>],
-    children: &[Vec<usize>],
-) -> Result<TimelineEntry> {
-    let agent = agents[index]
-        .take()
-        .context("native child hierarchy contains a cycle")?;
-    let children = children[index]
-        .iter()
-        .map(|&child| observed_entry(child, agents, children))
-        .collect::<Result<_>>()?;
-    Ok(TimelineEntry::ObservedAgent {
-        id: agent.storage_id(),
-        created_at_ms: agent.created_at_ms(),
-        agent: Box::new(agent),
-        children,
-    })
-}
-
 /// Resolves durable records into one ordered session presentation.
 pub struct TimelineProjector;
 
@@ -572,63 +437,6 @@ pub struct TimelineProjection<'a> {
 }
 
 impl TimelineProjector {
-    /// Attach native observed children by their original generation and trusted ancestry.
-    ///
-    /// A child delegated by a top-level exchange belongs to that exchange's entry, which
-    /// draws it inside the turn that ran it. A child whose delegating exchange has no
-    /// top-level entry stays a top-level entry of its own. A child delegated by an exchange
-    /// that a rollback retired leaves the timeline with that exchange, together with its own
-    /// native children.
-    pub(crate) fn with_observed_agents(
-        mut timeline: Vec<TimelineEntry>,
-        observed: Vec<crate::agent::ObservedAgent>,
-        retired: &HashSet<String>,
-    ) -> Result<Vec<TimelineEntry>> {
-        timeline.retain(|entry| !matches!(entry, TimelineEntry::ObservedAgent { .. }));
-        let parent = crate::agent::ObservedAgent::hierarchy(&observed)?;
-        let mut children = vec![Vec::new(); observed.len()];
-        let mut roots = Vec::new();
-        for (index, parent) in parent.into_iter().enumerate() {
-            if let Some(parent) = parent {
-                children[parent].push(index);
-            } else {
-                roots.push(index);
-            }
-        }
-        let owners: HashMap<_, _> = timeline
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match entry {
-                TimelineEntry::Exchange { exchange, .. } => Some((exchange.id.clone(), index)),
-                _ => None,
-            })
-            .collect();
-        let mut observed: Vec<_> = observed.into_iter().map(Some).collect();
-        for index in roots {
-            let entry = observed_entry(index, &mut observed, &children)?;
-            let TimelineEntry::ObservedAgent { agent, .. } = &entry else {
-                unreachable!("native child projection produces an observed entry");
-            };
-            let delegating = agent.parent_scope().exchange_id.as_str();
-            if retired.contains(delegating) {
-                continue;
-            }
-            if let Some(&owner) = owners.get(delegating)
-                && let TimelineEntry::Exchange { agent_by_id, .. } = &mut timeline[owner]
-            {
-                agent_by_id.insert(entry.id(), entry);
-            } else {
-                timeline.push(entry);
-            }
-        }
-        anyhow::ensure!(
-            observed.iter().all(Option::is_none),
-            "native child hierarchy contains a cycle"
-        );
-        timeline.sort_by_key(TimelineEntry::order_key);
-        Ok(timeline)
-    }
-
     /// Merges durable check groups with plan-owned groups while preserving one identity per run.
     pub(crate) fn with_checks(
         mut timeline: Vec<TimelineEntry>,

@@ -3,24 +3,28 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::PathBuf;
 
 use crate::{
-    checks::{CheckRun, CheckState},
-    storage::{SqliteStore, objects::ObjectStore},
+    checks::{CheckRun, CheckState, completion::result_message_id},
+    provider::ProviderInput,
+    storage::{
+        SqliteStore,
+        objects::ObjectStore,
+        pending_messages::{self, PendingMessage},
+    },
 };
+use forge_provider_api::forge::TurnKind;
 
 use super::super::{
     artifact::{
         ReferenceScope, StorageKind,
         record::{
-            ArtifactContent, ArtifactId, artifact_get, artifact_replace, reference_list,
-            reference_put, reference_record,
+            ArtifactContent, ArtifactId, artifact_get, artifact_replace, reference_insert,
+            reference_list, reference_put,
         },
     },
     exchange::ExchangeOwner,
     state_code::StateCode,
 };
-use super::{
-    CheckFinish, CheckFinishOrigin, CheckOwner, CheckRunState, INVOCATION, PROGRESS, record,
-};
+use super::{CheckOwner, CheckRunState, INVOCATION, PROGRESS, record};
 
 const TOOL_RECEIPT: &str = "tool_receipt";
 const OUTPUT: &str = "output";
@@ -46,44 +50,6 @@ pub(in crate::storage::event_store) fn visit_record_artifacts(
 }
 
 impl SqliteStore {
-    /// Get the collected results of an unfinished exchange that still own delivery authority.
-    pub(crate) fn collected_check_results(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-    ) -> Result<Vec<String>> {
-        record::replayable_results(
-            &self.connection,
-            ExchangeOwner {
-                session_id,
-                exchange_id,
-            },
-        )
-    }
-
-    /// Check whether the original visible exchange can receive internal check results.
-    pub(crate) fn event_accepts_check_result(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-    ) -> Result<bool> {
-        use crate::exchange::{ExchangeState, HistoryDisposition};
-        Ok(self.connection.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM exchange
-                 WHERE id = ?1 AND session_id = ?2 AND state = ?3
-                   AND history_disposition = ?4 AND retracted_at_ms IS NULL
-             )",
-            params![
-                exchange_id,
-                session_id,
-                StateCode(ExchangeState::Running),
-                StateCode(HistoryDisposition::Current),
-            ],
-            |row| row.get(0),
-        )?)
-    }
-
     /// Resolve the retained log selected by an activated historical check row.
     pub(crate) fn saved_check_log(
         &self,
@@ -123,51 +89,35 @@ impl SqliteStore {
         })
     }
 
-    /// Get the exact exchange's original tool checks that still require delivery.
-    pub(crate) fn pending_event_check_results(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-    ) -> Result<Vec<String>> {
-        super::pending_result_ids(
-            &self.connection,
-            ExchangeOwner {
-                session_id,
-                exchange_id,
-            },
-        )
-    }
-
-    /// Read tool checks whose result authority an indexed Stop retired.
+    /// Read tool checks belonging to a stopped exchange.
     pub(crate) fn retired_event_check_results(&self, session_id: &str) -> Result<Vec<String>> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT retired.item_id FROM session_event AS retired
-             WHERE retired.session_id = ?1 AND retired.kind = 'check_retired'
+            "SELECT run.id FROM exchange JOIN \"check\" AS run ON run.exchange_id = exchange.id
+             WHERE exchange.session_id = ?1 AND exchange.close_cause = 'stopped'
                AND EXISTS (SELECT 1 FROM artifact_reference AS receipt
-                 WHERE receipt.owner_kind = 'check' AND receipt.owner_id = retired.item_id
+                 WHERE receipt.owner_kind = 'check' AND receipt.owner_id = run.id
                    AND receipt.role = 'tool_receipt')
-             ORDER BY retired.item_id",
+             ORDER BY run.id",
         )?;
         Ok(statement
             .query_map([session_id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Persist an exchange-owned run in the indexed backend.
+    /// Commit an exchange check snapshot and get its pending messages for live publication.
     ///
-    /// Session-owned checks have no exchange settlement obligation.
+    /// A session-owned check has no exchange settlement obligation.
     pub(crate) fn event_check_write(
         &mut self,
         run: &CheckRun,
         tool_receipt: Option<&[u8]>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<PendingMessage>>> {
         if run.owner.exchange_id().is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        write(&transaction, &self.objects, run)?;
         if let Some(receipt) = tool_receipt {
             reference_put(
                 &transaction,
@@ -178,6 +128,7 @@ impl SqliteStore {
                 receipt,
             )?;
         }
+        let pending = write(&transaction, &self.objects, run)?;
         let exchange_id = run
             .owner
             .exchange_id()
@@ -190,7 +141,122 @@ impl SqliteStore {
             },
         )?;
         transaction.commit()?;
-        Ok(true)
+        Ok(Some(pending))
+    }
+
+    /// Admit a check using the exchange owner and prepared invocation captured in memory.
+    pub(crate) fn admit_live_check(
+        &mut self,
+        run: &CheckRun,
+        tool_receipt: Option<&[u8]>,
+    ) -> Result<()> {
+        let owner = run_owner(run)?;
+        let name = run_definition_name(run);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record::admit_live(&transaction, owner, run.started_at_ms, name)?;
+        let facts =
+            crate::codec::to_string(&crate::buffer::projection::CheckRunFacts::capture(run))?;
+        write_new_reference(
+            &transaction,
+            &self.objects,
+            &run.id,
+            INVOCATION,
+            Some(&facts),
+            &crate::codec::to_vec(run)?,
+        )?;
+        if let Some(receipt) = tool_receipt {
+            write_new_reference(
+                &transaction,
+                &self.objects,
+                &run.id,
+                TOOL_RECEIPT,
+                None,
+                receipt,
+            )?;
+        }
+        if run.state == CheckState::Running {
+            owner.start(&transaction, run.started_at_ms)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Start a queued check using the row identity committed when it was admitted.
+    pub(crate) fn start_live_check(&mut self, run: &CheckRun) -> Result<()> {
+        let owner = run_owner(run)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        owner.start(&transaction, run.started_at_ms)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Settle a known live check on its admitted row without rereading history.
+    pub(crate) fn finish_live_check(
+        &mut self,
+        run: &CheckRun,
+        owes_result: bool,
+    ) -> Result<Vec<PendingMessage>> {
+        let owner = run_owner(run)?;
+        let completed_at_ms = run
+            .completed_at_ms
+            .context("live check has no completion time")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        persist_finished_run(&transaction, &self.objects, owner, run, completed_at_ms)?;
+        let pending = if owes_result {
+            let message =
+                prepare_result(run, owner.exchange.exchange_id, result_message_id(&run.id))?;
+            pending_messages::enqueue(&transaction, &message)?;
+            vec![message]
+        } else {
+            Vec::new()
+        };
+        transaction.commit()?;
+        Ok(pending)
+    }
+
+    /// Save a stopped exchange's late check result without enqueuing provider input.
+    pub(crate) fn finish_retired_check(&mut self, run: &CheckRun) -> Result<()> {
+        let owner = run_owner(run)?;
+        let completed_at_ms = run
+            .completed_at_ms
+            .context("retired check has no completion time")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        persist_finished_run(&transaction, &self.objects, owner, run, completed_at_ms)?;
+        super::super::exchange_summary::refresh_closed(&transaction, owner.exchange)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Retain collected command evidence and enqueue any newly reportable failures atomically.
+    pub(crate) fn report_live_check_progress(
+        &mut self,
+        run: &CheckRun,
+        partial: Option<&CheckRun>,
+    ) -> Result<Option<PendingMessage>> {
+        let exchange_id = run
+            .owner
+            .exchange_id()
+            .context("live check requires an exchange owner")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        persist_check_progress(&transaction, &self.objects, run, None)?;
+        let message = partial
+            .map(|partial| prepare_partial_result(partial, exchange_id))
+            .transpose()?;
+        if let Some(message) = &message {
+            pending_messages::enqueue(&transaction, message)?;
+        }
+        transaction.commit()?;
+        Ok(message)
     }
 
     /// Load exchange check results from their committed metadata and artifacts.
@@ -234,25 +300,16 @@ impl SqliteStore {
 }
 
 /// Apply one supervisor snapshot to the check and artifact records in the caller's transaction.
-pub(super) fn write(connection: &Connection, objects: &ObjectStore, run: &CheckRun) -> Result<()> {
-    let exchange_id = run
-        .owner
-        .exchange_id()
-        .context("check result requires an exchange owner")?;
-    let owner = CheckOwner {
-        exchange: ExchangeOwner {
-            session_id: run.owner.session_id(),
-            exchange_id,
-        },
-        check_id: &run.id,
-    };
+pub(super) fn write(
+    connection: &Connection,
+    objects: &ObjectStore,
+    run: &CheckRun,
+) -> Result<Vec<PendingMessage>> {
+    let owner = run_owner(run)?;
+    let exchange_id = owner.exchange.exchange_id;
     let mut existing = owner.current(connection)?;
     if existing.is_none() {
-        let name = run
-            .commands
-            .first()
-            .and_then(|command| command.context.as_ref())
-            .map_or("checks", |command| command.name.as_str());
+        let name = run_definition_name(run);
         let automatic = run
             .context
             .as_ref()
@@ -299,25 +356,18 @@ pub(super) fn write(connection: &Connection, objects: &ObjectStore, run: &CheckR
             .as_ref()
             .and_then(|record| record.result.as_ref())
             .map(|result| result.artifact_id);
-        let artifact =
-            artifact_replace(connection, objects, previous, &crate::codec::to_vec(run)?)?;
-        write_logs(connection, objects, run)?;
-        owner.finish(
-            connection,
-            completed_at,
-            CheckFinish {
-                outcome: run.state,
-                exit_code,
-                diagnostic: None,
-                facts: Some(crate::buffer::projection::CheckRunFacts::capture(run)),
-                origin: CheckFinishOrigin::Collected,
-            },
-            artifact.id,
-        )?;
-        connection.execute(
-            "DELETE FROM artifact_reference WHERE owner_kind = 'check' AND owner_id = ?1 AND role = ?2",
-            params![run.id, PROGRESS],
-        )?;
+        let encoded = crate::codec::to_vec(run)?;
+        if let Some(previous) = previous {
+            let artifact = artifact_get(connection, previous)?
+                .context("committed check has no result artifact")?;
+            ensure!(
+                artifact.read(objects, None)? == encoded,
+                "check result changed after collection"
+            );
+            return Ok(Vec::new());
+        }
+        persist_finished_run(connection, objects, owner, run, completed_at)?;
+        return enqueue_result(connection, run, exchange_id, result_message_id(&run.id));
     } else if existing.is_some_and(|record| {
         matches!(
             record.state,
@@ -326,20 +376,182 @@ pub(super) fn write(connection: &Connection, objects: &ObjectStore, run: &CheckR
         )
     }) {
         let references = reference_list(connection, scope(&run.id, PROGRESS))?;
+        let partial = partial_failure(objects, run, references.first())?;
         let previous = references.first().map(|reference| reference.artifact.id);
-        let artifact =
-            artifact_replace(connection, objects, previous, &crate::codec::to_vec(run)?)?;
-        let details =
-            crate::codec::to_string(&crate::buffer::projection::CheckRunFacts::capture(run))?;
-        connection.execute(
-            "INSERT INTO artifact_reference (owner_kind, owner_id, role, ordinal, artifact_id, details)
-             VALUES ('check', ?1, ?2, 0, ?3, ?4)
-             ON CONFLICT(owner_kind, owner_id, role, ordinal)
-             DO UPDATE SET artifact_id = excluded.artifact_id, details = excluded.details",
-            params![run.id, PROGRESS, artifact.id, details],
-        )?;
+        persist_check_progress(connection, objects, run, previous)?;
+        if let Some(partial) = partial {
+            let message = prepare_partial_result(&partial, exchange_id)?;
+            return enqueue_result(connection, &partial, exchange_id, message.id);
+        }
     }
+    Ok(Vec::new())
+}
+
+fn run_owner(run: &CheckRun) -> Result<CheckOwner<'_>> {
+    let exchange_id = run
+        .owner
+        .exchange_id()
+        .context("check result requires an exchange owner")?;
+    Ok(CheckOwner {
+        exchange: ExchangeOwner {
+            session_id: run.owner.session_id(),
+            exchange_id,
+        },
+        check_id: &run.id,
+    })
+}
+
+fn run_definition_name(run: &CheckRun) -> &str {
+    run.commands
+        .first()
+        .and_then(|command| command.context.as_ref())
+        .map_or("checks", |command| command.name.as_str())
+}
+
+fn write_new_reference(
+    connection: &Connection,
+    objects: &ObjectStore,
+    run_id: &str,
+    role: &'static str,
+    details: Option<&str>,
+    bytes: &[u8],
+) -> Result<()> {
+    reference_insert(
+        connection,
+        scope(run_id, role),
+        0,
+        details,
+        ArtifactContent {
+            storage_kind: StorageKind::Object,
+            byte_length: u64::try_from(bytes.len())?,
+            object_key: objects.put(bytes)?,
+        },
+    )?;
     Ok(())
+}
+
+fn persist_check_progress(
+    connection: &Connection,
+    objects: &ObjectStore,
+    run: &CheckRun,
+    previous: Option<ArtifactId>,
+) -> Result<()> {
+    let artifact = artifact_replace(connection, objects, previous, &crate::codec::to_vec(run)?)?;
+    let details = crate::codec::to_string(&crate::buffer::projection::CheckRunFacts::capture(run))?;
+    connection.execute(
+        "INSERT INTO artifact_reference (owner_kind, owner_id, role, ordinal, artifact_id, details)
+         VALUES ('check', ?1, ?2, 0, ?3, ?4)
+         ON CONFLICT(owner_kind, owner_id, role, ordinal)
+         DO UPDATE SET artifact_id = excluded.artifact_id, details = excluded.details",
+        params![run.id, PROGRESS, artifact.id, details],
+    )?;
+    Ok(())
+}
+
+fn persist_finished_run(
+    connection: &Connection,
+    objects: &ObjectStore,
+    owner: CheckOwner<'_>,
+    run: &CheckRun,
+    completed_at_ms: i64,
+) -> Result<()> {
+    let exit_code = match run.commands.as_slice() {
+        [command] => command.exit_code,
+        _ => None,
+    };
+    let artifact = artifact_replace(connection, objects, None, &crate::codec::to_vec(run)?)?;
+    write_logs(connection, objects, run)?;
+    owner.finish(
+        connection,
+        completed_at_ms,
+        run.state,
+        exit_code,
+        Some(&crate::buffer::projection::CheckRunFacts::capture(run)),
+        artifact.id,
+    )?;
+    connection.execute(
+        "DELETE FROM artifact_reference WHERE owner_kind = 'check' AND owner_id = ?1 AND role = ?2",
+        params![run.id, PROGRESS],
+    )?;
+    Ok(())
+}
+
+fn enqueue_result(
+    connection: &Connection,
+    run: &CheckRun,
+    exchange_id: &str,
+    message_id: String,
+) -> Result<Vec<PendingMessage>> {
+    let session_id = run.owner.session_id();
+    let tool_delivery = connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM exchange JOIN artifact_reference AS receipt
+               ON receipt.owner_kind = 'check' AND receipt.owner_id = ?1 AND receipt.role = 'tool_receipt'
+             WHERE exchange.id = ?2 AND exchange.session_id = ?3
+               AND exchange.close_cause IS NOT 'stopped'
+               AND exchange.history_disposition = ?4 AND exchange.retracted_at_ms IS NULL
+         )",
+        params![run.id, exchange_id, session_id, StateCode(crate::exchange::HistoryDisposition::Current)],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !tool_delivery {
+        return Ok(Vec::new());
+    }
+    let message = prepare_result(run, exchange_id, message_id)?;
+    pending_messages::enqueue(connection, &message)?;
+    Ok(vec![message])
+}
+
+fn prepare_result(run: &CheckRun, exchange_id: &str, message_id: String) -> Result<PendingMessage> {
+    let result = crate::checks::completion::result(run, exchange_id);
+    PendingMessage::prepare(
+        message_id,
+        run.owner.session_id().to_owned(),
+        &ProviderInput::kind(TurnKind::CheckResult { result }),
+    )
+}
+
+fn prepare_partial_result(run: &CheckRun, exchange_id: &str) -> Result<PendingMessage> {
+    let result = crate::checks::completion::result(run, exchange_id);
+    let message_id = format!(
+        "{}:failure:{}",
+        result_message_id(&run.id),
+        crate::plan::digest(&crate::codec::to_vec(&result)?),
+    );
+    PendingMessage::prepare(
+        message_id,
+        run.owner.session_id().to_owned(),
+        &ProviderInput::kind(TurnKind::CheckResult { result }),
+    )
+}
+
+fn partial_failure(
+    objects: &ObjectStore,
+    run: &CheckRun,
+    previous: Option<&super::super::artifact::record::ArtifactReference>,
+) -> Result<Option<CheckRun>> {
+    use crate::checks::completion::{definition_id, has_reportable_failure};
+    if !run.commands.iter().any(has_reportable_failure) {
+        return Ok(None);
+    }
+    let previous: Option<CheckRun> = previous
+        .map(|reference| -> Result<CheckRun> {
+            Ok(crate::codec::from_slice(
+                &reference.artifact.read(objects, None)?,
+            )?)
+        })
+        .transpose()?;
+    let mut partial = run.clone();
+    partial.commands.retain(|command| {
+        has_reportable_failure(command)
+            && previous.as_ref().is_none_or(|previous| {
+                !previous.commands.iter().any(|saved| {
+                    has_reportable_failure(saved) && definition_id(saved) == definition_id(command)
+                })
+            })
+    });
+    partial.state = CheckState::Failed;
+    Ok((!partial.commands.is_empty()).then_some(partial))
 }
 
 /// Rebuild results from the committed artifacts and lifecycle of this session's runs.
@@ -372,7 +584,7 @@ pub(super) fn history(
 }
 
 /// Load one authenticated retained attempt and resolve its original log addresses.
-pub(in crate::storage::event_store) fn retained_run(
+fn retained_run(
     connection: &Connection,
     objects: &ObjectStore,
     owner: CheckOwner<'_>,
@@ -410,7 +622,7 @@ fn write_record(
     run: &CheckRun,
     role: &'static str,
 ) -> Result<()> {
-    let details = crate::codec::to_value(&crate::buffer::projection::CheckRunFacts::capture(run))?;
+    let details = crate::codec::to_value(crate::buffer::projection::CheckRunFacts::capture(run))?;
     reference_put(
         connection,
         objects,
@@ -469,10 +681,10 @@ fn write_logs(connection: &Connection, objects: &ObjectStore, run: &CheckRun) ->
                 Err(error) => return Err(error.into()),
             };
             let object_key = objects.put_file(path)?;
-            reference_record(
+            reference_insert(
                 connection,
                 scope(&run.id, role),
-                u64::try_from(ordinal)?,
+                i64::try_from(ordinal)?,
                 None,
                 ArtifactContent {
                     storage_kind: StorageKind::Object,

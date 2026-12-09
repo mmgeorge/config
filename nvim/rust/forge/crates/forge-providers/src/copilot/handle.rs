@@ -1084,13 +1084,12 @@ impl CopilotSession {
                     accepted.clone(),
                 )?))
                 .await
-                .map_err(|error| {
+                .inspect_err(|error| {
                     trace.failure(
                         super::input::DeliveryStage::AcceptanceReceipt,
-                        super::error::trace_failure_kind(&error),
+                        super::error::trace_failure_kind(error),
                         None,
                     );
-                    error
                 })?;
         }
         Ok(accepted)

@@ -67,6 +67,10 @@ impl DiagnosticView {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep prepared observation edits inline through the synchronous commit and publication path."
+)]
 pub(crate) enum LiveUpdate {
     QuestionWaitChanged(Option<crate::question::QuestionRows>),
     Observation {

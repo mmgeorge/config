@@ -1,8 +1,9 @@
 use forge_provider_api::{
     InspectableArguments, ItemCompletion, ItemId, ItemStart, ProviderEvent, TextUpdate,
-    ToolCompletion, ToolItemEvent, ToolOutcome, TurnEvent,
+    ToolCompletion, ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent,
     turn::{TurnCompletionReason, TurnStarted},
 };
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use crate::{
     provider::ProviderInput,
@@ -28,16 +29,11 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
     let transaction = store.connection_mut().transaction()?;
     let turn_id = admission::allocate_turn(
         &transaction,
-        &exchange.session_id,
         &exchange.id.as_str().into(),
         "mock",
         None,
         9,
-        &AdmittedTurnInput::new(
-            ProviderInput::from_user_text(&exchange.prompt),
-            Vec::new(),
-            Vec::new(),
-        ),
+        &AdmittedTurnInput::new(ProviderInput::from_user_text(&exchange.prompt)),
     )?;
     transaction.commit()?;
     address.scope.turn_id = turn_id.clone();
@@ -61,7 +57,7 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         )?
         .turn_start
         .context("missing initial start")?;
-    assert!(store.save_native_turn_start(&exchange, &start)?);
+    assert!(store.save_native_turn_start(&exchange, &start, &[])?);
     let event = |event| ProviderEvent::Item {
         thread_id: address.thread_id.clone(),
         turn_id: address.turn_id.clone(),
@@ -85,10 +81,10 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         .tool_lifecycle
         .context("missing tool admission")?;
     assert!(store.save_addressed_item_admission(&exchange, None, Some(&admission))?);
-    let id = item_id(owner, &call);
+    let id = call.item_id.as_str();
     let tool = ToolOwner {
         turn: owner,
-        item_id: &id,
+        item_id: id,
     };
     let original_turn = exchange
         .turn_by_address(&address)
@@ -96,8 +92,8 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         .id()
         .to_owned();
     let original: i64 = store.connection().query_row(
-        "SELECT event_id FROM session_event WHERE item_id = ?1 AND kind = 'tool_opened'",
-        [&id],
+        "SELECT id FROM tool_call WHERE item_id = ?1",
+        [id],
         |row| row.get(0),
     )?;
     for (observation, now) in [
@@ -139,38 +135,49 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         )?
         .tool_output
         .context("missing output append")?;
-    store.save_tool_output_delta_behind(&exchange, &append)?;
-    store.save_tool_output_delta_behind(&exchange, &append)?;
+    let connection = store.connection_mut();
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Select => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let transaction = connection.transaction()?;
+    SqliteStore::event_append_tool(&transaction, &exchange.session_id, &append)?;
+    SqliteStore::event_append_tool(&transaction, &exchange.session_id, &append)?;
+    transaction.commit()?;
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     let page = store.tool_output_page(&exchange.id, &original_turn, "command", 0, 1)?;
     assert_eq!(page.output, "λ");
     assert_eq!(page.total_chars, 1);
     let transaction = store.connection_mut().transaction()?;
-    owner.finish(
-        &transaction,
-        16,
-        &super::super::super::turn::TurnFinish {
-            outcome: TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            },
-            checkpoint_id: None,
-            observed_duration_ms: None,
-            reported_duration_ms: None,
-            cause: None,
+    let finish = super::super::super::turn::TurnFinish {
+        outcome: TurnOutcome::Completed {
+            stop_reason: TurnCompletionReason::Normal,
         },
-    )?;
-    let exchange_owner = ExchangeOwner {
-        session_id: "session",
-        exchange_id: &exchange.id,
+        checkpoint_id: None,
+        observed_duration_ms: None,
+        reported_duration_ms: None,
+        cause: None,
     };
-    let pending =
-        super::super::super::recovery::outstanding(&transaction, "session")?.pending_work();
-    exchange_owner.close(
+    assert!(super::super::super::turn::record::settle(
         &transaction,
-        17,
-        crate::exchange::ExchangeOutcome::Complete,
-        None,
-        pending,
+        owner,
+        16,
+        Some(&super::super::super::turn::fixture::collected(&finish, 16)?),
+        &finish,
+    )?);
+    let exchange_id = row_id(&exchange.id)?;
+    let outcome = crate::exchange::ExchangeOutcome::Complete;
+    transaction.execute(
+        "UPDATE exchange SET state = 3, closed_at_ms = 17, observed_elapsed_ms = 7 WHERE id = ?1",
+        [exchange_id],
     )?;
+    let mut summary = super::super::super::exchange_summary::record::CompletedExchangeSummary::new(
+        exchange_id,
+        outcome,
+    );
+    summary.tool_count = 1;
+    summary.write_row(&transaction)?;
     transaction.commit()?;
     let saved_summary = |store: &SqliteStore| -> Result<(i64, u64, u64)> {
         Ok(store.connection().query_row(
@@ -183,6 +190,17 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
     };
     let first_summary = saved_summary(&store)?;
     assert_eq!(first_summary, (17, 1, 0));
+    assert!(matches!(
+        store.update_settled_tool(
+            "session",
+            call.clone(),
+            &ItemEvent::Tool {
+                event: ToolItemEvent::TitleChanged("late heading".into())
+            },
+            18,
+        )?,
+        SettledToolUpdate::Updated { .. }
+    ));
     let SettledToolAppend::Appended {
         exchange_id,
         output,
@@ -220,14 +238,14 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
             .is_err()
     );
     let opening_id: i64 = store.connection().query_row(
-        "SELECT event_id FROM session_event WHERE item_id = ?1 AND kind = 'tool_opened'",
-        [&id],
+        "SELECT id FROM tool_call WHERE item_id = ?1",
+        [id],
         |row| row.get(0),
     )?;
     assert_eq!(opening_id, original);
     assert_eq!(
         snapshot(store.connection(), tool, &call)?.tool.title,
-        "renamed"
+        "late heading"
     );
     assert_eq!(
         snapshot(store.connection(), tool, &call)?.tool.state(),

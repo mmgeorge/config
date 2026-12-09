@@ -29,13 +29,9 @@ impl HistoryReader {
         }
     }
 
-    /// Borrow a handle that sees every write queued so far, including streamed text that is
-    /// shown before it is saved.
+    /// Borrow a read-only handle to committed history.
     pub(crate) fn current(root: &Path) -> Result<PooledStore> {
         let reader = Self::for_root(root);
-        if let Some(writer) = &reader.writer {
-            super::writer::off_worker(|| writer.barrier());
-        }
         reader.checkout(root)
     }
 
@@ -106,9 +102,9 @@ mod tests {
     use crate::session::SessionStore;
     use crate::storage::test::session;
 
-    /// A pooled handle is reused, sees queued writes, and closes with the writer.
+    /// A pooled handle is reused, sees committed writes, and closes with the writer.
     #[test]
-    fn pooled_reads_see_queued_writes_and_release_the_root() -> Result<()> {
+    fn pooled_reads_see_committed_writes_and_release_the_root() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "D:/work"))?;
@@ -122,7 +118,12 @@ mod tests {
         assert!(HistoryReader::for_root(root.path()).writer.is_none());
 
         let writer = HistoryWriter::for_root(root.path())?;
-        let renamed = writer.enqueue(
+        let original: String = HistoryReader::current(root.path())?
+            .connection()
+            .query_row(lookup, [], |row| row.get(0))?;
+        assert_eq!(original, "D:/work");
+        assert_eq!(writer.readers().lock().unwrap().len(), 1);
+        writer.commit_scoped(
             crate::storage::writer::WriteScope::Session("session".into()),
             move |transaction| {
                 transaction.execute(rename, [])?;
@@ -132,7 +133,6 @@ mod tests {
         let workspace: Option<String> = HistoryReader::current(root.path())?
             .connection()
             .query_row(lookup, [], |row| row.get(0))?;
-        assert!(writer.wait_committed(&renamed).is_ok());
         assert_eq!(workspace.as_deref(), Some("D:/renamed"));
         assert_eq!(writer.readers().lock().unwrap().len(), 1);
         drop(HistoryReader::current(root.path())?);

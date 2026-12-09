@@ -1,6 +1,7 @@
 use super::*;
 use crate::provider::ScopeOwner;
 use crate::provider::test_support::ProviderTestSession;
+use crate::storage::test::retain_resume_checkpoint;
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
     events::{self, ProviderEventSink},
@@ -451,24 +452,6 @@ async fn provider_startup_retains_saved_history_case(
         }
         controller.finish_exchange_owner().await?;
     }
-    Ok(())
-}
-
-/// Seed the retained native resume boundary independently of mutable session metadata.
-fn retain_resume_checkpoint(
-    data_root: &std::path::Path,
-    session_id: &str,
-    checkpoint: &str,
-) -> Result<()> {
-    crate::storage::test::raw_connection(data_root)?.execute(
-        "INSERT INTO session_event (session_id, kind, occurred_at_ms, details)
-         VALUES (?1, 'session_resume_checkpoint', ?2, ?3)",
-        rusqlite::params![
-            session_id,
-            crate::provider::retry::now_ms(),
-            json!({"checkpoint_id": checkpoint}).to_string(),
-        ],
-    )?;
     Ok(())
 }
 

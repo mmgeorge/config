@@ -4730,20 +4730,13 @@ local success, failure = xpcall(function()
   assert(aside_pending.session_id:find(aside_id, 1, true) and not aside_pending.session_id:find(origin_id, 1, true),
     "the question ran outside the aside: " .. aside_pending.session_id)
 
-  local origin_name = assert(origin_state.session).name
-  local origin_label = origin_name and origin_name ~= "" and origin_name or origin_id
-  local fork_marker = "Forked from " .. origin_label
   wait_until(function()
     local transcript = transcript_text(aside_state) or ""
-    return transcript:find(fork_marker, 1, true) and transcript:find(aside_prompt, 1, true)
-  end, "the aside did not render its fork marker and question", wait_options)
+    return transcript:find("● " .. aside_prompt, 1, true)
+  end, "the aside did not render its local question", wait_options)
   local aside_transcript = assert(transcript_text(aside_state))
-  local first_line_end = assert(aside_transcript:find("\n", 1, true))
-  eq(aside_transcript:sub(1, first_line_end - 1), "◇ " .. fork_marker)
-  local earlier_row = assert(aside_transcript:find("● Describe the fixture", first_line_end, true))
-  local pinned_row = assert(aside_transcript:find("● " .. held_prompt, first_line_end, true))
-  local aside_row = assert(aside_transcript:find("● " .. aside_prompt, first_line_end, true))
-  assert(earlier_row < pinned_row and pinned_row < aside_row, "the aside ordered inherited and local prompts incorrectly")
+  eq(aside_transcript:find("● Describe the fixture", 1, true), nil)
+  eq(aside_transcript:find("● " .. held_prompt, 1, true), nil)
   aside_hold:release()
   wait_until(function() return not activity.busy(origin_state) and not activity.busy(aside_state) end,
     "the origin and its aside did not settle", wait_options)

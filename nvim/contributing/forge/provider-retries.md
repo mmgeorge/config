@@ -48,6 +48,8 @@ Sources:
 
 ## Diagnostics
 
+The live exchange owner keeps the retry schedule and its elapsed clock in memory. The status displays the current attempt and deadline from that resident state. A replacement owner settles the interrupted exchange from its saved turn outcomes and opens a new exchange for the next request.
+
 With Harness tracing enabled, `/log` keeps `provider.retry` entries for failed, scheduled, started, recovered, stopped, exhausted, and cancelled retries. Failed entries retain normalized categories and correlation identities; native codes, payloads, error text, and opaque recovery bytes do not cross this boundary. Provider-specific reproduction data belongs in a private adapter fixture.
 
 The final UI error preserves the normalized failure category rather than replacing it with a retry-limit message.

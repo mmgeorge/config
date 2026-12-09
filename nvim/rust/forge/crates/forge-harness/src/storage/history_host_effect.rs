@@ -3,25 +3,23 @@ use rusqlite::TransactionBehavior;
 
 use crate::exchange::{Exchange, HostFileChangeEdit};
 
-use crate::tools::lsp::HostFileChange;
-
 impl super::SqliteStore {
     /// Persist the staged callback against its durable owner and exact predecessor.
     pub(crate) fn save_addressed_host_file_change(
         &mut self,
         exchange: &Exchange,
         edit: HostFileChangeEdit,
-        retain_completion: bool,
+        _retain_completion: bool,
     ) -> Result<()> {
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
 
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
+        let writer = self.connection.writer(&self.data_root)?.clone();
+        writer.exclusive(|_| {
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             // The native terminal transaction already owns checkpoint and clock evidence.
             super::event_store::record_host_file_change(
                 &transaction,
@@ -31,8 +29,9 @@ impl super::SqliteStore {
                 crate::provider::retry::now_ms(),
             )?;
             transaction.commit()?;
-            return Ok(());
-        }
+            writer.publish_commit();
+            Ok(())
+        })?
     }
 }
 
@@ -40,11 +39,13 @@ impl super::SqliteStore {
 mod tests {
     use super::*;
     use crate::session::SessionStore;
+    use crate::tools::lsp::HostFileChange;
     use anyhow::Context;
     use forge_provider_api::{
         InspectableArguments, ItemId, ItemStart, ProviderChangeKind, ProviderFileChange,
         ToolDescriptor, TurnId, control::ToolCallId,
     };
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     #[test]
     fn native_file_correlation_changes_only_its_original_callback() -> Result<()> {
@@ -99,7 +100,9 @@ mod tests {
             assert!(format!("{error:#}").contains("no original admitted invocation"));
             assert!(exchange.host_file_changes.is_empty());
             super::super::test::seed_event_turn_request(&store, &address.scope, 29)?;
+            deny_selects(&store)?;
             record(&mut exchange, &mut store, &first)?;
+            allow_selects(&store)?;
             let start = exchange
                 .observe_provider_evidence(
                     &scope,
@@ -115,7 +118,7 @@ mod tests {
                 )?
                 .turn_start
                 .context("fixture turn did not start")?;
-            assert!(store.save_native_turn_start(&exchange, &start)?);
+            assert!(store.save_native_turn_start(&exchange, &start, &[])?);
             let tool = exchange
                 .observe_provider_evidence(
                     &scope,
@@ -138,8 +141,8 @@ mod tests {
         let mut correlated = first.clone();
         correlated.native_item_id = Some(ItemId::new("native")?);
         store.connection().execute_batch({
-            "CREATE TEMP TRIGGER reject_file_correlation BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'host_file_correlated'
+            "CREATE TEMP TRIGGER reject_file_correlation BEFORE UPDATE OF details ON artifact_reference
+             WHEN OLD.owner_kind = 'exchange' AND OLD.role = 'host_file_change'
              BEGIN SELECT RAISE(ABORT,'file correlation unavailable'); END;"
         })?;
         let error = exchange
@@ -157,11 +160,13 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER reject_file_correlation")?;
+        deny_selects(&store)?;
         assert!(
             exchange.commit_host_file_change(&correlated, |current, edit| {
                 store.save_addressed_host_file_change(current, edit, false)
             })?
         );
+        allow_selects(&store)?;
         let reopened = super::super::SqliteStore::read_only(root.path())?;
         let retained = reopened
             .load_exchange(&exchange.id)?
@@ -175,6 +180,24 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!(notices, (2, 2));
+        Ok(())
+    }
+
+    fn deny_selects(store: &super::super::SqliteStore) -> Result<()> {
+        store.connection().flush_prepared_statement_cache();
+        store
+            .connection()
+            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Select => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+        Ok(())
+    }
+
+    fn allow_selects(store: &super::super::SqliteStore) -> Result<()> {
+        store
+            .connection()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         Ok(())
     }
 }

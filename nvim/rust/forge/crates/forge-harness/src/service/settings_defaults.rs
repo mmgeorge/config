@@ -105,7 +105,10 @@ pub(super) async fn skills(
     if let Some(target) = descriptor.capability.integration.resource_target.as_deref() {
         let configured = crate::settings::SessionResources::load(
             Path::new(&registry.initialize.data_root),
-            crate::provider::ResourceCatalogScope { workspace, session_id: "" },
+            crate::provider::ResourceCatalogScope {
+                workspace,
+                session_id: "",
+            },
             provider,
             target,
         )?;

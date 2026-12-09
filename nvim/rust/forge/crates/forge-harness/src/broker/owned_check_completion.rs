@@ -45,21 +45,12 @@ impl OwnedCheckCompletion {
         request: AutomaticCheckRequest,
         sink: publication::SessionUpdateSink,
     ) -> Result<Self> {
-        let (transaction, action, reply) = match request {
-            AutomaticCheckRequest::Requested(reply) => {
-                let (transaction, action) = broker.begin_check_completion(sink.clone())?;
-                (transaction, action, Some(reply))
-            }
-            AutomaticCheckRequest::Prepared(work) => {
-                let (transaction, action) = *work;
-                (Some(transaction), action, None)
-            }
-        };
+        let (transaction, action) = broker.begin_check_completion(sink.clone())?;
         Ok(Self {
             transaction,
             action: Some(action),
             worker: None,
-            reply,
+            reply: Some(request.reply),
             sink,
             cancellation: None,
             stopping: false,
@@ -157,12 +148,25 @@ impl OwnedCheckCompletion {
             .context("automatic check transaction is missing")?;
         self.action = Some(match result {
             OwnedCheckResult::Refresh(result) => {
-                broker.apply_automatic_check_refresh(transaction, *result?)?
+                let result = *result?;
+                match broker.saved_automatic_check_exchange(transaction)? {
+                    Some(exchange) => {
+                        broker.apply_automatic_check_refresh(transaction, &exchange, result)?
+                    }
+                    None => AutomaticCheckAction::Revalidate,
+                }
             }
-            OwnedCheckResult::Run(result) => broker
-                .with_publication_sink(&self.sink, |broker| {
-                    broker.apply_automatic_check_result(transaction, *result?)
-                })?,
+            OwnedCheckResult::Run(result) => {
+                broker.with_publication_sink(&self.sink, |broker| {
+                    let result = *result?;
+                    match broker.saved_automatic_check_exchange(transaction)? {
+                        Some(exchange) => {
+                            broker.apply_automatic_check_result(transaction, &exchange, result)
+                        }
+                        None => Ok(AutomaticCheckAction::Revalidate),
+                    }
+                })?
+            }
             OwnedCheckResult::Published(result) => AutomaticCheckAction::Finish(result?),
         });
         Ok(())
@@ -186,11 +190,19 @@ impl OwnedCheckCompletion {
         broker: &mut HarnessBroker,
         result: (Value, Vec<SessionEvent>),
     ) -> Result<()> {
+        let repair_id = result.0["exchange"]["id"]
+            .as_str()
+            .context("automatic repair response is missing its exchange")?;
+        let exchange = broker
+            .store
+            .load_exchange(repair_id)?
+            .context("repair exchange disappeared")?;
         self.action = Some(
             broker.apply_automatic_check_repair(
                 self.transaction
                     .as_mut()
                     .context("automatic check transaction is missing")?,
+                &exchange,
                 result,
             )?,
         );

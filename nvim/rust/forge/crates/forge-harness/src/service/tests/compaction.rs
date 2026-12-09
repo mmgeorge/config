@@ -49,14 +49,21 @@ async fn compaction_during_a_turn_is_recorded_inside_the_turn_it_restarted() -> 
             "the replayed turn's output precedes its compaction: {:?}",
             exchange.node_list
         );
-        let has_session_row = {
-            crate::storage::test::raw_connection(&fixture.controller.data_root)?.query_row(
-                "SELECT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id IS NULL
-                    AND kind IN ('compaction_started', 'compaction_finished'))",
-                [&fixture.session], |row| row.get::<_, bool>(0),
+        let connection = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+        let rows = connection
+            .prepare(
+                "SELECT exchange_id, state, turn_restarted FROM compaction
+                 WHERE session_id = ?1 ORDER BY id",
             )?
-        };
-        assert!(!has_session_row, "the compaction was also recorded as a session row");
+            .query_map([&fixture.session], |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows, [(Some(exchange.id.parse::<i64>()?), 1, true)]);
         let text = expanded_text(&exchange)?;
         assert_eq!(text.matches("Context compacted").count(), 1, "{text}");
         assert!(text.contains("turn ran again"), "{text}");
@@ -145,7 +152,25 @@ async fn declined_compaction_during_a_turn_runs_the_stopped_turn_again() -> Resu
             exchange.state(),
             exchange.activity()
         );
-        assert_eq!(exchange.state(), crate::exchange::ExchangeState::Complete);
+        if exchange.state() != crate::exchange::ExchangeState::Complete {
+            fixture.controller.trace.flush()?;
+            let path = fixture
+                .controller
+                .trace
+                .session_status(&fixture.session)
+                .path;
+            let trace = std::fs::read_to_string(path)?;
+            let failures: Vec<_> = trace
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["event"] == "exchange.turn.failure_classified")
+                .collect();
+            anyhow::bail!(
+                "replacement settled {:?}: {:?}. Foreground failures: {failures:#?}",
+                exchange.state(),
+                exchange.finalization_error,
+            );
+        }
         assert!(
             exchange
                 .turn
@@ -153,6 +178,14 @@ async fn declined_compaction_during_a_turn_runs_the_stopped_turn_again() -> Resu
                 .any(|turn| turn.started_at_ms() >= compaction_started_at_ms),
             "no turn started after the declined compaction"
         );
+        let connection = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+        let saved: (i64, String) = connection.query_row(
+            "SELECT state, provider_explanation FROM compaction
+             WHERE session_id = ?1 AND exchange_id = ?2",
+            (&fixture.session, &exchange.id),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(saved, (2, "Not enough messages to compact.".into()));
         Ok::<(), anyhow::Error>(())
     }
     .await;

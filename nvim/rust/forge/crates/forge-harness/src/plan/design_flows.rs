@@ -43,11 +43,6 @@ pub(super) fn allowed_keywords() -> String {
     format!("{}, {}, or {}", keywords[0], keywords[1], keywords[2])
 }
 
-/// Count the flows in flow Markdown: its `## Title` headings outside code fences.
-pub(crate) fn count(text: &str) -> usize {
-    heading_rows(text).count()
-}
-
 /// Find zero-based flow headings outside fenced Mermaid source.
 pub(super) fn heading_rows(text: &str) -> impl Iterator<Item = usize> + '_ {
     let mut fenced = false;

@@ -1,5 +1,15 @@
 use super::*;
 
+/// Check admission even if delivery has removed the message from the queue.
+pub(crate) fn has_admitted_input(queue: &SessionInputQueue, id: &str) -> Result<bool> {
+    Ok(queue
+        .state
+        .lock()
+        .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?
+        .submitted
+        .contains(id))
+}
+
 /// Preserve the stored purpose tag when reading and rewriting a continuation receipt.
 #[test]
 fn explicit_question_continuation_keeps_its_stored_purpose_tag() -> Result<()> {
@@ -410,8 +420,10 @@ fn input_publication_uses_deltas_unless_order_requires_a_snapshot() -> Result<()
     assert_eq!(update.revision, second.revision + 1);
     assert_eq!(update.upsert[0].revision, claim.message.revision);
     assert_eq!(update.upsert[0].delivery(), InputDelivery::Delivering);
-    let stored = input
-        .admission_receipt("submit-second")?
+    let state = input.state.lock().expect("test queue lock");
+    let (_, stored) = state
+        .operation
+        .get("submit-second")
         .context("second admission")?;
     assert!(stored.snapshot.is_none());
     Ok(())

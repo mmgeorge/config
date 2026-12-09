@@ -1,9 +1,8 @@
-//! Retain committed session notifications independently of their transient outbound channel.
+//! Order live session notifications independently of their outbound channel.
 
 use std::{
     collections::{HashMap, VecDeque},
-    num::{NonZeroU16, NonZeroU64},
-    path::Path,
+    num::NonZeroU64,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,7 +25,7 @@ pub(super) enum PublicationOrigin {
     OwnerUpdate(String),
 }
 
-/// Identify one committed publication within its owning session, across host epochs.
+/// Identify a publication within its owner epoch.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "u64", into = "u64")]
 pub(crate) struct PublicationSequence(NonZeroU64);
@@ -35,11 +34,6 @@ impl PublicationSequence {
     /// Get the positive session-local sequence used in logs and delivery cursors.
     pub(crate) fn get(self) -> u64 {
         self.0.get()
-    }
-
-    /// Get the SQLite representation guaranteed by boundary validation.
-    fn sql(self) -> i64 {
-        i64::try_from(self.get()).expect("publication sequences fit positive SQLite integers")
     }
 }
 
@@ -84,38 +78,6 @@ pub(crate) struct RetainedPublication {
     state: PublicationState,
 }
 
-/// Capture a bounded publication prefix and its stable reconciliation boundary.
-pub(crate) struct PublicationSnapshot {
-    records: Vec<RetainedPublication>,
-    high_water: Option<PublicationSequence>,
-    receipt: PublicationReconciliation,
-}
-
-impl PublicationSnapshot {
-    /// Get the final committed sequence visible when this page was captured.
-    pub(crate) fn high_water(&self) -> Option<PublicationSequence> {
-        self.high_water
-    }
-
-    /// Get the sequence this page continues after, which for a cursorless read is the end of
-    /// the admitted prefix rather than the caller's absent cursor.
-    pub(crate) fn page_start(&self) -> Option<PublicationSequence> {
-        self.receipt.after
-    }
-
-    /// Separate retained content from the evidence required after its complete outbound admission.
-    pub(crate) fn into_parts(self) -> (Vec<RetainedPublication>, PublicationReconciliation) {
-        (self.records, self.receipt)
-    }
-}
-
-/// Authorize reconciliation only for the exact prefix read from this session's store.
-pub(crate) struct PublicationReconciliation {
-    session: String,
-    after: Option<PublicationSequence>,
-    through: Option<PublicationSequence>,
-}
-
 impl RetainedPublication {
     /// Get this event's durable session-local identity.
     pub(crate) fn sequence(&self) -> PublicationSequence {
@@ -124,11 +86,6 @@ impl RetainedPublication {
     /// Get the complete event without exposing mutation of committed content.
     pub(crate) fn event(&self) -> &SessionEvent {
         &self.event
-    }
-    /// Move the committed event into the outbound frame with its delivery identity.
-    pub(crate) fn into_delivery_event(mut self) -> SessionEvent {
-        self.event.stamp_publication(self.sequence.0);
-        self.event
     }
     /// Get delivery evidence without inferring remote receipt from channel admission.
     pub(crate) fn state(&self) -> PublicationState {
@@ -142,9 +99,6 @@ pub(crate) struct SessionPublications {
     live_epoch: uuid::Uuid,
     live_sequence: AtomicU64,
     live_queue: Mutex<LiveQueue>,
-    /// The state root's history writer. Every outbox statement runs on its connection, in
-    /// queue order with every other history write.
-    writer: crate::storage::writer::HistoryWriter,
     changed: tokio::sync::Notify,
     reconciliation: Mutex<Option<PublicationBarrier>>,
     failed: AtomicBool,
@@ -152,8 +106,7 @@ pub(crate) struct SessionPublications {
     /// The newest undelivered document notification. It is never stored: a lost wake heals
     /// through the reconnect snapshot's timeline revision.
     document_wake: Mutex<Option<SessionEvent>>,
-    /// Whether a non-admitted row may exist. Only a drained delivery scan clears it, so a
-    /// streaming session skips the offer transaction while its outbox is empty.
+    /// Whether a pending notification may exist. A drained delivery scan clears it.
     unadmitted: AtomicBool,
 }
 
@@ -258,19 +211,16 @@ struct PublicationBarrier {
 }
 
 impl SessionPublications {
-    /// Open session publication storage without changing a live owner's delivery evidence.
-    pub(crate) fn open(root: &Path, session: &str) -> Result<Self, PublicationError> {
+    /// Create an owner-local publication queue for the session.
+    pub(crate) fn new(session: &str) -> Result<Self, PublicationError> {
         if session.trim().is_empty() {
             return Err(PublicationError::SessionMismatch);
         }
-        let writer = crate::storage::writer::HistoryWriter::for_root(root)
-            .map_err(crate::storage::database::DatabaseError::Initialization)?;
         Ok(Self {
             session: session.into(),
             live_epoch: uuid::Uuid::new_v4(),
             live_sequence: AtomicU64::new(0),
             live_queue: Mutex::default(),
-            writer,
             changed: tokio::sync::Notify::new(),
             reconciliation: Mutex::new(None),
             failed: AtomicBool::new(false),
@@ -286,12 +236,6 @@ impl SessionPublications {
             epoch: self.live_epoch,
             sequence: self.live_sequence.load(Ordering::Acquire),
         }
-    }
-
-    /// Give one transport offer its owner-local identity without retaining the stamp in storage.
-    fn stamp_live_offer(&self, event: &mut SessionEvent) {
-        let sequence = self.live_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-        self.stamp_live_event(event, sequence);
     }
 
     fn stamp_live_event(&self, event: &mut SessionEvent, sequence: u64) {
@@ -414,18 +358,6 @@ impl SessionPublications {
             .take())
     }
 
-    /// Send the wake ahead of a sequenced direct send; a full channel keeps it for delivery.
-    fn flush_wake(&self, transport: &MessageSender) {
-        let Ok(mut wake) = self.document_wake.lock() else {
-            return;
-        };
-        if let Some(event) = wake.take()
-            && transport.try_send_event(&event).is_err()
-        {
-            *wake = Some(event);
-        }
-    }
-
     /// Get whether any required publication lost storage certification in this owner epoch.
     pub(super) fn storage_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
@@ -524,11 +456,10 @@ impl SessionPublications {
         })
     }
 
-    /// Confirm only a still-owned response lease; expiration never silently acknowledges its page.
+    /// Confirm only a still-owned response lease.
     pub(super) fn confirm_reconciliation(
         &self,
         lease: &PublicationLease,
-        receipt: &PublicationReconciliation,
     ) -> Result<(), PublicationError> {
         let owner = lease
             .publications
@@ -548,7 +479,7 @@ impl SessionPublications {
         if !live {
             return Err(PublicationError::ReconciliationExpired);
         }
-        self.confirm_reconciled(receipt)
+        Ok(())
     }
 
     /// Wake the owner at the current lease deadline, even when no client or publication remains active.
@@ -665,7 +596,7 @@ impl SessionPublications {
         for (_, event) in events {
             self.enqueue_live(&mut queue, event, None)?;
         }
-        return Ok(());
+        Ok(())
     }
 
     /// Retain a producer fact exactly once; reject identity reuse with different content.
@@ -674,7 +605,7 @@ impl SessionPublications {
         &self,
         origin: PublicationOrigin,
         event: SessionEvent,
-        transport: Option<&MessageSender>,
+        _transport: Option<&MessageSender>,
     ) -> Result<Option<RetainedPublication>, PublicationError> {
         if handoff_wake(&event) {
             self.supersede_pending_wake(&event)?;
@@ -690,7 +621,7 @@ impl SessionPublications {
             self.retain_failure(&mut pending, key, vec![(origin, event)])?;
             return Err(PublicationError::Unavailable);
         }
-        match self.append(&event, Some(&origin), transport) {
+        match self.append(&event, Some(&origin)) {
             Ok((sequence, state)) => Ok(Some(RetainedPublication {
                 sequence,
                 event,
@@ -711,19 +642,13 @@ impl SessionPublications {
         &self,
         event: &SessionEvent,
         origin: Option<&PublicationOrigin>,
-        transport: Option<&MessageSender>,
     ) -> Result<(PublicationSequence, PublicationState), PublicationError> {
         self.validate(event)?;
-        {
-            let queue = &self.live_queue;
-            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
-            return self.enqueue_live(&mut queue, event, origin);
-        }
-    }
-
-    /// Wake output delivery after another domain transaction commits retained notifications.
-    pub(super) fn notify_ready(&self) {
-        self.mark_ready();
+        let mut queue = self
+            .live_queue
+            .lock()
+            .map_err(|_| PublicationError::Unavailable)?;
+        self.enqueue_live(&mut queue, event, origin)
     }
 
     /// Wait for retained content without making a producer wait for outbound transport capacity.
@@ -776,7 +701,7 @@ impl SessionPublications {
             receipt.state = PublicationState::Offering;
         }
         queue.offering = Some(publication.sequence);
-        return Ok(Some(publication));
+        Ok(Some(publication))
     }
 
     /// Commit the retained worker's observation; retrying this write never repeats its external send.
@@ -805,35 +730,6 @@ impl SessionPublications {
                 DeliveryOutcome::Uncertain => PublicationState::Uncertain,
             };
         }
-        return Ok(());
-    }
-
-    /// Read a stable bounded reconnect page without acknowledging retrieval as outbound admission.
-    pub(crate) fn snapshot(
-        &self,
-        cursor: Option<PublicationSequence>,
-        limit: NonZeroU16,
-    ) -> Result<PublicationSnapshot, PublicationError> {
-        return Ok(PublicationSnapshot {
-            records: Vec::new(),
-            high_water: None,
-            receipt: PublicationReconciliation {
-                session: self.session.clone(),
-                after: None,
-                through: None,
-            },
-        });
-    }
-
-    /// Record complete reconnect-page admission without resending uncertain events or skipping later content.
-    /// The caller must retain the receipt until the entire page enters ordered outbound delivery.
-    pub(crate) fn confirm_reconciled(
-        &self,
-        receipt: &PublicationReconciliation,
-    ) -> Result<(), PublicationError> {
-        if receipt.session != self.session {
-            return Err(PublicationError::SessionMismatch);
-        }
         Ok(())
     }
 
@@ -845,12 +741,6 @@ impl SessionPublications {
         forge_protocol::contract::validate("session", &event.event, &event.payload)
             .map_err(|_| PublicationError::InvalidEvent)
     }
-}
-
-/// Distinguish a new fact from an immutable replay without repeating its output offer.
-enum PublicationInsertion {
-    New,
-    Existing,
 }
 
 /// Distinguish completed frame admission from any interrupted or failed multipart send.
@@ -1004,12 +894,8 @@ impl Drop for PublicationDelivery {
 /// Preserve publication-storage failures separately from transient UI-channel availability.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PublicationError {
-    #[error("publication database could not be opened")]
-    Database(#[from] crate::storage::database::DatabaseError),
     #[error("reconnect response lease expired before confirmation")]
     ReconciliationExpired,
-    #[error("publication cursor is beyond the committed session prefix")]
-    InvalidCursor,
     #[error("publication reconciliation overlaps an active output offer")]
     DeliveryInProgress,
     #[error("publication producer identity refers to different content")]
@@ -1024,30 +910,16 @@ pub(crate) enum PublicationError {
     SequenceExhausted,
     #[error("publication storage is unavailable")]
     Unavailable,
-    #[error("publication storage failed")]
-    Storage(#[from] rusqlite::Error),
     #[error("publication record could not be encoded or decoded")]
     Codec(#[from] serde_json::Error),
-    #[error("publication delivery evidence could not be committed")]
-    DeliveryState {
-        publication: PublicationSequence,
-        #[source]
-        source: rusqlite::Error,
-    },
 }
 
 impl PublicationError {
     /// Retain valid producer work after storage uncertainty without queuing rejected identities or content.
     fn requires_recovery(&self) -> bool {
         match self {
-            Self::Database(_)
-            | Self::Storage(_)
-            | Self::Codec(_)
-            | Self::DeliveryState { .. }
-            | Self::Unavailable
-            | Self::SequenceExhausted => true,
+            Self::Codec(_) | Self::Unavailable | Self::SequenceExhausted => true,
             Self::ReconciliationExpired
-            | Self::InvalidCursor
             | Self::DeliveryInProgress
             | Self::IdentityConflict
             | Self::SessionMismatch
@@ -1062,21 +934,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indexed_owner_snapshot_covers_queued_events_without_replaying_them()
-    -> Result<(), PublicationError> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let owner = Arc::new(SessionPublications::open(root.path(), "session")?);
+    fn owner_snapshot_holds_queued_events_until_confirmation() -> Result<(), PublicationError> {
+        let owner = Arc::new(SessionPublications::new("session")?);
         let first = owner
             .publish_once(PublicationOrigin::Questions(1), event("committed"), None)?
             .unwrap();
         let lease = owner.begin_reconciliation()?;
-        let (records, receipt) = owner
-            .snapshot(None, NonZeroU16::new(1).unwrap())?
-            .into_parts();
-        assert!(records.is_empty());
         assert_eq!(owner.live_boundary().sequence, first.sequence().get());
         assert!(owner.begin_offer()?.is_none());
-        owner.confirm_reconciliation(&lease, &receipt)?;
+        owner.confirm_reconciliation(&lease)?;
         drop(lease);
 
         let offered = owner.begin_offer()?.unwrap();
@@ -1099,7 +965,7 @@ mod tests {
             Err(PublicationError::IdentityConflict)
         ));
 
-        let replacement = SessionPublications::open(root.path(), "session")?;
+        let replacement = SessionPublications::new("session")?;
         assert_ne!(
             replacement.live_boundary().epoch,
             owner.live_boundary().epoch
@@ -1111,8 +977,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_sequence_is_scoped_to_each_owner() -> Result<(), PublicationError> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let owner = Arc::new(SessionPublications::open(root.path(), "session")?);
+        let owner = Arc::new(SessionPublications::new("session")?);
         let (transport, mut output) = forge_protocol::outbound::channel();
         let mut delivery = PublicationDelivery::default();
         let offered = owner.publish(event("offered"), None)?.unwrap();
@@ -1136,7 +1001,7 @@ mod tests {
         assert_eq!(sent.payload["text"], "held");
         assert_eq!(sent.payload["_live_publication"]["sequence"], 2);
 
-        let replacement = SessionPublications::open(root.path(), "session")?;
+        let replacement = SessionPublications::new("session")?;
         assert_ne!(
             replacement.live_boundary().epoch,
             owner.live_boundary().epoch
@@ -1149,20 +1014,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reconnect_lease_expiration_rejects_late_confirmation() -> Result<(), PublicationError>
     {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let publications = Arc::new(SessionPublications::open(root.path(), "session")?);
+        let publications = Arc::new(SessionPublications::new("session")?);
         publications.publish(event("retained"), None)?;
         let lease = publications.begin_reconciliation()?;
-        let (_, receipt) = publications
-            .snapshot(None, NonZeroU16::new(1).unwrap())?
-            .into_parts();
         let expiry = publications.reconciliation_expiry();
         tokio::pin!(expiry);
         assert!(futures_util::poll!(expiry.as_mut()).is_pending());
         tokio::time::advance(std::time::Duration::from_secs(31)).await;
         expiry.await;
         assert!(matches!(
-            publications.confirm_reconciliation(&lease, &receipt),
+            publications.confirm_reconciliation(&lease),
             Err(PublicationError::ReconciliationExpired)
         ));
         let current = publications.begin_reconciliation()?;
@@ -1181,8 +1042,7 @@ mod tests {
     #[tokio::test]
     async fn failed_admission_record_fences_the_session_without_resending()
     -> Result<(), PublicationError> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let publications = Arc::new(SessionPublications::open(root.path(), "session")?);
+        let publications = Arc::new(SessionPublications::new("session")?);
         {
             return closed_transport_leaves_uncertain_offer_without_replay(&publications).await;
         }
@@ -1191,19 +1051,15 @@ mod tests {
     #[test]
     fn failed_batch_recovers_original_order_and_later_producer_identity()
     -> Result<(), PublicationError> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let publications = SessionPublications::open(root.path(), "session")?;
-        {
-            return invalid_live_batch_preserves_order_and_producer_identity(&publications);
-        }
+        let publications = SessionPublications::new("session")?;
+        invalid_live_batch_preserves_order_and_producer_identity(&publications)
     }
 
     /// Document wakes merge in memory, never reach SQLite, and never pass a sequenced event.
     #[tokio::test]
     async fn document_wakes_merge_outside_the_outbox_behind_sequenced_events()
     -> Result<(), PublicationError> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let publications = Arc::new(SessionPublications::open(root.path(), "session")?);
+        let publications = Arc::new(SessionPublications::new("session")?);
         let (sender, mut receiver) = forge_protocol::outbound::channel();
         let mut delivery = PublicationDelivery::default();
         let mut received = move || {

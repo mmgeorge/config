@@ -1,12 +1,140 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{exchange::ExchangeOwner, state_code};
-use crate::{exchange::Exchange, storage::SqliteStore};
+use super::exchange::ExchangeOwner;
+use crate::{
+    exchange::{
+        Exchange, ExchangeNode, ExchangeOutcome, TerminalTurn, ToolCounter,
+        tool_duration::ToolInterval,
+    },
+    storage::SqliteStore,
+};
 
 pub(super) mod record;
 
 const TERMINAL: &str = "owner.state IN (3, 4, 5, 6)";
+
+/// Save summary and display references from the resident exchange in its close transaction.
+pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Result<()> {
+    use crate::buffer::projection::CheckRunFacts;
+
+    let id = super::admission::row_id(&exchange.id)?;
+    let outcome = ExchangeOutcome::try_from(exchange.state())?;
+    let mut summary = record::CompletedExchangeSummary::new(id, outcome);
+    summary.measure(exchange)?;
+    let agents = &exchange.metrics.settled_agents;
+    summary.agent_count = agents.count.try_into()?;
+    summary.agent_completed_count = agents.completed_count.try_into()?;
+    summary.agent_tool_count = agents.tool_count.try_into()?;
+    summary.agent_tool_success_count = agents.tool_success_count.try_into()?;
+    summary.agent_tool_denial_count = agents.tool_denial_count.try_into()?;
+    summary.agent_elapsed_ms = agents.wall_ms();
+    summary.agent_tool_duration_ms = agents.tool_ms;
+    summary.agent_token_input_count = agents.usage.input;
+    summary.agent_token_cached_input_count = agents.usage.cached_input;
+    summary.agent_token_output_count = agents.usage.output;
+    summary.opening_access_label = exchange.opening_access_label.clone();
+    if !exchange.prompt.is_empty() {
+        summary.opening_text_end_byte = Some(exchange.prompt.len().try_into()?);
+    }
+    if let Some((body, displayed_at)) = super::message::entity::resident_response(exchange) {
+        summary.response_stream_id = Some(body.stream_id);
+        summary.response_text_end_byte = Some(body.end_byte.try_into()?);
+        summary.response_at_ms = Some(displayed_at);
+    }
+    let response_id = exchange.response().map(|(node, _)| node.id());
+    summary.thinking_has_detail = exchange.tools().next().is_some()
+        || exchange.node_list.iter().any(|node| {
+            matches!(
+                node,
+                ExchangeNode::SkillRead { .. }
+                    | ExchangeNode::InstructionRead { .. }
+                    | ExchangeNode::ExchangeInput { .. }
+                    | ExchangeNode::Compaction { .. }
+            ) || (response_id != Some(node.id())
+                && exchange.displays_node(node)
+                && exchange.message_for_node(node).is_some_and(|message| {
+                    message.kind().is_assistant_prose() && message.has_visible_text
+                }))
+        });
+    summary.timeline_has_notices = exchange.node_list.iter().any(|node| {
+        matches!(
+            node,
+            ExchangeNode::TimelineEvent { .. }
+                | ExchangeNode::PlanEvent { .. }
+                | ExchangeNode::ArtifactChange { .. }
+        )
+    }) || !exchange.tool_timeout.is_empty()
+        || exchange.turn.iter().any(|turn| {
+            !turn.errors().is_empty()
+                || matches!(turn.state(), crate::turn::TurnState::Finished {
+                    outcome: crate::turn::TurnOutcome::Completed { stop_reason },
+                } if stop_reason != forge_provider_api::turn::TurnCompletionReason::Normal)
+        })
+        || exchange.approval_resolution.iter().any(|approval| {
+            if let crate::provider::PermissionApprovalEvent::Resolved(resolution) = approval {
+                resolution.targets.iter().any(|target| {
+                    matches!(
+                        target.decision,
+                        crate::provider::PermissionDecision::TimedOut
+                    )
+                })
+            } else {
+                false
+            }
+        });
+    if let Some(patch) = exchange.checkpoint_diff_text.as_deref() {
+        use super::checkpoint::EditsSummary;
+
+        match EditsSummary::from_patch(patch) {
+            EditsSummary::Compared {
+                files,
+                additions,
+                deletions,
+            } => {
+                summary.file_changed_count = Some(files.try_into()?);
+                summary.file_added_line_count = Some(additions.try_into()?);
+                summary.file_deleted_line_count = Some(deletions.try_into()?);
+            }
+            EditsSummary::Unavailable { kind, reason } => {
+                summary.file_edits_unavailable_reason = Some(kind);
+                summary.file_edits_diagnostic = Some(reason);
+            }
+        }
+    }
+
+    let check_facts = exchange
+        .checks()
+        .map(CheckRunFacts::capture)
+        .collect::<Vec<_>>();
+    if let Some(group) = CheckRunFacts::settled(&check_facts) {
+        summary.check_latest_state = Some(group.state);
+        summary.check_latest_diagnostic = group.diagnostic;
+        summary.check_has_detail = group.has_details;
+        summary.check_duration_ms = Some(group.duration_ms);
+        summary.check_run_count = group.run_count;
+        (
+            summary.check_definition_passed_count,
+            summary.check_definition_count,
+        ) = group.definitions;
+        (summary.check_case_passed_count, summary.check_case_count) = group.cases;
+    }
+    if let Some(checklist) = exchange.checklist.as_ref() {
+        let current = &checklist.current;
+        summary.checklist_item_count = current.len().try_into()?;
+        summary.checklist_completed_count = current
+            .iter()
+            .filter(|item| item.status == forge_provider_api::ChecklistStatus::Completed)
+            .count()
+            .try_into()?;
+        summary.checklist_superseded_count = checklist.superseded.len().try_into()?;
+        if !current.is_empty() {
+            summary.checklist_id = Some(id);
+            summary.checklist_name = checklist.heading_name().map(str::to_owned);
+        }
+    }
+    summary.write_row(connection)
+}
 
 impl SqliteStore {
     /// Test whether this session has a settled summary for the exact exchange.
@@ -25,118 +153,19 @@ impl SqliteStore {
     }
 }
 
-/// Read the exact scalar summaries written for one session in a storage fixture.
-#[cfg(test)]
-pub(super) fn read_local(
-    connection: &Connection,
-    session_id: &str,
-) -> Result<Vec<record::CompletedExchangeSummary>> {
-    let mut statement = connection.prepare(
-        "SELECT saved.* FROM exchange_summary AS saved
-         JOIN exchange AS owner ON owner.id = saved.exchange_id
-         WHERE owner.session_id = ?1 AND owner.history_disposition = 0 AND owner.retracted_at_ms IS NULL
-         ORDER BY owner.opening_source_event_id",
-    )?;
-    Ok(statement
-        .query_map([session_id], record::CompletedExchangeSummary::read)?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Read a scalar summary by its owner and exchange for a storage fixture.
-#[cfg(test)]
-pub(super) fn read_one(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-) -> Result<Option<record::CompletedExchangeSummary>> {
-    Ok(connection
-        .query_row(
-            "SELECT saved.* FROM exchange_summary AS saved
-         JOIN exchange AS owner ON owner.id = saved.exchange_id
-         WHERE owner.session_id = ?1 AND owner.id = ?2
-           AND owner.history_disposition = 0 AND owner.retracted_at_ms IS NULL",
-            params![session_id, super::admission::row_id(exchange_id)?],
-            record::CompletedExchangeSummary::read,
-        )
-        .optional()?)
-}
-
-/// Record the collapsed snapshot in the transaction that commits the exchange close.
-pub(super) fn write_closed(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    closing_event_id: i64,
-    live: Option<&Exchange>,
-) -> Result<()> {
-    let id = super::admission::row_id(owner.exchange_id)?;
-    let (state_code::StateCode(outcome), opening_stream): (_, Option<String>) = connection
-        .query_row(
-            "SELECT state, opening_stream_id FROM exchange WHERE id = ?1 AND session_id = ?2",
-            params![id, owner.session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-    let restored;
-    let exchange = match live {
-        Some(exchange) => exchange,
-        None => {
-            restored = super::exchange::hydrate::load(connection, owner.exchange_id, None, true)?
-                .context("closing exchange cannot be hydrated")?;
-            &restored
-        }
-    };
-    let mut summary = record::CompletedExchangeSummary::new(id, outcome);
-    summary.measure(exchange)?;
-    measure_assigned_files(connection, owner, closing_event_id, &mut summary)?;
-    super::tool::retain_host_diagnostics(connection, exchange)?;
-    summary.opening_access_label = opening_access_label(connection, owner.session_id, id)?;
-    if let Some(stream) = opening_stream {
-        summary.opening_text_end_byte = Some(connection.query_row(
-            "SELECT COALESCE(max(byte_offset + length(bytes)), 0)
-             FROM content_chunk WHERE stream_id = ?1",
-            [stream],
-            |row| row.get(0),
-        )?);
-    }
-    if let Some(response) = super::message::retain_display(connection, exchange)? {
-        summary.response_stream_id = Some(response.body.stream_id);
-        summary.response_text_end_byte = Some(response.body.end_byte.try_into()?);
-        summary.response_at_ms = Some(response.display_at_ms);
-        summary.response_source_event_id = Some(response.source_event_id);
-    }
-    super::notice::place_turn_results(connection, id, summary.response_source_event_id)?;
-    if let Some((edits, comparison)) =
-        super::checkpoint::visible_edits(connection, owner, closing_event_id)?
-    {
-        summary.file_checkpoint_before_id = Some(comparison.before);
-        summary.file_checkpoint_after_id = Some(comparison.after);
-        match edits {
-            super::checkpoint::EditsSummary::Compared {
-                files,
-                additions,
-                deletions,
-            } => {
-                summary.file_changed_count = Some(files.try_into()?);
-                summary.file_added_line_count = Some(additions.try_into()?);
-                summary.file_deleted_line_count = Some(deletions.try_into()?);
-            }
-            super::checkpoint::EditsSummary::Unavailable { kind, reason } => {
-                summary.file_edits_unavailable_reason = Some(kind);
-                summary.file_edits_diagnostic = Some(reason);
-            }
-        }
-    }
-    apply_sections(connection, &mut summary)?;
-    summary.write(connection)?;
-    refresh_parent(connection, owner.exchange_id)
-}
-
-fn apply_sections(
+/// Collect the saved detail facts needed at a detached or addressed summary boundary.
+pub(super) fn apply_sections(
     connection: &Connection,
     summary: &mut record::CompletedExchangeSummary,
 ) -> Result<()> {
-    summary.thinking_has_detail = has_thought_detail(connection, summary.exchange_id)?;
+    summary.thinking_has_detail = has_thought_detail(
+        connection,
+        summary.exchange_id,
+        summary.response_stream_id.as_deref(),
+    )?;
     summary.timeline_has_notices = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM notice WHERE exchange_id = ?1 AND retired_at_ms IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM notice WHERE exchange_id = ?1 AND retired_at_ms IS NULL
+                       AND kind NOT BETWEEN 18 AND 21)",
         [summary.exchange_id],
         |row| row.get(0),
     )?;
@@ -145,36 +174,21 @@ fn apply_sections(
     apply_agents(connection, summary)
 }
 
-/// Capture the access label from the opening's first admitted turn.
-pub(super) fn opening_access_label(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: i64,
-) -> Result<Option<String>> {
-    Ok(connection
-        .query_row(
-            "SELECT json_extract(details, '$.access_label') FROM session_event
-         WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'turn_timing'
-           AND turn_id = (SELECT id FROM turn WHERE exchange_id = ?2 ORDER BY id LIMIT 1)
-           AND json_extract(details, '$.access_label') IS NOT NULL
-         ORDER BY event_id DESC LIMIT 1",
-            params![session_id, exchange_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten())
-}
-
 /// Determine whether the exchange has a saved Thought body.
-pub(super) fn has_thought_detail(connection: &Connection, exchange_id: i64) -> Result<bool> {
+pub(super) fn has_thought_detail(
+    connection: &Connection,
+    exchange_id: i64,
+    selected_response: Option<&str>,
+) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM tool_call WHERE exchange_id = ?1)
               OR EXISTS(SELECT 1 FROM skill_read WHERE exchange_id = ?1)
               OR EXISTS(SELECT 1 FROM instruction_read WHERE exchange_id = ?1)
-              OR EXISTS(SELECT 1 FROM exchange_text WHERE exchange_id = ?1)
+              OR EXISTS(SELECT 1 FROM exchange_text WHERE exchange_id = ?1 AND kind IS NOT NULL
+                        AND text_end_byte > 0 AND stream_id IS NOT ?2)
               OR EXISTS(SELECT 1 FROM steer WHERE exchange_id = ?1)
-              OR EXISTS(SELECT 1 FROM compaction WHERE exchange_id = ?1)",
-        [exchange_id],
+              OR EXISTS(SELECT 1 FROM compaction WHERE exchange_id = ?1 AND visible = 1 AND state <> 0)",
+        params![exchange_id, selected_response],
         |row| row.get(0),
     )?)
 }
@@ -215,21 +229,7 @@ fn apply_checklist(
     Ok(())
 }
 
-/// Remove the collapsed row when the exchange itself is retracted.
-pub(super) fn remove(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "summary retraction requires a transaction"
-    );
-    connection.execute(
-        "DELETE FROM exchange_summary WHERE exchange_id = ?2
-         AND EXISTS (SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2)",
-        params![owner.session_id, owner.exchange_id],
-    )?;
-    refresh_parent(connection, owner.exchange_id)
-}
-
-/// Refresh collapsed facts through the latest source event while preserving the close boundary.
+/// Refresh collapsed facts from the saved owner rows while preserving the close boundary.
 pub(super) fn refresh_closed(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
@@ -237,6 +237,69 @@ pub(super) fn refresh_closed(connection: &Connection, owner: ExchangeOwner<'_>) 
     );
     refresh_local(connection, owner)?;
     refresh_parent(connection, owner.exchange_id)
+}
+
+/// Update only the summary measurements amended by a resident terminal receipt.
+pub(super) fn update_resident_terminal(
+    connection: &Connection,
+    exchange: &Exchange,
+    terminal: &TerminalTurn,
+) -> Result<()> {
+    let usage = exchange.metrics.completion_measurements(&terminal.usage);
+    let tool_changed = !terminal.tool_finishes.is_empty();
+    let mut tools = exchange.tool_counter;
+    let mut duration = exchange.tool_duration_index().clone();
+    for finish in &terminal.tool_finishes {
+        let tool = exchange
+            .tool(&terminal.turn.turn_id, &finish.call.item_id)
+            .context("retained tool has no resident owner")?;
+        duration.replace(ToolInterval::of(tool), ToolInterval::after_finish(finish));
+        tools.replace(
+            ToolCounter::contribution(tool),
+            ToolCounter {
+                total: 1,
+                running: 0,
+                completed: usize::from(matches!(
+                    finish.outcome,
+                    forge_provider_api::ToolOutcome::Succeeded
+                )),
+                failed: usize::from(matches!(
+                    finish.outcome,
+                    forge_provider_api::ToolOutcome::Failed { .. }
+                )),
+                denied: usize::from(matches!(
+                    finish.outcome,
+                    forge_provider_api::ToolOutcome::Denied { .. }
+                )),
+            },
+        );
+    }
+    let display_at = exchange.completed_at_ms().unwrap_or(exchange.created_at_ms);
+    connection.execute(
+        "UPDATE exchange_summary SET token_input_count = ?2, token_cached_input_count = ?3,
+             token_output_count = ?4, response_token_output_count = ?5, response_duration_ms = ?6,
+             tool_count = CASE WHEN ?7 THEN ?8 ELSE tool_count END,
+             tool_success_count = CASE WHEN ?7 THEN ?9 ELSE tool_success_count END,
+             tool_failure_count = CASE WHEN ?7 THEN ?10 ELSE tool_failure_count END,
+             tool_denial_count = CASE WHEN ?7 THEN ?11 ELSE tool_denial_count END,
+             tool_duration_ms = CASE WHEN ?7 THEN ?12 ELSE tool_duration_ms END
+         WHERE exchange_id = ?1",
+        params![
+            super::admission::row_id(&exchange.id)?,
+            usage.tokens.input,
+            usage.tokens.cached_input,
+            usage.tokens.output,
+            usage.response_tokens,
+            usage.response_duration_ms,
+            tool_changed,
+            i64::try_from(tools.total)?,
+            i64::try_from(tools.completed)?,
+            i64::try_from(tools.failed)?,
+            i64::try_from(tools.denied)?,
+            duration.elapsed(exchange.tool_instant(display_at)),
+        ],
+    )?;
+    Ok(())
 }
 
 /// Refresh the collapsed managed-agent outcome under the exact assigning exchange.
@@ -256,7 +319,11 @@ pub(super) fn refresh_parent(connection: &Connection, child_exchange_id: &str) -
     if let Some(id) = parent {
         let existing = connection
             .query_row(
-                "SELECT * FROM exchange_summary WHERE exchange_id = ?1",
+                "SELECT saved.*, owner.state AS exchange_outcome,
+                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                owner.closing_checkpoint_id AS file_checkpoint_after_id
+                 FROM exchange_summary AS saved JOIN exchange AS owner ON owner.id = saved.exchange_id
+                 WHERE saved.exchange_id = ?1",
                 [id],
                 record::CompletedExchangeSummary::read,
             )
@@ -273,7 +340,10 @@ fn refresh_local(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()
     let id = super::admission::row_id(owner.exchange_id)?;
     let saved = connection
         .query_row(
-            "SELECT saved.* FROM exchange_summary AS saved
+            "SELECT saved.*, owner.state AS exchange_outcome,
+                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                owner.closing_checkpoint_id AS file_checkpoint_after_id
+         FROM exchange_summary AS saved
              JOIN exchange AS owner ON owner.id = saved.exchange_id
              WHERE owner.session_id = ?1 AND owner.id = ?2",
             params![owner.session_id, id],
@@ -286,7 +356,7 @@ fn refresh_local(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()
     let exchange = super::exchange::hydrate::load(connection, owner.exchange_id, None, false)?
         .context("cannot read measurements for a settled exchange")?;
     summary.measure(&exchange)?;
-    measure_assigned_files(connection, owner, i64::MAX, &mut summary)?;
+    measure_assigned_files(connection, owner, &mut summary)?;
     apply_sections(connection, &mut summary)?;
     summary.write(connection)
 }
@@ -294,7 +364,6 @@ fn refresh_local(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()
 fn measure_assigned_files(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
-    through: i64,
     summary: &mut record::CompletedExchangeSummary,
 ) -> Result<()> {
     let assigned: bool = connection.query_row(
@@ -303,7 +372,7 @@ fn measure_assigned_files(
         |row| row.get(0),
     )?;
     if assigned {
-        summary.file_provider_changed_count = super::file_paths::count(connection, owner, through)?
+        summary.file_provider_changed_count = super::file_paths::count(connection, owner)?
             .map(u64::try_from)
             .transpose()?;
     }
@@ -326,8 +395,9 @@ fn apply_agents(
         summary.agent_token_cached_input_count,
         summary.agent_token_output_count,
     ) = connection.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE saved.exchange_outcome = 3),
-                max(0, max(child.closed_at_ms) - min(child.opened_at_ms)),
+        "SELECT count(*), count(*) FILTER (WHERE child.state = 3),
+                max(0, max(child.opened_at_ms + saved.exchange_elapsed_ms) -
+                    min(child.opened_at_ms) FILTER (WHERE saved.exchange_elapsed_ms IS NOT NULL)),
                 coalesce(sum(saved.tool_count), 0),
                 coalesce(sum(saved.tool_success_count), 0),
                 coalesce(sum(saved.tool_denial_count), 0),
@@ -337,6 +407,7 @@ fn apply_agents(
                 CASE WHEN count(*) = count(saved.token_output_count) THEN sum(saved.token_output_count) END
          FROM exchange AS child LEFT JOIN exchange_summary AS saved ON saved.exchange_id = child.id
          WHERE child.assigning_exchange_id = ?1
+           AND child.state IN (3, 4, 5, 6)
            AND child.history_disposition = 0 AND child.retracted_at_ms IS NULL",
         [summary.exchange_id],
         |row| Ok((

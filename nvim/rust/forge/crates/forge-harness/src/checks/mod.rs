@@ -18,7 +18,6 @@ mod planned;
 mod preview;
 mod publication;
 mod queue;
-mod recovery;
 mod reservation;
 mod response;
 mod review;
@@ -44,7 +43,6 @@ pub use config::{
     CheckCategory, CheckConfig, CheckDefinition, CheckOperation, CheckRunner, CheckScope,
     ConfigSnapshot,
 };
-pub(crate) use failure::classify as failure_state;
 pub use inputs::{CheckInput, CheckInputMap, CheckInputSource, CheckInputType, CheckInputValues};
 pub(crate) use model::PreparedCheckRun;
 pub use model::{
@@ -55,14 +53,13 @@ pub use preview::CheckPreview;
 pub(crate) use preview::plan as preview_plan;
 pub use queue::CheckTiming;
 pub(crate) use queue::CompletionQueue;
-pub(crate) use recovery::recover_runs;
 pub(crate) use reservation::CheckReservation;
 pub(crate) use reservation::MutationReservation;
 pub(crate) use response::DetailRequest;
 pub use selection::{CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
 #[cfg(test)]
-pub(crate) use supervisor::test_support::hold_verification;
-pub(crate) use supervisor::{CheckAdmission, CheckDeadline, decode_saved_record};
+pub(crate) use supervisor::test_support::{hold_tool_check, hold_verification};
+pub(crate) use supervisor::{CheckAdmission, decode_saved_record};
 pub use supervisor::{CheckSupervisor, CheckSupervisorContext};
 pub(crate) use tools::CheckAuthority;
 pub(crate) use tools::{CheckOverrides, ConfigureChecks, UserDefinitionChange};

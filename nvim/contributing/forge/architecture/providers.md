@@ -93,25 +93,16 @@ The bridge retains fork and compaction requests with their operation contexts be
 
 `Provider::thread_open` returns an opaque binding, initial negotiated capabilities, and its sole ordered event stream. The bridge installs stream consumption before dispatching input. `turn_start` and `turn_steer` return direct input-acceptance evidence or a delivery error; an acceptance receipt does not establish native completion. Root, managed-child, and Background callers use the same retained execution owner while keeping their own presentation and result waits.
 
-For an older inherited `/fork-at` boundary, the indexed store gives the host a candidate checkpoint.
-The host reserves the selected session and asks its existing binding to prove membership before
-admitting a child. Codex checks the selected native thread's turn IDs through `thread/read`.
-`ForkSource::BindingCheckpoint` carries that binding into the native fork, where Codex checks
-membership again under its session admission lock. A retry uses the accepted native history ID and
-checkpoint stored with the child. The host reports an unavailable boundary when the adapter or
-binding cannot prove membership.
+Harness passes the source provider session and the selected local turn's
+`provider_boundary_id` to `ForkSource::Checkpoint`. Codex stores the confirmed
+native turn ID as that boundary. Claude stores the conversation entry UUID that
+the adapter uses with `--resume-session-at`. The saved turn and native session
+identity stay fixed for the first attempt and any retry.
 
-Claude verifies the candidate against the persisted main branch of the selected native session.
-The binding requires an idle conversation without pending repair and limits the branch to its known
-live checkpoint when it has one. Claude repeats the check under the binding's operation lock
-before passing the proved entry to the fork process as `--resume-session-at`.
-
-Copilot reports the last persisted event as the turn checkpoint. Its native fork takes an exclusive
-event ID, so the adapter sends the next durable event after the checkpoint. The first attempt reads
-ordered events from the selected binding. A retry can read the saved session directly and use its
-first durable successor. An event with no successor requires the exact idle binding, which lets the
-adapter recheck the tip under its admission lock and copy the whole session. A detached tip yields an
-unavailable boundary.
+Copilot stores the last persisted event ID for the selected turn. The adapter
+reads the next durable event because its native fork takes an exclusive
+boundary. A boundary at the tip requires the matching idle binding so Copilot
+can confirm that copying the whole session still copies the selected position.
 
 Open and configure results carry the negotiated capability manifest, and the bridge republishes each accepted one as host `HostEvent::CapabilitiesNegotiated` on the binding stream: before the native relay starts for an open, and after the operation watermark for a configuration. The broker applies only root-owned manifests whose binding is still active, using the same binding gate and monotonic `effective_revision` check as native `Provider.CapabilitiesChanged`, so a manifest queued by a retired generation cannot overwrite its replacement. Without this publication, adapters that never emit a native capability notification would leave persisted fork and compaction support stale, because turn completion no longer carries capabilities.
 
@@ -354,6 +345,14 @@ The overview tells the model that a `<forge>` block in a user or developer messa
 Adapters choose the delivery channel, and `PromptRequest::blocks` renders the turn for it: `<permissions>`, `<aside>`, `<agent>`, `<instructions>`, the data elements, then `<task>`. On `ContextChannel::UserMessage` that is one block at the start of the user message. On `ContextChannel::DeveloperMessage` the instruction elements form the developer message and the data elements form a second block at the start of the user message, so text the user or another model wrote never gains developer authority. Codex declares `ContextChannel::DeveloperMessage`. Two inputs keep their `<instructions>` in the user message even there, because Codex cannot inject a developer item into a running turn or between grouped inputs: a steered input, rendered with `forge::input_block`, and a recovered input, rendered with `forge::earlier_input_block`. The developer-channel overview says so. It keeps the `developerInstructions` sent at thread start or resume, and its collaboration-mode state prefers the model catalog's built-in mode text over the `collaborationMode.settings.developer_instructions` that `turn/start` carries ([`collaboration_mode.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/core/src/context/world_state/collaboration_mode.rs)), so that slot carries only the static open-time text. `CodexProvider::submit` appends the instruction block as one developer-role `message` item through `thread/inject_items` before it sends `turn/start`. Codex records injected items outside any turn: they never appear in `thread/read` turns, so output-free retraction still sees at most one user message, and their `rawResponseItem/completed` notification names no admitted turn and publishes nothing. Codex records the user message itself only when the turn begins sampling, so an interrupt in the turn's first half second leaves an interrupted turn with no user message. `retractable_turn` accepts that empty turn as well as one whose only user message carries the cancelled submission's `clientId`, because the rollback authorization already proved the submission was the turn's only input; rejecting it kept such a prompt in history as `Cancelled 0s`. For the same reason `thread/revert`, which cuts history where its `beforeTurnId` turn starts (`ForkBoundary::BeforeTurn` in `codex-rs/thread-store/src/local/paginated_fork.rs`), keeps the developer item injected before the first removed turn. A rollback of a goal's start exchange therefore leaves the goal's `<instructions>` and `<task>` block in Codex's history even though the revert removes the start turn and every continuation, and `thread/revert` accepts no other boundary. Harness cannot remove that item, so `rewind_binding` voids it: once a revert that removed at least one turn passes its verification read, the adapter appends `turn_context::ROLLBACK_NOTE` as one developer item through `TurnContextDelivery::deliver`. The note is a `[Forge: ...]` history note that says the user rolled the conversation back to that point and that a `<forge>` developer message above it that follows the last completed turn belongs to the rolled-back interaction, whose `<task>` and `<instructions>` the model must not continue, quote as the user's instruction, or count as messages; the next turn's own block states the current task. A rewind that removed nothing sends no note, a runtime recorded as `Unsupported` skips it because its context traveled inside the reverted turns, and a failed note is traced as `provider.rewind.note_failed` without failing the completed rewind. A runtime without the method rejects it with an id-less `-32600` "unknown variant" error, which the RPC reader hands to the sole pending waiter. `NativeRpc::method_request` reports that rejection as `MethodReply::UnknownMethod`, `TurnContextDelivery` records `Unsupported`, and later turns place the block at the start of the user input without probing again. Any other injection failure fails turn preparation before `turn/start`, because a turn that starts without its current permissions is the failure this mechanism prevents. Every runtime request that `submit` makes before `turn/start` (`model/list`, skill paths, and the injection) races the input's cancellation through `unless_cancelled`. `cancel_invocation` waits for the preparing input to finish, and a loaded runtime once took about ten seconds to answer `thread/inject_items` while it reached its plugin service, which held a cancelled child, and its parent's stop, at `Stopping` for that long. No `turn/start` has been written when the wait is abandoned, so no native turn exists; the late reply finds no waiter, and an injection that may still land has already marked the thread's history as established.
 
 Claude, Copilot, and ACP have no mid-conversation developer channel and keep the default `ContextChannel::UserMessage`, so their adapters place the block at the start of the user message, before the user's text. ACP agents without a native system prompt receive the open-time text wrapped as `<system_instructions>` (`forge::system_instructions_block`). Each recovered input is preceded by `RecoveredInput::block`, an `<earlier_input index="n"/>` marker with that input's own elements, and its words follow unwrapped. A steered input renders with `forge::input_block` and no standing sections. Background and isolated generation use `TurnKind::Background`, which renders no block. Adapters read the user's words with `TurnInput::user_input` and never inspect other kinds; the mock provider reads the plan ID from the typed task or the planning directory's last path component.
+
+The live invocation carries the queue IDs for any owed inputs it sends with its
+own instruction. The provider bridge renders earlier committed inputs using
+the same `<earlier_input>` elements and prepares their admitted attachments
+through the adapter's recovered input path. An earlier native attempt has its
+own receipt coverage. A pending row travels under the current invocation's
+acceptance, and the host retires its queue ID with that invocation's committed
+acceptance evidence.
 
 ## Messages
 

@@ -372,9 +372,11 @@ impl CheckToolScope {
                     .collect::<Result<Vec<_>>>()?;
                 let target_list = std::iter::once(directory.join("checks.json"))
                     .chain(destinations)
-                    .map(|path| crate::permissions::matcher::PermissionTarget::Write {
-                        path: path.to_string_lossy().into_owned(),
-                    })
+                    .map(
+                        |path| crate::permissions::matcher::PermissionTarget::Write {
+                            path: path.to_string_lossy().into_owned(),
+                        },
+                    )
                     .collect();
                 self.authorize(self.permission, target_list, &self.authorization)
                     .await?;

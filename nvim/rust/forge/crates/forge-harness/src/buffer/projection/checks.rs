@@ -74,16 +74,6 @@ impl CheckRunFacts {
         }
     }
 
-    /// Apply the durable end of a recovered check to its last saved progress facts.
-    pub(crate) fn interrupt(&mut self, completed_at_ms: i64) {
-        self.state = CheckState::Interrupted;
-        for started in self.running_since_ms.drain(..) {
-            let elapsed =
-                u64::try_from(completed_at_ms.saturating_sub(started)).unwrap_or_default();
-            self.duration_ms = self.duration_ms.saturating_add(elapsed);
-        }
-    }
-
     /// Format the same heading as a live Checks group from its saved runs in source order.
     pub(crate) fn group(runs: &[Self]) -> Option<(String, bool)> {
         let facts = Self::settled(runs)?;

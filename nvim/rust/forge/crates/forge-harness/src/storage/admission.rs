@@ -48,6 +48,50 @@ struct PublishedAdmission {
     exchange: HashMap<String, bool>,
     runtime: Arc<RuntimeSnapshot>,
     task_generation: u64,
+    pending_acceptance: HashMap<String, String>,
+    plan_artifact_changes: HashMap<String, Option<crate::plan::ArtifactSummary>>,
+    task_notices: ResidentTaskNotices,
+    retired_task_notices: std::collections::BTreeSet<i64>,
+    completed_task_source: Option<crate::task::TaskTurnId>,
+}
+
+#[derive(Default)]
+struct ResidentTaskNotices {
+    exchange: HashMap<String, HashMap<String, crate::timeline::SessionEventRecord>>,
+    standalone: HashMap<String, crate::timeline::SessionEventRecord>,
+    terminal_owner: HashMap<String, String>,
+}
+
+impl ResidentTaskNotices {
+    fn insert(&mut self, event: crate::timeline::SessionEventRecord) {
+        if let Some(exchange) = event.owner.exchange_id() {
+            if event
+                .id
+                .strip_prefix(&event.session_id)
+                .is_some_and(|suffix| suffix.starts_with(":terminal:"))
+            {
+                self.terminal_owner
+                    .insert(event.id.clone(), exchange.to_owned());
+            }
+            self.exchange
+                .entry(exchange.to_owned())
+                .or_default()
+                .insert(event.id.clone(), event);
+        } else if matches!(
+            &event.detail, crate::timeline::SessionEventKind::TaskFinished { outcome }
+                if matches!(outcome.state, crate::task::TaskOutcomeState::Cancelled),
+        ) {
+            self.standalone.insert(event.id.clone(), event);
+        }
+    }
+
+    fn close_exchange(&mut self, exchange: &str) {
+        if let Some(notices) = self.exchange.remove(exchange) {
+            for id in notices.keys() {
+                self.terminal_owner.remove(id);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +99,57 @@ struct PublishedAdmission {
 pub(crate) struct RuntimeSnapshot {
     pub active_task: Option<crate::task::Task>,
     pub plan: Option<crate::session::state_machine::PlanStatus>,
+    pub active_plan: Option<Arc<crate::plan::PlanRecord>>,
+    pub(crate) plan_lifecycle: ResidentPlanLifecycle,
+    pub(super) task_payload: Option<Arc<str>>,
+}
+
+/// Retain the current planning inputs that originate in committed notices.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResidentPlanLifecycle {
+    pub(crate) revision_request: Option<Arc<crate::plan::PlanLifecycleRecord>>,
+    pub(crate) question_withdrawal: Option<Arc<crate::plan::PlanLifecycleRecord>>,
+}
+
+impl ResidentPlanLifecycle {
+    fn retain(&mut self, plan: &crate::plan::PlanRecord) {
+        let owns = |record: &Arc<crate::plan::PlanLifecycleRecord>| {
+            record.plan_id == plan.id && record.model_revision == plan.model_revision
+        };
+        self.revision_request = self
+            .revision_request
+            .take()
+            .filter(|record| owns(record) && record.user_revision == plan.user_revision);
+        self.question_withdrawal = self.question_withdrawal.take().filter(owns);
+    }
+
+    /// Apply one committed input fact to the current model revision.
+    fn commit(
+        &mut self,
+        plan: &crate::plan::PlanRecord,
+        record: &crate::plan::PlanLifecycleRecord,
+    ) {
+        use crate::plan::PlanLifecycleKind;
+        if record.plan_id != plan.id || record.model_revision != plan.model_revision {
+            return;
+        }
+        match record.kind {
+            PlanLifecycleKind::ChangesRequested if record.user_revision == plan.user_revision => {
+                self.revision_request = Some(Arc::new(record.clone()));
+            }
+            PlanLifecycleKind::QuestionWithdrawn => {
+                self.question_withdrawal = Some(Arc::new(record.clone()));
+            }
+            PlanLifecycleKind::ChangesRequested
+            | PlanLifecycleKind::QuestionAsked
+            | PlanLifecycleKind::QuestionAnswered
+            | PlanLifecycleKind::Created
+            | PlanLifecycleKind::RevisionCreated
+            | PlanLifecycleKind::Accepted
+            | PlanLifecycleKind::Cancelled
+            | PlanLifecycleKind::RevisionStopped => {}
+        }
+    }
 }
 
 /// Read capability for a committed session projection. It cannot mutate session state.
@@ -66,7 +161,257 @@ pub(crate) struct SessionAdmission {
     pub changed: Arc<tokio::sync::Notify>,
 }
 
+/// Publish the active plan and all plan facts changed by the same task commit.
+pub(super) struct TaskPlanPublication<'a> {
+    pub(super) active: Option<Arc<crate::plan::PlanRecord>>,
+    pub(super) committed: &'a [crate::plan::PlanRecord],
+    pub(super) lifecycle: &'a [crate::plan::PlanLifecycleRecord],
+}
+
 impl SessionAdmission {
+    /// Replace live workflow state after its guarded history transaction commits.
+    pub(super) fn publish_task(
+        &self,
+        active_task: Option<crate::task::Task>,
+        plans: TaskPlanPublication<'_>,
+        task_payload: Option<String>,
+        notices: &[crate::timeline::SessionEventRecord],
+        terminal: Option<super::terminal::TerminalNoticeChange>,
+    ) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        let current = state
+            .snapshot
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("session admission unavailable: {error}"))?;
+        let mut snapshot = current.as_ref().clone();
+        if state.runtime.active_task.as_ref().map(|task| &task.id)
+            != active_task.as_ref().map(|task| &task.id)
+        {
+            let Some(generation) = state.task_generation.checked_add(1) else {
+                state.snapshot = Err("task callback generation exhausted".into());
+                self.changed.notify_one();
+                anyhow::bail!("task callback generation exhausted");
+            };
+            state.task_generation = generation;
+        }
+        snapshot.task_revision = active_task.as_ref().map(|task| task.revision.clone());
+        snapshot.task = active_task.as_ref().map(|task| AdmissionTask {
+            id: task.revision.as_str().into(),
+            status: task.status(),
+        });
+        snapshot.has_elicitation = plan_waits_for_input(active_task.as_ref())
+            || state.exchange.values().any(|waiting| *waiting);
+        let plan_lifecycle =
+            plans
+                .active
+                .as_deref()
+                .map_or_else(ResidentPlanLifecycle::default, |plan| {
+                    let mut facts = state.runtime.plan_lifecycle.clone();
+                    facts.retain(plan);
+                    for record in plans.lifecycle {
+                        facts.commit(plan, record);
+                    }
+                    facts
+                });
+        state.runtime = Arc::new(RuntimeSnapshot {
+            active_task,
+            plan: plans.active.as_deref().map(Into::into),
+            active_plan: plans.active,
+            plan_lifecycle,
+            task_payload: task_payload.map(Arc::from),
+        });
+        for plan in plans.committed {
+            let visible = !plan.working_path.is_empty()
+                && !matches!(
+                    plan.state,
+                    crate::plan::PlanState::Cancelled | crate::plan::PlanState::Rejected
+                );
+            state
+                .plan_artifact_changes
+                .insert(plan.id.clone(), visible.then(|| plan.into()));
+        }
+        if state
+            .runtime
+            .active_task
+            .as_ref()
+            .and_then(|task| task.turn.as_ref())
+            .map(|turn| &turn.id)
+            != state.completed_task_source.as_ref()
+        {
+            state.completed_task_source = None;
+        }
+        for event in notices {
+            state.insert_task_notice(event.clone());
+        }
+        if let Some(terminal) = terminal {
+            state.apply_terminal_disposition(&snapshot.session.id, &terminal.id, terminal.detail);
+        }
+        state.snapshot = Ok(Arc::new(snapshot));
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Apply committed task plan changes to the artifact summaries loaded by this owner.
+    pub(crate) fn project_plan_artifacts(
+        &self,
+        artifacts: &mut Vec<crate::plan::ArtifactSummary>,
+    ) -> Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        let changes = &state.plan_artifact_changes;
+        if !changes.is_empty() {
+            artifacts.retain(|artifact| !changes.contains_key(&artifact.id));
+            artifacts.extend(changes.values().filter_map(|artifact| artifact.clone()));
+            artifacts.sort_by(|left, right| {
+                (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
+            });
+        }
+        Ok(())
+    }
+
+    /// Publish a lifecycle fact that committed independently of a task mutation.
+    pub(super) fn publish_plan_lifecycle(
+        &self,
+        record: &crate::plan::PlanLifecycleRecord,
+    ) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        let runtime = Arc::make_mut(&mut state.runtime);
+        if let Some(plan) = runtime.active_plan.as_deref() {
+            runtime.plan_lifecycle.commit(plan, record);
+        }
+        Ok(())
+    }
+
+    /// Check whether the live owner has recorded a pending acceptance for this task.
+    pub(crate) fn acceptance_pending(&self, task: &crate::task::TaskId) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        Ok(state
+            .pending_acceptance
+            .values()
+            .any(|owner| owner == task.as_str()))
+    }
+
+    /// Check whether the owning exchange has committed the selected turn's close.
+    pub(crate) fn task_source_complete(&self, turn: &crate::task::TaskTurnId) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        Ok(state.completed_task_source.as_ref() == Some(turn))
+    }
+
+    /// Read task notice changes acknowledged by this owner and addressed to visible exchanges.
+    pub(crate) fn task_notices(
+        &self,
+        exchange_ids: &std::collections::HashSet<&str>,
+    ) -> Result<Vec<crate::timeline::SessionEventRecord>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        let mut notices = exchange_ids
+            .iter()
+            .filter_map(|id| state.task_notices.exchange.get(*id))
+            .flat_map(|rows| rows.values())
+            .chain(state.task_notices.standalone.values())
+            .cloned()
+            .collect::<Vec<_>>();
+        notices.sort_by(|a, b| (a.created_at_ms, &a.id).cmp(&(b.created_at_ms, &b.id)));
+        Ok(notices)
+    }
+
+    /// Project acknowledged notices onto one resident exchange being rendered.
+    pub(crate) fn project_task_notices(
+        &self,
+        exchange: &mut crate::exchange::Exchange,
+    ) -> Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        let Some(records) = state.task_notices.exchange.get(&exchange.id) else {
+            return Ok(());
+        };
+        let events = records
+            .values()
+            .cloned()
+            .map(|event| {
+                Arc::new(crate::timeline::TimelineEvent::Session {
+                    event: Box::new(event),
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(state);
+        crate::timeline::ownership::insert_session_events(exchange, events)
+    }
+
+    /// Release task notices after the closed exchange reaches the owner presentation.
+    pub(crate) fn acknowledge_task_notice_projection(&self, exchange_id: &str) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        state.task_notices.close_exchange(exchange_id);
+        Ok(())
+    }
+
+    /// Publish standalone notice retirements acknowledged by the history writer.
+    pub(crate) fn retire_task_notices(&self, retired: Vec<(i64, String)>) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        for (row, item) in retired {
+            state.task_notices.standalone.remove(&item);
+            state.retired_task_notices.insert(row);
+        }
+        Ok(())
+    }
+
+    /// Get saved display addresses to retire without reopening the history reader.
+    pub(crate) fn retired_task_notices(&self) -> Result<Vec<String>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        Ok(state
+            .retired_task_notices
+            .iter()
+            .map(|id| format!("notice:{id}"))
+            .collect())
+    }
+
+    /// Remove waiting gates cleared by a committed task transition.
+    pub(super) fn retire_task_question_gates(
+        &self,
+        retired: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        if retired.is_empty() {
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        for id in retired {
+            if let Some(waiting) = state.exchange.get_mut(id) {
+                *waiting = false;
+            }
+        }
+        Ok(())
+    }
+
     /// Share one configuration write lane among all controllers of this session.
     pub(crate) fn configuration_lane(&self) -> Arc<tokio::sync::Mutex<()>> {
         self.configuration_lane.clone()
@@ -196,6 +541,61 @@ impl SessionAdmission {
             .exchange
             .contains_key(id))
     }
+
+    /// Check whether any queued or active exchange remains after excluding the supplied ID.
+    pub(crate) fn has_open_exchange(&self, excluded: Option<&str>) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        Ok(state
+            .exchange
+            .keys()
+            .any(|owned| excluded != Some(owned.as_str())))
+    }
+}
+
+impl PublishedAdmission {
+    fn insert_task_notice(&mut self, event: crate::timeline::SessionEventRecord) {
+        if event
+            .owner
+            .exchange_id()
+            .is_none_or(|id| self.exchange.contains_key(id))
+        {
+            self.task_notices.insert(event);
+        }
+    }
+
+    fn apply_terminal_disposition(
+        &mut self,
+        session_id: &str,
+        id: &str,
+        detail: Option<crate::timeline::SessionEventKind>,
+    ) {
+        self.pending_acceptance.remove(id);
+        let item = format!("{session_id}:terminal:{id}");
+        let Some(owner) = self.task_notices.terminal_owner.get(&item) else {
+            return;
+        };
+        let Some(notices) = self.task_notices.exchange.get_mut(owner) else {
+            return;
+        };
+        if let Some(detail) = detail {
+            if let Some(event) = notices.get_mut(&item) {
+                event.detail = detail;
+            }
+        } else {
+            notices.remove(&item);
+            self.task_notices.terminal_owner.remove(&item);
+        }
+    }
+}
+
+fn plan_waits_for_input(task: Option<&crate::task::Task>) -> bool {
+    task.is_some_and(|task| matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
+        if !plan.paused && (plan.artifact.elicitation.is_some()
+            || plan.artifact.review_questions().is_some_and(|questions| questions.has_pending_decisions()))
+    ))
 }
 
 /// One registry per canonical database directory, shared across independent connections.
@@ -223,9 +623,6 @@ pub(super) fn registry(root: &Path) -> Result<Arc<AdmissionRegistry>> {
 
 impl AdmissionRegistry {
     fn bind(&self, store: &SqliteStore, session_id: &str) -> Result<Arc<SessionAdmission>> {
-        // The writer thread publishes admission after its commits. Wait for this handle's
-        // queued writes before taking a registry lock, or the two threads wait on each other.
-        store.settle_write_behind();
         let mut session = self
             .session
             .lock()
@@ -234,10 +631,25 @@ impl AdmissionRegistry {
         if let Some(existing) = session.get(session_id).and_then(Weak::upgrade) {
             return Ok(existing);
         }
-        let (snapshot, exchange, runtime) = store.read_snapshot(|| {
+        let (snapshot, exchange, runtime, completed_task_source) = store.read_snapshot(|| {
             let snapshot = store.read_admission(session_id)?;
             let runtime = store.read_runtime(&snapshot)?;
-            Ok((snapshot, store.admission_exchange_ids(session_id)?, runtime))
+            let completed_task_source = match runtime
+                .active_task
+                .as_ref()
+                .and_then(|task| task.turn.as_ref())
+            {
+                Some(turn) if store.read_continuation_source_complete(session_id, &turn.id)? => {
+                    Some(turn.id.clone())
+                }
+                _ => None,
+            };
+            Ok((
+                snapshot,
+                store.admission_exchange_ids(session_id)?,
+                runtime,
+                completed_task_source,
+            ))
         })?;
         let created = Arc::new(SessionAdmission {
             task_mutation: Mutex::new(()),
@@ -248,6 +660,11 @@ impl AdmissionRegistry {
                 exchange,
                 runtime: Arc::new(runtime),
                 task_generation: 0,
+                pending_acceptance: HashMap::new(),
+                plan_artifact_changes: HashMap::new(),
+                task_notices: ResidentTaskNotices::default(),
+                retired_task_notices: std::collections::BTreeSet::new(),
+                completed_task_source,
             }),
             changed: Arc::new(tokio::sync::Notify::new()),
         });
@@ -262,9 +679,6 @@ impl AdmissionRegistry {
         membership: Option<(&str, Option<bool>)>,
         refresh_membership: bool,
     ) -> Result<()> {
-        // The writer thread publishes admission after its commits. Wait for this handle's
-        // queued writes before taking a registry lock, or the two threads wait on each other.
-        store.settle_write_behind();
         let session = self
             .session
             .lock()
@@ -347,18 +761,147 @@ impl AdmissionRegistry {
 }
 
 impl SqliteStore {
+    /// Publish a notice admitted by a committed workflow or terminal request.
+    pub(super) fn publish_task_notice(
+        &self,
+        event: crate::timeline::SessionEventRecord,
+    ) -> Result<()> {
+        let admission = self.session_admission(&event.session_id)?;
+        let mut state = admission
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        state.insert_task_notice(event);
+        Ok(())
+    }
+
+    /// Publish an acceptance request and its prepared notice after committing both.
+    pub(super) fn publish_terminal_request(
+        &self,
+        session_id: &str,
+        id: &str,
+        task: Option<&str>,
+        event: Option<crate::timeline::SessionEventRecord>,
+    ) -> Result<()> {
+        let admission = self.session_admission(session_id)?;
+        let mut state = admission
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        if id.starts_with("plan_acceptance:")
+            && let Some(task) = task
+        {
+            state
+                .pending_acceptance
+                .insert(id.to_owned(), task.to_owned());
+        }
+        if let Some(event) = event {
+            state.insert_task_notice(event);
+        }
+        Ok(())
+    }
+
+    /// Publish the committed disposition of a previously admitted terminal request.
+    pub(super) fn publish_terminal_disposition(
+        &self,
+        session_id: &str,
+        id: &str,
+        detail: Option<crate::timeline::SessionEventKind>,
+    ) -> Result<()> {
+        let admission = self.session_admission(session_id)?;
+        let mut state = admission
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        state.apply_terminal_disposition(session_id, id, detail);
+        Ok(())
+    }
+
+    /// Publish committed exchange membership using the resident owner state.
+    pub(super) fn publish_resident_exchange_membership(
+        &self,
+        exchange: &crate::exchange::Exchange,
+    ) -> Result<()> {
+        let admission = self
+            .admission
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission registry lock poisoned"))?
+            .get(&exchange.session_id)
+            .and_then(Weak::upgrade);
+        let Some(admission) = admission else {
+            return Ok(());
+        };
+        let mut state = admission
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
+        if exchange.is_finished()
+            && let Some(turn) = state
+                .runtime
+                .active_task
+                .as_ref()
+                .and_then(|task| task.turn.as_ref())
+            && turn.id.exchange_ordinal == exchange.ordinal
+        {
+            state.completed_task_source = (exchange.state() == ExchangeState::Complete
+                && turn.id.turn_ordinal == exchange.turn.len())
+            .then(|| turn.id.clone());
+        }
+        let waiting = (!exchange.is_finished()).then(|| exchange.awaiting_input());
+        let previous = match waiting {
+            Some(waiting) => state.exchange.insert(exchange.id.clone(), waiting),
+            None => state.exchange.remove(&exchange.id),
+        };
+        if previous != waiting {
+            let plan_wait = state.runtime.active_task.as_ref().is_some_and(|task| {
+                let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow else {
+                    return false;
+                };
+                !plan.paused
+                    && (plan.artifact.elicitation.is_some()
+                        || plan
+                            .artifact
+                            .review_questions()
+                            .is_some_and(|questions| questions.has_pending_decisions()))
+            });
+            let has_elicitation = plan_wait || state.exchange.values().any(|waiting| *waiting);
+            if let Ok(snapshot) = &mut state.snapshot {
+                Arc::make_mut(snapshot).has_elicitation = has_elicitation;
+            }
+            admission.changed.notify_one();
+        }
+        Ok(())
+    }
+
     fn read_runtime(&self, snapshot: &AdmissionSnapshot) -> Result<RuntimeSnapshot> {
         let session_id = &snapshot.session.id;
-        let active_task = self.load_active_task(session_id)?;
-        let plan = match active_task.as_ref().map(|task| &task.workflow) {
-            Some(crate::task::WorkflowSnapshot::Plan { plan }) => Some((&plan.artifact).into()),
-            Some(crate::task::WorkflowSnapshot::Implement { execution }) => self
-                .load_plan(&execution.record.plan_id)?
-                .as_ref()
-                .map(Into::into),
+        let task_payload = Self::event_task_payload(&self.connection, session_id)?;
+        let active_task: Option<crate::task::Task> = task_payload
+            .as_deref()
+            .map(crate::codec::from_str)
+            .transpose()?;
+        let active_plan = match active_task.as_ref().map(|task| &task.workflow) {
+            Some(crate::task::WorkflowSnapshot::Plan { plan }) => Some(plan.artifact.clone()),
+            Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
+                self.load_plan(&execution.record.plan_id)?
+            }
             _ => None,
-        };
-        Ok(RuntimeSnapshot { active_task, plan })
+        }
+        .map(Arc::new);
+        let plan = active_plan.as_deref().map(Into::into);
+        let plan_lifecycle = active_plan
+            .as_deref()
+            .map(|plan| self.event_plan_input_lifecycle(plan))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(RuntimeSnapshot {
+            active_task,
+            plan,
+            active_plan,
+            plan_lifecycle,
+            task_payload: task_payload.map(Arc::from),
+        })
     }
     pub(crate) fn session_admission(&self, session_id: &str) -> Result<Arc<SessionAdmission>> {
         self.admission.bind(self, session_id)
@@ -437,7 +980,7 @@ impl SqliteStore {
             ],
             |row| row.get(0),
         )?;
-        return Ok(active.then_some(false));
+        Ok(active.then_some(false))
     }
 
     fn admission_exchange_ids(&self, session_id: &str) -> Result<HashMap<String, bool>> {
@@ -459,6 +1002,6 @@ impl SqliteStore {
         for waiting in self.event_waiting_exchanges(session_id)? {
             owned.insert(waiting, true);
         }
-        return Ok(owned);
+        Ok(owned)
     }
 }

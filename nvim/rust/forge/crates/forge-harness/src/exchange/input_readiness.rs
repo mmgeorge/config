@@ -357,15 +357,14 @@ mod tests {
             attachments: Vec::new(),
             config: None,
         };
-        let failed = InputMessage::restore_prompt(
-            draft("follow-up", InputIntent::Queue),
-            2,
-            None,
-            InputDelivery::Failed,
-            None,
-            None,
-            Some("The previous delivery failed".into()),
-        )?;
+        let failed = serde_json::from_value(serde_json::json!({
+            "id": "follow-up",
+            "revision": 2,
+            "text": "follow-up",
+            "intent": "queue",
+            "delivery": "failed",
+            "error": "The previous delivery failed"
+        }))?;
         let steer = InputMessage::queued(draft("steer", InputIntent::Auto));
         let snapshot = InputSnapshot {
             messages: vec![failed, steer],

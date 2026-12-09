@@ -29,6 +29,7 @@ async fn answer(
 
 /// Observe the reply recovered after the owner retires an abandoned wait.
 async fn await_outbox(controller: &SessionController, message: &str) -> Result<()> {
+    let mut changed = controller.questions.changed.subscribe();
     loop {
         if controller
             .questions
@@ -38,7 +39,7 @@ async fn await_outbox(controller: &SessionController, message: &str) -> Result<(
         {
             return Ok(());
         }
-        tokio::task::yield_now().await;
+        changed.changed().await?;
     }
 }
 

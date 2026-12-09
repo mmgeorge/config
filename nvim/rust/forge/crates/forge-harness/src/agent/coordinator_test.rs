@@ -274,62 +274,7 @@ fn model_followup(operation_id: &str, target: &str) -> AgentRequest {
     }
 }
 
-/// A model retry of a stopped child is rejected before it reserves anything, so the parent has
-/// no queued descendant that only a user could release.
-#[test]
-fn model_followup_of_stopped_child_is_rejected_without_reservation() {
-    let coordinator = AgentCoordinator::new("root".into());
-    let first = admitted_model_child(&coordinator);
-    let mut stopped = first.task.clone();
-    stopped.state = crate::exchange::ExchangeState::Interrupted;
-    stopped.completed_at_ms = Some(2);
-    let mut agent = first.agent.clone();
-    agent.continuation = super::AgentContinuationPolicy::RequiresAuthorization {
-        task_id: stopped.id.clone().into(),
-    };
-    coordinator.retain(agent.clone(), stopped.clone()).unwrap();
-    coordinator
-        .settled(
-            &agent.id,
-            &stopped.id,
-            super::AgentSettlementDisposition::RequiresAuthorization,
-        )
-        .unwrap();
-    let followup = model_followup("model-followup", &agent.id);
-    let error = coordinator
-        .reserve_followup(&followup, &agent.id, "next task", "parent", 3)
-        .err()
-        .expect("a stopped child rejects model work");
-    let required = error
-        .downcast_ref::<super::ContinuationRequired>()
-        .expect("rejection is typed");
-    assert_eq!(required.agent_id, agent.id);
-    assert_eq!(required.stopped_task_id.as_str(), stopped.id);
-    assert!(!coordinator.has_active_task("parent"));
-    assert!(coordinator.ready_launch().unwrap().is_none());
-    assert_eq!(coordinator.collection_count().queued, 0);
-    // A user grant naming the exact stopped task still admits one launchable task.
-    let user = AgentRequest {
-        selection: None,
-        operation_id: "user-followup".into(),
-        source: AgentSource::User,
-        operation: AgentOperation::Followup {
-            target: agent.id.clone(),
-            message: "next task".into(),
-        },
-    };
-    let granted = coordinator
-        .reserve_followup(&user, &agent.id, "next task", "parent", 4)
-        .unwrap();
-    assert!(granted.launch);
-    assert_eq!(
-        granted.continuation_authorization().map(|id| id.as_str()),
-        Some(stopped.id.as_str())
-    );
-}
-
-/// A stop that requires authorization releases its execution only after every follow-up queued
-/// behind it is terminal; none moves to the launch queue where it could never start.
+/// A stopped child releases its execution only after every queued follow-up is terminal.
 #[test]
 fn child_stop_requires_settled_followups() {
     let coordinator = AgentCoordinator::new("root".into());
@@ -359,17 +304,14 @@ fn child_stop_requires_settled_followups() {
     let mut stopped = first.task.clone();
     stopped.state = crate::exchange::ExchangeState::Failed;
     stopped.completed_at_ms = Some(3);
-    let mut agent = first.agent.clone();
-    agent.continuation = super::AgentContinuationPolicy::RequiresAuthorization {
-        task_id: stopped.id.clone().into(),
-    };
+    let agent = first.agent;
     coordinator.retain(agent.clone(), stopped.clone()).unwrap();
     assert!(
         coordinator
             .settled(
                 &agent.id,
                 &stopped.id,
-                super::AgentSettlementDisposition::RequiresAuthorization,
+                super::AgentSettlementDisposition::Stopped,
             )
             .is_err(),
         "an unsettled follow-up must not be stranded"
@@ -384,7 +326,7 @@ fn child_stop_requires_settled_followups() {
             .settled(
                 &agent.id,
                 &stopped.id,
-                super::AgentSettlementDisposition::RequiresAuthorization,
+                super::AgentSettlementDisposition::Stopped,
             )
             .unwrap()
             .is_none()

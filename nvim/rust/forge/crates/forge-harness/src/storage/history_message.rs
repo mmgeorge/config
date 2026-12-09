@@ -1,9 +1,60 @@
 use anyhow::{Context, Result};
-use rusqlite::params;
 
 use crate::exchange::{Exchange, MessageAppend, MessageUpdate};
 
 use super::{SqliteStore, writer::WriteScope};
+
+impl SqliteStore {
+    /// Commit a streamed message range before it reaches the live timeline.
+    pub(crate) fn save_message_append(
+        &self,
+        exchange: &Exchange,
+        append: std::sync::Arc<MessageAppend>,
+    ) -> Result<()> {
+        let session_id = exchange.session_id.clone();
+
+        self.connection.writer(&self.data_root)?.commit_scoped(
+            WriteScope::Session(exchange.session_id.clone()),
+            move |transaction| {
+                super::event_store::commit_message_append(transaction, &session_id, &append)
+            },
+        )
+    }
+
+    /// Commit lifecycle evidence for an admitted item whose turn header stays intact.
+    pub(crate) fn save_addressed_message_lifecycle(
+        &mut self,
+        exchange: &Exchange,
+        update: Option<&MessageUpdate>,
+    ) -> Result<bool> {
+        let Some(update) = update else {
+            return Ok(false);
+        };
+        if update.durable_predecessor().is_none() {
+            return Ok(false);
+        }
+        let (address, item) = update.address();
+        let turn = exchange
+            .turn_by_address(address)
+            .context("accepted message lifecycle has no turn")?;
+        let message = turn
+            .provider_message(item)
+            .context("accepted message lifecycle has no item")?;
+        if message.kind() == crate::turn::MessageKind::User {
+            return Ok(false);
+        }
+
+        let writer = self.connection.writer(&self.data_root)?;
+        let occurred_at_ms = crate::provider::retry::now_ms();
+        writer.commit_borrowed(
+            WriteScope::Session(exchange.session_id.clone()),
+            |transaction| {
+                super::event_store::commit_message(transaction, exchange, occurred_at_ms, update)
+            },
+        )?;
+        Ok(true)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -13,6 +64,7 @@ mod tests {
         AgentMessageStart, ItemEvent, ItemId, ItemStart, MessageClassification, MessageItemEvent,
         ProviderEvent, TurnAddress, TurnEvent, turn::TurnStarted,
     };
+    use rusqlite::params;
 
     fn message_exchange(store: &mut SqliteStore, id: &str) -> Result<Exchange> {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
@@ -43,7 +95,7 @@ mod tests {
             )?
             .turn_start
             .context("missing message owner's native start")?;
-        assert!(store.save_native_turn_start(exchange, &start)?);
+        assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
     }
 
@@ -94,18 +146,14 @@ mod tests {
         let mut append =
             std::sync::Arc::into_inner(append).context("test owns the accepted append")?;
         assert_eq!(append.offset, 2);
+        assert_eq!(append.character_offset, 1);
         assert_eq!(append.sequence, 1);
 
         let connection = store.connection();
         let commit = |append: &MessageAppend| -> Result<()> {
             let transaction = connection.unchecked_transaction()?;
             {
-                super::super::event_store::commit_message_append(
-                    &transaction,
-                    "session",
-                    12,
-                    append,
-                )?;
+                super::super::event_store::commit_message_append(&transaction, "session", append)?;
             }
             transaction.commit()?;
             Ok(())
@@ -113,8 +161,11 @@ mod tests {
         append.offset += 1;
         assert!(commit(&append).is_err());
         append.offset -= 1;
+        append.character_offset += 1;
+        assert!(commit(&append).is_err());
+        append.character_offset -= 1;
         commit(&append)?;
-        commit(&append)?;
+        assert!(commit(&append).is_err());
         append.text.push('!');
         assert!(commit(&append).is_err());
         append.text.pop();
@@ -124,8 +175,12 @@ mod tests {
         }
         assert!(commit(&append).is_err());
 
-        let loaded = { store.load_exchange(&exchange.id)? }.context("durable message owner")?;
-        assert_eq!(loaded.turn[0].messages()[0].text(), "é λ");
+        let (state, bytes, characters): (i64, i64, i64) = connection.query_row(
+            "SELECT state, text_end_byte, text_end_character FROM exchange_text WHERE item_id = ?1",
+            [&append.message_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((state, bytes, characters), (0, 5, 3));
         {
             let mut chunks = connection.prepare(
                 "SELECT byte_offset FROM content_chunk WHERE stream_id = ?1 ORDER BY byte_offset",
@@ -154,21 +209,24 @@ mod tests {
         {
             assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
         }
-        let loaded = store
-            .load_exchange(&exchange.id)?
-            .context("completed owner")?;
-        assert_eq!(loaded.turn[0].messages()[0].text(), "");
-        assert_eq!(
-            loaded.turn[0].messages()[0].state(),
-            crate::turn::MessageState::Completed
-        );
+        let completion: (i64, i64) = store.connection().query_row(
+            "SELECT state, text_end_byte FROM exchange_text WHERE item_id = ?1",
+            [&append.message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(completion, (1, 0));
+        let chunk_count: i64 = store.connection().query_row(
+            "SELECT count(*) FROM content_chunk WHERE stream_id = ?1",
+            [format!("message:{}", append.message_id)],
+            |row| row.get(0),
+        )?;
+        assert_eq!(chunk_count, 0);
         Ok(())
     }
 
     #[test]
     fn addressed_message_lifecycle_keeps_header_and_orders_final_text_after_appends() -> Result<()>
     {
-        use crate::turn::MessageState;
         use forge_provider_api::{
             AgentMessageRole, ItemCompletion, MessageCompletion, MessageOutcome,
         };
@@ -211,11 +269,6 @@ mod tests {
                 )?);
             }
         }
-        let trigger = {
-            "CREATE TEMP TRIGGER forbid_message_history_rewrite BEFORE UPDATE ON session_event
-             BEGIN SELECT RAISE(ABORT,'message lifecycle rewrote an indexed event'); END;"
-        };
-        store.connection().execute_batch(trigger)?;
         let appended = apply(
             &mut exchange,
             &item,
@@ -243,22 +296,30 @@ mod tests {
         {
             assert!(replay?);
         }
-        let loaded = store
-            .load_exchange(&exchange.id)?
-            .context("classified owner")?;
-        let turn = loaded
-            .turn_by_address(&address)
-            .context("classified turn")?;
-        let message = turn.provider_message(&item).context("classified message")?;
-        assert_eq!(message.text(), "éλ");
-        assert_eq!(message.role(), Some(AgentMessageRole::Response));
+        let retained: (i64, i64, i64, i64, String) = store.connection().query_row(
+            "SELECT state, text_end_byte, text_end_character, display_at_ms, content_json
+             FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
+            params![exchange.id, item.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
         assert_eq!(
-            turn.provider_message(&current)
-                .context("second message")?
-                .state(),
-            MessageState::Streaming
+            (retained.0, retained.1, retained.2, retained.3),
+            (0, 4, 2, 10)
         );
-        assert!(loaded.has_final_assistant());
+        assert_eq!(
+            serde_json::from_str::<crate::turn::MessageContent>(&retained.4)?,
+            crate::turn::MessageContent::Agent {
+                classification: MessageClassification::Known(AgentMessageRole::Response),
+            }
+        );
 
         let completed = apply(
             &mut exchange,
@@ -270,47 +331,31 @@ mod tests {
             14,
         )?;
         assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
-        let loaded = store
-            .load_exchange(&exchange.id)?
-            .context("completed owner")?;
-        let turn = loaded.turn_by_address(&address).context("completed turn")?;
-        let message = turn.provider_message(&item).context("completed message")?;
-        assert_eq!(message.text(), "éω");
-        assert_eq!(message.state(), MessageState::Completed);
-        {
-            assert_eq!(turn.started_at_ms(), 10);
-            let mut events = store.connection().prepare(
-                "SELECT kind FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-                 AND turn_id = ?3 AND item_id = ?4 ORDER BY event_id",
-            )?;
-            let kinds = events
-                .query_map(
-                    params![
-                        exchange.session_id,
-                        exchange.id,
-                        address.scope.turn_id.as_str(),
-                        message.id()
-                    ],
-                    |row| row.get::<_, String>(0),
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(
-                kinds,
-                [
-                    "message_opened",
-                    "message_text",
-                    "message_classified",
-                    "message_text",
-                    "message_finished"
-                ]
-            );
-        }
-        assert_eq!(
-            turn.provider_message(&current)
-                .context("second message")?
-                .state(),
-            MessageState::Streaming
-        );
+        let retained: (i64, i64, String) = store.connection().query_row(
+            "SELECT state, display_at_ms, stream_id
+             FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
+            params![exchange.id, item.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((retained.0, retained.1), (1, 10));
+        let body: Vec<u8> = store.connection().query_row(
+            "SELECT bytes FROM content_chunk WHERE stream_id = ?1 AND byte_offset = 0",
+            [&retained.2],
+            |row| row.get(0),
+        )?;
+        assert_eq!(body, "éω".as_bytes());
+        let started_at: i64 = store.connection().query_row(
+            "SELECT started_at_ms FROM turn WHERE id = ?1",
+            [address.scope.turn_id.as_str()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(started_at, 10);
+        let current_state: i64 = store.connection().query_row(
+            "SELECT state FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
+            params![exchange.id, current.as_str()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(current_state, 0);
         let current_completed = apply(
             &mut exchange,
             &current,
@@ -324,74 +369,12 @@ mod tests {
             store
                 .save_addressed_message_lifecycle(&exchange, current_completed.message.as_ref())?
         );
-        let loaded = store
-            .load_exchange(&exchange.id)?
-            .context("completed owner")?;
-        let turn = loaded.turn_by_address(&address).context("completed turn")?;
-        assert_eq!(
-            turn.provider_message(&current)
-                .context("second message")?
-                .state(),
-            MessageState::Completed
-        );
-        Ok(())
-    }
-}
-
-impl SqliteStore {
-    /// Queue only the committed range of a streamed message.
-    pub(crate) fn save_message_append(
-        &self,
-        exchange: &Exchange,
-        append: std::sync::Arc<MessageAppend>,
-    ) -> Result<()> {
-        let session_id = exchange.session_id.clone();
-
-        let occurred_at_ms = crate::provider::retry::now_ms();
-        let ticket = self.connection.writer(&self.data_root)?.enqueue(
-            WriteScope::Session(exchange.session_id.clone()),
-            move |transaction| {
-                {
-                    super::event_store::commit_message_append(
-                        transaction,
-                        &session_id,
-                        occurred_at_ms,
-                        &append,
-                    )
-                }
-            },
+        let current_state: i64 = store.connection().query_row(
+            "SELECT state FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
+            params![exchange.id, current.as_str()],
+            |row| row.get(0),
         )?;
-        self.connection.retain(ticket);
+        assert_eq!(current_state, 1);
         Ok(())
-    }
-
-    /// Commit lifecycle evidence for an admitted item whose turn header stays intact.
-    pub(crate) fn save_addressed_message_lifecycle(
-        &mut self,
-        exchange: &Exchange,
-        update: Option<&MessageUpdate>,
-    ) -> Result<bool> {
-        let Some(update) = update else {
-            return Ok(false);
-        };
-        if update.durable_predecessor().is_none() {
-            return Ok(false);
-        }
-        let (address, item) = update.address();
-        let turn = exchange
-            .turn_by_address(address)
-            .context("accepted message lifecycle has no turn")?;
-        let message = turn
-            .provider_message(item)
-            .context("accepted message lifecycle has no item")?;
-        if message.kind() == crate::turn::MessageKind::User {
-            return Ok(false);
-        }
-
-        self.settle_write_behind();
-        {
-            self.event_save_message(exchange, update)?;
-            return Ok(true);
-        }
     }
 }

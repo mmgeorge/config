@@ -38,7 +38,8 @@ pub(in crate::checks) async fn resolve_run(
         .context("planned inventory missing")?
         .test_scopes()
         .clone();
-    let captured = super::inputs::ResolutionInputs::capture(supervisor, run, inputs.clone(), scopes)?;
+    let captured =
+        super::inputs::ResolutionInputs::capture(supervisor, run, inputs.clone(), scopes)?;
     let participants: Vec<String> = captured
         .participants()
         .into_iter()

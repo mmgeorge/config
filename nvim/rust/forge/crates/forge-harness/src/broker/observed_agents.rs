@@ -5,25 +5,6 @@ use anyhow::Result;
 use forge_provider_api::ProviderEvent;
 
 impl HarnessBroker {
-    /// Reject file effects without a managed assignment.
-    pub(super) fn record_observed_host_file_change(
-        &mut self,
-        _binding: Option<&forge_provider_api::BindingId>,
-        _change: &crate::tools::lsp::HostFileChange,
-    ) -> Result<()> {
-        anyhow::bail!("native child file effect has no managed assignment")
-    }
-
-    /// Reject an addressed file effect without a managed assignment.
-    pub(super) fn apply_observed_file_change(
-        &mut self,
-        _binding: &forge_provider_api::BindingId,
-        _scope: &crate::provider::InvocationScope,
-        _change: &crate::tools::lsp::HostFileChange,
-    ) -> Result<AppliedProviderEvent> {
-        anyhow::bail!("native child file effect has no managed assignment")
-    }
-
     /// Route provider-level observations on the original session.
     pub(super) fn apply_observed_child(
         &mut self,

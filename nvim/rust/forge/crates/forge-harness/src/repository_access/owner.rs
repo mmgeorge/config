@@ -734,7 +734,10 @@ mod tests {
             workspace.path(),
             RepositoryAccess::Read,
         )?;
-        assert_eq!(std::fs::read_to_string(old_reference)?, "not a process record");
+        assert_eq!(
+            std::fs::read_to_string(old_reference)?,
+            "not a process record"
+        );
         assert_eq!(std::fs::read_dir(references)?.count(), 1);
         drop(reservation);
         Ok(())

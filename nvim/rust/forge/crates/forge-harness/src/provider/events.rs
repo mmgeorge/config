@@ -63,21 +63,10 @@ impl HarnessEvent {
 #[derive(Clone)]
 pub struct HarnessEventSink {
     scope: EventScope,
-    sender: HostSender,
+    sender: tokio::sync::mpsc::UnboundedSender<Result<OwnerObservation, EventDeliveryError>>,
     observers: Vec<std::sync::Arc<dyn EventObserver>>,
     failure: std::sync::Arc<std::sync::Mutex<Option<EventDeliveryError>>>,
 }
-#[derive(Clone)]
-enum HostSender {
-    Channel(tokio::sync::mpsc::UnboundedSender<Result<OwnerObservation, EventDeliveryError>>),
-    Binding(
-        forge_provider_api::BindingId,
-        tokio::sync::mpsc::UnboundedSender<
-            Result<super::bridge::ProviderObservation, EventDeliveryError>,
-        >,
-    ),
-}
-
 /// Keep an observation available for idle delivery when its foreground delivery closes.
 pub(super) enum ObservationDeliveryError {
     /// Original observation that never entered the foreground channel.
@@ -91,32 +80,6 @@ impl From<ObservationDeliveryError> for EventDeliveryError {
         match error {
             ObservationDeliveryError::Closed(_) => Self::Closed,
             ObservationDeliveryError::Rejected(error) => error,
-        }
-    }
-}
-
-impl HostSender {
-    /// Forward owner observations through either the local channel or its original binding intake.
-    fn send(
-        &self,
-        event: Result<OwnerObservation, EventDeliveryError>,
-    ) -> Result<(), ObservationDeliveryError> {
-        let unsent = match self {
-            Self::Channel(sender) => sender.send(event).err().map(|error| error.0),
-            Self::Binding(_, sender) => sender
-                .send(event.map(|event| super::bridge::ProviderObservation {
-                    event,
-                    native: None,
-                }))
-                .err()
-                .map(|error| error.0.map(|observation| observation.event)),
-        };
-        match unsent {
-            Some(Ok(observation)) => Err(ObservationDeliveryError::Closed(Box::new(observation))),
-            Some(Err(_)) => Err(ObservationDeliveryError::Rejected(
-                EventDeliveryError::Closed,
-            )),
-            None => Ok(()),
         }
     }
 }
@@ -161,9 +124,7 @@ impl HarnessEventSink {
         &self,
         association: &super::ObservedAgentAssociation,
     ) -> Result<Self, EventDeliveryError> {
-        let scope = association
-            .turn()
-            .ok_or(EventDeliveryError::InvalidTransportData)?;
+        let scope = association.turn();
         if !matches!(self.scope, EventScope::Binding { .. })
             || self.scope.owner().session_id() != scope.owner().session_id()
         {
@@ -192,31 +153,6 @@ impl HarnessEventSink {
         }
         Ok(self.scoped(invocation.clone().into()))
     }
-    /// Bind a child scope only after the bridge proves its original native registration and delegation.
-    pub(super) fn observed_invocation_sink(
-        &self,
-        scope: &InvocationScope,
-        binding: forge_provider_api::BindingId,
-        sender: tokio::sync::mpsc::UnboundedSender<
-            Result<super::bridge::ProviderObservation, EventDeliveryError>,
-        >,
-    ) -> Result<Self, EventDeliveryError> {
-        let parent = self
-            .invocation_scope()
-            .map_err(|_| self.mismatch(scope.clone().into()))?;
-        if parent.owner().session_id() != scope.owner().session_id()
-            || parent.exchange_id != scope.exchange_id
-        {
-            return Err(self.mismatch(scope.clone().into()));
-        }
-        Ok(Self {
-            scope: scope.clone().into(),
-            sender: HostSender::Binding(binding, sender),
-            observers: self.observers.clone(),
-            failure: Default::default(),
-        })
-    }
-
     fn scoped(&self, scope: EventScope) -> Self {
         Self {
             scope,
@@ -253,7 +189,13 @@ impl HarnessEventSink {
         observation: OwnerObservation,
     ) -> Result<(), ObservationDeliveryError> {
         match self.validate_observation(&observation) {
-            Ok(()) => self.sender.send(Ok(observation)),
+            Ok(()) => self
+                .sender
+                .send(Ok(observation))
+                .map_err(|error| match error.0 {
+                    Ok(observation) => ObservationDeliveryError::Closed(Box::new(observation)),
+                    Err(error) => ObservationDeliveryError::Rejected(error),
+                }),
             Err(EventDeliveryError::Closed) => {
                 Err(ObservationDeliveryError::Closed(Box::new(observation)))
             }
@@ -304,26 +246,6 @@ impl HarnessEventSink {
         observation: OwnerObservation,
     ) -> Result<(), EventDeliveryError> {
         self.try_send_observation(observation)
-            .map_err(EventDeliveryError::from)
-    }
-    /// Publish a committed physical change under its checked original child generation.
-    pub(crate) fn send_host_file_change(
-        &self,
-        change: crate::tools::lsp::HostFileChange,
-    ) -> Result<(), EventDeliveryError> {
-        let HostSender::Binding(binding_id, _) = &self.sender else {
-            return Err(EventDeliveryError::Closed);
-        };
-        let scope = self.scope.invocation().ok_or(EventDeliveryError::Closed)?;
-        if &change.scope != scope {
-            return Err(self.mismatch(change.scope.clone().into()));
-        }
-        self.sender
-            .send(Ok(OwnerObservation::HostFileChange {
-                scope: scope.clone(),
-                binding_id: binding_id.clone(),
-                change,
-            }))
             .map_err(EventDeliveryError::from)
     }
     /// Publish durable native acceptance directly to the session input owner.
@@ -387,7 +309,7 @@ pub fn channel(scope: impl Into<EventScope>) -> (HarnessEventSink, HarnessEventS
     (
         HarnessEventSink {
             scope: scope.into(),
-            sender: HostSender::Channel(sender),
+            sender,
             observers: Vec::new(),
             failure: Default::default(),
         },

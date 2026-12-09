@@ -1,0 +1,183 @@
+use anyhow::Result;
+use rusqlite::Connection;
+
+use super::{
+    PendingInboxes, PendingMessage, PendingSource, enqueue, ensure_pending, load_for_recipient,
+    remove,
+};
+
+#[test]
+fn source_and_pending_message_commit_together() -> Result<()> {
+    let mut connection = database()?;
+    let pending = message("source", "parent", b"a completed check result");
+    let exchange_id = connection.query_row(
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
+         VALUES ('parent', 1, 1, 0) RETURNING id",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    connection.execute(
+        "INSERT INTO \"check\" (id, exchange_id, name, state, admitted_at_ms)
+         VALUES ('source', ?1, 'check source', 1, 1)",
+        [exchange_id],
+    )?;
+    let finish_check = |connection: &Connection| {
+        connection.execute(
+            "UPDATE \"check\" SET state = 2, finished_at_ms = 2 WHERE id = 'source'",
+            [],
+        )
+    };
+    let finished_at = |connection: &Connection| {
+        connection.query_row(
+            "SELECT finished_at_ms FROM \"check\" WHERE id = 'source'",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+    };
+
+    connection.execute_batch(
+        "CREATE TEMP TRIGGER reject_pending BEFORE INSERT ON pending_messages
+         BEGIN SELECT RAISE(ABORT, 'reject pending'); END;",
+    )?;
+    let transaction = connection.transaction()?;
+    finish_check(&transaction)?;
+    let error = enqueue(&transaction, &pending).unwrap_err();
+    assert!(error.to_string().contains("reject pending"));
+    transaction.rollback()?;
+    connection.execute("DROP TRIGGER reject_pending", [])?;
+    assert_eq!(finished_at(&connection)?, None);
+    assert!(load_for_recipient(&connection, "parent")?.is_empty());
+
+    connection.execute_batch(
+        "CREATE TEMP TRIGGER reject_source BEFORE UPDATE ON \"check\"
+         BEGIN SELECT RAISE(ABORT, 'reject source'); END;",
+    )?;
+    let transaction = connection.transaction()?;
+    enqueue(&transaction, &pending)?;
+    let error = finish_check(&transaction).unwrap_err();
+    assert!(error.to_string().contains("reject source"));
+    transaction.rollback()?;
+    connection.execute("DROP TRIGGER reject_source", [])?;
+    assert_eq!(finished_at(&connection)?, None);
+    assert!(load_for_recipient(&connection, "parent")?.is_empty());
+
+    let transaction = connection.transaction()?;
+    finish_check(&transaction)?;
+    enqueue(&transaction, &pending)?;
+    transaction.commit()?;
+    assert_eq!(finished_at(&connection)?, Some(2));
+    assert_eq!(load_for_recipient(&connection, "parent")?, [pending]);
+    Ok(())
+}
+
+#[test]
+fn acceptance_deletes_only_the_addressed_pending_message() -> Result<()> {
+    let mut connection = database()?;
+    let first = message("z-first", "parent", b"\x00first\xffsecond");
+    let second = message("a-second", "parent", b"later");
+    let child = message("child", "child", b"assigned prompt");
+    let transaction = connection.transaction()?;
+    for pending in [&first, &child, &second] {
+        enqueue(&transaction, pending)?;
+    }
+    transaction.commit()?;
+
+    let loaded = load_for_recipient(&connection, "parent")?;
+    assert_eq!(loaded, [first, second]);
+    let first = &loaded[0];
+    let transaction = connection.transaction()?;
+    remove(&transaction, "parent", &first.id)?;
+    transaction.rollback()?;
+    assert_eq!(load_for_recipient(&connection, "parent")?, loaded);
+
+    remove(&connection, "child", &first.id)?;
+    assert_eq!(load_for_recipient(&connection, "parent")?, loaded);
+    remove(&connection, "parent", &first.id)?;
+    remove(&connection, "parent", &first.id)?;
+    assert_eq!(load_for_recipient(&connection, "parent")?, &loaded[1..]);
+    assert_eq!(load_for_recipient(&connection, "child")?, [child]);
+    Ok(())
+}
+
+#[test]
+fn enqueue_requires_the_sources_transaction_and_preserves_duplicate_rows() -> Result<()> {
+    let mut connection = database()?;
+    let first = message("local-key", "parent", b"original");
+    let duplicate = message("local-key", "parent", b"replacement");
+    assert!(enqueue(&connection, &first).is_err());
+    assert!(load_for_recipient(&connection, "parent")?.is_empty());
+
+    let transaction = connection.transaction()?;
+    enqueue(&transaction, &first)?;
+    transaction.commit()?;
+    let transaction = connection.transaction()?;
+    assert!(enqueue(&transaction, &duplicate).is_err());
+    transaction.rollback()?;
+    let transaction = connection.transaction()?;
+    ensure_pending(&transaction, &first)?;
+    assert!(ensure_pending(&transaction, &duplicate).is_err());
+    transaction.rollback()?;
+    assert_eq!(load_for_recipient(&connection, "parent")?, [first]);
+    Ok(())
+}
+
+#[test]
+fn replacement_owner_loads_exact_inputs_without_a_live_tool_route() -> Result<()> {
+    use crate::{provider::ProviderInput, storage::PromptId};
+
+    let mut connection = database()?;
+    let owners = PendingInboxes::default();
+    let parent = owners.attach(&connection, "parent", Default::default())?;
+    let input = ProviderInput::from_user_text("admitted steering")
+        .with_authored_prompt_id(Some(PromptId::new(9)?));
+    let pending = PendingMessage::prepare_steering("send".into(), "parent".into(), &input, "27")?;
+    let transaction = connection.transaction()?;
+    enqueue(&transaction, &pending)?;
+    assert!(parent.is_empty());
+    transaction.commit()?;
+    owners.publish(pending);
+    parent.hold_for_tool_confirmation("turn", "tool", vec!["send".into()]);
+    assert_eq!(parent.tool_confirmation_ids("turn", "tool"), ["send"]);
+    assert!(parent.awaits_tool_confirmation("send"));
+    parent.release_tool_confirmation("turn", "tool");
+    assert!(!parent.awaits_tool_confirmation("send"));
+    parent.hold_for_tool_confirmation("turn", "tool", vec!["send".into()]);
+    drop(parent);
+
+    let parent = owners.attach(&connection, "parent", Default::default())?;
+    assert!(!parent.awaits_tool_confirmation("send"));
+    let pending = parent.get("send").expect("committed input reappears");
+    let (restored, source) = pending.decode()?.into_input_and_source()?;
+    assert_eq!(restored, input);
+    assert!(matches!(source, PendingSource::Steering { exchange_id } if exchange_id == "27"));
+
+    let transaction = connection.transaction()?;
+    remove(&transaction, "parent", "send")?;
+    transaction.commit()?;
+    owners.publish_removed("parent", "send");
+    assert!(parent.is_empty());
+    Ok(())
+}
+
+fn database() -> Result<Connection> {
+    let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    connection.execute_batch(include_str!("../schema_v110.sql"))?;
+    for id in ["parent", "child"] {
+        connection.execute(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                                  deleted, created_at_ms, updated_at_ms)
+             VALUES (?1, '.', ?1, 0, 'codex', '{}', 0, 0, 0)",
+            [id],
+        )?;
+    }
+    Ok(connection)
+}
+
+fn message(id: &str, recipient_session_id: &str, payload: &[u8]) -> PendingMessage {
+    PendingMessage {
+        id: id.into(),
+        recipient_session_id: recipient_session_id.into(),
+        payload: payload.into(),
+    }
+}

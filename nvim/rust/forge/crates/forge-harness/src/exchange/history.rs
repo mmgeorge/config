@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 
 use super::{Exchange, ExchangeNode, ExchangeOpening, ToolClock};
-use crate::turn::TurnItem;
 
 /// Borrow the display facts for one durable exchange.
 #[derive(Clone, Copy)]
@@ -57,10 +56,6 @@ impl<'source> ConversationSection<'source> {
         }
     }
 
-    pub(crate) fn created_at_ms(&self) -> i64 {
-        self.exchange.created_at_ms
-    }
-
     pub(crate) fn collection(&self) -> Option<super::ExchangeCollection> {
         self.exchange.collection
     }
@@ -89,26 +84,6 @@ impl<'source> ConversationSection<'source> {
     /// Visit the exchange's admitted turns in request order.
     pub(crate) fn turns(&self) -> Vec<&'source crate::turn::Turn> {
         self.exchange.turn.iter().collect()
-    }
-
-    /// Visit tool rows in their admitted display order.
-    pub(crate) fn tools(
-        &self,
-    ) -> impl Iterator<Item = (&'source crate::turn::Turn, &'source crate::turn::ToolCall)> {
-        let exchange = self.exchange;
-        self.nodes().filter_map(move |node| {
-            let ExchangeNode::TurnContent {
-                turn_id,
-                item: TurnItem::Tool { id },
-                ..
-            } = node
-            else {
-                return None;
-            };
-            exchange
-                .tool_content(turn_id, id)
-                .map(|(_, _, _, tool)| (exchange.turn_by_id(turn_id).expect("indexed turn"), tool))
-        })
     }
 
     /// Visit tools in turn and commentary order as shown by history inspection.

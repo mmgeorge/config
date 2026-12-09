@@ -101,7 +101,7 @@ impl HarnessBroker {
             session_id,
             workspace,
             before,
-            mut execution,
+            execution,
             permit,
             document,
             changed,

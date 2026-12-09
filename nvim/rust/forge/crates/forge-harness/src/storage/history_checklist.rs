@@ -1,6 +1,6 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
-use crate::exchange::{ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange};
+use crate::exchange::{ChecklistSnapshot, Exchange};
 use crate::provider::{ProviderChecklistUpdate, TurnAddress};
 
 /// A historical checklist revision committed under its original running turn.
@@ -20,21 +20,10 @@ impl super::SqliteStore {
         address: &TurnAddress,
         snapshot: &ChecklistSnapshot,
     ) -> Result<()> {
-        let previous_revision = exchange
-            .checklist
-            .as_ref()
-            .map(|snapshot| snapshot.revision);
-        ensure!(
-            snapshot.revision == previous_revision.unwrap_or_default().saturating_add(1),
-            "checklist update does not advance its original revision"
-        );
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        {
-            return self.save_event_checklist_update(exchange, address, snapshot);
-        }
+        self.save_event_checklist_update(exchange, address, snapshot)
     }
 
     /// Resolve an older running turn without hydrating its exchange history.
@@ -43,15 +32,11 @@ impl super::SqliteStore {
         session_id: &str,
         address: &TurnAddress,
         update: &ProviderChecklistUpdate,
-        now_ms: i64,
     ) -> Result<Option<CommittedChecklist>> {
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(session_id) {
+        if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        {
-            return self.save_event_retained_checklist(session_id, address, update, now_ms);
-        }
+        self.save_event_retained_checklist(session_id, address, update)
     }
 }
 
@@ -84,7 +69,7 @@ mod tests {
                 )?
                 .turn_start
                 .context("checklist fixture has no native start")?;
-            assert!(store.save_native_turn_start(exchange, &start)?);
+            assert!(store.save_native_turn_start(exchange, &start, &[])?);
         }
         Ok(())
     }
@@ -106,8 +91,7 @@ mod tests {
             ..Default::default()
         };
         let reject_timing = {
-            "CREATE TEMP TRIGGER reject_checklist_timing BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'exchange_clock_changed'
+            "CREATE TEMP TRIGGER reject_checklist_timing BEFORE UPDATE OF observed_elapsed_ms ON exchange
              BEGIN SELECT RAISE(ABORT,'checklist timing unavailable'); END;"
         };
         store.connection().execute_batch(reject_timing)?;
@@ -125,8 +109,7 @@ mod tests {
             .connection()
             .execute_batch("DROP TRIGGER reject_checklist_timing")?;
         let reject_turn_rewrite = {
-            "CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON session_event
-             WHEN OLD.kind IN ('turn_requested', 'turn_resolved', 'turn_timing')
+            "CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON turn
              BEGIN SELECT RAISE(ABORT,'checklist rewrote its turn'); END;"
         };
         store.connection().execute_batch(reject_turn_rewrite)?;
@@ -134,7 +117,7 @@ mod tests {
         let error = store
             .save_checklist_update(&exchange, &address, &snapshot)
             .unwrap_err();
-        assert!(format!("{error:#}").contains("checklist predecessor"));
+        assert!(format!("{error:#}").contains("checklist predecessor changed"));
         let other = crate::storage::test::indexed_turn_address(&exchange, "99");
         assert!(
             store
@@ -152,7 +135,7 @@ mod tests {
 
     #[test]
     fn tool_admission_and_output_commit_checklist_attribution_atomically() -> Result<()> {
-        use crate::exchange::ChecklistTracker;
+        use crate::exchange::{ChecklistAttribution, ChecklistTracker};
         use forge_provider_api::{
             ChecklistStatus, InspectableArguments, ItemEvent, ItemId, ItemStart,
             ProviderChecklistEntry, ProviderChecklistUpdate, ProviderEvent, TextUpdate,
@@ -217,12 +200,12 @@ mod tests {
             target: target.clone(),
             snapshot: attributed.clone(),
         };
+        let writer = crate::storage::writer::HistoryWriter::for_root(root.path())?;
         let reject_checklist = {
-            "CREATE TEMP TRIGGER refuse_tool_checklist BEFORE INSERT ON session_event
-             WHEN NEW.kind = 'tool_checklist_attributed'
+            "CREATE TEMP TRIGGER refuse_tool_checklist BEFORE UPDATE OF attributed ON checklist_item
              BEGIN SELECT RAISE(ABORT,'tool checklist unavailable'); END;"
         };
-        store.connection().execute_batch(reject_checklist)?;
+        writer.connection()?.execute_batch(reject_checklist)?;
         let error = store
             .save_checklist_tool_admission(&exchange, &admission, &attribution)
             .unwrap_err();
@@ -232,8 +215,8 @@ mod tests {
             .context("original tool owner")?;
         assert!(rejected.tool_history_record(&attribution.call).is_none());
         assert_eq!(rejected.checklist, exchange.checklist);
-        store
-            .connection()
+        writer
+            .connection()?
             .execute_batch("DROP TRIGGER refuse_tool_checklist")?;
         assert!(store.save_checklist_tool_admission(&exchange, &admission, &attribution)?);
         exchange.checklist = Some(attributed.clone());
@@ -262,7 +245,7 @@ mod tests {
             target,
             snapshot: attributed,
         };
-        store.connection().execute_batch(reject_checklist)?;
+        writer.connection()?.execute_batch(reject_checklist)?;
         let error = store
             .save_checklist_tool_append(&exchange, &output, &attribution)
             .unwrap_err();
@@ -276,8 +259,8 @@ mod tests {
         assert_eq!(tool.output.len(), 0);
         assert!(tool.checklist_item_id.is_none());
 
-        store
-            .connection()
+        writer
+            .connection()?
             .execute_batch("DROP TRIGGER refuse_tool_checklist")?;
         store.save_checklist_tool_append(&exchange, &output, &attribution)?;
         let reopened = super::super::SqliteStore::read_only(root.path())?;

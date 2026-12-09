@@ -32,8 +32,6 @@ pub struct InputMessage {
     authored: Option<crate::attachment::PromptDraft>,
     /// Immutable authored prompt allocated by the live queue owner.
     prompt_id: Option<crate::storage::PromptId>,
-    /// Original prompt retained by the canonical queue for a host-created copy.
-    source_prompt: Option<String>,
     /// Typed Harness input for messages Harness produces, such as task entries; `text` is then
     /// its display text. A Status diff request retains its typed context here too.
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
@@ -66,7 +64,6 @@ pub(super) struct DeliveryUndo {
     id: String,
     revision: u64,
     intent: InputIntent,
-    source_prompt: Option<String>,
     state: DeliveryState,
 }
 
@@ -125,23 +122,6 @@ pub enum InputMessageError {
 }
 
 impl InputMessage {
-    /// Restore a user prompt with a fresh owner revision and validated durable delivery evidence.
-    pub(crate) fn restore_prompt(
-        draft: InputDraft,
-        revision: u64,
-        turn: Option<Box<forge_provider_api::forge::TurnInput>>,
-        delivery: InputDelivery,
-        route: Option<InputRoute>,
-        receipt: Option<SubmissionId>,
-        error: Option<String>,
-    ) -> Result<Self, InputMessageError> {
-        let mut message = Self::queued(draft);
-        message.revision = revision;
-        message.turn = turn;
-        message.state = DeliveryState::validate(delivery, route, None, receipt, error)?;
-        Ok(message)
-    }
-
     /// Create new unsent content without accepting caller-supplied delivery metadata.
     pub(crate) fn queued(draft: InputDraft) -> Self {
         let InputDraft {
@@ -162,7 +142,6 @@ impl InputMessage {
             intent,
             authored: None,
             prompt_id: None,
-            source_prompt: None,
             turn: None,
             state: DeliveryState::Queued { reservation: None },
         }
@@ -252,7 +231,6 @@ impl InputMessage {
             id: self.id.clone(),
             revision: self.revision,
             intent: self.intent.clone(),
-            source_prompt: self.source_prompt.clone(),
             state: self.state.clone(),
         }
     }
@@ -261,22 +239,7 @@ impl InputMessage {
         self.id = prior.id;
         self.revision = prior.revision;
         self.intent = prior.intent;
-        self.source_prompt = prior.source_prompt;
         self.state = prior.state;
-    }
-
-    /// Permit unsuccessful check evidence through the check-running input gate.
-    pub(crate) fn reports_check_failure(&self) -> bool {
-        matches!(self.purpose, InputPurpose::CheckResult { .. })
-            && self.turn().is_some_and(|input| {
-                input.check_results().any(|result| {
-                    matches!(
-                        result.state,
-                        forge_provider_api::forge::CheckResultState::Failed
-                            | forge_provider_api::forge::CheckResultState::Blocked
-                    )
-                })
-            })
     }
 
     /// Admit a direct user prompt alongside a running check.
@@ -349,7 +312,6 @@ impl InputMessage {
             intent: _,
             authored: _,
             prompt_id,
-            source_prompt,
             turn,
             state: _,
         } = self;
@@ -363,7 +325,6 @@ impl InputMessage {
             intent: InputIntent::Queue,
             authored: None,
             prompt_id: *prompt_id,
-            source_prompt: Some(source_prompt.clone().unwrap_or_else(|| self.id.clone())),
             turn: turn.clone(),
             state: DeliveryState::Failed {
                 route: None,
@@ -372,11 +333,6 @@ impl InputMessage {
                 error: reason.into(),
             },
         }
-    }
-
-    /// Access canonical source attribution for a copy made during Stop.
-    pub(crate) fn source_prompt(&self) -> Option<&str> {
-        self.source_prompt.as_deref()
     }
 
     /// A Stop receipt can be recovered explicitly while later prompts remain eligible.
@@ -397,7 +353,6 @@ impl InputMessage {
             intent,
             authored: _,
             prompt_id: _,
-            source_prompt: _,
             turn: _,
             state: _,
         } = self;
@@ -583,7 +538,6 @@ impl TryFrom<InputRecord> for InputMessage {
             intent,
             authored,
             prompt_id: None,
-            source_prompt: None,
             turn,
             state,
         })

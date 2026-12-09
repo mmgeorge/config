@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -77,9 +77,9 @@ pub struct CheckSupervisor {
     pub(crate) data_root: PathBuf,
     pub(crate) workspace: PathBuf,
     pub(crate) root: PathBuf,
-    pub(super) result_sources: super::owner::CheckResultSources,
     presentation: Arc<Mutex<SessionPresentation>>,
     state: Mutex<CheckStateStore>,
+    history_writer: OnceLock<crate::storage::writer::HistoryWriter>,
 
     notification: OnceLock<CheckNotification>,
     owner: OnceLock<super::owner::CheckOwnerSender>,
@@ -104,11 +104,14 @@ struct CheckStateStore {
     queued: Vec<super::CheckActivity>,
     task: BTreeMap<String, tokio::task::JoinHandle<()>>,
     notified: std::collections::BTreeSet<String>,
+    stopped_runs: BTreeSet<String>,
+    stopped_exchanges: BTreeSet<String>,
+    owed_checks: BTreeMap<String, Vec<String>>,
 }
 
 struct ActiveCheck {
     cancellation: Arc<CheckCancellation>,
-    retired: bool,
+    tool_admitted: bool,
 }
 
 impl CheckStateStore {
@@ -116,7 +119,7 @@ impl CheckStateStore {
         let mut active: Vec<_> = self
             .active
             .iter()
-            .filter(|(_, active)| !active.retired)
+            .filter(|(_, active)| !active.cancellation.is_retired())
             .filter_map(|(id, _)| self.records.get(id).map(Arc::as_ref))
             .collect();
         active.sort_unstable_by(|left, right| {
@@ -149,6 +152,7 @@ impl CheckStateStore {
 struct AdmittedCheckRun {
     run: PreparedCheckRun,
     initial: Arc<CheckRun>,
+    tool_admitted: bool,
     cancellation: Arc<CheckCancellation>,
     deadline: Option<CheckDeadline>,
     planned_inputs: Option<super::discovery::DiscoveryInputs>,
@@ -159,10 +163,20 @@ struct AdmittedCheckRun {
 #[derive(Default)]
 pub(super) struct CheckCancellation {
     requested: Arc<AtomicBool>,
+    retired: AtomicBool,
     changed: tokio::sync::Notify,
 }
 
 impl CheckCancellation {
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.cancel();
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     fn cancel(&self) {
         self.requested.store(true, Ordering::Release);
         self.changed.notify_waiters();
@@ -190,7 +204,6 @@ impl CheckCancellation {
         };
         tokio::select! { _ = local => {}, _ = external => {} }
     }
-
 }
 
 struct CheckProcess {
@@ -272,16 +285,26 @@ impl CheckSupervisor {
             .capture_timeline_owner(&self.session_id, exchange_id)
     }
 
-    fn validate_owner(&self, owner: &crate::timeline::TimelineOwner) -> Result<()> {
+    /// Authorize the check destination and report whether its exchange is resident.
+    pub(super) fn validate_owner(&self, owner: &crate::timeline::TimelineOwner) -> Result<bool> {
         ensure!(
             owner.session_id() == self.session_id,
             "check ownership crosses sessions"
         );
+        let resident = self
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+            .validate_live_check_owner(owner)?;
+        if resident {
+            return Ok(true);
+        }
         crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?
-            .validate_timeline_owner(owner)
+            .validate_timeline_owner(owner)?;
+        Ok(false)
     }
 
-    /// Reopens current-format history and marks detached execution interrupted without replaying commands.
+    /// Open check history after the session owner has settled detached exchange work.
     pub fn open(
         scope: CheckSupervisorContext,
         presentation: Arc<Mutex<SessionPresentation>>,
@@ -295,13 +318,15 @@ impl CheckSupervisor {
         } = scope;
         std::fs::create_dir_all(&root)?;
         let mut state = CheckStateStore::default();
-        for mut run in Self::retained_history(&data_root, &root, &session_id)? {
+        let (history, stopped) = Self::retained_history(&data_root, &root, &session_id)?;
+        state.stopped_runs.extend(stopped);
+        for mut run in history {
             ensure!(
                 run.owner.session_id() == session_id,
                 "saved check ownership crosses sessions"
             );
             let path = root.join(&run.id).join("record.json");
-            if run.completed_at_ms.is_none() {
+            if run.completed_at_ms.is_none() && run.owner.exchange_id().is_none() {
                 run.state = CheckState::Interrupted;
                 for check in &mut run.commands {
                     if check.state == CheckState::Running {
@@ -314,7 +339,7 @@ impl CheckSupervisor {
                     "Checks interrupted: previous process detached".into(),
                 );
                 run.completed_at_ms = Some(now_ms());
-                persist_record(&data_root, &path, &run)?;
+                write_record(&path, &run)?;
             }
             state.record(Arc::new(run));
         }
@@ -323,9 +348,9 @@ impl CheckSupervisor {
             data_root,
             workspace,
             root,
-            result_sources: Default::default(),
             presentation,
             state: Mutex::new(state),
+            history_writer: OnceLock::new(),
             notification: OnceLock::new(),
             owner: OnceLock::new(),
             trace,
@@ -369,12 +394,19 @@ impl CheckSupervisor {
     }
 
     /// Read check history from the backend that owns the session.
-    fn retained_history(data_root: &Path, root: &Path, session_id: &str) -> Result<Vec<CheckRun>> {
+    fn retained_history(
+        data_root: &Path,
+        root: &Path,
+        session_id: &str,
+    ) -> Result<(Vec<CheckRun>, Vec<String>)> {
         if !crate::storage::state::database(data_root).exists() {
-            return Self::saved_history(root);
+            return Ok((Self::saved_history(root)?, Vec::new()));
         }
         let store = crate::storage::HistoryReader::current(data_root)?;
-        Self::history_for_store(&store, root, session_id)
+        Ok((
+            Self::history_for_store(&store, root, session_id)?,
+            store.retired_event_check_results(session_id)?,
+        ))
     }
 
     /// Read check history through the same validated backend as the session view.
@@ -569,18 +601,101 @@ impl CheckSupervisor {
         Ok(true)
     }
 
-    /// Retire every active run while retaining its process and history.
-    pub(crate) fn retire_active(&self) -> Result<()> {
+    /// Commit Stop before retiring the addressed check work or allowing another check write.
+    pub(crate) fn commit_exchange_stop(
+        &self,
+        exchange_id: &str,
+        inbox: &crate::storage::pending_messages::PendingInbox,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
-        for active in state.active.values_mut() {
-            active.retired = true;
-            active.cancellation.cancel();
+        let pending = inbox.pending_check_results(exchange_id);
+        commit()?;
+        let CheckStateStore {
+            active,
+            records,
+            stopped_runs,
+            stopped_exchanges,
+            queued,
+            ..
+        } = &mut *state;
+        stopped_exchanges.insert(exchange_id.to_owned());
+        stopped_runs.extend(pending.into_iter().map(|(_, run_id)| run_id));
+        for (id, active) in active {
+            if !records
+                .get(id)
+                .is_some_and(|run| run.owner.exchange_id() == Some(exchange_id))
+            {
+                continue;
+            }
+            active.cancellation.retire();
+            if active.tool_admitted {
+                stopped_runs.insert(id.clone());
+            }
         }
-        state.queued.clear();
+        queued.retain(|activity| !stopped_runs.contains(&activity.run_id));
         Ok(())
+    }
+
+    /// List check results unavailable after a user Stop.
+    pub(super) fn retired_runs(&self) -> Result<Vec<String>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+            .stopped_runs
+            .iter()
+            .cloned()
+            .collect())
+    }
+
+    /// Get the original check obligations for an exchange from its running work and inbox.
+    pub(crate) fn pending_exchange_check_ids(&self, exchange_id: &str) -> Result<Vec<String>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        let CheckStateStore {
+            active,
+            owed_checks,
+            ..
+        } = &mut *state;
+        let writer = if let Some(writer) = self.history_writer.get() {
+            writer
+        } else {
+            let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
+            self.history_writer.get_or_init(|| writer)
+        };
+        let mut result = Vec::new();
+        if let Some(run_ids) = owed_checks.get_mut(exchange_id) {
+            run_ids.retain(|id| active.contains_key(id));
+            result.extend(
+                run_ids
+                    .iter()
+                    .filter(|id| {
+                        active
+                            .get(*id)
+                            .is_some_and(|check| !check.cancellation.is_retired())
+                    })
+                    .cloned(),
+            );
+            if run_ids.is_empty() {
+                owed_checks.remove(exchange_id);
+            }
+        }
+        if let Some(inbox) = writer.pending(&self.session_id) {
+            let active_ids: BTreeSet<_> = result.iter().cloned().collect();
+            result.extend(
+                inbox
+                    .pending_complete_check_ids(exchange_id)
+                    .into_iter()
+                    .filter(|id| !active_ids.contains(id)),
+            );
+        }
+        Ok(result)
     }
 
     /// Cancel all currently owned workers and capture the IDs to wait for during Stop.
@@ -632,7 +747,8 @@ impl CheckSupervisor {
         self.prepare_selection(snapshot, admission, false)
     }
 
-    /// Prepare plan invocations in authored order, including repeated use of one definition.
+    /// Build fixture invocations in authored order using production plan selection.
+    #[cfg(test)]
     pub(crate) fn prepare_explicit_plan(
         &self,
         snapshot: ConfigSnapshot,
@@ -1060,7 +1176,7 @@ impl CheckSupervisor {
 
     /// Retain an accepted tool check before its workspace reservation can be acquired.
     pub(super) fn queue_tool(&self, run: &PreparedCheckRun, receipt: &[u8]) -> Result<()> {
-        self.validate_owner(&run.owner)?;
+        let resident = self.validate_owner(&run.owner)?;
         let mut pending = run.clone().into_record();
         pending.state = CheckState::Pending;
         pending
@@ -1073,15 +1189,31 @@ impl CheckSupervisor {
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
         ensure!(!state.records.contains_key(&run.id), "duplicate check run");
-        if !persist_event_record(&self.data_root, &pending, Some(receipt))? {
+        ensure!(
+            run.owner
+                .exchange_id()
+                .is_none_or(|id| !state.stopped_exchanges.contains(id)),
+            "check owner was stopped before admission"
+        );
+        if resident {
+            crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?
+                .admit_live_check(&pending, Some(receipt))?;
+        } else if !persist_event_record(&self.data_root, &pending, Some(receipt))? {
             write_record(&path, &pending)?;
+        }
+        if let Some(exchange_id) = pending.owner.exchange_id() {
+            state
+                .owed_checks
+                .entry(exchange_id.to_owned())
+                .or_default()
+                .push(pending.id.clone());
         }
         state.record(Arc::new(pending));
         state.active.insert(
             run.id.clone(),
             ActiveCheck {
                 cancellation: Arc::default(),
-                retired: false,
+                tool_admitted: true,
             },
         );
         drop(state);
@@ -1134,10 +1266,19 @@ impl CheckSupervisor {
         run.lifecycle
             .retain(|event| !matches!(event.kind, CheckEventKind::Started));
         run.record(kind, None, message);
-        let saved = persist_record(
-            &self.data_root,
+        let cancellation = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+            .active
+            .get(&run.id)
+            .map(|active| Arc::clone(&active.cancellation))
+            .context("queued check lost ownership before collection")?;
+        let saved = self.persist_collected_run(
             &self.root.join(&run.id).join("record.json"),
             &run,
+            &cancellation,
+            true,
         );
         if let Err(error) = &saved {
             run.state = CheckState::ExecutionError;
@@ -1157,7 +1298,7 @@ impl CheckSupervisor {
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
     ) -> Result<AdmittedCheckRun> {
-        self.validate_owner(&run.owner)?;
+        let resident = self.validate_owner(&run.owner)?;
         let deadline = match deadline {
             Some(deadline) => {
                 ensure!(
@@ -1203,6 +1344,12 @@ impl CheckSupervisor {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        ensure!(
+            run.owner
+                .exchange_id()
+                .is_none_or(|id| !state.stopped_exchanges.contains(id)),
+            "check owner was stopped before admission"
+        );
         let queued = state
             .records
             .get(&run.id)
@@ -1221,7 +1368,10 @@ impl CheckSupervisor {
                 .active
                 .get(&run.id)
                 .context("queued check lost ownership")?;
-            ensure!(!active.retired, "queued check was retired before launch");
+            ensure!(
+                !active.cancellation.is_retired(),
+                "queued check was retired before launch"
+            );
             if let Some(started) = run
                 .lifecycle
                 .iter_mut()
@@ -1234,18 +1384,28 @@ impl CheckSupervisor {
             Arc::default()
         };
         let initial = Arc::new(run.clone().into_record());
-        persist_event_record(&self.data_root, &initial, None)?;
+        if resident {
+            let mut store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
+            if queued {
+                store.start_live_check(&initial)?;
+            } else {
+                store.admit_live_check(&initial, None)?;
+            }
+        } else {
+            persist_event_record(&self.data_root, &initial, None)?;
+        }
         state.record(Arc::clone(&initial));
         state.active.insert(
             run.id.clone(),
             ActiveCheck {
                 cancellation: Arc::clone(&cancelled),
-                retired: false,
+                tool_admitted: queued,
             },
         );
         Ok(AdmittedCheckRun {
             run,
             initial,
+            tool_admitted: queued,
             cancellation: cancelled,
             deadline,
             planned_inputs,
@@ -1263,6 +1423,7 @@ impl CheckSupervisor {
         let AdmittedCheckRun {
             mut run,
             initial,
+            tool_admitted,
             cancellation: cancelled,
             deadline,
             planned_inputs,
@@ -1270,15 +1431,23 @@ impl CheckSupervisor {
             _workspace,
         } = admitted;
         let path = self.root.join(&run.id).join("record.json");
-        let root = self.data_root.clone();
-        let publication =
-            CheckPublication::with_writer(path.clone(), initial, move |run| {
-                if run.completed_at_ms.is_some() {
-                    persist_record(&root, &path, run)
-                } else {
-                    write_record(&path, run)
-                }
-            });
+        let supervisor = Arc::clone(self);
+        let write_cancellation = Arc::clone(&cancelled);
+        let saved_progress = Mutex::new((0, BTreeSet::new()));
+        let publication = CheckPublication::with_writer(path.clone(), initial, move |run| {
+            if run.completed_at_ms.is_some() {
+                supervisor.persist_collected_run(&path, run, &write_cancellation, tool_admitted)
+            } else if run.owner.exchange_id().is_none() {
+                write_record(&path, run)
+            } else {
+                supervisor.persist_check_report(
+                    run,
+                    &write_cancellation,
+                    tool_admitted,
+                    &saved_progress,
+                )
+            }
+        });
         let process_owner = _workspace.process_owner();
         use futures_util::FutureExt;
         let result = std::panic::AssertUnwindSafe(self.run_inner(
@@ -1375,6 +1544,106 @@ impl CheckSupervisor {
             return Err(error);
         }
         Ok(terminal.as_ref().clone())
+    }
+
+    fn persist_collected_run(
+        &self,
+        path: &Path,
+        run: &CheckRun,
+        cancellation: &CheckCancellation,
+        tool_admitted: bool,
+    ) -> Result<()> {
+        let Some(exchange_id) = run.owner.exchange_id() else {
+            return write_record(path, run);
+        };
+        let resident = self
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+            .owns_live_exchange(exchange_id);
+        let _state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
+        writer.exclusive(|store| {
+            // Stop holds the same state lock through commit and retirement.
+            let pending = if cancellation.is_retired() {
+                store.finish_retired_check(run)?;
+                Vec::new()
+            } else if resident {
+                store.finish_live_check(run, tool_admitted)?
+            } else {
+                store
+                    .event_check_write(run, None)?
+                    .context("check has no saved exchange owner")?
+            };
+            for message in pending {
+                writer.publish_pending(message);
+            }
+            Ok(())
+        })?
+    }
+
+    fn persist_check_report(
+        &self,
+        run: &CheckRun,
+        cancellation: &CheckCancellation,
+        tool_admitted: bool,
+        saved_progress: &Mutex<(usize, BTreeSet<String>)>,
+    ) -> Result<()> {
+        use super::completion::{definition_id, has_reportable_failure};
+        let mut saved = saved_progress
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check reports lock poisoned"))?;
+        let collected = run
+            .commands
+            .iter()
+            .filter(|command| command.selected && command.completed_at_ms.is_some())
+            .count();
+        if collected <= saved.0 {
+            return Ok(());
+        }
+        let commands: Vec<_> = run
+            .commands
+            .iter()
+            .filter(|command| {
+                tool_admitted
+                    && has_reportable_failure(command)
+                    && !saved.1.contains(definition_id(command))
+            })
+            .cloned()
+            .collect();
+        let partial = (!commands.is_empty()).then(|| {
+            let mut partial = run.clone();
+            partial.commands = commands;
+            partial.state = CheckState::Failed;
+            partial
+        });
+        let _state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
+        writer.exclusive(|store| {
+            if cancellation.is_retired() {
+                return Ok(());
+            }
+            if let Some(message) = store.report_live_check_progress(run, partial.as_ref())? {
+                if let Some(partial) = &partial {
+                    saved.1.extend(
+                        partial
+                            .commands
+                            .iter()
+                            .map(definition_id)
+                            .map(str::to_owned),
+                    );
+                }
+                writer.publish_pending(message);
+            }
+            saved.0 = collected;
+            Ok(())
+        })?
     }
 
     async fn run_inner(
@@ -2488,7 +2757,7 @@ impl CheckSupervisor {
             && state
                 .active
                 .get(&run.id)
-                .is_some_and(|active| active.retired)
+                .is_some_and(|active| active.cancellation.is_retired())
         {
             drop(state);
             self.changed.notify_waiters();
@@ -2498,18 +2767,21 @@ impl CheckSupervisor {
             state.active.remove(&run.id);
         }
         let activity = state.check_status();
-        let store = (run.state != CheckState::Running
-            && run.owner.exchange_id().is_some()
-            && crate::storage::state::database(&self.data_root).exists())
-        .then(|| crate::storage::HistoryReader::current(&self.data_root))
-        .transpose()?;
         let mut presentation = self
             .presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?;
-        let patch = match store.as_deref() {
-            Some(store) => presentation.update_committed_checks(store, run, activity)?,
-            None => presentation.update_checks(run, activity)?,
+        let needs_saved_owner = run.state != CheckState::Running
+            && run
+                .owner
+                .exchange_id()
+                .is_some_and(|id| !presentation.owns_live_exchange(id))
+            && crate::storage::state::database(&self.data_root).exists();
+        let patch = if needs_saved_owner {
+            let store = crate::storage::HistoryReader::current(&self.data_root)?;
+            presentation.update_committed_checks(&store, run, activity)?
+        } else {
+            presentation.update_checks(run, activity)?
         };
         drop(presentation);
         let error = run
@@ -2743,7 +3015,16 @@ fn persist_event_record(root: &Path, run: &CheckRun, tool_receipt: Option<&[u8]>
     if run.owner.exchange_id().is_none() {
         return Ok(false);
     }
-    crate::storage::writer::HistoryWriter::lease_for(root)?.event_check_write(run, tool_receipt)
+    let writer = crate::storage::writer::HistoryWriter::for_root(root)?;
+    writer.exclusive(|store| {
+        let Some(pending) = store.event_check_write(run, tool_receipt)? else {
+            return Ok(false);
+        };
+        for message in pending {
+            writer.publish_pending(message);
+        }
+        Ok(true)
+    })?
 }
 
 fn persist_record(root: &Path, path: &Path, run: &CheckRun) -> Result<()> {
@@ -2796,6 +3077,64 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+
+    /// Admit an exchange-owned tool check and let the caller deliver its collected result.
+    pub(crate) fn hold_tool_check(
+        runner: Arc<CheckSupervisor>,
+        exchange: &crate::exchange::Exchange,
+        scope: &crate::provider::InvocationScope,
+        run_id: &str,
+    ) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let snapshot = ConfigSnapshot {
+            digest: "held-tool-check".into(),
+            config: super::super::CheckConfig {
+                version: 1,
+                definitions: Vec::new(),
+            },
+            helper_digest: BTreeMap::new(),
+            explicit: None,
+        };
+        let mut run = runner.prepare_plan(
+            snapshot,
+            CheckAdmission {
+                owner: crate::timeline::TimelineOwner::exchange(exchange),
+                request: RunRequest::default(),
+                overrides: BTreeMap::new(),
+                task_overrides: Default::default(),
+                inventory: super::super::ChangeInventory::Untracked,
+                shell: crate::session::CheckShell::System,
+                trigger: "Held tool check".into(),
+                task_id: None,
+                revision: 0,
+            },
+        )?;
+        run.id = run_id.to_owned();
+        let receipt = serde_json::json!({
+            "scope":scope, "call_id":run_id, "request":RunRequest::default(),
+            "run_id":run_id, "state":"admitted"
+        });
+        runner.queue_tool(&run, &crate::codec::to_vec(&receipt)?)?;
+        let cancellation = runner
+            .state
+            .lock()
+            .expect("check fixture state lock")
+            .active
+            .get(run_id)
+            .map(|active| Arc::clone(&active.cancellation))
+            .context("missing fixture check")?;
+        Ok(move || {
+            let mut result = run.into_record();
+            result.state = CheckState::Passed;
+            result.completed_at_ms = Some(result.started_at_ms.saturating_add(1));
+            runner.persist_collected_run(
+                &runner.root.join(&result.id).join("record.json"),
+                &result,
+                &cancellation,
+                true,
+            )?;
+            runner.update(&Arc::new(result), None)
+        })
+    }
 
     /// Admit a verification run and let the caller deliver its completion without running a command.
     pub(crate) fn hold_verification(
@@ -2862,9 +3201,10 @@ mod tests {
                 ActiveCheck {
                     cancellation: Arc::new(CheckCancellation {
                         requested: Arc::new(AtomicBool::new(false)),
+                        retired: AtomicBool::new(false),
                         changed: Default::default(),
                     }),
-                    retired: false,
+                    tool_admitted: false,
                 },
             );
             Ok(())
@@ -2896,5 +3236,4 @@ mod tests {
         assert_eq!(status.running.len(), 3);
         Ok(())
     }
-
 }

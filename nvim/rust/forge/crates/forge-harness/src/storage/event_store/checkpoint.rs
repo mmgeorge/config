@@ -2,7 +2,11 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{checkpoint::CheckpointRecord, exchange::Exchange, storage::objects::ObjectStore};
+use crate::{
+    checkpoint::CheckpointRecord,
+    exchange::{Exchange, ExchangeState},
+    storage::objects::ObjectStore,
+};
 
 use super::{artifact, exchange::ExchangeOwner};
 
@@ -12,17 +16,6 @@ use super::{artifact, exchange::ExchangeOwner};
 pub(crate) enum Role {
     Initial,
     Closing,
-}
-
-/// Reference a retained checkpoint under one exchange boundary.
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Capture {
-    role: Role,
-    checkpoint_id: String,
-    #[serde(default)]
-    check_owner: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    edits: Option<EditsSummary>,
 }
 
 /// Describe the display result of comparing the retained workspace boundaries.
@@ -114,106 +107,6 @@ impl IndexedCheckpointDiff {
     }
 }
 
-/// Read the captured display summary without loading a manifest or workspace file.
-pub(super) fn visible_edits(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    cutoff: i64,
-) -> Result<Option<(EditsSummary, IndexedCheckpointDiff)>> {
-    let Some(capture) = closing_in_cycle(connection, owner, cutoff)? else {
-        return Ok(None);
-    };
-    let Some(summary) = capture.edits else {
-        return Ok(None);
-    };
-    let before = find(connection, owner, Role::Initial, capture.event_id)?
-        .context("saved comparison has no original baseline")?;
-    Ok(Some((
-        summary,
-        IndexedCheckpointDiff::new(
-            owner.session_id,
-            before.checkpoint_id,
-            capture.checkpoint_id,
-        ),
-    )))
-}
-
-/// Give the consumer the retained manifest identity and the event that pins it.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct CapturedCheckpoint {
-    pub(super) event_id: i64,
-    pub(super) checkpoint_id: String,
-    /// Scope that owns check change attribution starting at this baseline.
-    pub(super) check_owner: Option<String>,
-    pub(super) edits: Option<EditsSummary>,
-}
-
-/// Capture a reference from an exchange to an existing manifest in the caller's transaction.
-///
-/// An exact retry returns the original capture. Roll back the transaction on any error.
-pub(super) fn capture(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    role: Role,
-    checkpoint_id: &str,
-    occurred_at_ms: i64,
-) -> Result<i64> {
-    capture_reference(
-        connection,
-        owner,
-        Capture {
-            role,
-            checkpoint_id: checkpoint_id.to_owned(),
-            check_owner: None,
-            edits: None,
-        },
-        occurred_at_ms,
-    )
-}
-
-fn capture_reference(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    capture: Capture,
-    occurred_at_ms: i64,
-) -> Result<i64> {
-    ensure!(
-        !connection.is_autocommit(),
-        "checkpoint capture requires a transaction"
-    );
-    let previous = match capture.role {
-        Role::Initial => find(connection, owner, Role::Initial, i64::MAX)?,
-        Role::Closing => closing_in_cycle(connection, owner, i64::MAX)?,
-    };
-    if let Some(previous) = previous {
-        ensure!(
-            previous.checkpoint_id == capture.checkpoint_id
-                && previous.check_owner == capture.check_owner
-                && previous.edits == capture.edits,
-            "exchange already captured another {:?} checkpoint",
-            capture.role
-        );
-        return Ok(previous.event_id);
-    }
-    ensure!(
-        crate::exchange::ExchangeOutcome::try_from(owner.state(connection)?).is_err(),
-        "cannot add a checkpoint to a closed exchange"
-    );
-    artifact::checkpoint_manifest(connection, &capture.checkpoint_id)?.with_context(|| {
-        format!(
-            "checkpoint {} has no retained manifest",
-            capture.checkpoint_id
-        )
-    })?;
-    let details = serde_json::to_string(&capture)?;
-    Ok(connection.query_row(
-        "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms, details)
-         VALUES (?1, ?2, 'checkpoint_captured', ?3, ?4) RETURNING event_id",
-        params![owner.session_id, owner.exchange_id, occurred_at_ms, details],
-        |row| row.get(0),
-    )?)
-}
-
 /// Publish the initial checkpoint with the check scope before opening the tool gate.
 pub(in crate::storage) fn capture_initial(
     connection: &Connection,
@@ -224,7 +117,7 @@ pub(in crate::storage) fn capture_initial(
 ) -> Result<String> {
     let owner = validate_owner(connection, exchange, checkpoint)?;
     ensure!(
-        owner.state(connection)? == exchange.state()
+        !exchange.is_finished()
             && exchange.checkpoint_after.is_none()
             && exchange
                 .check_owner
@@ -236,10 +129,6 @@ pub(in crate::storage) fn capture_initial(
         !check_owner.trim().is_empty(),
         "initial checkpoint has no check scope"
     );
-    ensure!(
-        find(connection, owner, Role::Closing, i64::MAX)?.is_none(),
-        "initial checkpoint crosses the closing boundary"
-    );
     let id = artifact::checkpoint_put(connection, objects, checkpoint)?;
     ensure!(
         exchange
@@ -248,18 +137,30 @@ pub(in crate::storage) fn capture_initial(
             .is_none_or(|expected| expected == id),
         "initial checkpoint changed the exchange baseline"
     );
-    capture_reference(
-        connection,
-        owner,
-        Capture {
-            role: Role::Initial,
-            checkpoint_id: id.clone(),
-            check_owner: Some(check_owner.to_owned()),
-            edits: None,
-        },
-        checkpoint.created_at_ms,
+    let updated = connection.execute(
+        "UPDATE exchange SET baseline_checkpoint_id = ?3, check_owner = ?4
+         WHERE session_id = ?1 AND id = ?2 AND state IN (?5, ?6)
+           AND retracted_at_ms IS NULL AND close_intent_json IS NULL AND closing_checkpoint_id IS NULL
+           AND (baseline_checkpoint_id IS NULL OR (baseline_checkpoint_id = ?3 AND check_owner = ?4))",
+        params![
+            owner.session_id,
+            super::admission::row_id(owner.exchange_id)?,
+            id,
+            check_owner,
+            super::state_code::StateCode(ExchangeState::Queued),
+            super::state_code::StateCode(ExchangeState::Running),
+        ],
     )?;
+    ensure!(
+        updated == 1,
+        "initial checkpoint conflicts with the committed owner or baseline"
+    );
     Ok(id)
+}
+
+pub(in crate::storage) enum ClosingCapture {
+    Prepared,
+    AlreadyCommitted,
 }
 
 /// Publish the final capture in the transaction about to close the exchange.
@@ -273,86 +174,64 @@ pub(in crate::storage) fn capture_final(
     checkpoint: &CheckpointRecord,
     previous_before: Option<&str>,
     previous_after: Option<&str>,
-    edits: Option<EditsSummary>,
-) -> Result<i64> {
+) -> Result<ClosingCapture> {
     let owner = validate_owner(connection, exchange, checkpoint)?;
     ensure!(
-        exchange.is_finished(),
-        "closing checkpoint requires a terminal exchange view"
+        exchange.is_finished() && previous_after.is_none(),
+        "closing checkpoint requires an unsettled exchange and terminal evidence"
     );
     let id = artifact::checkpoint_put(connection, objects, checkpoint)?;
+    let expected_baseline = previous_before.unwrap_or(&id);
     ensure!(
-        exchange.checkpoint_after.as_deref() == Some(id.as_str()),
-        "closing checkpoint identity changed"
+        exchange.checkpoint_after.as_deref() == Some(id.as_str())
+            && exchange.checkpoint_before.as_deref() == Some(expected_baseline)
+            && (previous_before.is_some()
+                || exchange.state() != crate::exchange::ExchangeState::Complete),
+        "closing checkpoint lost its initial capture"
     );
-    let baseline = find(connection, owner, Role::Initial, i64::MAX)?;
-    let closing = closing_in_cycle(connection, owner, i64::MAX)?;
-    if let Some(closing) = closing {
-        ensure!(
-            closing.checkpoint_id == id
-                && edits
-                    .as_ref()
-                    .is_none_or(|summary| closing.edits.as_ref() == Some(summary))
-                && baseline
-                    .as_ref()
-                    .map(|capture| capture.checkpoint_id.as_str())
-                    == exchange.checkpoint_before.as_deref(),
-            "checkpoint settlement conflicts with the committed boundaries"
-        );
-        return Ok(closing.event_id);
-    }
-    ensure!(
-        previous_after.is_none(),
-        "closing checkpoint lost its previous capture"
-    );
-    if let Some(baseline) = baseline {
-        ensure!(
-            previous_before == Some(baseline.checkpoint_id.as_str())
-                && exchange.checkpoint_before.as_deref() == previous_before
-                && baseline.check_owner == exchange.check_owner,
-            "closing checkpoint lost its initial capture"
-        );
-    } else {
-        ensure!(
-            previous_before.is_none()
-                && exchange.checkpoint_before.as_deref() == Some(id.as_str())
-                && exchange.state() != crate::exchange::ExchangeState::Complete,
-            "closing checkpoint has no admitted baseline"
-        );
-        capture_reference(
-            connection,
-            owner,
-            Capture {
-                role: Role::Initial,
-                checkpoint_id: id.clone(),
-                check_owner: exchange.check_owner.clone(),
-                edits: None,
-            },
-            checkpoint.created_at_ms,
-        )?;
-    }
-    capture_reference(
-        connection,
-        owner,
-        Capture {
-            role: Role::Closing,
-            checkpoint_id: id,
-            check_owner: None,
-            edits,
-        },
-        checkpoint.created_at_ms,
-    )
-}
 
-/// Seek the closing capture of the cycle visible through the cutoff.
-pub(super) fn closing_in_cycle(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    cutoff: i64,
-) -> Result<Option<CapturedCheckpoint>> {
-    let continued = owner.continuation_start(connection, cutoff)?;
-    Ok(find(connection, owner, Role::Closing, cutoff)?
-        .filter(|capture| continued.is_none_or(|start| capture.event_id > start)))
+    // A cancelled or failed pre-submission exchange can use one snapshot for both boundaries.
+    let updated = connection.execute(
+        "UPDATE exchange SET baseline_checkpoint_id = ?3
+         WHERE session_id = ?1 AND id = ?2 AND baseline_checkpoint_id IS ?4
+           AND check_owner IS ?5 AND closing_checkpoint_id IS NULL",
+        params![
+            owner.session_id,
+            super::admission::row_id(owner.exchange_id)?,
+            expected_baseline,
+            previous_before,
+            exchange.check_owner,
+        ],
+    )?;
+    if updated == 1 {
+        return Ok(ClosingCapture::Prepared);
+    }
+    let completed_at_ms = exchange
+        .completed_at_ms()
+        .context("closing capture has no completion time")?;
+    let existing = connection
+        .query_row(
+            "SELECT 1 FROM exchange
+         WHERE session_id = ?1 AND id = ?2 AND baseline_checkpoint_id = ?3
+           AND closing_checkpoint_id = ?4 AND check_owner IS ?5
+           AND state = ?6 AND closed_at_ms = ?7 AND close_intent_json IS NULL",
+            params![
+                owner.session_id,
+                super::admission::row_id(owner.exchange_id)?,
+                expected_baseline,
+                id,
+                exchange.check_owner,
+                super::state_code::StateCode(exchange.state()),
+                completed_at_ms,
+            ],
+            |_| Ok(()),
+        )
+        .optional()?;
+    ensure!(
+        existing.is_some(),
+        "closing checkpoint lost its committed baseline"
+    );
+    Ok(ClosingCapture::AlreadyCommitted)
 }
 
 /// Read the exact exchange capture used by the broker's current checkpoint pointer.
@@ -367,14 +246,29 @@ pub(in crate::storage) fn load_for_exchange(
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
-    let manifest = load(connection, objects, owner, role, i64::MAX)?;
-    if let Some(manifest) = &manifest {
-        ensure!(
-            manifest.id == expected_id,
-            "checkpoint boundary changed during read"
-        );
-    }
-    Ok(manifest)
+    let column = match role {
+        Role::Initial => "baseline_checkpoint_id",
+        Role::Closing => "closing_checkpoint_id",
+    };
+    let checkpoint_id = connection
+        .query_row(
+            &format!("SELECT {column} FROM exchange WHERE session_id = ?1 AND id = ?2"),
+            params![
+                owner.session_id,
+                super::admission::row_id(owner.exchange_id)?
+            ],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(checkpoint_id) = checkpoint_id else {
+        return Ok(None);
+    };
+    ensure!(
+        checkpoint_id == expected_id,
+        "checkpoint boundary changed during read"
+    );
+    load_manifest(connection, objects, owner.session_id, &checkpoint_id).map(Some)
 }
 
 fn validate_owner<'exchange>(
@@ -392,84 +286,10 @@ fn validate_owner<'exchange>(
                 == crate::session::HarnessSession::primary_agent_id(&exchange.session_id),
         "checkpoint crosses exchange ownership"
     );
-    let workspace: String = connection
-        .query_row(
-            "SELECT workspace_path FROM session WHERE id = ?1 AND deleted = 0",
-            [&exchange.session_id],
-            |row| row.get(0),
-        )
-        .context("checkpoint session is unavailable")?;
-    ensure!(
-        crate::workspace::same(&checkpoint.workspace, &workspace),
-        "checkpoint crossed a worktree boundary"
-    );
     Ok(ExchangeOwner {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     })
-}
-
-/// Resolve a checkpoint reference without opening its manifest or retained workspace files.
-///
-/// A historical caller supplies the inclusive visibility cutoff for this exchange owner.
-pub(super) fn find(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    role: Role,
-    through_event_id: i64,
-) -> Result<Option<CapturedCheckpoint>> {
-    let role_key = match role {
-        Role::Initial => "initial",
-        Role::Closing => "closing",
-    };
-    let row: Option<(i64, String)> = connection
-        .query_row(
-            "SELECT event_id, details FROM session_event
-         WHERE exchange_id = ?1 AND session_id = ?2 AND kind = 'checkpoint_captured'
-             AND json_extract(details, '$.role') = ?3 AND event_id <= ?4
-         ORDER BY event_id DESC LIMIT 1",
-            params![
-                owner.exchange_id,
-                owner.session_id,
-                role_key,
-                through_event_id
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(event_id, details)| {
-        let capture: Capture = serde_json::from_str(&details)?;
-        Ok(CapturedCheckpoint {
-            event_id,
-            checkpoint_id: capture.checkpoint_id,
-            check_owner: capture.check_owner,
-            edits: capture.edits,
-        })
-    })
-    .transpose()
-}
-
-/// Load a visible capture for comparison or restoration under its original exchange owner.
-///
-/// The shared manifest can have been written first by another session in the same workspace.
-/// Use the capture's owner and retained checkpoint ID when handing the record to restore.
-pub(super) fn load(
-    connection: &Connection,
-    objects: &ObjectStore,
-    owner: ExchangeOwner<'_>,
-    role: Role,
-    through_event_id: i64,
-) -> Result<Option<CheckpointRecord>> {
-    let Some(capture) = find(connection, owner, role, through_event_id)? else {
-        return Ok(None);
-    };
-    load_manifest(
-        connection,
-        objects,
-        owner.session_id,
-        &capture.checkpoint_id,
-    )
-    .map(Some)
 }
 
 fn load_manifest(
@@ -508,8 +328,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indexed_task_decision_commits_once_per_close_across_reopen() -> Result<()> {
-        use super::super::turn::{TurnFinish, TurnOwner, TurnTiming};
+    fn task_decision_and_close_commit_once_across_reopen() -> Result<()> {
+        use super::super::turn::{TurnFinish, TurnOwner};
         use crate::task::{SessionTaskController, Task, TaskKind, TaskTurnId, WorkflowSnapshot};
         use crate::timeline::TimelineOwner;
 
@@ -541,8 +361,6 @@ mod tests {
                 .and_then(|turn| turn.continuation.clone());
             Ok::<_, anyhow::Error>((goal.continuation.turn_count, continuation))
         };
-        let first_turn = "1";
-        let second_turn = "2";
         let finish_turn = |store: &mut SqliteStore, turn_id, now_ms| -> Result<_> {
             let turn = TurnOwner {
                 session_id: &session.id,
@@ -550,29 +368,27 @@ mod tests {
                 turn_id,
             };
             let transaction = store.connection.transaction()?;
-            turn.request(&transaction, now_ms)?;
-            turn.observe_timing(
-                &transaction,
-                now_ms,
-                TurnTiming {
-                    native_started_at_ms: Some(now_ms),
-                    observed_duration_ms: None,
-                    access_label: None,
+            super::super::turn::fixture::admit(&transaction, turn, now_ms)?;
+            super::super::turn::record::start(&transaction, turn, now_ms, None, None)?;
+            let finish = TurnFinish {
+                outcome: forge_provider_api::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
                 },
-            )?;
-            turn.finish(
+                checkpoint_id: None,
+                observed_duration_ms: None,
+                reported_duration_ms: None,
+                cause: None,
+            };
+            assert!(super::super::turn::record::settle(
                 &transaction,
+                turn,
                 now_ms + 1,
-                &TurnFinish {
-                    outcome: forge_provider_api::turn::TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                    },
-                    checkpoint_id: None,
-                    observed_duration_ms: None,
-                    reported_duration_ms: None,
-                    cause: None,
-                },
-            )?;
+                Some(&super::super::turn::fixture::collected(
+                    &finish,
+                    now_ms + 1
+                )?),
+                &finish,
+            )?);
             transaction.commit()?;
             let mut exchange = store
                 .load_exchange(&exchange.id)?
@@ -602,7 +418,7 @@ mod tests {
             exchange.finish(ExchangeOutcome::Complete, now_ms + 3)?;
             Ok(exchange)
         };
-        let first = finish_turn(&mut store, first_turn, 2)?;
+        let first = finish_turn(&mut store, "1", 2)?;
         store.connection.execute_batch(
             "CREATE TEMP TRIGGER reject_close_task BEFORE UPDATE OF task ON session
              BEGIN SELECT RAISE(ABORT, 'task close rejected'); END;",
@@ -610,10 +426,11 @@ mod tests {
         let failure = store.save_foreground_task_close(&first, None).unwrap_err();
         assert!(format!("{failure:#}").contains("task close rejected"));
         assert_eq!(charged(&store)?.0, 0);
-        assert_eq!(owner.state(&store.connection)?, ExchangeState::Finalizing);
-        assert!(
-            super::super::exchange::latest_local_close(&store.connection, &session.id)?.is_none()
+        assert_eq!(
+            owner.finalization_outcome(&store.connection)?,
+            Some(ExchangeOutcome::Complete)
         );
+        assert_eq!(close_reference(&store, &first)?, None);
         store
             .connection
             .execute_batch("DROP TRIGGER reject_close_task")?;
@@ -621,9 +438,7 @@ mod tests {
             store.save_foreground_task_close(&first, None)?,
             Some(TaskKind::Goal)
         );
-        let first_close =
-            super::super::exchange::latest_local_close(&store.connection, &session.id)?
-                .context("first close")?;
+        assert_eq!(close_reference(&store, &first)?, Some((5, None)));
         let (count, successor) = charged(&store)?;
         assert_eq!(count, 1);
         let successor = successor.context("first close successor")?;
@@ -635,187 +450,7 @@ mod tests {
         let (count, retained) = charged(&store)?;
         assert_eq!(count, 1);
         assert_eq!(retained.context("retained successor")?.id, successor.id);
-        let transaction = store.connection.transaction()?;
-        owner.continue_completed(
-            &transaction,
-            6,
-            &serde_json::json!({
-                "previous_close_event_id": first_close.event_id,
-            })
-            .to_string(),
-        )?;
-        transaction.commit()?;
-        let second = finish_turn(&mut store, second_turn, 7)?;
-        let stale = store.save_foreground_task_close(&first, None).unwrap_err();
-        assert!(format!("{stale:#}").contains("lost its final native turn"));
-        assert_eq!(charged(&store)?.0, 1);
-        assert_eq!(
-            store.save_foreground_task_close(&second, None)?,
-            Some(TaskKind::Goal)
-        );
-        let second_close =
-            super::super::exchange::latest_local_close(&store.connection, &session.id)?
-                .context("second close")?;
-        assert!(second_close.event_id > first_close.event_id);
-        assert!(store.save_foreground_task_close(&second, None)?.is_none());
-        assert_eq!(charged(&store)?.0, 2);
-        Ok(())
-    }
-
-    #[test]
-    fn resumed_exchange_preserves_the_original_close_at_its_cutoff() -> Result<()> {
-        use super::super::{
-            exchange::hydrate,
-            exchange_summary,
-            turn::{TurnOwner, TurnTiming},
-        };
-
-        let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(directory.path())?;
-        store.save_session(&session("session", "/workspace"))?;
-        let mut exchange = running_exchange("1");
-        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-        let exchange_id = exchange.id.clone();
-        let owner = ExchangeOwner {
-            session_id: "session",
-            exchange_id: &exchange_id,
-        };
-        let checkpoint = |head: &str, created_at_ms| CheckpointRecord {
-            id: head.into(),
-            session_id: "session".into(),
-            workspace: "/workspace".into(),
-            head: head.into(),
-            tree: None,
-            retained: None,
-            file: Vec::new(),
-            deleted: Vec::new(),
-            checkout: Default::default(),
-            excluded: Default::default(),
-            created_at_ms,
-        };
-        let initial = checkpoint("initial", 2);
-        let original = checkpoint("first-close", 3);
-        let final_capture = checkpoint("second-close", 7);
-        let initial_id = store.save_initial_checkpoint(&initial, &exchange, "check-scope")?;
-        exchange.checkpoint_before = Some(initial_id.clone());
-        exchange.check_owner = Some("check-scope".into());
-        let original_id = store.checkpoint_identity(&original)?;
-        exchange.checkpoint_after = Some(original_id.clone());
-        exchange.checkpoint_diff_text = Some(String::new());
-        exchange.finish(ExchangeOutcome::Complete, 4)?;
-        store.save_event_final_checkpoint(&original, &exchange, Some(&initial_id), None)?;
-        let first_close = super::super::exchange::latest_local_close(&store.connection, "session")?
-            .context("missing original close")?;
-        let original_summary =
-            exchange_summary::read_one(&store.connection, "session", &exchange.id)?
-                .context("missing original exchange summary")?;
-        assert_eq!(
-            original_summary.file_checkpoint_after_id.as_deref(),
-            Some(original_id.as_str())
-        );
-        let (_, original_comparison) =
-            visible_edits(&store.connection, owner, first_close.event_id)?
-                .context("missing original comparison")?;
-
-        let transaction = store.connection.transaction()?;
-        owner.continue_completed(
-            &transaction,
-            5,
-            &serde_json::json!({
-                "previous_close_event_id": first_close.event_id,
-            })
-            .to_string(),
-        )?;
-        let turn = TurnOwner {
-            session_id: "session",
-            exchange_id: &exchange.id,
-            turn_id: "1",
-        };
-        turn.request(&transaction, 6)?;
-        turn.observe_timing(
-            &transaction,
-            6,
-            TurnTiming {
-                native_started_at_ms: Some(6),
-                observed_duration_ms: None,
-                access_label: None,
-            },
-        )?;
-        transaction.commit()?;
-        assert!(!store.has_exchange_summary("session", &exchange.id)?);
-        let reopened = store
-            .load_exchange(&exchange.id)?
-            .context("missing resumed exchange")?;
-        assert_eq!(reopened.state(), ExchangeState::Running);
-        assert_eq!(reopened.turn.len(), 1);
-        assert!(reopened.checkpoint_after.is_none());
-        assert!(visible_edits(&store.connection, owner, i64::MAX)?.is_none());
-
-        let transaction = store.connection.transaction()?;
-        turn.finish(
-            &transaction,
-            7,
-            &super::super::turn::TurnFinish {
-                outcome: forge_provider_api::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-                checkpoint_id: None,
-                observed_duration_ms: None,
-                reported_duration_ms: None,
-                cause: None,
-            },
-        )?;
-        transaction.commit()?;
-        let mut resumed = store
-            .load_exchange(&exchange.id)?
-            .context("missing settled turn")?;
-        let final_id = store.checkpoint_identity(&final_capture)?;
-        resumed.checkpoint_after = Some(final_id.clone());
-        resumed.checkpoint_diff_text = Some(String::new());
-        resumed.finish(ExchangeOutcome::Complete, 8)?;
-        store.save_event_final_checkpoint(&final_capture, &resumed, Some(&initial_id), None)?;
-        let summaries = exchange_summary::read_local(&store.connection, "session")?;
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].exchange_id, original_summary.exchange_id);
-        let final_close = super::super::exchange::latest_local_close(&store.connection, "session")?
-            .context("missing final close")?;
-        assert!(final_close.event_id > first_close.event_id);
-        assert_eq!(
-            summaries[0].file_checkpoint_after_id.as_deref(),
-            Some(final_id.as_str())
-        );
-        let current = store
-            .load_exchange(&exchange.id)?
-            .context("missing final exchange")?;
-        assert_eq!(current.state(), ExchangeState::Complete);
-        assert_eq!(current.checkpoint_after.as_deref(), Some(final_id.as_str()));
-        let prior = hydrate::load_through(
-            &store.connection,
-            &exchange.id,
-            Some(directory.path()),
-            true,
-            first_close.event_id,
-        )?
-        .context("missing exchange through its first close")?;
-        assert_eq!(prior.state(), ExchangeState::Complete);
-        assert_eq!(
-            prior.checkpoint_after.as_deref(),
-            Some(original_id.as_str())
-        );
-        assert!(prior.turn.is_empty());
-
-        let (_, prior_comparison) = visible_edits(&store.connection, owner, first_close.event_id)?
-            .context("missing comparison through the original close")?;
-        let (_, latest_comparison) = visible_edits(&store.connection, owner, i64::MAX)?
-            .context("missing comparison through the latest close")?;
-        assert_eq!(prior_comparison, original_comparison);
-        assert_ne!(latest_comparison, original_comparison);
-        let (before_original, after_original, _) = original_comparison.load(directory.path())?;
-        let (before_latest, after_latest, _) = latest_comparison.load(directory.path())?;
-        assert_eq!(before_original.id, initial_id);
-        assert_eq!(before_latest.id, initial_id);
-        assert_eq!(after_original.id, original_id);
-        assert_eq!(after_latest.id, final_id);
+        assert_eq!(close_reference(&store, &first)?, Some((5, None)));
         Ok(())
     }
 
@@ -855,13 +490,12 @@ mod tests {
             .context("missing initial checkpoint")?;
         assert_eq!(loaded.id, original_id);
         assert_eq!(loaded.session_id, exchange.session_id);
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
-        let capture = find(&store.connection, owner, Role::Initial, i64::MAX)?
-            .context("missing initial capture")?;
-        assert_eq!(capture.check_owner.as_deref(), Some("check-scope"));
+        let check_owner: String = store.connection.query_row(
+            "SELECT check_owner FROM exchange WHERE session_id = ?1 AND id = ?2",
+            params![exchange.session_id, exchange.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(check_owner, "check-scope");
 
         exchange.begin_finalization(ExchangeOutcome::Failed, 33)?;
         store.save_event_finalization(&exchange, 33)?;
@@ -876,11 +510,14 @@ mod tests {
                 .is_err()
         );
         assert!(store.load_checkpoint(&different_id)?.is_none());
+        assert_eq!(close_reference(&store, &exchange)?, None);
+        let owner = ExchangeOwner {
+            session_id: &exchange.session_id,
+            exchange_id: &exchange.id,
+        };
         assert_eq!(
-            store
-                .exchange_id_in_state("session", ExchangeState::Finalizing)?
-                .as_deref(),
-            Some(exchange.id.as_str())
+            owner.finalization_outcome(&store.connection)?,
+            Some(ExchangeOutcome::Failed)
         );
 
         exchange.checkpoint_after = Some(initial.clone());
@@ -894,32 +531,13 @@ mod tests {
                 .as_deref(),
             Some(exchange.id.as_str())
         );
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
-        let closing = find(&store.connection, owner, Role::Closing, i64::MAX)?
-            .context("missing terminal capture")?;
-        let close =
-            super::super::exchange::latest_local_close(&store.connection, &exchange.session_id)?
-                .context("missing exchange close")?;
-        assert_eq!(closing.checkpoint_id, initial);
         assert_eq!(
-            close.details.closing_checkpoint_event_id,
-            Some(closing.event_id)
+            close_reference(&store, &exchange)?,
+            Some((35, Some(initial.clone())))
         );
-        assert!(closing.event_id < close.event_id);
-        assert!(visible_edits(&store.connection, owner, closing.event_id - 1)?.is_none());
-        let (summary, source) = visible_edits(&store.connection, owner, close.event_id)?
-            .context("missing compact comparison")?;
-        assert_eq!(
-            summary,
-            EditsSummary::Compared {
-                files: 0,
-                additions: 0,
-                deletions: 0
-            }
-        );
+        assert_eq!(owner.finalization_outcome(&store.connection)?, None);
+        let source =
+            IndexedCheckpointDiff::new(&exchange.session_id, initial.clone(), initial.clone());
         let (before, after, _) = source.load(root.path())?;
         assert_eq!(before.id, after.id);
         assert_eq!(before.session_id, exchange.session_id);
@@ -929,46 +547,25 @@ mod tests {
             .context("missing settled exchange")?;
         assert!(reopened.checkpoint_diff_text.is_none());
         store.save_event_final_checkpoint(&checkpoint, &reopened, Some(&initial), None)?;
-        let retry = find(&store.connection, owner, Role::Closing, i64::MAX)?
-            .context("missing closing checkpoint after retry")?;
-        assert_eq!(retry, closing);
+        assert_eq!(
+            close_reference(&store, &reopened)?,
+            Some((35, Some(initial)))
+        );
         Ok(())
     }
 
-    #[test]
-    fn checkpoint_roles_share_manifest_and_obey_event_visibility() -> Result<()> {
-        let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize_current(&mut connection)?;
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);
-             INSERT INTO artifact VALUES (1, 'object', 'capture', 3);
-             INSERT INTO checkpoint VALUES ('checkpoint', 1);",
-        )?;
-        let owner = ExchangeOwner {
-            session_id: "source",
-            exchange_id: "1",
-        };
-        owner.open(&transaction, 1, ExchangeState::Running)?;
-        let initial = capture(&transaction, owner, Role::Initial, "checkpoint", 2)?;
-        let closing = capture(&transaction, owner, Role::Closing, "checkpoint", 3)?;
-        assert!(initial < closing);
-        assert_eq!(
-            capture(&transaction, owner, Role::Closing, "checkpoint", 4)?,
-            closing
-        );
-        assert!(capture(&transaction, owner, Role::Closing, "other", 4).is_err());
-        assert_eq!(find(&transaction, owner, Role::Closing, initial)?, None);
-        assert_eq!(
-            find(&transaction, owner, Role::Closing, closing)?,
-            Some(CapturedCheckpoint {
-                event_id: closing,
-                checkpoint_id: "checkpoint".to_owned(),
-                check_owner: None,
-                edits: None,
-            })
-        );
-        Ok(())
+    fn close_reference(
+        store: &SqliteStore,
+        exchange: &Exchange,
+    ) -> Result<Option<(i64, Option<String>)>> {
+        Ok(store
+            .connection
+            .query_row(
+                "SELECT closed_at_ms, closing_checkpoint_id FROM exchange
+             WHERE session_id = ?1 AND id = ?2 AND closed_at_ms IS NOT NULL",
+                params![exchange.session_id, exchange.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 }

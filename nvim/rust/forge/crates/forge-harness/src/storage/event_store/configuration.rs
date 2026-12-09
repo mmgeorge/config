@@ -19,29 +19,6 @@ struct PendingEffect {
     preference: Option<HarnessPreference>,
 }
 
-#[derive(Serialize)]
-struct ApplicationEvidence {
-    revision: u64,
-}
-
-enum ConfigurationEvent {
-    Accepted,
-    Applied,
-    EffectPending,
-    EffectCompleted,
-}
-
-impl ConfigurationEvent {
-    fn kind(self) -> &'static str {
-        match self {
-            Self::Accepted => "configuration_accepted",
-            Self::Applied => "configuration_applied",
-            Self::EffectPending => "configuration_effect_pending",
-            Self::EffectCompleted => "configuration_effect_completed",
-        }
-    }
-}
-
 /// Load the latest application, retaining a distinct state for an unverified session.
 pub(crate) fn application(connection: &Connection, id: &str) -> Result<SettingsApplication> {
     Ok(session::settings_application(connection, id)?
@@ -66,7 +43,6 @@ pub(crate) fn begin_application(
     id: &str,
     operation: &str,
     revision: u64,
-    now_ms: i64,
 ) -> Result<()> {
     ensure!(
         !operation.is_empty(),
@@ -74,15 +50,7 @@ pub(crate) fn begin_application(
     );
     let mut application = application(transaction, id)?;
     application.begin(operation, revision);
-    session::set_settings_application(transaction, id, &application)?;
-    append(
-        transaction,
-        id,
-        operation,
-        ConfigurationEvent::Accepted,
-        now_ms,
-        &ApplicationEvidence { revision },
-    )
+    session::set_settings_application(transaction, id, &application)
 }
 
 /// Confirm only the current operation and its desired revision.
@@ -92,19 +60,10 @@ pub(crate) fn confirm_application(
     operation: &str,
     revision: u64,
     effective: PortableSettings,
-    now_ms: i64,
 ) -> Result<()> {
     let mut application = application(transaction, id)?;
     application.confirm(operation, revision, effective)?;
-    session::set_settings_application(transaction, id, &application)?;
-    append(
-        transaction,
-        id,
-        operation,
-        ConfigurationEvent::Applied,
-        now_ms,
-        &ApplicationEvidence { revision },
-    )
+    session::set_settings_application(transaction, id, &application)
 }
 
 /// Save applied provider settings and replay evidence in the caller's owned history transaction.
@@ -132,29 +91,19 @@ pub(super) fn commit_effect(
             && !intent.id.is_empty(),
         "configuration intent owner mismatch"
     );
-    ensure_no_pending_effect(transaction, &row.id)?;
-    let used: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_event
-         WHERE session_id = ?1 AND item_id = ?2 AND kind = 'configuration_effect_pending')",
-        params![row.id, intent.id],
-        |row| row.get(0),
+    let effect = serde_json::to_string(&PendingEffect { intent, preference })?;
+    let changed = transaction.execute(
+        "UPDATE session SET configuration_operation_json = ?2
+         WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL",
+        params![row.id, effect],
     )?;
-    ensure!(!used, "configuration intent identity was already committed");
+    ensure!(changed == 1, "a configuration intent requires recovery");
     session::set_settings(
         transaction,
         &row.id,
         &session::SessionSettings::from(configured),
         configured.provider_session_id.as_deref(),
         configured.updated_at_ms,
-    )?;
-    let effect = PendingEffect { intent, preference };
-    append(
-        transaction,
-        &row.id,
-        &effect.intent.id,
-        ConfigurationEvent::EffectPending,
-        configured.updated_at_ms,
-        &effect,
     )
 }
 
@@ -166,7 +115,6 @@ pub(super) fn recover_effect(
     connection: &mut Connection,
     data_root: &Path,
     id: &str,
-    now_ms: i64,
 ) -> Result<bool> {
     ensure!(
         connection.is_autocommit(),
@@ -188,21 +136,15 @@ pub(super) fn recover_effect(
         preferences::apply_configuration(data_root, &effect.intent, &preference)?;
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure!(
-        pending_effect(&transaction, id)?
-            .is_some_and(|pending| pending.intent.id == effect.intent.id),
-        "configuration intent changed before acknowledgement",
-    );
-    append(
-        &transaction,
-        id,
-        &effect.intent.id,
-        ConfigurationEvent::EffectCompleted,
-        now_ms,
-        &ApplicationEvidence {
-            revision: effect.intent.revision,
-        },
+    let changed = transaction.execute(
+        "UPDATE session SET configuration_operation_json = NULL WHERE id = ?1 AND deleted = 0
+         AND json_extract(configuration_operation_json, '$.intent.id') = ?2",
+        params![id, effect.intent.id],
     )?;
+    ensure!(
+        changed == 1,
+        "configuration intent changed before acknowledgement"
+    );
     transaction.commit()?;
     Ok(true)
 }
@@ -225,51 +167,24 @@ pub(super) fn pending_intent(
 }
 
 fn pending_effect(connection: &Connection, id: &str) -> Result<Option<PendingEffect>> {
-    let latest: Option<(String, String, String)> = connection
+    let payload = connection
         .query_row(
-            "SELECT kind, item_id, details FROM session_event
-         WHERE session_id = ?1
-           AND kind IN ('configuration_effect_pending', 'configuration_effect_completed')
-         ORDER BY event_id DESC LIMIT 1",
+            "SELECT configuration_operation_json FROM session WHERE id = ?1 AND deleted = 0",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get::<_, Option<String>>(0),
         )
-        .optional()?;
-    let Some((kind, operation, details)) = latest else {
+        .optional()?
+        .flatten();
+    let Some(payload) = payload else {
         return Ok(None);
     };
-    if kind == "configuration_effect_completed" {
-        return Ok(None);
-    }
     let effect: PendingEffect =
-        serde_json::from_str(&details).context("decode pending configuration effect")?;
+        serde_json::from_str(&payload).context("decode pending configuration effect")?;
     ensure!(
-        effect.intent.session == id && effect.intent.id == operation,
+        effect.intent.session == id && !effect.intent.id.is_empty(),
         "configuration effect identity mismatch",
     );
     Ok(Some(effect))
-}
-
-fn append(
-    transaction: &Connection,
-    id: &str,
-    operation: &str,
-    event: ConfigurationEvent,
-    now_ms: i64,
-    details: &impl Serialize,
-) -> Result<()> {
-    transaction.execute(
-        "INSERT INTO session_event (session_id, item_id, kind, occurred_at_ms, details)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            id,
-            operation,
-            event.kind(),
-            now_ms,
-            serde_json::to_string(details)?
-        ],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

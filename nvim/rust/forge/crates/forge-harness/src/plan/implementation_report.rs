@@ -72,14 +72,19 @@ impl ImplementationReport {
             (Some(initial), Some(current)) => initial.changed_paths(current)?.into_iter().collect(),
             _ => BTreeSet::new(),
         };
-        self.inspect(original, initial, objects, workspace, paths, |path| {
-            match current {
+        self.inspect(
+            original,
+            initial,
+            objects,
+            workspace,
+            paths,
+            |path| match current {
                 Some(current) => current
                     .read(objects, path)
                     .and_then(|bytes| bytes.map(String::from_utf8).transpose().map_err(Into::into)),
                 None => super::workspace_source(workspace, path),
-            }
-        })
+            },
+        )
     }
 
     /// Build the report from the same path inventory as conformance.

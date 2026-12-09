@@ -62,12 +62,14 @@ impl PriorInitialJob {
 impl HarnessBroker {
     /// Capture the older exchange and retain its settlement fence.
     pub(crate) fn begin_prior_finalization(&mut self) -> Result<Option<PriorFinalization>> {
-        let Some(exchange) = self
-            .store
-            .exchange_in_state(&self.session.id, ExchangeState::Finalizing)?
-        else {
+        let Some(exchange) = self.owner_finalizing_exchange()? else {
             return Ok(None);
         };
+        Ok(Some(self.retain_prior_finalization(exchange)))
+    }
+
+    /// Transfer the selected resident exchange to its closing operation.
+    pub(super) fn retain_prior_finalization(&mut self, exchange: Exchange) -> PriorFinalization {
         let scope = exchange
             .turn
             .last()
@@ -78,11 +80,11 @@ impl HarnessBroker {
         if owns_settlement && let Some(scope) = &scope {
             self.host_settlement.begin_settlement(scope);
         }
-        Ok(Some(PriorFinalization {
+        PriorFinalization {
             exchange,
             scope,
             owns_settlement,
-        }))
+        }
     }
 
     /// Recheck observations and capture exactly one owned prerequisite.
@@ -98,10 +100,10 @@ impl HarnessBroker {
         for observation in self.observer.session_events().drain()? {
             events.extend(self.observe_session_event(observation)?);
         }
-        state.exchange = self
-            .store
-            .load_exchange(&state.exchange.id)?
-            .context("prior exchange disappeared")?;
+        if let Some(mut current) = self.retained_settlement_exchange(&state.exchange.id)? {
+            super::host_settlement::preserve_local_settlement(&state.exchange, &mut current);
+            state.exchange = current;
+        }
         if state.exchange.is_finished() {
             if !state.owns_settlement {
                 return Ok(PriorFinalizationAction::Ready);
@@ -127,8 +129,7 @@ impl HarnessBroker {
             .finalization_outcome()
             .context("prior finalization outcome is missing")?;
         if let Err(error) = self
-            .store
-            .require_settled_descendants(&state.exchange)
+            .require_settled_resident_descendants(&state.exchange)
             .context("prior exchange finalization requires settled child work")
         {
             self.trace_child_lifecycle_failure("prior_finalization", &error);
@@ -158,7 +159,7 @@ impl HarnessBroker {
         }
         if self.checkpoint.is_none() {
             let mut changes = crate::exchange::ProviderDiffBuilder::default();
-            self.visit_provider_exchanges(&state.exchange, |exchange| changes.record(exchange))?;
+            self.visit_provider_exchanges(&state.exchange, |_, exchange| changes.record(exchange))?;
             state.exchange.attributed_diff_text = changes.finish();
             state.exchange.attributed_matches_checkpoint = false;
             return self.close_prior_without_checkpoint(state, outcome, events);
@@ -220,6 +221,7 @@ impl HarnessBroker {
                 self.store.save_event_exchange_close(closed)
             })?;
         }
+        self.remember_following_usage(&state.exchange);
         self.finish_prior_finalization(state, events)
     }
 
@@ -240,14 +242,13 @@ impl HarnessBroker {
         {
             self.host_settlement.end_settlement(scope);
         }
-        self.save_session()?;
+        self.save_session_completion_metadata()?;
         events.push(self.event(
             "exchange_complete",
             json!({"id":state.exchange.id,"state":state.exchange.state()}),
         )?);
         {
-            let exchange = self.load_committed_live_interaction(&state.exchange)?;
-            self.publish_indexed_settlement(exchange, events)?;
+            self.publish_indexed_settlement(state.exchange.clone(), events)?;
         }
         Ok(PriorFinalizationAction::Ready)
     }

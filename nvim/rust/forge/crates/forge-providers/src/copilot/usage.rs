@@ -230,7 +230,7 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
         || session_identity.host.is_empty()
         || !session_identity
             .host
-            .eq_ignore_ascii_case(&client_identity.host)
+            .eq_ignore_ascii_case(client_identity.host)
         || session_identity.registration_id != client_identity.registration_id
         || session_identity.env_var != client_identity.env_var
         || session_identity.login.is_empty()

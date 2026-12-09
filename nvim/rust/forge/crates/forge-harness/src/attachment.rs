@@ -130,24 +130,6 @@ pub(crate) fn resolve_input(workspace: &Path, params: &Value) -> Result<Vec<Inpu
     resolve_selections(workspace, selections)
 }
 
-/// Resolve attached paths under the owning history session.
-pub(crate) async fn resolve_history_selections(
-    history: &crate::storage::writer::HistoryWriter,
-    session_id: &str,
-    selections: Vec<AttachmentSelection>,
-) -> Result<Vec<InputAttachment>> {
-    if selections.is_empty() {
-        return Ok(Vec::new());
-    }
-    let history = history.clone();
-    let session_id = session_id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        history.exclusive(|store| store.resolve_steering_attachments(&session_id, selections))?
-    })
-    .await
-    .context("attachment selection worker failed")?
-}
-
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('"', "&quot;")

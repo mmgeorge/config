@@ -7,21 +7,22 @@ use crate::{
     exchange::{CompactionPredecessor, Exchange, ExchangeNode, ExchangeState, HistoryDisposition},
     provider::{ThreadOwner, TurnAddress},
     session::HarnessSession,
-    storage::{RetainedCompaction, SqliteStore},
+    storage::{AutomaticCompactionSource, RetainedCompaction, SqliteStore},
     timeline::{SessionEventKind, SessionEventRecord, TimelineOwner},
 };
 
 use super::{
-    activity::{self, StreamRange, write as display_write},
-    admission::{read_id, read_optional_id, row_id},
+    admission::{read_id, row_id},
     content,
-    exchange::{ExchangeOwner, source},
-    exchange_summary, lineage,
-    transcript::SourcePosition,
+    exchange::ExchangeOwner,
+    state_code::StateCode,
     turn::addressed_owner,
 };
 
-/// Select the initial location of a native compaction observation.
+mod entity;
+use entity::Retained;
+
+/// Select the original exchange and invocation of a compaction.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Scope<'scope> {
     pub(super) session_id: &'scope str,
@@ -29,253 +30,100 @@ pub(super) struct Scope<'scope> {
     pub(super) turn_id: Option<&'scope str>,
 }
 
-/// Read compaction metadata without opening the generated summary.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct Retained {
-    pub(super) event_id: i64,
-    pub(super) item_id: String,
-    pub(super) exchange_id: Option<String>,
-    pub(super) turn_id: Option<String>,
-    pub(super) compaction: Compaction,
-    pub(super) summary_stream_id: Option<String>,
-}
-
+/// Load the exact saved compaction and its first timeline position.
 pub(super) struct ExchangeCompaction {
-    pub(super) position: i64,
+    pub(super) id: i64,
     pub(super) occurred_at_ms: i64,
     pub(super) compaction: Compaction,
-    pub(super) summary_stream_id: Option<String>,
+    pub(super) summary: Option<super::activity::StreamRange>,
 }
 
-/// Merge native compaction evidence under its initial position within the session.
-///
-/// Compare by native conversation and operation identity. A completion-only observation
-/// establishes its own position. Exact repeats write no new event. Roll back on error.
-pub(super) fn retain(
+/// Settle a running compaction in its terminal turn transaction.
+pub(super) fn settle_running(
     connection: &Connection,
     scope: Scope<'_>,
-    incoming: Compaction,
-    occurred_at_ms: i64,
-) -> Result<Retained> {
-    retain_item(connection, scope, None, incoming, occurred_at_ms)
-}
-
-fn retain_item(
-    connection: &Connection,
-    scope: Scope<'_>,
-    item_id: Option<&str>,
-    mut incoming: Compaction,
-    occurred_at_ms: i64,
-) -> Result<Retained> {
+    previous: &Compaction,
+    compaction: &Compaction,
+    observed_at_ms: i64,
+) -> Result<()> {
     ensure!(
-        !connection.is_autocommit(),
-        "compaction evidence requires a transaction"
+        previous.state == CompactionState::Running,
+        "compaction is not running"
     );
-    ensure!(
-        !incoming.id.trim().is_empty() && !incoming.thread_id.trim().is_empty(),
-        "compaction has no native identity"
-    );
-    let summary = incoming.result.summary_content.take();
-    let previous = get(
+    entity::update(
         connection,
-        scope.session_id,
-        &incoming.thread_id,
-        &incoming.id,
-        i64::MAX,
-    )?;
-    let (mut retained, kind) = if let Some(previous) = previous {
-        if let Some(item_id) = item_id {
-            ensure!(
-                previous.item_id == item_id
-                    && previous.exchange_id.as_deref() == scope.exchange_id
-                    && previous.turn_id.as_deref() == scope.turn_id,
-                "compaction changed its original owner"
-            );
-            // A session-owned attempt keeps the origin recorded when its row opened.
-            incoming.manual = previous.compaction.manual;
-        }
-        let mut updated = previous.compaction.clone();
-        updated.observe(incoming, occurred_at_ms);
-        if updated == previous.compaction
-            && (summary.is_none() || previous.summary_stream_id.is_some())
-        {
-            return Ok(previous);
-        }
-        (
-            Retained {
-                compaction: updated,
-                ..previous
-            },
-            "compaction_updated",
-        )
-    } else {
-        validate_scope(connection, scope)?;
-        if let Some(item_id) = item_id {
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND item_id = ?2
-                    AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated'))",
-                params![scope.session_id, item_id],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !exists,
-                "compaction item identity already belongs to another operation"
-            );
-        }
-        let kind = if incoming.state == CompactionState::Running {
-            "compaction_started"
-        } else {
-            "compaction_finished"
-        };
-        (
-            Retained {
-                event_id: 0,
-                item_id: item_id.map_or_else(|| Uuid::new_v4().to_string(), str::to_owned),
-                exchange_id: scope.exchange_id.map(str::to_owned),
-                turn_id: scope.turn_id.map(str::to_owned),
-                compaction: incoming.observed(occurred_at_ms),
-                summary_stream_id: None,
-            },
-            kind,
-        )
-    };
-    if retained.summary_stream_id.is_none()
-        && let Some(summary) = summary
-    {
-        let stream_id = format!("compaction:{}", retained.item_id);
-        if !summary.is_empty() {
-            content::append(connection, &stream_id, 0, &summary)?;
-        }
-        retained.summary_stream_id = Some(stream_id);
-    }
-    retained.event_id = connection.query_row(
-        "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING event_id",
-        params![scope.session_id, retained.exchange_id, retained.turn_id, retained.item_id, kind, occurred_at_ms,
-            serde_json::to_string(&retained.compaction)?, retained.summary_stream_id],
-        |row| row.get(0),
-    )?;
-    retain_display(connection, scope.session_id, &retained)?;
-    if let Some(exchange_id) = retained.exchange_id.as_deref() {
-        exchange_summary::refresh_closed(
-            connection,
-            ExchangeOwner {
-                session_id: scope.session_id,
-                exchange_id,
-            },
-        )?;
-    }
-    Ok(retained)
-}
-
-fn retain_display(connection: &Connection, session_id: &str, retained: &Retained) -> Result<()> {
-    use crate::buffer::projection::{compaction_context_tokens, compaction_detail};
-    use forge_provider_api::{ProviderFailureKind, ProviderPhase};
-
-    let owner = display_write::CompactionOwner {
-        session_id,
-        exchange_id: retained.exchange_id.as_deref().map(row_id).transpose()?,
-        turn_id: retained.turn_id.as_deref().map(row_id).transpose()?,
-    };
-    let compaction = &retained.compaction;
-    if owner.exchange_id.is_some()
-        && compaction.state == CompactionState::Unconfirmed
-        && compaction.result.error.is_some_and(|error| {
-            error.kind() == ProviderFailureKind::Cancelled
-                && error.phase() == ProviderPhase::Interruption
-        })
-    {
-        connection.execute(
-            "DELETE FROM compaction WHERE session_id = ?1 AND provider_thread_id = ?2 AND provider_operation_id = ?3",
-            params![session_id, compaction.thread_id, compaction.id],
-        )?;
-        return Ok(());
-    }
-    let (source_event_id, display_at_ms) = connection.query_row(
-        "SELECT event_id, occurred_at_ms FROM session_event WHERE session_id = ?1 AND item_id = ?2
-           AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-         ORDER BY event_id LIMIT 1",
-        params![session_id, retained.item_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let detail = compaction_detail(compaction)
-        .map(|detail| {
-            let stream_id = format!(
-                "compaction-details:{}:{}",
-                retained.item_id,
-                crate::plan::digest(detail.as_bytes()),
-            );
-            content::append(connection, &stream_id, 0, &detail)?;
-            Ok::<_, anyhow::Error>(StreamRange {
-                stream_id,
-                end_byte: detail.len(),
-            })
-        })
-        .transpose()?;
-    let summary = retained
-        .summary_stream_id
-        .as_ref()
-        .map(|stream_id| {
-            let end_byte: usize = connection.query_row(
-                "SELECT COALESCE(
-                (SELECT byte_offset + length(bytes) FROM content_chunk
-                 WHERE stream_id = ?1 ORDER BY byte_offset DESC LIMIT 1),
-                0
-             )",
-                [stream_id],
-                |row| row.get(0),
-            )?;
-            Ok::<_, anyhow::Error>(StreamRange {
-                stream_id: stream_id.clone(),
-                end_byte,
-            })
-        })
-        .transpose()?;
-    let context_tokens = compaction_context_tokens(compaction)
-        .map(|(before, after)| activity::ContextTokens { before, after });
-    let turn_restarted = if let (Some(exchange_id), Some(started_at_ms)) =
-        (owner.exchange_id, compaction.started_at_ms)
-        && compaction.manual
-        && compaction.state == CompactionState::Completed
-    {
-        connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM turn WHERE exchange_id = ?1 AND started_at_ms >= ?2)",
-            params![exchange_id, started_at_ms],
-            |row| row.get(0),
-        )?
-    } else {
-        false
-    };
-    display_write::compaction(
-        connection,
-        owner,
-        display_write::Introduction {
-            position: SourcePosition::at(source_event_id),
-            display_at_ms,
-        },
-        &activity::Compaction {
-            provider_thread_id: compaction.thread_id.clone(),
-            provider_operation_id: compaction.id.clone(),
-            started_at_ms: compaction.started_at_ms,
-            completed_at_ms: compaction.completed_at_ms,
-            state: compaction.state,
-            manual: compaction.manual,
-            turn_restarted,
-            context_tokens,
-            provider_explanation: compaction
-                .result
-                .provider_explanation
-                .as_ref()
-                .map(ToString::to_string),
-            detail,
-            summary,
-        },
-    )?;
-    Ok(())
+        scope,
+        previous,
+        compaction,
+        observed_at_ms,
+        false,
+    )
 }
 
 impl SqliteStore {
-    /// Retain a native compaction under its original live owner and exact source predecessor.
+    /// Open a newly admitted session compaction from its resident record.
+    pub(crate) fn open_resident_session_compaction(
+        &mut self,
+        event: &SessionEventRecord,
+        compaction: &Compaction,
+    ) -> Result<i64> {
+        ensure!(
+            event.owner == TimelineOwner::session(&event.session_id),
+            "session compaction changed its timeline owner"
+        );
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope = Scope {
+            session_id: &event.session_id,
+            exchange_id: None,
+            turn_id: None,
+        };
+        let id = entity::open(
+            &transaction,
+            scope,
+            &event.id,
+            compaction,
+            event.created_at_ms,
+            false,
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    /// Commit progress from the broker's exact resident owned compaction.
+    pub(crate) fn update_resident_compaction(
+        &mut self,
+        session_id: &str,
+        exchange_id: Option<&str>,
+        previous: &Compaction,
+        compaction: &Compaction,
+        observed_at_ms: i64,
+    ) -> Result<Compaction> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope = Scope {
+            session_id,
+            exchange_id,
+            turn_id: None,
+        };
+        let mut compaction = compaction.clone();
+        compaction.manual = previous.manual;
+        let updated = merge(Some(previous), &compaction, observed_at_ms);
+        entity::update(
+            &transaction,
+            scope,
+            previous,
+            &updated,
+            observed_at_ms,
+            false,
+        )?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    /// Commit the resident transition under its original exchange and timeline position.
     pub(in crate::storage) fn retain_indexed_active_compaction(
         &mut self,
         exchange: &Exchange,
@@ -283,109 +131,81 @@ impl SqliteStore {
         now: i64,
         address: Option<&TurnAddress>,
     ) -> Result<RetainedCompaction> {
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
         ensure!(
-            exchange.agent_id == HarnessSession::primary_agent_id(owner.session_id)
-                && compaction.thread_id == ThreadOwner::root(owner.session_id).thread_id().as_str(),
-            "compaction belongs to another execution owner"
-        );
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let opened: bool = transaction.query_row(
-            "SELECT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-             AND kind = 'exchange_opened' AND json_extract(details, '$.ordinal') = ?3)",
-            params![
-                owner.session_id,
-                owner.exchange_id,
-                i64::try_from(exchange.ordinal)?
-            ],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            opened
+            exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id)
+                && compaction.thread_id
+                    == ThreadOwner::root(&exchange.session_id).thread_id().as_str()
                 && matches!(
                     exchange.state(),
                     ExchangeState::Running | ExchangeState::Finalizing
                 )
-                && owner.state(&transaction)? == exchange.state()
-                && !lineage::exchange_retracted(&transaction, owner.exchange_id, i64::MAX)?
-                && owner.disposition(&transaction, i64::MAX)? == HistoryDisposition::Current,
-            "active compaction changed its durable exchange owner"
+                && exchange.disposition() == HistoryDisposition::Current,
+            "compaction belongs to another execution owner"
         );
-        let live_tail = exchange
-            .source_node_count()
-            .checked_sub(1)
-            .and_then(|position| exchange.source_node(position));
-        source::verify_tail(&transaction, owner, live_tail)?;
-
-        let address = address.or_else(|| {
-            exchange
-                .turn
-                .last()
-                .filter(|turn| turn.state() == crate::turn::TurnState::Running)
-                .map(crate::turn::Turn::provider)
-        });
-        let turn = if let Some(address) = address {
-            let turn = addressed_owner(owner.session_id, address)?;
+        let turn_id = if let Some(address) = address {
+            let turn = addressed_owner(&exchange.session_id, address)?;
             ensure!(
-                turn.exchange_id == owner.exchange_id
-                    && turn.native_started_at(&transaction)?.is_some(),
+                turn.exchange_id == exchange.id && exchange.turn_by_address(address).is_some(),
                 "compaction has no original native start in this exchange"
             );
             Some(turn.turn_id)
         } else {
-            None
+            exchange
+                .turn
+                .last()
+                .filter(|turn| turn.state() == crate::turn::TurnState::Running)
+                .map(|turn| turn.provider().scope.turn_id.as_str())
         };
-        let previous = get(
-            &transaction,
-            owner.session_id,
-            &compaction.thread_id,
-            &compaction.id,
-            i64::MAX,
-        )?;
-        let mut summary = compaction.result.summary_content.clone();
-        let (predecessor, turn_id) = if let Some(previous) = &previous {
-            ensure!(
-                previous.exchange_id.as_deref() == Some(owner.exchange_id),
-                "compaction changed its original exchange"
-            );
-            let mut old = previous.compaction.clone();
-            if previous.summary_stream_id.is_some() {
-                summary = exchange
-                    .compactions()
-                    .find(|existing| {
-                        existing.id == compaction.id && existing.thread_id == compaction.thread_id
-                    })
-                    .and_then(|existing| existing.result.summary_content.clone());
-                old.result.summary_content.clone_from(&summary);
-            }
-            (
-                CompactionPredecessor::Existing(Box::new(old)),
-                previous.turn_id.as_deref(),
-            )
+        let previous = exchange
+            .compactions()
+            .find(|retained| same_operation(retained, compaction));
+        let predecessor = if let Some(previous) = previous {
+            CompactionPredecessor::Existing(Box::new(previous.clone()))
         } else {
-            (
-                CompactionPredecessor::Tail(live_tail.map(|node| node.id().to_owned())),
-                turn,
+            CompactionPredecessor::Tail(
+                exchange
+                    .source_node_count()
+                    .checked_sub(1)
+                    .and_then(|position| exchange.source_node(position))
+                    .map(|node| node.id().to_owned()),
             )
         };
-
-        let scope = Scope {
-            session_id: owner.session_id,
-            exchange_id: Some(owner.exchange_id),
-            turn_id,
-        };
-        let mut retained = retain(&transaction, scope, compaction.clone(), now)?.compaction;
-        retained.result.summary_content = summary;
-        let node = ExchangeNode::observed_compaction(owner.exchange_id, retained, now);
+        let updated = merge(previous, compaction, now);
+        let turn_restarted = updated.manual
+            && updated.state == CompactionState::Completed
+            && updated.started_at_ms.is_some_and(|started| {
+                exchange
+                    .turn
+                    .iter()
+                    .any(|turn| turn.started_at_ms() >= started)
+            });
+        let node = ExchangeNode::observed_compaction(&exchange.id, updated.clone(), now);
         ensure!(
             exchange.retained_compaction_predecessor_matches(&node, &predecessor),
             "active compaction changed its live source predecessor"
         );
+
+        // Commit the row and content before publishing the resident transition.
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope = Scope {
+            session_id: &exchange.session_id,
+            exchange_id: Some(&exchange.id),
+            turn_id,
+        };
+        if let Some(previous) = previous {
+            entity::update(&transaction, scope, previous, &updated, now, turn_restarted)?;
+        } else {
+            entity::open(
+                &transaction,
+                scope,
+                &Uuid::new_v4().to_string(),
+                &updated,
+                now,
+                turn_restarted,
+            )?;
+        }
         transaction.commit()?;
         Ok(RetainedCompaction {
             exchange_id: exchange.id.clone(),
@@ -394,7 +214,7 @@ impl SqliteStore {
         })
     }
 
-    /// Retain the first late observation under the exact admitted native turn.
+    /// Retain a first late observation under the exact admitted native turn.
     pub(in crate::storage) fn admit_indexed_late_exchange_compaction(
         &mut self,
         session_id: &str,
@@ -411,15 +231,20 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if turn.native_started_at(&transaction)?.is_none() {
+        let native_started_at_ms = transaction.query_row(
+            "SELECT turn.started_at_ms FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+             WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3",
+            params![row_id(turn.turn_id)?, row_id(turn.exchange_id)?, session_id],
+            |row| row.get::<_, Option<i64>>(0),
+        ).optional()?.flatten();
+        if native_started_at_ms.is_none() {
             return Ok(None);
         }
-        let previous = get(
+        let previous = entity::get(
             &transaction,
             session_id,
             &compaction.thread_id,
             &compaction.id,
-            i64::MAX,
         )?;
         if previous
             .as_ref()
@@ -427,23 +252,17 @@ impl SqliteStore {
         {
             return Ok(None);
         }
-        let owner = ExchangeOwner {
+        let scope = Scope {
             session_id,
-            exchange_id: turn.exchange_id,
+            exchange_id: Some(turn.exchange_id),
+            turn_id: Some(turn.turn_id),
         };
-        let edit = retain_exchange_observation(
-            &transaction,
-            owner,
-            Some(turn.turn_id),
-            previous,
-            compaction,
-            now_ms,
-        )?;
+        let edit = retain_exchange_observation(&transaction, scope, previous, compaction, now_ms)?;
         transaction.commit()?;
         Ok(Some(edit))
     }
 
-    /// Append a revision to the original compaction without modifying its exchange state.
+    /// Amend the addressed compaction without modifying its closed exchange.
     pub(in crate::storage) fn observe_indexed_retained_exchange_compaction(
         &mut self,
         session_id: &str,
@@ -454,74 +273,57 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous = get(
+        let previous = entity::get(
             &transaction,
             session_id,
             &compaction.thread_id,
             &compaction.id,
-            i64::MAX,
         )?;
         let Some(previous) = previous.filter(|row| row.exchange_id.as_deref() == Some(exchange_id))
         else {
             return Ok(None);
         };
-        let owner = ExchangeOwner {
+        let scope = Scope {
             session_id,
-            exchange_id,
+            exchange_id: Some(exchange_id),
+            turn_id: None,
         };
-        let edit = retain_exchange_observation(
-            &transaction,
-            owner,
-            None,
-            Some(previous),
-            compaction,
-            now_ms,
-        )?;
+        let edit =
+            retain_exchange_observation(&transaction, scope, Some(previous), compaction, now_ms)?;
         transaction.commit()?;
         Ok(Some(edit))
     }
 
-    /// Record the host attempt inside the original exchange after collection has parked it.
+    /// Open a host-owned restart attempt under the parked exchange.
     pub(crate) fn open_indexed_restart_compaction(
         &mut self,
         exchange: &Exchange,
         compaction: &Compaction,
         now: i64,
     ) -> Result<()> {
-        self.verify_committed_exchange(exchange)?;
+        ensure!(
+            exchange.state() == ExchangeState::Running
+                && exchange.disposition() == HistoryDisposition::Current,
+            "compaction no longer owns the interrupted exchange"
+        );
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let owner = super::exchange::ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
-        let parked: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2 AND state = 1)",
-            params![owner.session_id, owner.exchange_id],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            parked
-                && owner.disposition(&transaction, i64::MAX)?
-                    == crate::exchange::HistoryDisposition::Current,
-            "compaction no longer owns the interrupted exchange"
-        );
         let scope = Scope {
-            session_id: owner.session_id,
-            exchange_id: Some(owner.exchange_id),
+            session_id: &exchange.session_id,
+            exchange_id: Some(&exchange.id),
             turn_id: exchange
                 .turn
                 .last()
                 .map(|turn| turn.provider().scope.turn_id.as_str()),
         };
         let item = ExchangeNode::compaction_id(&exchange.id, compaction);
-        retain_item(&transaction, scope, Some(&item), compaction.clone(), now)?;
+        entity::open(&transaction, scope, &item, compaction, now, false)?;
         transaction.commit()?;
         Ok(())
     }
 
-    /// Read an exact host-owned restart compaction without loading its exchange.
+    /// Read the addressed host-owned restart attempt.
     pub(crate) fn load_indexed_restart_compaction(
         &self,
         session: &str,
@@ -534,7 +336,7 @@ impl SqliteStore {
         )
     }
 
-    /// Apply native progress or a terminal result to the original host-owned restart attempt.
+    /// Apply native evidence to the pinned owner of the restart attempt.
     pub(crate) fn merge_indexed_restart_compaction(
         &mut self,
         session: &str,
@@ -553,18 +355,21 @@ impl SqliteStore {
             exchange_id: Some(exchange),
             turn_id: attempt.turn_id.as_deref(),
         };
-        retain_item(
+        let updated = merge_saved(&attempt, compaction, now);
+        let turn_restarted = saved_turn_restarted(&transaction, scope, &updated)?;
+        entity::update(
             &transaction,
             scope,
-            Some(&attempt.item_id),
-            compaction.clone(),
+            &attempt.compaction,
+            &updated,
             now,
+            turn_restarted,
         )?;
         transaction.commit()?;
         Ok(true)
     }
 
-    /// Settle outstanding root compaction observations after losing native completion evidence.
+    /// Mark root-owned compactions unconfirmed when the owner's worker loses evidence.
     pub(crate) fn unconfirm_indexed_root_compactions(
         &mut self,
         session: &str,
@@ -574,116 +379,98 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let running = {
-            let mut statement = transaction.prepare_cached(
-                "SELECT observed.item_id, observed.exchange_id, observed.turn_id, observed.details
-                 FROM session_event AS observed
-                 WHERE observed.session_id = ?1 AND json_extract(observed.details, '$.thread_id') = ?2
-                   AND observed.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                   AND json_extract(observed.details, '$.state') = 'running'
-                   AND (observed.exchange_id IS NULL OR EXISTS (SELECT 1 FROM exchange AS owner
-                       WHERE owner.session_id = ?1 AND owner.id = observed.exchange_id AND owner.state = 1))
-                   AND observed.event_id = (SELECT latest.event_id FROM session_event AS latest
-                       WHERE latest.session_id = ?1 AND latest.item_id = observed.item_id
-                         AND latest.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                       ORDER BY latest.event_id DESC LIMIT 1)",
-            )?;
-            statement
-                .query_map(params![session, thread], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        read_optional_id(row, 1)?,
-                        read_optional_id(row, 2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (item, exchange, turn, details) in running {
-            let mut compaction: Compaction = serde_json::from_str(&details)?;
-            if let Some(exchange) = exchange.as_deref()
-                && item != ExchangeNode::compaction_id(exchange, &compaction)
+        let sql = format!(
+            "SELECT {} FROM compaction WHERE session_id = ?1 AND provider_thread_id = ?2
+             AND state = ?3 AND (exchange_id IS NULL OR exchange_id IN (
+                 SELECT id FROM exchange WHERE session_id = ?1 AND state = ?4
+             ))",
+            entity::COLUMNS,
+        );
+        let running = transaction
+            .prepare_cached(&sql)?
+            .query_map(
+                params![
+                    session,
+                    thread,
+                    StateCode(CompactionState::Running),
+                    StateCode(ExchangeState::Running)
+                ],
+                entity::decode,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for attempt in running {
+            if let Some(exchange) = attempt.exchange_id.as_deref()
+                && attempt.item_id != ExchangeNode::compaction_id(exchange, &attempt.compaction)
             {
                 continue;
             }
-            compaction.state = CompactionState::Unconfirmed;
-            compaction.completed_at_ms = Some(now.max(compaction.started_at_ms.unwrap_or(now)));
-            if exchange.is_none() {
-                compaction.result.error.get_or_insert_with(|| {
-                    forge_provider_api::ProviderFailure::new(
-                        forge_provider_api::ProviderOperation::ThreadCompact,
-                        forge_provider_api::ProviderFailureKind::Transport,
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Observation,
-                        forge_provider_api::FailureDisposition::Uncertain,
-                    )
-                });
-            }
             let scope = Scope {
                 session_id: session,
-                exchange_id: exchange.as_deref(),
-                turn_id: turn.as_deref(),
+                exchange_id: attempt.exchange_id.as_deref(),
+                turn_id: attempt.turn_id.as_deref(),
             };
-            retain_item(&transaction, scope, Some(&item), compaction, now)?;
+            let updated = unconfirmed(&attempt.compaction, now, scope.exchange_id.is_none());
+            entity::update(
+                &transaction,
+                scope,
+                &attempt.compaction,
+                &updated,
+                now,
+                false,
+            )?;
         }
         transaction.commit()?;
         Ok(())
     }
 
-    /// Find automatic compaction's newest started local turn and its existing native compaction.
+    /// Load the newest exchange's started local turn and any retained native compaction.
     pub(crate) fn indexed_automatic_compaction_source(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, bool)>> {
-        self.read_snapshot(|| {
-            let range = lineage::VisibleRange { session_id: session_id.into(), through_event_id: i64::MAX };
-            let Some(opening) = lineage::newest_exchange_opening(&self.connection, &[range])? else {
-                return Ok(None);
-            };
-            let turn: Option<String> = self.connection.query_row(
-                "SELECT requested.turn_id FROM session_event AS requested
-                 WHERE requested.session_id = ?1 AND requested.exchange_id = ?2 AND requested.kind = 'turn_requested'
-                 AND EXISTS (SELECT 1 FROM session_event AS timing
-                     WHERE timing.session_id = ?1 AND timing.exchange_id = ?2 AND timing.turn_id = requested.turn_id
-                       AND timing.kind = 'turn_timing' AND json_extract(timing.details, '$.native_started_at_ms') IS NOT NULL)
-                 ORDER BY requested.event_id DESC LIMIT 1",
-                params![session_id, opening.exchange_id], |row| read_id(row, 0),
-            ).optional()?;
-            let Some(turn) = turn else { return Ok(None); };
-            let native_compacted: bool = self.connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM session_event AS observed
-                 WHERE observed.session_id = ?1 AND observed.exchange_id = ?2 AND observed.exchange_id IS NOT NULL
-                   AND observed.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                   AND json_extract(observed.details, '$.state') IN ('running', 'completed')
-                   AND observed.event_id = (SELECT latest.event_id FROM session_event AS latest
-                       WHERE latest.session_id = ?1 AND latest.item_id = observed.item_id
-                         AND latest.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                       ORDER BY latest.event_id DESC LIMIT 1))",
-                params![session_id, opening.exchange_id], |row| row.get(0),
-            )?;
-            Ok(Some((turn, native_compacted)))
-        })
+    ) -> Result<Option<AutomaticCompactionSource>> {
+        let connection = &self.connection;
+        let row = connection
+            .query_row(
+                "SELECT exchange.id, turn.id, EXISTS(SELECT 1 FROM compaction
+                WHERE compaction.exchange_id = exchange.id AND compaction.state IN (?2, ?3))
+             FROM exchange JOIN turn ON turn.exchange_id = exchange.id
+             WHERE exchange.id = (
+                SELECT id FROM exchange WHERE session_id = ?1 AND
+                    history_disposition = 0 AND retracted_at_ms IS NULL
+                ORDER BY opened_at_ms DESC, id DESC LIMIT 1
+             ) AND turn.started_at_ms IS NOT NULL
+             ORDER BY turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
+                params![
+                    session_id,
+                    StateCode(CompactionState::Running),
+                    StateCode(CompactionState::Completed)
+                ],
+                |row| {
+                    Ok(AutomaticCompactionSource {
+                        exchange_id: read_id(row, 0)?,
+                        turn_id: read_id(row, 1)?,
+                        native_compacted: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
-    /// Return the original exchange scope of an indexed native compaction operation.
+    /// Load the original exchange by the native operation identity.
     pub(in crate::storage) fn event_exchange_compaction_owner(
         &self,
         session_id: &str,
         thread_id: &str,
         operation_id: &str,
     ) -> Result<Option<String>> {
-        Ok(get(
-            &self.connection,
-            session_id,
-            thread_id,
-            operation_id,
-            i64::MAX,
-        )?
-        .and_then(|retained| retained.exchange_id))
+        Ok(
+            entity::get(&self.connection, session_id, thread_id, operation_id)?
+                .and_then(|retained| retained.exchange_id),
+        )
     }
 
-    /// Retain session compaction metadata and keep its summary in the content stream.
+    /// Save a standalone compaction under its original session timeline identity.
     pub(in crate::storage) fn save_event_session_compaction(
         &mut self,
         event: &SessionEventRecord,
@@ -696,226 +483,231 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        retain_item(
+        let scope = Scope {
+            session_id: &event.session_id,
+            exchange_id: None,
+            turn_id: None,
+        };
+        let previous = entity::get(
             &transaction,
-            Scope {
-                session_id: &event.session_id,
-                exchange_id: None,
-                turn_id: None,
-            },
-            Some(&event.id),
-            compaction.clone(),
-            event.created_at_ms,
+            &event.session_id,
+            &compaction.thread_id,
+            &compaction.id,
         )?;
+        if let Some(previous) = previous {
+            ensure!(
+                previous.item_id == event.id && previous.exchange_id.is_none(),
+                "compaction changed its original owner"
+            );
+            let observed_at_ms = compaction
+                .completed_at_ms
+                .or(compaction.started_at_ms)
+                .unwrap_or(event.created_at_ms);
+            let updated = merge_saved(&previous, compaction, observed_at_ms);
+            entity::update(
+                &transaction,
+                scope,
+                &previous.compaction,
+                &updated,
+                observed_at_ms,
+                false,
+            )?;
+        } else {
+            let compaction = compaction.clone().observed(event.created_at_ms);
+            entity::open(
+                &transaction,
+                scope,
+                &event.id,
+                &compaction,
+                event.created_at_ms,
+                false,
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
 
-    /// Resolve a session compaction by the provider identity without reading its summary.
+    /// Resolve a standalone compaction by provider identity without opening its summary.
     pub(in crate::storage) fn load_event_session_compaction(
         &self,
         session_id: &str,
         thread_id: &str,
         operation_id: &str,
     ) -> Result<Option<SessionEventRecord>> {
-        self.read_snapshot(|| {
-            let retained = get(
-                &self.connection,
-                session_id,
-                thread_id,
-                operation_id,
-                i64::MAX,
-            )?;
-            let Some(retained) = retained.filter(|retained| retained.exchange_id.is_none()) else {
-                return Ok(None);
-            };
-            self.read_event_session_compaction_item(session_id, &retained.item_id)
-        })
+        Ok(
+            entity::get(&self.connection, session_id, thread_id, operation_id)?
+                .filter(|retained| retained.exchange_id.is_none())
+                .map(|retained| session_record(session_id, retained)),
+        )
     }
 
-    /// Resolve each root compaction's current state without opening a summary stream.
+    /// Read the newest standalone compaction that may have replaced native history.
     pub(in crate::storage) fn event_newest_session_compaction(
         &self,
         session_id: &str,
     ) -> Result<Option<i64>> {
         Ok(self.connection.query_row(
-            "SELECT max(coalesce(json_extract(latest.details, '$.started_at_ms'), first.occurred_at_ms))
-             FROM session_event AS first
-             JOIN session_event AS latest ON latest.event_id = (
-                 SELECT saved.event_id FROM session_event AS saved
-                 WHERE saved.session_id = first.session_id AND saved.item_id = first.item_id
-                   AND saved.exchange_id IS NULL
-                   AND saved.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                 ORDER BY saved.event_id DESC LIMIT 1
-             )
-             WHERE first.session_id = ?1 AND first.exchange_id IS NULL
-               AND first.kind IN ('compaction_started', 'compaction_finished')
-               AND json_extract(latest.details, '$.state') IN ('completed', 'unconfirmed')",
-            [session_id],
+            "SELECT max(COALESCE(started_at_ms, display_at_ms)) FROM compaction
+             WHERE session_id = ?1 AND exchange_id IS NULL AND state IN (?2, ?3)",
+            params![
+                session_id,
+                StateCode(CompactionState::Completed),
+                StateCode(CompactionState::Unconfirmed)
+            ],
             |row| row.get(0),
         )?)
     }
 
+    /// Read a standalone compaction by its saved timeline identity.
     pub(in crate::storage) fn read_event_session_compaction_item(
         &self,
         session_id: &str,
         item_id: &str,
     ) -> Result<Option<SessionEventRecord>> {
-        let row: Option<(i64, String)> = self.connection.query_row(
-            "SELECT (SELECT occurred_at_ms FROM session_event AS opened
-                     WHERE opened.session_id = ?1 AND opened.item_id = ?2
-                       AND opened.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-                     ORDER BY opened.event_id LIMIT 1), details
-             FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND exchange_id IS NULL
-               AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-             ORDER BY event_id DESC LIMIT 1",
-            params![session_id, item_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        row.map(|(created_at_ms, details)| {
-            Ok(SessionEventRecord {
-                id: item_id.to_owned(),
-                session_id: session_id.to_owned(),
-                owner: TimelineOwner::session(session_id),
-                created_at_ms,
-                detail: SessionEventKind::Compaction {
-                    compaction: serde_json::from_str(&details)?,
-                },
-            })
-        })
-        .transpose()
+        let sql = format!(
+            "SELECT {} FROM compaction WHERE session_id = ?1 AND item_id = ?2 AND exchange_id IS NULL",
+            entity::COLUMNS,
+        );
+        let retained = self
+            .connection
+            .prepare_cached(&sql)?
+            .query_row(params![session_id, item_id], entity::decode)
+            .optional()?;
+        Ok(retained.map(|retained| session_record(session_id, retained)))
     }
 }
 
 fn retain_exchange_observation(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    original_turn_id: Option<&str>,
+    scope: Scope<'_>,
     previous: Option<Retained>,
     incoming: &Compaction,
     now_ms: i64,
 ) -> Result<RetainedCompaction> {
-    let summary = match previous
-        .as_ref()
-        .and_then(|row| row.summary_stream_id.as_deref())
-    {
-        Some(stream) => Some(String::from_utf8(
-            content::read_bytes(connection, stream, 0, usize::MAX)?.content,
-        )?),
-        None => None,
+    let exchange_id = scope.exchange_id.context("compaction has no exchange")?;
+    let previous = previous
+        .map(|mut row| -> Result<Compaction> {
+            if let Some(summary) = row.summary {
+                row.compaction.result.summary_content = Some(if summary.end_byte == 0 {
+                    String::new()
+                } else {
+                    String::from_utf8(
+                        content::read_bytes(connection, &summary.stream_id, 0, summary.end_byte)?
+                            .content,
+                    )?
+                });
+            }
+            Ok(row.compaction)
+        })
+        .transpose()?;
+    let updated = merge(previous.as_ref(), incoming, now_ms);
+    let turn_restarted = saved_turn_restarted(connection, scope, &updated)?;
+    let predecessor = if let Some(previous) = previous.as_ref() {
+        entity::update(
+            connection,
+            scope,
+            previous,
+            &updated,
+            now_ms,
+            turn_restarted,
+        )?;
+        CompactionPredecessor::Existing(Box::new(previous.clone()))
+    } else {
+        entity::open(
+            connection,
+            scope,
+            &Uuid::new_v4().to_string(),
+            &updated,
+            now_ms,
+            turn_restarted,
+        )?;
+        CompactionPredecessor::DetachedOpening
     };
-    let (predecessor, turn_id) = match previous {
-        Some(mut row) => {
-            row.compaction.result.summary_content.clone_from(&summary);
-            (
-                CompactionPredecessor::Existing(Box::new(row.compaction)),
-                row.turn_id,
-            )
-        }
-        None => (
-            CompactionPredecessor::Tail(source::tail_node_id(connection, owner)?),
-            original_turn_id.map(str::to_owned),
-        ),
-    };
-    let scope = Scope {
-        session_id: owner.session_id,
-        exchange_id: Some(owner.exchange_id),
-        turn_id: turn_id.as_deref(),
-    };
-    let mut retained = retain(connection, scope, incoming.clone(), now_ms)?.compaction;
-    retained.result.summary_content = summary.or_else(|| incoming.result.summary_content.clone());
-    let node = ExchangeNode::observed_compaction(owner.exchange_id, retained, now_ms);
+    if updated.state == CompactionState::Running || updated.state == CompactionState::Completed {
+        connection.execute(
+            "UPDATE exchange_summary SET timeline_has_notices = 1 WHERE exchange_id = ?1",
+            [row_id(exchange_id)?],
+        )?;
+    }
     Ok(RetainedCompaction {
-        exchange_id: owner.exchange_id.to_owned(),
-        node,
+        exchange_id: exchange_id.to_owned(),
+        node: ExchangeNode::observed_compaction(exchange_id, updated, now_ms),
         predecessor,
     })
 }
 
-/// Unconfirm running compactions when recovery settles an unfinished exchange.
+/// Mark outstanding compactions under one detached exchange using saved observation times.
 pub(super) fn unconfirm_detached_exchange(
     transaction: &Connection,
     owner: ExchangeOwner<'_>,
-    recovered_at_ms: i64,
 ) -> Result<()> {
-    let mut statement = transaction.prepare_cached(
-        "SELECT observed.turn_id, observed.occurred_at_ms, observed.details
-         FROM session_event AS observed
-         WHERE observed.session_id = ?1 AND observed.exchange_id = ?2 AND observed.exchange_id IS NOT NULL
-           AND observed.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-           AND json_extract(observed.details, '$.state') = 'running'
-           AND NOT EXISTS (
-               SELECT 1 FROM session_event AS newer
-               WHERE newer.session_id = observed.session_id AND newer.item_id = observed.item_id
-                 AND newer.event_id > observed.event_id
-                 AND newer.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-           )
-         ORDER BY observed.event_id",
+    unconfirm_detached(
+        transaction,
+        owner.session_id,
+        Some(row_id(owner.exchange_id)?),
+    )
+}
+
+/// Mark standalone compactions whose session owner exited.
+pub(super) fn unconfirm_detached_session(transaction: &Connection, session_id: &str) -> Result<()> {
+    unconfirm_detached(transaction, session_id, None)
+}
+
+fn unconfirm_detached(
+    transaction: &Connection,
+    session_id: &str,
+    exchange_id: Option<i64>,
+) -> Result<()> {
+    ensure!(
+        !transaction.is_autocommit(),
+        "compaction recovery requires a transaction"
+    );
+    let owner = match exchange_id {
+        Some(_) => "exchange_id = ?2",
+        None => "exchange_id IS ?2 AND exchange_id IS NULL",
+    };
+    let sql = format!(
+        "UPDATE compaction SET state = ?3,
+              completed_at_ms = MAX(observed_at_ms, COALESCE(started_at_ms, observed_at_ms))
+         WHERE session_id = ?1 AND {owner} AND state = ?4",
+    );
+    transaction.execute(
+        &sql,
+        params![
+            session_id,
+            exchange_id,
+            StateCode(CompactionState::Unconfirmed),
+            StateCode(CompactionState::Running)
+        ],
     )?;
-    let running = statement
-        .query_map(params![owner.session_id, owner.exchange_id], |row| {
-            Ok((
-                read_optional_id(row, 0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (turn_id, observed_at_ms, details) in running {
-        let mut compaction: Compaction = serde_json::from_str(&details)?;
-        compaction.state = CompactionState::Unconfirmed;
-        compaction.completed_at_ms =
-            Some(observed_at_ms.max(compaction.started_at_ms.unwrap_or(observed_at_ms)));
-        let scope = Scope {
-            session_id: owner.session_id,
-            exchange_id: Some(owner.exchange_id),
-            turn_id: turn_id.as_deref(),
-        };
-        retain(transaction, scope, compaction, recovered_at_ms)?;
-    }
     Ok(())
 }
 
-/// Read compaction introductions and their most recent visible revisions in source order.
-pub(super) fn visible_exchange_compactions(
+/// Read the saved exchange's compaction evidence in observation order.
+pub(super) fn saved_exchange_compactions(
     connection: &Connection,
-    owner: super::exchange::ExchangeOwner<'_>,
-    cutoff: i64,
+    owner: ExchangeOwner<'_>,
 ) -> Result<Vec<ExchangeCompaction>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT first.event_id, first.occurred_at_ms, latest.details, latest.stream_id
-         FROM session_event AS first JOIN session_event AS latest ON latest.event_id = (
-             SELECT candidate.event_id FROM session_event AS candidate
-             WHERE candidate.session_id = ?1 AND candidate.item_id = first.item_id AND candidate.event_id <= ?3
-               AND candidate.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-             ORDER BY candidate.event_id DESC LIMIT 1)
-         WHERE first.session_id = ?1 AND first.exchange_id = ?2 AND first.exchange_id IS NOT NULL
-           AND first.kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
-           AND first.kind != 'compaction_updated' AND first.event_id <= ?3
-         ORDER BY first.event_id",
-    )?;
-    statement
+    let sql = format!(
+        "SELECT {} FROM compaction WHERE session_id = ?1 AND exchange_id = ?2
+         ORDER BY display_at_ms, id",
+        entity::COLUMNS,
+    );
+    Ok(connection
+        .prepare_cached(&sql)?
         .query_map(
-            params![owner.session_id, owner.exchange_id, cutoff],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get(3)?,
-                ))
-            },
+            params![owner.session_id, row_id(owner.exchange_id)?],
+            entity::decode,
         )?
         .map(|row| {
-            let (position, occurred_at_ms, details, summary_stream_id) = row?;
-            Ok(ExchangeCompaction {
-                position,
-                occurred_at_ms,
-                compaction: serde_json::from_str(&details)?,
-                summary_stream_id,
+            row.map(|row| ExchangeCompaction {
+                id: row.id,
+                occurred_at_ms: row.display_at_ms,
+                compaction: row.compaction,
+                summary: row.summary,
             })
         })
-        .collect()
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn restart_attempt(
@@ -925,68 +717,162 @@ fn restart_attempt(
     compaction: &Compaction,
 ) -> Result<Option<Retained>> {
     let item = ExchangeNode::compaction_id(exchange, compaction);
-    Ok(get(
-        connection,
-        session,
-        &compaction.thread_id,
-        &compaction.id,
-        i64::MAX,
-    )?
-    .filter(|attempt| attempt.exchange_id.as_deref() == Some(exchange) && attempt.item_id == item))
-}
-
-/// Seek a native compaction's latest evidence at the selected history cutoff.
-pub(super) fn get(
-    connection: &Connection,
-    session_id: &str,
-    native_thread_id: &str,
-    native_operation_id: &str,
-    cutoff: i64,
-) -> Result<Option<Retained>> {
-    let row: Option<(i64, String, Option<String>, Option<String>, String, Option<String>)> = connection.query_row(
-        "SELECT event_id, item_id, exchange_id, turn_id, details, stream_id FROM session_event
-         WHERE session_id = ?1 AND json_extract(details, '$.thread_id') = ?2 AND json_extract(details, '$.id') = ?3
-             AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated') AND event_id <= ?4
-         ORDER BY event_id DESC LIMIT 1",
-        params![session_id, native_thread_id, native_operation_id, cutoff],
-        |row| Ok((row.get(0)?, row.get(1)?, read_optional_id(row, 2)?, read_optional_id(row, 3)?, row.get(4)?, row.get(5)?)),
-    ).optional()?;
-    row.map(
-        |(event_id, item_id, exchange_id, turn_id, details, summary_stream_id)| {
-            Ok(Retained {
-                event_id,
-                item_id,
-                exchange_id,
-                turn_id,
-                compaction: serde_json::from_str(&details)?,
-                summary_stream_id,
-            })
-        },
+    Ok(
+        entity::get(connection, session, &compaction.thread_id, &compaction.id)?.filter(
+            |attempt| attempt.exchange_id.as_deref() == Some(exchange) && attempt.item_id == item,
+        ),
     )
-    .transpose()
 }
 
-fn validate_scope(connection: &Connection, scope: Scope<'_>) -> Result<()> {
-    let Some(turn_id) = scope.turn_id else {
-        return Ok(());
+fn saved_turn_restarted(
+    connection: &Connection,
+    scope: Scope<'_>,
+    compaction: &Compaction,
+) -> Result<bool> {
+    let (Some(exchange), Some(started)) = (scope.exchange_id, compaction.started_at_ms) else {
+        return Ok(false);
     };
-    let exchange_id = scope
-        .exchange_id
-        .context("compaction turn has no exchange")?;
-    let owns_turn: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM session_event WHERE turn_id = ?1 AND kind = 'turn_requested'
-             AND exchange_id = ?2 AND session_id = ?3)",
-        params![turn_id, exchange_id, scope.session_id],
+    if !compaction.manual || compaction.state != CompactionState::Completed {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM turn WHERE exchange_id = ?1 AND started_at_ms >= ?2)",
+        params![row_id(exchange)?, started],
         |row| row.get(0),
-    )?;
-    ensure!(owns_turn, "compaction has no admitted turn");
-    Ok(())
+    )?)
+}
+
+fn same_operation(left: &Compaction, right: &Compaction) -> bool {
+    left.id == right.id && left.thread_id == right.thread_id
+}
+
+fn merge(previous: Option<&Compaction>, incoming: &Compaction, now: i64) -> Compaction {
+    let Some(previous) = previous else {
+        return incoming.clone().observed(now);
+    };
+    let mut updated = previous.clone();
+    let mut incoming = incoming.clone();
+    incoming.manual |= previous.manual;
+    let summary = previous
+        .result
+        .summary_content
+        .clone()
+        .or(incoming.result.summary_content.take());
+    updated.observe(incoming, now);
+    updated.result.summary_content = summary;
+    updated
+}
+
+fn merge_saved(previous: &Retained, incoming: &Compaction, now: i64) -> Compaction {
+    let mut incoming = incoming.clone();
+    incoming.manual = previous.compaction.manual;
+    if previous.summary.is_some() {
+        incoming.result.summary_content = None;
+    }
+    merge(Some(&previous.compaction), &incoming, now)
+}
+
+fn session_record(session_id: &str, retained: Retained) -> SessionEventRecord {
+    SessionEventRecord {
+        id: retained.item_id,
+        session_id: session_id.to_owned(),
+        owner: TimelineOwner::session(session_id),
+        created_at_ms: retained.display_at_ms,
+        detail: SessionEventKind::Compaction {
+            compaction: retained.compaction.into(),
+        },
+    }
+}
+
+fn unconfirmed(compaction: &Compaction, at: i64, standalone: bool) -> Compaction {
+    use forge_provider_api::{
+        FailureDisposition, ProviderFailure, ProviderFailureKind, ProviderOperation, ProviderPhase,
+    };
+
+    let mut updated = compaction.clone();
+    updated.state = CompactionState::Unconfirmed;
+    updated.completed_at_ms = Some(at.max(compaction.started_at_ms.unwrap_or(at)));
+    if standalone {
+        updated.result.error.get_or_insert_with(|| {
+            ProviderFailure::new(
+                ProviderOperation::ThreadCompact,
+                ProviderFailureKind::Transport,
+            )
+            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
+        });
+    }
+    updated
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::SessionStore;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    /// The terminal edit owns its content and leaves the first observation's position intact.
+    #[test]
+    fn resident_compaction_accepts_progress_and_terminal_evidence_without_selects() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = SqliteStore::open(directory.path())?;
+        let session_id = "session";
+        store.save_session(&crate::storage::test::session(session_id, "/workspace"))?;
+        store.connection().execute(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+             VALUES (1, 'session', 1, 1, 0)",
+            [],
+        )?;
+        let scope = Scope {
+            session_id,
+            exchange_id: Some("1"),
+            turn_id: None,
+        };
+        let running = Compaction {
+            id: "native-compact".into(),
+            thread_id: "native-thread".into(),
+            state: CompactionState::Running,
+            manual: false,
+            started_at_ms: Some(4),
+            completed_at_ms: None,
+            result: Default::default(),
+        };
+        let mut complete = running.clone();
+        complete.state = CompactionState::Completed;
+        complete.completed_at_ms = Some(7);
+        complete.result.summary_content = Some("generated summary".into());
+        store.connection().flush_prepared_statement_cache();
+        store
+            .connection()
+            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Select => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+        let transaction = store.connection.transaction()?;
+        entity::open(&transaction, scope, "stable-row", &running, 4, false)?;
+        settle_running(&transaction, scope, &running, &complete, 7)?;
+        entity::update(&transaction, scope, &complete, &complete, 9, false)?;
+        transaction.commit()?;
+        store
+            .connection()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+
+        let row = entity::get(
+            store.connection(),
+            session_id,
+            &complete.thread_id,
+            &complete.id,
+        )?
+        .context("missing committed compaction")?;
+        assert_eq!(row.display_at_ms, 4);
+        assert_eq!(row.compaction.completed_at_ms, Some(7));
+        let summary = row.summary.context("missing committed generated summary")?;
+        assert_eq!(
+            content::read_bytes(store.connection(), &summary.stream_id, 0, summary.end_byte)?
+                .content,
+            b"generated summary",
+        );
+        Ok(())
+    }
 
     #[test]
     fn automatic_compaction_reads_the_started_turn_and_latest_native_compaction_state() -> Result<()>
@@ -999,15 +885,12 @@ mod tests {
             "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
              VALUES (1, 'session', 3, 1, 0);
              INSERT INTO turn (id, exchange_id, state, provider, requested_at_ms, started_at_ms)
-             VALUES (1, 1, 1, 'mock', 2, 3), (2, 1, 0, 'mock', 4, NULL);
-             INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details) VALUES
-                 ('session', 1, NULL, 'exchange_opened', 1, '{}'),
-                 ('session', 1, 1, 'turn_requested', 2, '{}'),
-                 ('session', 1, 1, 'turn_timing', 3, '{\"native_started_at_ms\":3}'),
-                 ('session', 1, 2, 'turn_requested', 4, '{}');",
+             VALUES (1, 1, 1, 'mock', 2, 3), (2, 1, 0, 'mock', 4, NULL);",
         )?;
         assert_eq!(
-            store.indexed_automatic_compaction_source(session)?,
+            store
+                .indexed_automatic_compaction_source(session)?
+                .map(|source| (source.turn_id, source.native_compacted)),
             Some(("1".into(), false))
         );
 
@@ -1026,7 +909,7 @@ mod tests {
             result: Default::default(),
         };
         let transaction = store.connection.transaction()?;
-        retain(&transaction, scope, compaction.clone(), 5)?;
+        entity::open(&transaction, scope, "compact", &compaction, 5, false)?;
         transaction.commit()?;
         assert_eq!(
             store
@@ -1035,17 +918,22 @@ mod tests {
             Some("1")
         );
         assert_eq!(
-            store.indexed_automatic_compaction_source(session)?,
+            store
+                .indexed_automatic_compaction_source(session)?
+                .map(|source| (source.turn_id, source.native_compacted)),
             Some(("1".into(), true))
         );
 
+        let previous = compaction.clone();
         compaction.state = CompactionState::Failed;
         compaction.completed_at_ms = Some(6);
         let transaction = store.connection.transaction()?;
-        retain(&transaction, scope, compaction, 6)?;
+        entity::update(&transaction, scope, &previous, &compaction, 6, false)?;
         transaction.commit()?;
         assert_eq!(
-            store.indexed_automatic_compaction_source(session)?,
+            store
+                .indexed_automatic_compaction_source(session)?
+                .map(|source| (source.turn_id, source.native_compacted)),
             Some(("1".into(), false))
         );
         Ok(())
@@ -1100,17 +988,17 @@ mod tests {
             matches!(by_item.detail, SessionEventKind::Compaction { compaction }
             if compaction.state == CompactionState::Completed && compaction.result.summary_content.is_none())
         );
-        let retained = get(
+        let retained = entity::get(
             store.connection(),
             session_id,
             thread.as_str(),
             "native-operation",
-            i64::MAX,
         )?
         .context("missing retained compaction evidence")?;
         let stream_id = retained
-            .summary_stream_id
-            .context("missing compaction summary stream")?;
+            .summary
+            .context("missing compaction summary stream")?
+            .stream_id;
         assert_eq!(
             content::read_characters(store.connection(), &stream_id, 0, 20)?.content,
             "compact summary"

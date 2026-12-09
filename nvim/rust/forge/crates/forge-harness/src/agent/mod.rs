@@ -33,13 +33,9 @@ pub use task::{AgentMessage, AgentSource, AgentTask, MessageDelivery};
 pub use capability::AgentCapability;
 pub use delegation::Delegation;
 pub use forge_provider_api::agent::AgentLifecycleEvent;
-pub use identity::{Agent, AgentContinuationPolicy, AgentState, ContinuationRequired};
+pub use identity::{Agent, AgentState};
 pub use observed::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
-};
-pub(crate) use observed::{
-    ObservedAgentError, ObservedAgentHead, ObservedAgentHistory, ObservedHostEvent,
-    ObservedNativeEvent, ObservedPendingFileEdit, ObservedThreadEvent, apply_observed_host,
 };
 pub use provider::AgentProviderFactory;
 pub(crate) use provider::{AgentForkPoint, PreparedAgentSpawn};

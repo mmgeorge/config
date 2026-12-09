@@ -251,21 +251,14 @@ impl ExchangeOwner {
     pub(crate) async fn reconnect_snapshot(
         &self,
         cursor: Option<u64>,
-        limit: std::num::NonZeroU16,
     ) -> Result<super::ReconnectSnapshot, super::ReconnectError> {
-        let cursor = cursor
-            .map(super::publication::PublicationSequence::try_from)
-            .transpose()
-            .map_err(super::ReconnectError::Publication)?;
-        let limit = std::num::NonZeroU16::new(limit.get().min(256))
-            .expect("a positive reconnect page limit remains positive when capped");
+        if let Some(cursor) = cursor {
+            super::publication::PublicationSequence::try_from(cursor)
+                .map_err(super::ReconnectError::Publication)?;
+        }
         let (reply, response) = oneshot::channel();
         self.sender
-            .try_send(OwnerEvent::ReconnectSnapshot {
-                cursor,
-                limit,
-                reply,
-            })
+            .try_send(OwnerEvent::ReconnectSnapshot { reply })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => super::ReconnectError::QueueFull,
                 mpsc::error::TrySendError::Closed(_) => super::ReconnectError::OwnerClosed,
@@ -631,8 +624,6 @@ pub(super) enum OwnerEvent {
         reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleFailure>>,
     },
     ReconnectSnapshot {
-        cursor: Option<super::publication::PublicationSequence>,
-        limit: std::num::NonZeroU16,
         reply: oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>,
     },
     ReconnectConfirmed {

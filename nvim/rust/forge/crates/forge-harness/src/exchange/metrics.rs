@@ -17,7 +17,7 @@ mod tests;
 use ledger::{AccountingChange, AccountingIndex, UsageChanges};
 
 /// Retain canonical accounting and the union of observed non-model activity intervals.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "StoredExchangeMetrics")]
 pub struct ExchangeMetrics {
     /// Lower bound on active execution time observed before a runtime interruption.
@@ -43,6 +43,9 @@ pub struct ExchangeMetrics {
     /// owner and cannot survive a host restart.
     #[serde(skip)]
     pub(crate) user_wait_resume: bool,
+    /// Measurements selected from resident children before their assigning exchange closes.
+    #[serde(skip)]
+    pub(crate) settled_agents: SettledAgentMeasurements,
     tool: BTreeSet<String>,
     blocker: BTreeSet<String>,
     reports: Vec<UsageSample>,
@@ -60,6 +63,66 @@ pub struct ExchangeMetrics {
     usage_baseline: Vec<ThreadUsageBaseline>,
 }
 
+/// Roll up direct child outcomes without reading their saved timelines.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SettledAgentMeasurements {
+    pub(crate) count: usize,
+    pub(crate) completed_count: usize,
+    pub(crate) tool_count: usize,
+    pub(crate) tool_success_count: usize,
+    pub(crate) tool_denial_count: usize,
+    pub(crate) tool_ms: Option<u64>,
+    pub(crate) usage: TokenUsage,
+    first_started_at_ms: Option<i64>,
+    last_finished_at_ms: Option<i64>,
+    longest_elapsed_ms: u64,
+}
+
+impl SettledAgentMeasurements {
+    /// Add the terminal measurements of one assigned child.
+    pub(crate) fn record(&mut self, child: &super::Exchange) {
+        let Some(finished_at_ms) = child.completed_at_ms() else {
+            return;
+        };
+        let elapsed_ms = child.elapsed(finished_at_ms);
+        let tool_ms = child.tool_duration(finished_at_ms);
+        let usage = child.usage();
+        if self.count == 0 {
+            self.tool_ms = tool_ms;
+            self.usage = usage;
+        } else {
+            self.tool_ms = self
+                .tool_ms
+                .zip(tool_ms)
+                .and_then(|(previous, next)| previous.checked_add(next));
+            self.usage.accumulate(&usage);
+        }
+        self.count += 1;
+        self.completed_count += usize::from(child.state() == super::ExchangeState::Complete);
+        self.tool_count += child.tool_counter.total;
+        self.tool_success_count += child.tool_counter.completed;
+        self.tool_denial_count += child.tool_counter.denied;
+        self.first_started_at_ms = Some(
+            self.first_started_at_ms
+                .map_or(child.created_at_ms, |previous| {
+                    previous.min(child.created_at_ms)
+                }),
+        );
+        self.last_finished_at_ms = Some(
+            self.last_finished_at_ms
+                .map_or(finished_at_ms, |previous| previous.max(finished_at_ms)),
+        );
+        self.longest_elapsed_ms = self.longest_elapsed_ms.max(elapsed_ms);
+    }
+
+    /// Get elapsed wall time for overlapping child work.
+    pub(crate) fn wall_ms(&self) -> Option<u64> {
+        let (first, last) = self.first_started_at_ms.zip(self.last_finished_at_ms)?;
+        let wall_ms = u64::try_from(last.saturating_sub(first)).unwrap_or_default();
+        Some(wall_ms.max(self.longest_elapsed_ms))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ActivityBeforeSettlement {
     observed_elapsed_ms: u64,
@@ -73,6 +136,7 @@ pub(super) struct ActivityBeforeSettlement {
 }
 
 /// Retain one tool's occupancy memberships and their scalar timing coordinates.
+#[derive(Debug)]
 pub(super) struct ToolTimingPredecessor {
     id: String,
     tool: bool,
@@ -118,44 +182,13 @@ impl ActivityBeforeSettlement {
     }
 }
 
-/// Serialize the durable metrics header without the separately addressed reports.
-pub(super) fn serialize_history<S: serde::Serializer>(
-    metrics: &ExchangeMetrics,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeStruct;
-    let mut header = serializer.serialize_struct("ExchangeMetrics", 13)?;
-    header.serialize_field("observed_elapsed_ms", &metrics.observed_elapsed_ms)?;
-    header.serialize_field("request_count", &metrics.request_count)?;
-    header.serialize_field("blocked_duration_ms", &metrics.blocked_duration_ms)?;
-    header.serialize_field("blocked_started_ms", &metrics.blocked_started_ms)?;
-    header.serialize_field("timing_complete", &metrics.timing_complete)?;
-    header.serialize_field("tool_duration_ms", &metrics.tool_duration_ms)?;
-    header.serialize_field("tool_started_ms", &metrics.tool_started_ms)?;
-    header.serialize_field("reported_output_tokens", &metrics.reported_output_tokens)?;
-    header.serialize_field("reported_response_ms", &metrics.reported_response_ms)?;
-    header.serialize_field("tool", &metrics.tool)?;
-    header.serialize_field("blocker", &metrics.blocker)?;
-    header.serialize_field("usage_baseline", &metrics.usage_baseline)?;
-    header.end()
-}
-
 /// Accepted report edits and accounting changes for a compatible projected ledger.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct UsageMutation {
     base: AccountingFingerprint,
     reports: BTreeMap<usize, UsageSample>,
     accounting: AccountingChange,
     previous_report: Option<TurnUsageReport>,
-}
-
-/// Accounting prepared from the retained projection of a settled turn.
-pub(crate) struct RetainedUsage {
-    pub exchange_id: String,
-    pub turn_id: String,
-    pub turn_count: usize,
-    pub fingerprint: AccountingFingerprint,
-    pub mutation: Option<UsageMutation>,
 }
 
 /// The report amendments and native duration admitted together at turn completion.
@@ -168,7 +201,24 @@ pub(crate) struct UsageCompletion {
     timing: Option<(usize, TurnDuration)>,
 }
 
+/// Known subtotals and completeness for token categories and the matched cache-rate pair.
+pub(crate) type UsageBreakdown = [(Option<u128>, bool); 6];
+
+/// Scalar usage shown by the collapsed exchange after one accounting amendment.
+pub(crate) struct UsageMeasurements {
+    pub(crate) tokens: TokenUsage,
+    pub(crate) response_tokens: Option<u64>,
+    pub(crate) response_duration_ms: Option<u64>,
+}
+
 impl UsageCompletion {
+    /// Get affected turn subtotals after applying the prepared completion.
+    pub(crate) fn breakdowns(
+        &self,
+    ) -> impl Iterator<Item = (&forge_provider_api::TurnId, &UsageBreakdown)> {
+        self.accounting.breakdowns()
+    }
+
     pub(crate) fn records(
         &self,
     ) -> impl Iterator<Item = (usize, Option<&TurnUsageReport>, &TurnUsageReport)> {
@@ -186,23 +236,11 @@ impl UsageCompletion {
             .as_ref()
             .map(|(position, timing)| (*position, timing.reported_duration_ms))
     }
-
-    /// Get the exact ledger identity before and after the terminal accounting edit.
-    pub(crate) fn fingerprints(&self) -> (AccountingFingerprint, AccountingFingerprint) {
-        let mut next = self.base;
-        for (position, sample) in &self.reports {
-            next.replace_report(*position, self.previous_reports.get(position), sample);
-        }
-        if let Some((position, timing)) = &self.timing {
-            next.toggle("completion", *position, timing);
-        }
-        (self.base, next)
-    }
 }
 
 /// Fingerprint the ledger inputs independently of how the exchange entered memory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct AccountingFingerprint(pub [u8; 32]);
+pub(crate) struct AccountingFingerprint([u8; 32]);
 
 impl AccountingFingerprint {
     fn toggle(&mut self, domain: &str, position: usize, value: &impl Serialize) {
@@ -239,15 +277,11 @@ impl AccountingFingerprint {
 }
 
 impl UsageMutation {
-    /// Get the exact ledger identity before and after the report edit.
-    pub(crate) fn fingerprints(&self) -> (AccountingFingerprint, AccountingFingerprint) {
-        let (&position, sample) = self
-            .reports
-            .first_key_value()
-            .expect("accepted usage report");
-        let mut next = self.base;
-        next.replace_report(position, self.previous_report.as_ref(), sample);
-        (self.base, next)
+    /// Get affected turn subtotals after applying the prepared report.
+    pub(crate) fn breakdowns(
+        &self,
+    ) -> impl Iterator<Item = (&forge_provider_api::TurnId, &UsageBreakdown)> {
+        self.accounting.breakdowns()
     }
 
     pub(crate) fn address(&self) -> &TurnAddress {
@@ -655,11 +689,6 @@ impl ExchangeMetrics {
     }
 
     /// Whether this tool still contributes to the current occupancy interval.
-    pub(crate) fn tool_is_active(&self, blocker: &str) -> bool {
-        self.tool.contains(blocker)
-    }
-
-    /// Identify active tool occupancy under the exchange's original local turn identity.
     pub(super) fn active_tool_ids_for_turn(&self, turn: &str) -> impl Iterator<Item = &str> {
         let prefix = format!("tool:{turn}:");
         self.tool
@@ -799,7 +828,7 @@ impl ExchangeMetrics {
         }))
     }
 
-    pub(super) fn project_usage(
+    pub(crate) fn project_usage(
         &mut self,
         mutation: UsageMutation,
     ) -> Option<(TurnAddress, TurnUsageReport, UsageChanges)> {
@@ -855,6 +884,15 @@ impl ExchangeMetrics {
         self.accounting_fingerprint == receipt.base
     }
 
+    /// Get the amended totals without installing the receipt in the resident owner.
+    pub(crate) fn completion_measurements(&self, receipt: &UsageCompletion) -> UsageMeasurements {
+        debug_assert!(self.can_apply_usage_completion(receipt));
+        self.accounting.amended_measurements(
+            &receipt.accounting,
+            receipt.timing.as_ref().map(|(_, timing)| timing),
+        )
+    }
+
     /// Apply terminal accounting only when its durable predecessor still matches.
     pub(crate) fn project_usage_completion(
         &mut self,
@@ -871,6 +909,22 @@ impl ExchangeMetrics {
             receipt.reports.clone(),
             receipt.timing.as_ref().map(|(_, timing)| timing.clone()),
         ))
+    }
+
+    /// Restore native accounting duration after reading exact retained turn facts.
+    pub(crate) fn restore_usage_completion(
+        &mut self,
+        address: TurnAddress,
+        reported_duration_ms: Option<u64>,
+    ) {
+        self.commit_accounting(
+            AccountingChange::default(),
+            BTreeMap::new(),
+            Some(TurnDuration {
+                address,
+                reported_duration_ms,
+            }),
+        );
     }
 
     /// Prepare only the retained reports the incoming evidence changes.
@@ -968,51 +1022,6 @@ impl ExchangeMetrics {
         self.accounting.usage()
     }
 
-    /// Get observed input and output subtotals and whether each omits measurements.
-    pub(crate) fn turn_spend(
-        &self,
-        turn: &forge_provider_api::TurnId,
-    ) -> [(Option<u128>, bool); 2] {
-        self.turn_owner
-            .get(turn)
-            .map_or([(None, true); 2], |address| {
-                self.accounting
-                    .turn_spend(address)
-                    .map(|total| total.reported())
-            })
-    }
-
-    /// Get input, output, cache reads, reasoning, and the matched cache-rate pair.
-    pub(crate) fn turn_breakdown(
-        &self,
-        turn: &forge_provider_api::TurnId,
-    ) -> [(Option<u128>, bool); 6] {
-        self.turn_owner
-            .get(turn)
-            .map_or([(None, true); 6], |address| {
-                self.accounting
-                    .turn_breakdown(address)
-                    .map(|total| total.reported())
-            })
-    }
-
-    /// Get the identity of all durable baseline, report, and completion inputs.
-    pub(crate) fn accounting_fingerprint(&self) -> AccountingFingerprint {
-        self.accounting_fingerprint
-    }
-
-    pub(crate) fn history_reports(&self) -> impl Iterator<Item = (&TurnAddress, &TurnUsageReport)> {
-        self.reports
-            .iter()
-            .map(|sample| (&sample.address, &sample.report))
-    }
-
-    pub(crate) fn history_completions(&self) -> impl Iterator<Item = (&TurnAddress, Option<u64>)> {
-        self.completed_timing
-            .iter()
-            .map(|timing| (&timing.address, timing.reported_duration_ms))
-    }
-
     /// Read the canonical total for the turn whose evidence just changed.
     pub(crate) fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
         self.accounting.turn_usage(address)
@@ -1024,7 +1033,12 @@ impl ExchangeMetrics {
     /// `previous` itself inherited and never superseded, so a provider's repeat of that total
     /// stays charged to the exchange that first received it.
     pub(crate) fn following(previous: &Self) -> Self {
-        Self::from_usage_baseline(previous.accounting.thread_totals(&previous.usage_baseline))
+        Self::from_usage_baseline(previous.following_usage_baseline())
+    }
+
+    /// Capture the cumulative provider counters inherited by the next exchange.
+    pub(crate) fn following_usage_baseline(&self) -> Vec<ThreadUsageBaseline> {
+        self.accounting.thread_totals(&self.usage_baseline)
     }
 
     pub(crate) fn usage_baseline(&self) -> &[ThreadUsageBaseline] {
@@ -1096,6 +1110,7 @@ impl Default for ExchangeMetrics {
             reported_output_tokens: None,
             reported_response_ms: None,
             user_wait_resume: false,
+            settled_agents: SettledAgentMeasurements::default(),
             tool: BTreeSet::new(),
             blocker: BTreeSet::new(),
             reports: Vec::new(),

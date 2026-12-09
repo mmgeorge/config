@@ -1,5 +1,5 @@
 use super::{DeclarationDesign, ExchangeAnchor, PlanDocument};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,17 +58,6 @@ pub struct ManualCheckResult {
     /// Cites the tool results and passed checks that show the result.
     #[serde(default)]
     pub observed_in: Vec<String>,
-}
-
-impl VerificationReport {
-    /// Iterate every evidence ID the report cites, from its findings and its manual checks.
-    pub(crate) fn cited(&self) -> impl Iterator<Item = &String> {
-        self.observed_in.iter().chain(
-            self.manual_checks
-                .iter()
-                .flat_map(|check| &check.observed_in),
-        )
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

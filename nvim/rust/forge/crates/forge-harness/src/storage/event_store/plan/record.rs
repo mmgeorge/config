@@ -39,24 +39,53 @@ pub(in crate::storage::event_store) fn list(
 }
 
 /// Commit validated lifecycle metadata with the associated workflow mutation.
-pub(in crate::storage::event_store) fn save(connection: &Connection, row: &PlanRow) -> Result<()> {
+pub(in crate::storage::event_store) fn save(
+    connection: &Connection,
+    row: &PlanRow,
+    expected: Option<&PlanRow>,
+) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
         "plan metadata requires a transaction"
     );
-    let updated = connection.execute(
-        "INSERT INTO plan (id, session_id, title, state, draft_revision, submitted_revision, accepted_revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state,
-             draft_revision = excluded.draft_revision, submitted_revision = excluded.submitted_revision,
-             accepted_revision = excluded.accepted_revision
-         WHERE plan.session_id = excluded.session_id",
-        params![
-            row.id, row.session_id, row.title, StateCode(row.state), i64::try_from(row.draft_revision)?,
-            row.submitted_revision, row.accepted_revision,
-        ],
-    )?;
-    ensure!(updated == 1, "plan {} belongs to another session", row.id);
+    let state = StateCode(row.state);
+    let draft = i64::try_from(row.draft_revision)?;
+    let updated = if let Some(expected) = expected {
+        ensure!(
+            expected.id == row.id && expected.session_id == row.session_id,
+            "plan ownership changed"
+        );
+        connection.execute(
+            "UPDATE plan SET title = ?3, state = ?4, draft_revision = ?5,
+                 submitted_revision = ?6, accepted_revision = ?7
+             WHERE id = ?1 AND session_id = ?2 AND title = ?8 AND state = ?9
+               AND draft_revision = ?10 AND submitted_revision IS ?11 AND accepted_revision IS ?12",
+            params![
+                row.id,
+                row.session_id,
+                row.title,
+                state,
+                draft,
+                row.submitted_revision,
+                row.accepted_revision,
+                expected.title,
+                StateCode(expected.state),
+                i64::try_from(expected.draft_revision)?,
+                expected.submitted_revision,
+                expected.accepted_revision,
+            ],
+        )?
+    } else {
+        connection.execute(
+            "INSERT INTO plan (id, session_id, title, state, draft_revision, submitted_revision, accepted_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO NOTHING",
+            params![
+                row.id, row.session_id, row.title, state, draft,
+                row.submitted_revision, row.accepted_revision,
+            ],
+        )?
+    };
+    ensure!(updated == 1, "plan {} changed before its update", row.id);
     Ok(())
 }
 
@@ -107,7 +136,7 @@ mod tests {
     fn plan_metadata_round_trips_review_state_and_revisions() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v109.sql"))?;
+        connection.execute_batch(include_str!("../schema_v110.sql"))?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (
@@ -125,13 +154,13 @@ mod tests {
             submitted_revision: Some(4),
             accepted_revision: Some(2),
         };
-        save(&transaction, &plan)?;
+        save(&transaction, &plan, None)?;
         let saved = get(&transaction, &plan.id)?.context("missing saved plan")?;
         assert_eq!(saved, plan);
         assert_eq!(list(&transaction, "owner")?, [saved]);
         assert_eq!(counts(&transaction)?.get("owner"), Some(&1));
         plan.session_id = "foreign".into();
-        assert!(save(&transaction, &plan).is_err());
+        assert!(save(&transaction, &plan, None).is_err());
 
         transaction.execute("UPDATE plan SET state = 256", [])?;
         assert!(counts(&transaction)?.is_empty());

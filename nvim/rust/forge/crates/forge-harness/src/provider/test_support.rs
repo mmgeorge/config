@@ -380,6 +380,3 @@ pub(crate) fn native_event(
         event: Box::new(event),
     }
 }
-
-/// Create observed-child ownership evidence through the production registry in fixtures.
-pub(crate) use super::ownership::observed_agent_fixture;

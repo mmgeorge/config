@@ -31,6 +31,10 @@ pub(super) fn completed_message(
 }
 
 /// Create native input with independently controlled checkpoint, execution, and cleanup barriers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The fixture accepts independent preparation, native start, tool, and cleanup probes."
+)]
 pub(super) fn checkpoint_fixture(
     broker: &HarnessBroker,
     workspace: PathBuf,
@@ -291,7 +295,7 @@ pub(crate) async fn save_host_interrupted_exchange(
     broker: &mut HarnessBroker,
     id: &str,
 ) -> Exchange {
-    let baseline = broker
+    let mut baseline = broker
         .checkpoint
         .as_ref()
         .expect("the fixture workspace is a Git repository")
@@ -314,12 +318,14 @@ pub(crate) async fn save_host_interrupted_exchange(
             .save_allocated_exchange_opening(&mut exchange, None, None)
             .unwrap();
         let check_owner = format!("{id}:check");
+        baseline.id = broker.store.checkpoint_identity(&baseline).unwrap();
         exchange.checkpoint_before = Some(
             broker
                 .store
                 .save_initial_checkpoint(&baseline, &exchange, &check_owner)
                 .unwrap(),
         );
+        broker.resident_workspace_baseline = Some(std::sync::Arc::new(baseline));
         exchange.check_owner = Some(check_owner);
         let address =
             crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, 50).unwrap();
@@ -340,7 +346,7 @@ pub(crate) async fn save_host_interrupted_exchange(
         assert!(
             broker
                 .store
-                .save_native_turn_start(&exchange, &start)
+                .save_native_turn_start(&exchange, &start, &[])
                 .unwrap()
         );
     }
@@ -391,15 +397,11 @@ pub(super) fn admit_child_fixture(
         &parent.id,
         100,
     )?;
-    let task = broker.store.admit_manual_agent_task(
-        &admission.agent,
-        &admission.task,
-        &parent,
-        admission.continuation_authorization(),
-    )?;
-    parent.id.clone_from(&task.parent_exchange_id);
-    parent.append_agent_task(&task)?;
-    let admission = match admission.commit(task)? {
+    let admission = match broker.commit_agent_reservation(
+        &mut parent,
+        admission,
+        crate::storage::SqliteStore::admit_manual_agent_task,
+    )? {
         crate::agent::AgentCommit::Admitted(work) => work,
         crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
     };
@@ -517,7 +519,10 @@ impl HarnessBroker {
                 .push(super::super::parent_message(Arc::clone(&message.message)));
             message.delivery = crate::agent::MessageDelivery::Attached;
             message.task_id = Some(task.id.clone());
-            attached.push(message.id.clone());
+            attached.push(crate::agent::AgentMessage::pending_id(
+                &agent.id,
+                &message.id,
+            ));
         }
         let mut request = self.provider_request(
             ProviderInput::kind(forge_provider_api::forge::TurnKind::AgentTask { task: input }),
@@ -534,12 +539,12 @@ impl HarnessBroker {
             .provider_session_id
             .map(TryInto::try_into)
             .transpose()?;
+        request.pending_message_ids = attached.clone();
         request.submission = Some(self.submission_store.prepare(&request, provider.clone())?);
         let now = self.clock.now_ms();
 
         agent.updated_at_ms = now;
-        self.store
-            .start_agent_inbox_task(&agent, task_id, &attached)?;
+        self.store.start_managed_task(&agent, task_id)?;
         let allocated = self.store.admit_provider_scope(
             &request,
             provider.as_str(),
@@ -564,6 +569,10 @@ impl HarnessBroker {
             super::super::ChildExchangeRuntime {
                 exchange,
                 checklist,
+                pending: crate::storage::writer::HistoryWriter::for_root(&self.data_root)?
+                    .attach_pending(&agent.id, Arc::new(tokio::sync::Notify::new()))?,
+                pending_offer: Some((scope.clone(), attached.into())),
+                background_settled: None,
             },
         );
         task.state = crate::exchange::ExchangeState::Running;

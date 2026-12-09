@@ -113,17 +113,10 @@ impl BindingCollection {
 }
 
 struct HostSession {
-    provider_closed: Arc<std::sync::atomic::AtomicBool>,
     process_scope: Option<Arc<super::process_scope::ProcessScope>>,
     forced_termination: OnceCell<Option<BindingId>>,
     initialized: OnceCell<BoundSession>,
     endpoint: OnceCell<BindingEndpoint>,
-    observed_contexts: std::sync::Mutex<
-        HashMap<
-            forge_provider_api::TurnId,
-            Arc<crate::permissions::provider::ProviderPermissionContext>,
-        >,
-    >,
     open_operation: super::session_opening::SessionOpening,
     preparation: Mutex<()>,
     closing: std::sync::atomic::AtomicBool,
@@ -519,7 +512,7 @@ impl ProviderBridge {
             history_operations: Default::default(),
             permissions,
             trace,
-            core_events: crate::exchange::core_log::CoreEventLog::new(root.clone()),
+            core_events: crate::exchange::core_log::CoreEventLog::new(),
             root,
             sessions: Mutex::new(HashMap::new()),
             binding_collection,
@@ -878,13 +871,6 @@ impl ProviderBridge {
         drop(_preparation);
         drop(_admission);
         let native_scope = request.scope.clone();
-        crate::storage::SqliteStore::verify_provider_scope(&self.root, native_scope.clone())
-            .await
-            .map_err(|error| {
-                ProviderError::PreparationFailed(Box::new(super::submission::journal_failure(
-                    error,
-                )))
-            })?;
         let result = super::operation::observe(
             self.trace.clone(),
             &self.core_events,
@@ -992,9 +978,15 @@ impl ProviderBridge {
                 forge_provider_api::ObservationFailure::ownership_conflict(),
             ));
         }
-        let mut recovered_inputs = Vec::with_capacity(request.recovered_input.len());
+        let mut recovered_inputs =
+            Vec::with_capacity(request.recovered_input.len() + request.pending_inputs.len());
         let recovered_image_delivery = self.native.recovered_image_attachment_delivery();
-        for (recovered, covered_input) in request.recovered_input.iter().zip(included_inputs) {
+        let prior_attempts = request
+            .recovered_input
+            .iter()
+            .zip(included_inputs.into_iter().map(Some));
+        let owed_inputs = request.pending_inputs.iter().map(|input| (input, None));
+        for (recovered, covered_input) in prior_attempts.chain(owed_inputs) {
             recovered_inputs.push(forge_provider_api::RecoveredInput {
                 covered_input,
                 input: neutralized_input(recovered.normalized()),
@@ -2225,25 +2217,6 @@ impl ProviderBridge {
         })?
     }
 
-    /// Resolve a checkpoint against the selected source's existing native generation.
-    pub(crate) async fn checkpoint_binding(
-        &self,
-        owner: &ThreadOwner,
-        history: &forge_provider_api::ProviderSessionId,
-        checkpoint: &forge_provider_api::CheckpointId,
-    ) -> Result<Option<BindingId>, ProviderError> {
-        let operation = ProviderOperation::Inspect;
-        self.ensure_admission(operation)?;
-        let (binding, _observation) = self.observe_binding(operation, owner).await?;
-        let context = OperationControl::fresh(operation)?.context();
-        self.register_binding_operation(&context, &binding).await?;
-        let present = self
-            .native
-            .thread_contains_checkpoint(context, &binding, history, checkpoint)
-            .await?;
-        Ok(present.then_some(binding))
-    }
-
     /// Fork native history using the first complete request retained for this attempt.
     pub async fn thread_fork(
         &self,
@@ -2789,16 +2762,6 @@ impl ProviderBridge {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .retire();
             }
-            for context in host
-                .observed_contexts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-            {
-                context.retire().map_err(|error| {
-                    super::lifecycle_error::classify(ProviderOperation::ThreadClose, error)
-                })?;
-            }
             host.changed.notify_waiters();
             host.open_operation.cancel();
             if let Some(bound) = host.initialized.get() {
@@ -2998,19 +2961,6 @@ impl ProviderBridge {
                 .closing
                 .store(true, std::sync::atomic::Ordering::Release);
             session.open_operation.cancel();
-            for context in session
-                .observed_contexts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-            {
-                if let Err(error) = context.retire() {
-                    errors.push(super::lifecycle_error::classify(
-                        ProviderOperation::ThreadClose,
-                        error,
-                    ));
-                }
-            }
             session.changed.notify_waiters();
             for invocation in session.invocations.lock().await.values() {
                 invocation.cancel();
@@ -3126,19 +3076,6 @@ impl ProviderBridge {
             .last_configuration = None;
         session.changed.notify_waiters();
         let mut errors = Vec::new();
-        for context in session
-            .observed_contexts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-        {
-            if let Err(error) = context.retire() {
-                errors.push(super::lifecycle_error::classify(
-                    ProviderOperation::ThreadClose,
-                    error,
-                ));
-            }
-        }
         for invocation in session.invocations.lock().await.values() {
             invocation.cancel();
         }
@@ -3353,31 +3290,6 @@ impl ProviderBridge {
             },
         )
     }
-    /// Resolve observed child metadata from its exact original generation without retaining native resources.
-    pub(crate) fn observed_agent(
-        &self,
-        binding: &BindingId,
-        agent_id: &forge_provider_api::AgentId,
-        turn_id: Option<&forge_provider_api::TurnId>,
-    ) -> Result<super::ownership::ObservedAgentAssociation, ProviderError> {
-        let ownership = self
-            .ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(binding)
-            .cloned()
-            .ok_or_else(|| {
-                ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
-                )
-            })?;
-        ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observed_agent(agent_id, turn_id)
-            .map_err(Into::into)
-    }
-
     /// Resolve host publications only to an exact previously registered native child scope.
     pub(crate) fn observed_scope(
         &self,
@@ -3401,7 +3313,7 @@ impl ProviderBridge {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .observed_child(&scope.owner().thread_id(), &turn);
             if let Ok(proof) = proof
-                && proof.turn() == Some(scope)
+                && proof.turn() == scope
             {
                 if matched.is_some() {
                     return Err(rejected());
@@ -3410,31 +3322,6 @@ impl ProviderBridge {
             }
         }
         matched.ok_or_else(rejected)
-    }
-
-    /// Resolve an observed child's exact original thread and turn under its preserved native generation.
-    pub(crate) fn observed_child(
-        &self,
-        binding: &BindingId,
-        thread: &forge_provider_api::ThreadId,
-        turn: &forge_provider_api::TurnId,
-    ) -> Result<super::ownership::ObservedAgentAssociation, ProviderError> {
-        let ownership = self
-            .ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(binding)
-            .cloned()
-            .ok_or_else(|| {
-                ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
-                )
-            })?;
-        ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observed_child(thread, turn)
-            .map_err(Into::into)
     }
 
     /// Persist consumption metadata before publishing the native consumer's watermark.
@@ -3707,16 +3594,9 @@ impl ProviderBridge {
                         ProviderFailureKind::SessionMissing,
                     )
                 })?;
-                match request.checkpoint_binding {
-                    Some(binding) => forge_provider_api::ForkSource::BindingCheckpoint {
-                        binding,
-                        provider_session_id,
-                        checkpoint,
-                    },
-                    None => forge_provider_api::ForkSource::Checkpoint {
-                        provider_session_id,
-                        checkpoint,
-                    },
+                forge_provider_api::ForkSource::Checkpoint {
+                    provider_session_id,
+                    checkpoint,
                 }
             }
             None => {
@@ -3754,14 +3634,12 @@ impl ProviderBridge {
                 let (sender, receiver) = mpsc::unbounded_channel();
                 let owner_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 Arc::new(HostSession {
-                    provider_closed: self.closed.clone(),
                     forced_termination: OnceCell::new(),
                     process_scope: owner
                         .is_root()
                         .then(|| Arc::new(super::process_scope::ProcessScope::new(&self.root))),
                     initialized: OnceCell::new(),
                     endpoint: OnceCell::new(),
-                    observed_contexts: Default::default(),
                     open_operation: Default::default(),
                     sender,
                     owner_stopped: owner_stopped.clone(),

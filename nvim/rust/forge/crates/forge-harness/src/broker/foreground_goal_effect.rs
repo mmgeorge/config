@@ -54,7 +54,7 @@ pub(crate) struct GoalProgressJob {
     pub(super) capture: execution::WorkspaceCaptureJob,
     /// Capture used only when another owner holds the workspace reservation.
     pub(super) unprotected_capture: execution::WorkspaceCaptureJob,
-    pub(crate) previous: Option<crate::checkpoint::CheckpointRecord>,
+    pub(crate) previous: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     pub(crate) previous_id: Option<String>,
     pub(crate) permit: crate::task::TaskPermit,
     pub(crate) guard: crate::provider::session_execution::HostEffectGuard,
@@ -340,6 +340,79 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn reopened_goal_completion_uses_resident_workspace_checkpoint() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let workspace = super::super::test::git_repository();
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        broker.dispatch_session_command(
+            "session.goal.set",
+            json!({"objective":"Finish the source change"}),
+        )?;
+        let task = broker
+            .task_controller
+            .current()?
+            .context("goal task missing")?;
+        let prior = broker.prepare_workspace_capture().run().await?;
+        let prior_id = broker.store.save_checkpoint(&prior)?;
+        broker.task_controller.apply(
+            &mut broker.store,
+            &task.permit(),
+            crate::task::TaskEvent::GoalWorkspaceObserved(prior_id.clone()),
+            broker.clock.now_ms(),
+        )?;
+        let session_id = broker.session.id.clone();
+        drop(broker);
+
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        assert_eq!(broker.session.id, session_id);
+        let reopened = broker
+            .task_controller
+            .current()?
+            .context("reopened goal missing")?;
+        assert_eq!(reopened.id, task.id);
+        assert_eq!(reopened.status(), crate::task::TaskStatus::Paused);
+        assert_eq!(
+            broker
+                .resident_task_checkpoint
+                .as_ref()
+                .map(|checkpoint| &checkpoint.id),
+            Some(&prior_id)
+        );
+        broker.dispatch_session_command("session.goal.resume", json!({}))?;
+        let turn_count = Arc::new(AtomicUsize::new(0));
+        broker.provider = goal_fixture_provider(&broker, Arc::clone(&turn_count));
+        std::fs::write(workspace.path().join("seed.txt"), "changed\n")?;
+        let connection = crate::storage::test::fixture_connection(&broker.store);
+        connection.flush_prepared_statement_cache();
+        let select = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        connection.authorizer(Some({
+            let select = Arc::clone(&select);
+            move |context: AuthContext<'_>| match context.action {
+                AuthAction::Select => {
+                    select.store(true, Ordering::Relaxed);
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }
+        }))?;
+        let result = dispatch_task_input(&mut broker).await;
+        crate::storage::test::fixture_connection(&broker.store)
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        assert!(
+            !select.load(Ordering::Relaxed),
+            "live Goal requested an application SELECT: {result:?}"
+        );
+        result?;
+        assert!(broker.task_controller.current()?.is_none());
+        assert_eq!(turn_count.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     /// A foreground that fails while applying goal evidence releases its settlement fence.
     #[tokio::test]
     async fn failed_goal_evidence_commit_releases_host_settlement() -> Result<()> {
@@ -348,8 +421,6 @@ mod tests {
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         broker.provider = goal_fixture_provider(&broker, Arc::new(AtomicUsize::new(1)));
-        let database = crate::storage::test::raw_connection(data.path())?;
-
         // Refuse the turn's goal observation after evidence application has begun.
         {
             crate::storage::test::execute_fixture_sql(

@@ -1,12 +1,12 @@
 //! Scalar display facts published with a settled exchange.
 
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, Row, named_params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     checks::CheckState,
-    exchange::{Exchange, ExchangeOutcome, ExchangeState, ProviderChangeIndex, ToolCounter},
+    exchange::{Exchange, ExchangeOutcome, ProviderChangeIndex, ToolCounter},
 };
 
 use super::super::{
@@ -47,7 +47,6 @@ pub(in crate::storage::event_store) struct CompletedExchangeSummary {
     pub(in crate::storage::event_store) response_stream_id: Option<String>,
     pub(in crate::storage::event_store) response_text_end_byte: Option<u64>,
     pub(in crate::storage::event_store) response_at_ms: Option<i64>,
-    pub(in crate::storage::event_store) response_source_event_id: Option<i64>,
     /// Output for the same measured provider work as `response_duration_ms`.
     pub(in crate::storage::event_store) response_token_output_count: Option<u64>,
     pub(in crate::storage::event_store) response_duration_ms: Option<u64>,
@@ -122,7 +121,6 @@ impl CompletedExchangeSummary {
             response_stream_id: None,
             response_text_end_byte: None,
             response_at_ms: None,
-            response_source_event_id: None,
             response_token_output_count: None,
             response_duration_ms: None,
             response_timing_complete: None,
@@ -226,7 +224,6 @@ impl CompletedExchangeSummary {
             response_stream_id: row.get("response_stream_id")?,
             response_text_end_byte: row.get("response_text_end_byte")?,
             response_at_ms: row.get("response_at_ms")?,
-            response_source_event_id: row.get("response_source_event_id")?,
             response_token_output_count: row.get("response_token_output_count")?,
             response_duration_ms: row.get("response_duration_ms")?,
             response_timing_complete: row.get("response_timing_complete")?,
@@ -281,24 +278,17 @@ impl CompletedExchangeSummary {
         })
     }
 
-    /// Publish a complete summary or replace it after an addressed late observation.
-    pub(in crate::storage::event_store) fn write(&self, transaction: &Connection) -> Result<()> {
+    /// Publish a summary prepared by the exchange owner at the terminal boundary.
+    ///
+    /// The caller verifies closure and commits the terminal state and summary in
+    /// the same transaction. Checkpoint and outcome fields live on the exchange.
+    pub(in crate::storage::event_store) fn write_row(
+        &self,
+        transaction: &Connection,
+    ) -> Result<()> {
         ensure!(
             !transaction.is_autocommit(),
             "summary writes require an owner transaction"
-        );
-        let (StateCode(state), closed_at): (StateCode<ExchangeState>, Option<i64>) = transaction
-            .query_row(
-                "SELECT state, closed_at_ms FROM exchange WHERE id = ?1",
-                [self.exchange_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .with_context(|| format!("summary exchange {} is missing", self.exchange_id))?;
-        ensure!(
-            closed_at.is_some() && state == self.exchange_outcome.state(),
-            "summary outcome differs from the closed exchange {}",
-            self.exchange_id
         );
         ensure!(
             !matches!(
@@ -312,7 +302,6 @@ impl CompletedExchangeSummary {
         transaction.execute(
             "INSERT OR REPLACE INTO exchange_summary (
                 exchange_id,
-                exchange_outcome,
                 exchange_elapsed_ms,
                 opening_text_end_byte,
                 opening_access_label,
@@ -320,7 +309,6 @@ impl CompletedExchangeSummary {
                 response_stream_id,
                 response_text_end_byte,
                 response_at_ms,
-                response_source_event_id,
                 response_token_output_count,
                 response_duration_ms,
                 response_timing_complete,
@@ -339,8 +327,6 @@ impl CompletedExchangeSummary {
                 file_provider_changed_count,
                 file_edits_unavailable_reason,
                 file_edits_diagnostic,
-                file_checkpoint_before_id,
-                file_checkpoint_after_id,
                 check_latest_state,
                 check_latest_diagnostic,
                 check_has_detail,
@@ -368,7 +354,6 @@ impl CompletedExchangeSummary {
                 timeline_has_notices
              ) VALUES (
                 :exchange_id,
-                :exchange_outcome,
                 :exchange_elapsed_ms,
                 :opening_text_end_byte,
                 :opening_access_label,
@@ -376,7 +361,6 @@ impl CompletedExchangeSummary {
                 :response_stream_id,
                 :response_text_end_byte,
                 :response_at_ms,
-                :response_source_event_id,
                 :response_token_output_count,
                 :response_duration_ms,
                 :response_timing_complete,
@@ -395,8 +379,6 @@ impl CompletedExchangeSummary {
                 :file_provider_changed_count,
                 :file_edits_unavailable_reason,
                 :file_edits_diagnostic,
-                :file_checkpoint_before_id,
-                :file_checkpoint_after_id,
                 :check_latest_state,
                 :check_latest_diagnostic,
                 :check_has_detail,
@@ -425,7 +407,6 @@ impl CompletedExchangeSummary {
              )",
             named_params! {
                 ":exchange_id": self.exchange_id,
-                ":exchange_outcome": StateCode(self.exchange_outcome),
                 ":exchange_elapsed_ms": self.exchange_elapsed_ms,
                 ":opening_text_end_byte": self.opening_text_end_byte,
                 ":opening_access_label": self.opening_access_label,
@@ -433,7 +414,6 @@ impl CompletedExchangeSummary {
                 ":response_stream_id": self.response_stream_id,
                 ":response_text_end_byte": self.response_text_end_byte,
                 ":response_at_ms": self.response_at_ms,
-                ":response_source_event_id": self.response_source_event_id,
                 ":response_token_output_count": self.response_token_output_count,
                 ":response_duration_ms": self.response_duration_ms,
                 ":response_timing_complete": self.response_timing_complete,
@@ -452,8 +432,6 @@ impl CompletedExchangeSummary {
                 ":file_provider_changed_count": self.file_provider_changed_count,
                 ":file_edits_unavailable_reason": self.file_edits_unavailable_reason.map(StateCode),
                 ":file_edits_diagnostic": self.file_edits_diagnostic,
-                ":file_checkpoint_before_id": self.file_checkpoint_before_id,
-                ":file_checkpoint_after_id": self.file_checkpoint_after_id,
                 ":check_latest_state": self.check_latest_state.map(StateCode),
                 ":check_latest_diagnostic": self.check_latest_diagnostic,
                 ":check_has_detail": self.check_has_detail,
@@ -483,6 +461,11 @@ impl CompletedExchangeSummary {
         )?;
         Ok(())
     }
+
+    /// Write scalar summary facts inside the caller's terminal transaction.
+    pub(in crate::storage::event_store) fn write(&self, transaction: &Connection) -> Result<()> {
+        self.write_row(transaction)
+    }
 }
 
 #[cfg(test)]
@@ -491,31 +474,29 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn summary_requires_the_closed_exchange_and_preserves_nullable_credits() -> Result<()> {
+    fn prepared_summary_writes_preserve_nullable_credits() -> Result<()> {
         #[expect(
             clippy::disallowed_methods,
             reason = "exercise summary writes using a disposable schema"
         )]
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("../schema_v109.sql"))?;
+        connection.execute_batch(include_str!("../schema_v110.sql"))?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                    deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Source', 0, 'mock', '{}', 0, 1, 1);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
-                                   opening_source_event_id)
-             VALUES (1, 'source', 1, 1, 0, 1);",
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms)
+             VALUES (1, 'source', 3, 1, 0, 5);",
         )?;
         let mut summary = CompletedExchangeSummary::new(1, ExchangeOutcome::Complete);
-        assert!(summary.write(&transaction).is_err());
-        transaction.execute(
-            "UPDATE exchange SET state = 3, closed_at_ms = 5 WHERE id = 1",
-            [],
-        )?;
         summary.write(&transaction)?;
         let saved = transaction.query_row(
-            "SELECT * FROM exchange_summary WHERE exchange_id = 1",
+            "SELECT saved.*, owner.state AS exchange_outcome,
+                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                    owner.closing_checkpoint_id AS file_checkpoint_after_id
+             FROM exchange_summary AS saved JOIN exchange AS owner ON owner.id = saved.exchange_id
+             WHERE saved.exchange_id = 1",
             [],
             CompletedExchangeSummary::read,
         )?;
@@ -523,7 +504,11 @@ mod tests {
         summary.credits_used = Some(0);
         summary.write(&transaction)?;
         let saved = transaction.query_row(
-            "SELECT * FROM exchange_summary WHERE exchange_id = 1",
+            "SELECT saved.*, owner.state AS exchange_outcome,
+                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                    owner.closing_checkpoint_id AS file_checkpoint_after_id
+             FROM exchange_summary AS saved JOIN exchange AS owner ON owner.id = saved.exchange_id
+             WHERE saved.exchange_id = 1",
             [],
             CompletedExchangeSummary::read,
         )?;

@@ -211,7 +211,6 @@ impl ExchangeDriver {
                             .patch,
                     );
                     match retry {
-                        Ok(crate::broker::PendingConfigurationRetry::Blocked) => {}
                         Ok(crate::broker::PendingConfigurationRetry::Obsolete) => {
                             self.deferred_configuration = None;
                         }
@@ -445,17 +444,28 @@ impl ExchangeDriver {
                         pending.run.retry_after_planning(services);
                         return Ok(());
                     };
-                    let store = crate::storage::HistoryReader::current(&services.root)?;
-                    let exchange = store
-                        .load_exchange(sealed_exchange)?
-                        .context("approved planning exchange disappeared")?;
-                    anyhow::ensure!(
+                    let completed_normally = |exchange: &crate::exchange::Exchange| {
                         exchange.state() == crate::exchange::ExchangeState::Complete
-                            && crate::task::latest_turn_completed_normally(&exchange)
-                            && exchange.turn.last().map(|turn| turn.id().to_owned())
-                                == *sealed_turn,
-                        "approved planning turn did not complete normally"
-                    );
+                            && crate::task::latest_turn_completed_normally(exchange)
+                            && exchange.turn.last().map(|turn| turn.id()) == sealed_turn.as_deref()
+                    };
+                    let resident_proof = services
+                        .presentation
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                        .resident_exchange(sealed_exchange)
+                        .map(completed_normally);
+                    let settled = match resident_proof {
+                        Some(settled) => settled,
+                        None => {
+                            let store = crate::storage::HistoryReader::current(&services.root)?;
+                            let exchange = store
+                                .load_exchange(sealed_exchange)?
+                                .context("approved planning exchange disappeared")?;
+                            completed_normally(&exchange)
+                        }
+                    };
+                    anyhow::ensure!(settled, "approved planning turn did not complete normally");
                     pending
                         .run
                         .resume_planning(services)
@@ -680,6 +690,7 @@ impl ExchangeDriver {
         let mut broker = broker.lock().await;
         let mut stops_work = false;
         let mut quiescence = None;
+        let mut background_interrupt = None;
         // A Stop sends the provider's own interrupt and keeps the provider, in every state of
         // the turn: a command running or finished, a background terminal, a send the provider
         // has not answered, an unanswered steer, and an opening provider. What the interrupt
@@ -689,6 +700,16 @@ impl ExchangeDriver {
         let mut interrupt = !child_work;
         let result = (|| -> anyhow::Result<_> {
             let mut observed = Vec::new();
+            background_interrupt = match state.foreground.as_ref() {
+                Some(runtime) => runtime
+                    .transaction
+                    .resident_exchange()
+                    .and_then(crate::exchange::Exchange::background_interrupt_scope)
+                    .cloned(),
+                None => broker.owner_background_interrupt_scope()?,
+            }
+            .map(Box::new);
+            provider_work |= background_interrupt.is_some();
             let task = services.tasks.current();
             if let Some(pause) = pause {
                 let task = task
@@ -710,7 +731,6 @@ impl ExchangeDriver {
                 && (active
                     || provider_work
                     || task_has_work
-                    || !services.check_inbox.snapshot()?.messages.is_empty()
                     || broker.exchange_waits_for_check_results()?);
             if stops_work {
                 // The trace store keeps only allowlisted scalar fields, so the choice between
@@ -734,7 +754,6 @@ impl ExchangeDriver {
                         }),
                     }),
                 );
-                let checks = services.checks.retire_active();
                 if provider_work || child_work {
                     services.cancellation.request();
                     let hold = services.children.begin_quiescence();
@@ -743,10 +762,8 @@ impl ExchangeDriver {
                         let (_, children) =
                             quiescence.as_mut().expect("termination owns quiescence");
                         *children = broker.owner_stop_child_targets()?;
-                        broker.owner_stop_children()?;
                     }
                 }
-                checks?;
             }
             let task = task?;
             let mut input = Vec::new();
@@ -877,48 +894,34 @@ impl ExchangeDriver {
                     .foreground
                     .as_ref()
                     .is_some_and(|runtime| runtime.transaction.stop_unrecorded_provider_work());
-                broker.owner_commit_stop(
+                let stopped = broker.owner_commit_stop(
+                    state
+                        .foreground
+                        .as_ref()
+                        .and_then(|runtime| runtime.transaction.resident_exchange()),
                     restored_input.as_deref(),
                     unrecorded_provider_work,
                     true,
-                )?
+                )?;
+                if quiescence.is_some() {
+                    broker.owner_stop_children()?;
+                }
+                stopped
             } else {
                 (
                     crate::exchange::command::CancellationOutcome::NoWork,
                     Vec::new(),
                 )
             };
+            if broker.stopped_close_pending() && quiescence.is_none() {
+                quiescence = Some((services.children.begin_quiescence(), Vec::new()));
+            }
             if restore
                 && let Some(update) = services
                     .input
                     .return_stopped_steers(id.as_str(), &stopped_steers)?
             {
                 input.push(update);
-            }
-            if let CancellationOutcome::Cancelled { exchange }
-            | CancellationOutcome::Retracted { exchange } = &outcome
-            {
-                let cleanup = (|| -> anyhow::Result<()> {
-                    let runs = services
-                        .check_inbox
-                        .snapshot()?
-                        .messages
-                        .into_iter()
-                        .filter_map(|message| match message.purpose {
-                            crate::input::InputPurpose::CheckResult {
-                                exchange_id,
-                                run_id,
-                            } if exchange_id == exchange.as_str() => Some(run_id),
-                            _ => None,
-                        })
-                        .collect();
-                    services
-                        .check_inbox
-                        .retire_stopped_check_inputs(Some(&runs))
-                })();
-                if let Err(error) = cleanup {
-                    tracing::error!(session_id, %exchange, %error, "could not clear committed check retirement from the live inbox");
-                }
             }
             let outcome = if let Some(pause) = pause {
                 let task = task.as_ref().ok_or(TaskCommandFailure::MissingTask)?;
@@ -981,6 +984,7 @@ impl ExchangeDriver {
                 crate::broker::TurnCancelled.into(),
                 ForegroundRetirement::Stop {
                     interrupt,
+                    background_interrupt,
                     engine,
                     provider,
                     settlement,
@@ -1191,23 +1195,18 @@ impl ExchangeDriver {
             ..
         } = state;
         if !closed && !self.commands.storage_unavailable() {
-            if let Err(error) = self.check_results.update(services, &state.check_runs) {
-                trace.record(
-                    session_id,
-                    "exchange.check_result.failed",
-                    serde_json::json!({"error":format!("{error:#}"),"update_step":step}),
-                );
-                tracing::error!(target: "forge::harness", event_name = "exchange.check_result.delivery_failed",
-                    session_id, error = %format!("{error:#}"), "Check result delivery failed");
-            }
             match self
                 .question_inputs
                 .update(services, command_messages.as_ref())
             {
                 Ok(Some(progress)) => {
-                    trace.record(session_id, "exchange.question_input.applied", serde_json::json!({
-                    "question_revision":progress.revision,"acknowledged":progress.acknowledged,"update_step":step,
-                }));
+                    trace.record(
+                        session_id,
+                        "exchange.question_input.applied",
+                        serde_json::json!({
+                            "question_revision":progress.revision,"update_step":step,
+                        }),
+                    );
                 }
                 Ok(None) => {}
                 Err(error) => {

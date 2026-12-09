@@ -230,10 +230,10 @@ fn succeeded(response: &Value) {
     );
 }
 
-/// A hard-stopped interaction may lack a native checkpoint. Rollback can still use an earlier
-/// completed checkpoint and refuses to retain a stopped native send whose checkpoint is unknown.
+/// Native collection can report the checkpoint after Stop settles the turn. Undo can use
+/// that boundary or the checkpoint from before the stopped turn.
 #[tokio::test]
-async fn conversation_rollback_can_use_a_checkpoint_before_a_hard_stop() -> Result<()> {
+async fn conversation_rollback_uses_late_native_stop_boundary() -> Result<()> {
     let scene = RollbackScene::start().await?;
     let scenario = async {
         scene.exchange(10, "Keep the first exchange", 1).await?;
@@ -283,11 +283,13 @@ async fn conversation_rollback_can_use_a_checkpoint_before_a_hard_stop() -> Resu
             .clone();
         assert_eq!(checkpoints.len(), 3, "{native}");
 
-        let refusal = scene.conversation_undo(20, &exchanges[2].id).await?;
-        assert_eq!(
-            refusal["error"]["code"], "rollback_unsupported",
-            "{refusal}"
-        );
+        assert_eq!(exchanges[1].native_checkpoint(), checkpoints[1].as_str());
+        succeeded(&scene.conversation_undo(20, &exchanges[2].id).await?);
+        let native = scene
+            .script
+            .dispatch(&scene.session_id, MockResponseCommand::History)
+            .await?;
+        assert_eq!(native["checkpoints"], json!(checkpoints[..2]));
         let response = scene.conversation_undo(21, &exchanges[1].id).await?;
         succeeded(&response);
         let native = scene
@@ -878,18 +880,16 @@ async fn stopping_a_goal_turn_preserves_rollback_and_the_paused_task() -> Result
                 )
                 .await?,
         );
-        let newest = scene
-            .exchanges()?
-            .into_iter()
-            .find(|exchange| exchange.id == newest_id)
-            .context("the paused turn disappeared")?;
-        assert_eq!(newest.state(), crate::exchange::ExchangeState::Cancelled);
         succeeded(&scene.conversation_undo(23, &newest_id).await?);
         let rolled_back = scene
             .exchanges()?
             .into_iter()
             .find(|exchange| exchange.id == newest_id)
             .context("the paused turn disappeared")?;
+        assert_eq!(
+            rolled_back.state(),
+            crate::exchange::ExchangeState::Cancelled
+        );
         assert_eq!(
             rolled_back.disposition(),
             crate::exchange::HistoryDisposition::RolledBack

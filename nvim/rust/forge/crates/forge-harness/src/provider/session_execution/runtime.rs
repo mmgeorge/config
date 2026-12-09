@@ -19,6 +19,8 @@ use crate::provider::{
     ProviderRequest, ThreadOwner, TurnId,
 };
 
+type AdmittedInvocationMap = Arc<Mutex<HashMap<InvocationScope, Arc<[String]>>>>;
+
 /// Preserve native and retained-work failures at the registry boundary.
 #[derive(Debug)]
 pub(crate) enum RegistryError {
@@ -436,7 +438,7 @@ pub(crate) struct SessionExecution {
     observer: Arc<super::SessionObservationInbox>,
     task: tokio::sync::Mutex<ExecutionTask>,
     activity: Arc<Mutex<Option<InvocationScope>>>,
-    admitted: Arc<Mutex<std::collections::HashSet<InvocationScope>>>,
+    admitted: AdmittedInvocationMap,
 }
 
 /// Native completion preview and the exclusive token required for host settlement.
@@ -754,6 +756,18 @@ impl SettlementCell {
             None => Ok(None),
         }
     }
+    /// Check whether a failed effect left its commit result uncertain.
+    pub(crate) fn effect_is_ambiguous(&self, id: HostEffectId) -> Result<bool, ProviderError> {
+        let ledger = self
+            .effects
+            .lock()
+            .map_err(|_| protocol("host effect ledger poisoned"))?;
+        Ok(matches!(
+            ledger.receipts.get(&id),
+            Some(HostEffectState::Ambiguous)
+        ))
+    }
+
     /// Reconcile a terminal effect only after its transactional receipt has been read.
     /// `None` proves the domain transaction did not commit; output proves that it did.
     pub(crate) fn reconcile_terminal_effect(
@@ -1399,7 +1413,7 @@ struct Driver {
     retiring: Option<OwnerCloseReason>,
     idle: SessionObserver,
     activity: Arc<Mutex<Option<InvocationScope>>>,
-    admitted: Arc<Mutex<std::collections::HashSet<InvocationScope>>>,
+    admitted: AdmittedInvocationMap,
     attempts: HashMap<InvocationScope, AttemptControl>,
     cancelled_admissions: std::collections::HashSet<InvocationScope>,
     cancelled_exchanges: HashMap<crate::provider::ExchangeId, ExchangeCollection>,
@@ -1550,8 +1564,24 @@ impl SessionExecution {
         }
         self.admitted
             .lock()
-            .map(|scopes| scopes.contains(scope))
+            .map(|scopes| scopes.contains_key(scope))
             .map_err(|_| protocol("admitted scope snapshot poisoned"))
+    }
+
+    /// Get the owed inputs offered with an exact admitted invocation.
+    pub(crate) fn pending_message_ids(
+        &self,
+        scope: &InvocationScope,
+    ) -> Result<Arc<[String]>, ProviderError> {
+        if scope.owner() != self.owner {
+            return Err(protocol("pending input evidence belongs to another owner"));
+        }
+        self.admitted
+            .lock()
+            .map_err(|_| protocol("admitted scope snapshot poisoned"))?
+            .get(scope)
+            .cloned()
+            .ok_or_else(|| protocol("pending input evidence has no admitted invocation"))
     }
     /// Get the retained owner's currently admitted scope for an explicit host exchange cancellation.
     pub(crate) fn active_invocation_scope(&self) -> Result<Option<InvocationScope>, ProviderError> {
@@ -2332,7 +2362,7 @@ impl Driver {
             .admitted
             .lock()
             .map_err(|_| protocol("admitted scope snapshot poisoned"))?;
-        if admitted.contains(&scope) {
+        if admitted.contains_key(&scope) {
             let reserved = match self.reservations.get(&scope) {
                 Some(previous)
                     if previous.submission.receipt_id() == reservation.submission.receipt_id()
@@ -2364,7 +2394,7 @@ impl Driver {
                 return Err(invalid());
             }
         }
-        admitted.insert(scope.clone());
+        admitted.insert(scope.clone(), Arc::default());
         drop(admitted);
         let publish = match origin {
             ReservationOrigin::PreparedForeground => {
@@ -2776,7 +2806,7 @@ impl Driver {
             Command::ResumeExchange { collection, reply } => {
                 let scope = collection.scope.clone();
                 let admitted = match self.admitted.lock() {
-                    Ok(admitted) => admitted.contains(&scope),
+                    Ok(admitted) => admitted.contains_key(&scope),
                     Err(_) => {
                         let _ = reply.send(Err(protocol("admitted scope snapshot poisoned")));
                         return;
@@ -2850,7 +2880,7 @@ impl Driver {
                 let registered = self
                     .admitted
                     .lock()
-                    .is_ok_and(|admitted| admitted.contains(&scope));
+                    .is_ok_and(|admitted| admitted.contains_key(&scope));
                 let fence = if registered {
                     self.latest_reservations
                         .get(&scope.exchange_id)
@@ -3454,6 +3484,18 @@ impl Driver {
                     return;
                 }
                 let attempt_id = reservation.attempt_id;
+                match self.admitted.lock() {
+                    Ok(mut admitted) => {
+                        let offered = admitted
+                            .get_mut(&scope)
+                            .expect("execution reservation retains admission evidence");
+                        *offered = request.pending_message_ids.clone().into();
+                    }
+                    Err(_) => {
+                        let _ = reply.send(Err(protocol("admitted scope snapshot poisoned")));
+                        return;
+                    }
+                }
                 let included_inputs = match receipt.included_inputs() {
                     Ok(inputs) => inputs,
                     Err(error) => {
@@ -5235,12 +5277,13 @@ mod tests {
                 operation_id: forge_provider_api::OperationId::new("fixture-collection")?,
                 result: Ok(()),
             });
-            while let Some(delivery) = deliveries.recv().await {
-                if let Delivery::Complete { reply, result } = delivery {
-                    reply.send(*result).ok();
-                    break;
-                }
-            }
+            let Delivery::Complete { reply, result } = deliveries
+                .try_recv()
+                .context("collected invocation did not enqueue its terminal result")?
+            else {
+                anyhow::bail!("collection enqueued an unexpected delivery");
+            };
+            assert!(reply.send(*result).is_ok());
             let ready = response.await??;
             assert_eq!(
                 matches!(ready.outcome, Err(ProviderError::Cancelled)),

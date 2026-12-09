@@ -386,6 +386,47 @@ impl crate::provider::events::EventObserver for SkillEventObserver {
     }
 }
 
+/// Expand a leading skill selector for a destination that carries authored text.
+pub(crate) fn expand_text_prompt(
+    data_root: &std::path::Path,
+    workspace: &str,
+    session_id: &str,
+    provider: &str,
+    body: &str,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let (name, arguments) = match crate::provider::parse_user_input(body) {
+        forge_provider_api::PromptInput::Text(text) => return Ok(text),
+        forge_provider_api::PromptInput::Skill { name, arguments } => (name, arguments),
+    };
+    let descriptor =
+        forge_providers::registry::descriptor(&forge_provider_api::ProviderId::new(provider)?)?;
+    let target = descriptor
+        .capability
+        .integration
+        .resource_target
+        .as_deref()
+        .context("this destination has no shared skill catalog")?;
+    let catalog = crate::settings::SettingsStore::read_only(data_root)?
+        .catalog(workspace, session_id, provider)?;
+    let skill = catalog
+        .skill
+        .iter()
+        .find(|skill| {
+            skill.name == name
+                && skill.user_invocable
+                && crate::settings::ResourceCatalog::supports_target(&skill.targets, target)
+                && catalog.settings.desired.skill.get(&skill.id) != Some(&false)
+        })
+        .with_context(|| format!("Skill ${name} is unavailable for this destination"))?;
+    let instructions = std::fs::read_to_string(&skill.source)
+        .with_context(|| format!("Read skill ${name} at {}", skill.source))?;
+    Ok(format!(
+        "Selected skill ${name} from {}:\n{instructions}\n\nRequest:\n{arguments}",
+        skill.source
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,33 +475,4 @@ mod tests {
             path: directory.path().join("skills").display().to_string()
         }));
     }
-}
-/// Expand a leading skill selector for a destination that carries authored text.
-pub(crate) fn expand_text_prompt(
-    data_root: &std::path::Path,
-    workspace: &str,
-    session_id: &str,
-    provider: &str,
-    body: &str,
-) -> anyhow::Result<String> {
-    use anyhow::Context;
-    let (name, arguments) = match crate::provider::parse_user_input(body) {
-        forge_provider_api::PromptInput::Text(text) => return Ok(text),
-        forge_provider_api::PromptInput::Skill { name, arguments } => (name, arguments),
-    };
-    let descriptor = forge_providers::registry::descriptor(&forge_provider_api::ProviderId::new(provider)?)?;
-    let target = descriptor.capability.integration.resource_target.as_deref()
-        .context("this destination has no shared skill catalog")?;
-    let catalog = crate::settings::SettingsStore::read_only(data_root)?.catalog(
-        workspace, session_id, provider,
-    )?;
-    let skill = catalog.skill.iter().find(|skill| {
-        skill.name == name
-            && skill.user_invocable
-            && crate::settings::ResourceCatalog::supports_target(&skill.targets, target)
-            && catalog.settings.desired.skill.get(&skill.id) != Some(&false)
-    }).with_context(|| format!("Skill ${name} is unavailable for this destination"))?;
-    let instructions = std::fs::read_to_string(&skill.source)
-        .with_context(|| format!("Read skill ${name} at {}", skill.source))?;
-    Ok(format!("Selected skill ${name} from {}:\n{instructions}\n\nRequest:\n{arguments}", skill.source))
 }

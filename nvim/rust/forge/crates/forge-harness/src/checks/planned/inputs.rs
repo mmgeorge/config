@@ -27,8 +27,11 @@ impl ResolutionInputs {
         discovery: DiscoveryInputs,
         test_scopes: BTreeMap<String, crate::plan::PlanTestScope>,
     ) -> Result<Self> {
-        let verification =
-            ResolutionRequirements::capture(&supervisor.session_id, &supervisor.workspace, &run.id)?;
+        let verification = ResolutionRequirements::capture(
+            &supervisor.session_id,
+            &supervisor.workspace,
+            &run.id,
+        )?;
         RawInputs {
             // Older records use a checkpoint ID in this field. It only correlates the
             // retained input and resolution, so new records use the run ID directly.

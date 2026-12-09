@@ -93,7 +93,7 @@ async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
             .as_deref()
             .context("task input lost its receipt identity")?;
         assert!(
-            !controller.coordinator.submissions.owns(id)?,
+            !crate::input::has_admitted_input(&controller.coordinator.submissions, id)?,
             "task input {id} was admitted to the shared queue"
         );
     }
@@ -961,8 +961,8 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
         })
         .await
         .context("phase request did not finish through native collection and checking")??;
-        // No further input arrives: the passing check run alone must publish the completion
-        // rows and close the status split. The bound only stops a hung test.
+        // The execution settlement must publish completion and close the status split.
+        // The bound only stops a hung test.
         let published_rows =
             |document: &forge_buffer::identity::DocumentId| -> Result<Vec<String>> {
                 Ok(controller
@@ -992,7 +992,7 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
         let rows = match completed {
             Ok(rows) => rows?,
             Err(_) => anyhow::bail!(
-                "the passing check run published no completion; transcript: {:#?}; status: {:#?}",
+                "execution settlement published no completion; transcript: {:#?}; status: {:#?}",
                 published_rows(&transcript)?,
                 published_rows(&status_document)?
             ),
@@ -1162,7 +1162,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_rpc_
 }
 
 /// Record the heading phases the stopped exchange passes through while `/task <action>` stops a
-/// running goal turn, sampling the committed exchange at every scheduling point.
+/// running goal turn, sampling the owner presentation at every scheduling point.
 async fn task_control_heading_phases(action: &str) -> Result<Vec<String>> {
     use crate::provider::mock_response::MockResponseCommand;
     let root = tempfile::tempdir()?;
@@ -1221,10 +1221,19 @@ async fn task_control_heading_phases(action: &str) -> Result<Vec<String>> {
     let stopped = store.latest_exchange(&session_id)?.unwrap().id;
     // The heading reads the collection label first, then a paused clock after an interrupted
     // turn, then the exchange's terminal state.
-    let heading = |store: &SqliteStore| -> Result<String> {
-        let exchange = store
-            .load_exchange(&stopped)?
-            .context("exchange disappeared")?;
+    let heading = || -> Result<String> {
+        let presentation = controller
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+        let Some(exchange) = presentation.resident_exchange(&stopped) else {
+            drop(presentation);
+            let settled = store
+                .load_exchange_metadata(&stopped)?
+                .filter(|exchange| exchange.is_finished())
+                .context("an unfinished exchange disappeared from the owner presentation")?;
+            return Ok(format!("{:?}", settled.state()).to_lowercase());
+        };
         Ok(if exchange.collection.is_some() {
             "stopping".into()
         } else if exchange.activity() == crate::exchange::ExchangeActivity::Paused {
@@ -1235,12 +1244,12 @@ async fn task_control_heading_phases(action: &str) -> Result<Vec<String>> {
             "working".into()
         })
     };
-    let mut phases = vec![heading(&store)?];
+    let mut phases = vec![heading()?];
     let request = goal_command_request("rpc", action, 10);
     let dispatched = service.dispatch(Some(session_id.clone()), request, &sink);
     let sampled = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            let current = heading(&store)?;
+            let current = heading()?;
             if phases.last() != Some(&current) {
                 phases.push(current);
             }
@@ -1259,7 +1268,7 @@ async fn task_control_heading_phases(action: &str) -> Result<Vec<String>> {
     let (dispatched, sampled) = tokio::join!(dispatched, sampled);
     dispatched?;
     sampled.context("the task control never settled")??;
-    let final_heading = heading(&store)?;
+    let final_heading = heading()?;
     if phases.last() != Some(&final_heading) {
         phases.push(final_heading);
     }
@@ -1992,7 +2001,8 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
         assert_eq!(
             owners,
             [expected_owner],
-            "the open transcript was missing its clear notice when the command answered"
+            "the open transcript was missing its clear notice when the command answered: {:?}",
+            store.list_session_event(&session_id)?
         );
     }
     service

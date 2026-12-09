@@ -83,19 +83,13 @@ pub(super) fn render(
         }
         Activity::Steer(steer) => {
             let id = BlockId(format!("steer:{}", row.id));
-            let stream_id = format!("prompt:{}", steer.prompt_id);
-            let role = if steer.unconfirmed {
-                DocumentTextRole::UnconfirmedPrompt
-            } else {
-                DocumentTextRole::Prompt
-            };
             let body = DocumentTextBody::preview(
                 connection,
                 Body {
-                    stream_id: &stream_id,
-                    byte_end: None,
+                    stream_id: &steer.body.stream_id,
+                    byte_end: Some(steer.body.end_byte),
                 },
-                role,
+                DocumentTextRole::Prompt,
             )?;
             Ok(vec![retained_text(
                 body,
@@ -122,7 +116,7 @@ pub(in crate::storage::event_store) fn render_compaction(
     compaction_id: i64,
     compaction: &Compaction,
 ) -> Result<Option<ProjectedEntry>> {
-    let Some(heading) = compaction_heading_label(
+    let heading = compaction_heading_label(
         compaction.state,
         compaction.provider_explanation.as_deref(),
         compaction
@@ -130,7 +124,45 @@ pub(in crate::storage::event_store) fn render_compaction(
             .map(|counts| (counts.before, counts.after)),
         compaction.started_at_ms.zip(compaction.completed_at_ms),
         compaction.turn_restarted,
-    ) else {
+    );
+    render_compaction_heading(
+        width,
+        exchange_id,
+        compaction_id,
+        heading,
+        compaction.detail.is_some() || compaction.summary.is_some(),
+    )
+}
+
+/// Render the same collapsed heading from a committed standalone observation.
+pub(crate) fn render_resident_compaction(
+    width: &WidthProfile,
+    compaction_id: i64,
+    compaction: &forge_provider_api::Compaction,
+    has_body: bool,
+) -> Result<Option<ProjectedEntry>> {
+    let heading = compaction_heading_label(
+        compaction.state,
+        compaction
+            .result
+            .provider_explanation
+            .as_ref()
+            .map(forge_provider_api::SanitizedMessage::as_str),
+        crate::buffer::projection::compaction_context_tokens(compaction),
+        compaction.started_at_ms.zip(compaction.completed_at_ms),
+        false,
+    );
+    render_compaction_heading(width, None, compaction_id, heading, has_body)
+}
+
+fn render_compaction_heading(
+    width: &WidthProfile,
+    exchange_id: Option<&str>,
+    compaction_id: i64,
+    heading: Option<String>,
+    has_body: bool,
+) -> Result<Option<ProjectedEntry>> {
+    let Some(heading) = heading else {
         return Ok(None);
     };
     let id = BlockId(format!("compaction:{compaction_id}"));
@@ -138,7 +170,7 @@ pub(in crate::storage::event_store) fn render_compaction(
     let mut block = renderer.literal(id.clone(), &heading, 0)?;
     block.metadata.transcript_exchange = exchange_id.map(str::to_owned);
     let mut entry = ProjectedEntry::retained_block(block, width, false)?;
-    if compaction.detail.is_some() || compaction.summary.is_some() {
+    if has_body {
         retain_indexed_summary(&mut entry, &id.0)?;
         TranscriptRenderer::fold_marker(&mut entry.entry.block[0]);
         TranscriptRenderer::resolve_marker(&mut entry.entry.block[0])?;
