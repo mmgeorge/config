@@ -39,12 +39,40 @@ pub(super) async fn apply(
         .map(|value| serde_json::from_value::<CommandId>(value.clone()))
         .transpose()?
         .unwrap_or(CommandId::new(uuid::Uuid::new_v4().to_string())?);
-    let operation = agent_operation(method, request)?;
+    let attachments = if matches!(
+        method,
+        RuntimeMethod::SessionAgentStart
+            | RuntimeMethod::SessionAgentMessageSend
+            | RuntimeMethod::SessionAgentFollowup
+    ) && request.params.get("attachments").is_some()
+    {
+        let workspace = &controller.catalog_request.read().await.workspace;
+        crate::attachment::resolve_input(Path::new(workspace), &request.params)?
+    } else {
+        Vec::new()
+    };
+    let references = crate::attachment::format_source_references(&attachments);
+    let mut operation = agent_operation(method, request)?;
+    let selection: Option<crate::agent::AgentPromptSelection> = request.params.get("selection")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    ensure!(
+        selection.is_none() || matches!(&operation, Some(AgentOperation::Spawn(_) | AgentOperation::Followup { .. })),
+        "model settings apply to a child assignment"
+    );
     let previous = controller.exchange_owner.command_status(id.clone()).await?;
+    let authored = if let Some(operation) = &mut operation {
+        prepare_agent_body(controller, operation, &references, previous.is_none()).await?
+    } else {
+        None
+    };
     let command = if let Some(previous) = previous {
         let command = previous.request.command;
         let matches = match (&command, &operation) {
-            (Command::Agent(command), Some(operation)) => command.matches_operation(operation),
+            (Command::Agent(command), Some(operation)) => {
+                command.matches_operation(operation) && command.matches_selection(&selection)
+            }
             (Command::Rollback(command), None) => rollback_matches(command, method, request)?,
             _ => false,
         };
@@ -54,11 +82,12 @@ pub(super) async fn apply(
         );
         command
     } else if let Some(operation) = operation {
+        crate::attachment::validate_source_references(&attachments)?;
         Command::Agent(AgentCommand::capture(
             operation,
             &controller.agent_coordinator,
             request.params["task_id"].as_str(),
-        )?)
+        )?.with_selection(selection).with_authored_text(authored))
     } else {
         let command = capture_rollback(controller, method, request).await?;
         Command::Rollback(controller.broker.lock().await.capture_rollback(&command)?)
@@ -106,22 +135,26 @@ pub(super) async fn apply(
 
 /// Decode agent aliases without consulting mutable child ownership.
 fn agent_operation(method: RuntimeMethod, request: &Request) -> Result<Option<AgentOperation>> {
+    let prompt = || request.params["message"].as_str().map(str::to_owned)
+        .context("owner command requires message");
     Ok(match method {
         RuntimeMethod::SessionAgentStart => {
             let mut params = request.params.clone();
             if let Some(params) = params.as_object_mut() {
                 params.remove("operation_id");
                 params.remove("_command");
+                params.remove("attachments");
+                params.remove("selection");
             }
             Some(AgentOperation::Spawn(serde_json::from_value(params)?))
         }
         RuntimeMethod::SessionAgentMessageSend => Some(AgentOperation::Message {
             target: text(&request.params, "target")?,
-            message: text(&request.params, "message")?.into(),
+            message: prompt()?.into(),
         }),
         RuntimeMethod::SessionAgentFollowup => Some(AgentOperation::Followup {
             target: text(&request.params, "target")?,
-            message: text(&request.params, "message")?,
+            message: prompt()?,
         }),
         RuntimeMethod::SessionAgentInterrupt => Some(AgentOperation::Interrupt {
             target: text(&request.params, "target")?,
@@ -131,6 +164,57 @@ fn agent_operation(method: RuntimeMethod, request: &Request) -> Result<Option<Ag
     })
 }
 
+/// Prepare the authored body before generated source references enter the delivery record.
+async fn prepare_agent_body(
+    controller: &SessionController,
+    operation: &mut AgentOperation,
+    references: &str,
+    expand_skill: bool,
+) -> Result<Option<String>> {
+    let authored = match &*operation {
+        AgentOperation::Spawn(spawn) => &spawn.text,
+        AgentOperation::Message { message, .. } => message.as_ref(),
+        AgentOperation::Followup { message, .. } => message,
+        _ => return Ok(None),
+    };
+    let authored_retry = append_agent_sources(authored.to_owned(), references);
+    let expanded = if expand_skill && matches!(crate::provider::parse_user_input(authored), forge_provider_api::PromptInput::Skill { .. }) {
+        let owner = controller.observer.session_id();
+        let (destination, provider) = match &*operation {
+            AgentOperation::Spawn(spawn) => (owner.to_owned(), controller.agent_provider_factory.profile_provider(spawn.profile.as_deref())?),
+            AgentOperation::Message { target, .. } | AgentOperation::Followup { target, .. } => {
+                let child = controller.agent_coordinator.resolve(target)?;
+                (child.id, child.selection.context("managed child has no skill catalog")?.provider)
+            }
+            _ => unreachable!("only child prompt operations have authored text"),
+        };
+        let workspace = &controller.catalog_request.read().await.workspace;
+        Some(crate::skill::expand_text_prompt(&controller.data_root, workspace, &destination, provider.as_str(), authored)?)
+    } else {
+        None
+    };
+    let (body, authored_retry) = match expanded {
+        Some(expanded) => (append_agent_sources(expanded, references), Some(authored_retry)),
+        None => (authored_retry, None),
+    };
+    match operation {
+        AgentOperation::Spawn(spawn) => spawn.text = body,
+        AgentOperation::Message { message, .. } => *message = body.into(),
+        AgentOperation::Followup { message, .. } => *message = body,
+        _ => unreachable!("only child prompt operations have authored text"),
+    }
+    Ok(authored_retry)
+}
+
+fn append_agent_sources(mut body: String, references: &str) -> String {
+    if !references.is_empty() {
+        if !body.trim().is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(references);
+    }
+    body
+}
 /// Capture fresh authority only after ruling out a retained command with this identity.
 async fn capture_rollback(
     controller: &SessionController,

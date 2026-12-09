@@ -243,6 +243,52 @@ pub(crate) struct QuestionCommand {
     pub(crate) question_id: QuestionId,
     pub(crate) revision: u64,
     pub(crate) action: QuestionAction,
+    /// File paths selected explicitly for this reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attachments: Vec<crate::attachment::AttachmentSelection>,
+}
+
+impl QuestionCommand {
+    fn prepare_prompt(
+        &mut self,
+        controller: &QuestionController,
+        connection: &Connection,
+    ) -> Result<()> {
+        let text = match &mut self.action {
+            QuestionAction::Answer {
+                answer: QuestionAnswer::Other { text },
+            }
+            | QuestionAction::Clarify { text }
+            | QuestionAction::Correct { text } => text,
+            QuestionAction::Answer {
+                answer: QuestionAnswer::Selected { feedback: Some(text), .. },
+            } if !text.trim().is_empty() => text,
+            _ if self.attachments.is_empty() => return Ok(()),
+            _ => anyhow::bail!("only freeform question replies accept attachments"),
+        };
+        if matches!(crate::provider::parse_user_input(text), forge_provider_api::PromptInput::Skill { .. }) {
+            let provider: String = connection.query_row(
+                "SELECT provider FROM session WHERE id = ?1 AND deleted = 0",
+                [&controller.session_id],
+                |row| row.get(0),
+            )?;
+            *text = crate::skill::expand_text_prompt(
+                &controller.data_root, &controller.workspace.to_string_lossy(),
+                &controller.session_id, &provider, text,
+            )?;
+        }
+        let references = crate::attachment::render_source_references(
+            &controller.workspace,
+            std::mem::take(&mut self.attachments),
+        )?;
+        if !references.is_empty() {
+            if !text.trim().is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&references);
+        }
+        Ok(())
+    }
 }
 
 /// Limit each mutation to its meaningful payload.
@@ -388,17 +434,27 @@ pub(crate) struct QuestionController {
     /// Each guard registers once per ID; repeated IDs represent independently owned waits.
     waiting: Mutex<Vec<QuestionId>>,
     session_id: String,
+    data_root: std::path::PathBuf,
+    workspace: std::path::PathBuf,
     pub(crate) changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl QuestionController {
     /// Create a controller using the session database's durable SQLite policy.
+    #[cfg(test)]
     pub(crate) fn open(root: &Path, session_id: &str) -> Result<Self> {
+        Self::open_for_workspace(root, session_id, root)
+    }
+
+    /// Create a controller bound to the question owner's workspace.
+    pub(crate) fn open_for_workspace(root: &Path, session_id: &str, workspace: &Path) -> Result<Self> {
         let writer = crate::storage::writer::HistoryWriter::for_root(root)?;
         Ok(Self {
             writer,
             waiting: Mutex::new(Vec::new()),
             session_id: session_id.into(),
+            data_root: root.to_owned(),
+            workspace: workspace.to_owned(),
             changed: tokio::sync::watch::channel(0).0,
         })
     }
@@ -1320,7 +1376,7 @@ impl QuestionController {
         let mut state = journal::load_state(&transaction, &self.session_id)?;
         let outbox_start = state.outbox.len();
         for command in commands {
-            self.apply_to_state(&mut state, command)?;
+            self.apply_to_state(&transaction, &mut state, command)?;
         }
         if matches!(grouping, ReplyGrouping::ByTask) {
             // Preserve task routing while admitting each owner's complete set as one input.
@@ -1368,7 +1424,7 @@ impl QuestionController {
     }
 
     /// Stage one validated action in the transaction's private state.
-    fn apply_to_state(&self, state: &mut QuestionState, command: QuestionCommand) -> Result<()> {
+    fn apply_to_state(&self, connection: &Connection, state: &mut QuestionState, mut command: QuestionCommand) -> Result<()> {
         let other_required_pending = state.snapshot.questions.iter().any(|question| {
             question.id != command.question_id
                 && question.requirement == QuestionRequirement::Required
@@ -1391,6 +1447,7 @@ impl QuestionController {
             !matches!(question.resolution, QuestionResolution::Retired { .. }),
             "question owner is no longer active"
         );
+        command.prepare_prompt(self, connection)?;
         let message_id = command.operation_id.clone();
         let mut outbound = None;
         match command.action {
@@ -2906,6 +2963,7 @@ mod tests {
     fn command(id: &QuestionId, operation: &str, action: QuestionAction) -> QuestionCommand {
         QuestionCommand {
             operation_id: operation.into(),
+            attachments: Vec::new(),
             question_id: id.clone(),
             revision: 1,
             action,

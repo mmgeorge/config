@@ -1096,6 +1096,7 @@ async fn manual_child_admission_streams_and_followup_reuses_only_child_history()
     );
     let sender = broker.agent_coordinator.sender();
     let request = crate::agent::AgentRequest {
+        selection: None,
         operation_id: "followup".into(),
         source: crate::agent::AgentSource::User,
         operation: crate::agent::AgentOperation::Followup {

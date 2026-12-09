@@ -58,7 +58,7 @@ local function apply_answer_reply(state, result)
   if not applied then error(failure, 0) end
 end
 
-local function submit(state, question, action)
+local function submit(state, question, action, attachments)
   state.question_saving = state.question_saving or {}
   if state.question_saving[question.id] then return end
   local session_id = state.session.id
@@ -78,12 +78,13 @@ local function submit(state, question, action)
     end
   end
   client.request({ session_id = session_id, method = "session.question.answer", params = {
-    command = { operation_id = operation, question_id = question.id, revision = question.content.revision, action = action },
+    command = { operation_id = operation, question_id = question.id, revision = question.content.revision,
+      action = action, attachments = attachments },
   } }, receive)
 end
 
 ---@class ForgeQuestionAnswerState
----@field answers table<string, {revision: integer, action: table}>
+---@field answers table<string, {revision: integer, action: table, attachments?: string[]}>
 ---@field request? table
 ---@field saving? boolean
 ---@field failure? string
@@ -97,10 +98,10 @@ local function answer_state(state)
 end
 
 ---Submit exactly once when an explicit confirmation completes the pending set.
-local function stage_answer(state, question, action)
+local function stage_answer(state, question, action, attachments)
   local drafts = answer_state(state)
   if drafts.saving then return end
-  local entry = { revision = question.content.revision, action = action }
+  local entry = { revision = question.content.revision, action = action, attachments = attachments }
   if not vim.deep_equal(drafts.answers[question.id], entry) then drafts.request = nil end
   drafts.answers[question.id] = entry
   drafts.failure = nil
@@ -110,7 +111,8 @@ local function stage_answer(state, question, action)
       pending[#pending + 1] = candidate
       local draft = drafts.answers[candidate.id]
       if draft and draft.revision == candidate.content.revision then
-        answers[#answers + 1] = { question_id = candidate.id, revision = draft.revision, action = draft.action }
+        answers[#answers + 1] = { question_id = candidate.id, revision = draft.revision,
+          action = draft.action, attachments = draft.attachments }
       end
     end
   end
@@ -151,6 +153,20 @@ local function page(state, question)
   local required = question.requirement == "required"
   local pending = question.resolution.kind == "pending"
   local content = question.content
+  local session = state.session
+  local prompt_target = {
+    kind = "turn", session_id = session.id, turn_id = question.turn_id or question.exchange_id,
+    workspace = session.workspace or vim.fn.getcwd(), session = state, question_id = question.id, revision = content.revision,
+    is_current = function()
+      if active_state ~= state then return false end
+      for _, candidate in ipairs((state.questions or {}).questions or {}) do
+        if candidate.id == question.id then
+          return candidate.content.revision == content.revision and candidate.resolution.kind == question.resolution.kind
+        end
+      end
+      return false
+    end,
+  }
   local drafts = answer_state(state)
   local draft = drafts.answers[question.id]
   local requirement = " · " .. (required and "Required" or "Optional")
@@ -195,7 +211,7 @@ local function page(state, question)
     confirm_description = pending and "Save draft and advance; submit all when every question is answered or ignored" or nil,
     content_list = details, option_list = require("forge.views.harness.question_presentation").ordered_options(options),
     wrap_column = 1, allow_input = true, question_input = pending and { allow_ask = true } or nil,
-    input_height = config.options.picker.input_height,
+    input_height = config.options.picker.input_height, prompt_target = prompt_target,
     action_list = pending and not required and {
       { id = "dismiss", key = "d", label = "ignore", desc = "Ignore optional question",
         callback = function() stage_answer(state, question, { kind = "dismiss" }) end },
@@ -219,10 +235,17 @@ build_spec = function(state, host)
     keymaps = { page_next = { "<Tab>", "<Right>", "]" }, page_previous = { "<S-Tab>", "<Left>", "[" },
       close = { "<Esc>", "q" }, feedback = false, clear_input = false },
     resume_state = state.question_picker_resume,
-    read_input_draft = function(id) return ((state.question_drafts or {})[id] or {}).prompt or "" end,
-    save_input_draft = function(id, kind, text, option)
+    read_input_draft = function(id)
+      local draft = (state.question_drafts or {})[id]
+      if draft and (not draft.revision or draft.revision == by_id[id].content.revision) then
+        return draft.authored or draft.prompt
+      end
+    end,
+    save_input_draft = function(id, kind, draft, option)
       state.question_drafts = state.question_drafts or {}
-      state.question_drafts[id] = { prompt = text, kind = kind, option_id = option and option.id }
+      state.question_drafts[id] = { prompt = type(draft) == "table" and draft.text or draft,
+        authored = type(draft) == "table" and draft or nil, kind = kind, option_id = option and option.id,
+        revision = by_id[id].content.revision }
     end,
     action_list = { { id = "history", key = "H", desc = "Toggle question history", callback = function()
       state.question_show_history = not state.question_show_history
@@ -236,11 +259,13 @@ build_spec = function(state, host)
       if result.option.id == "correct" then action = { kind = "correct", text = result.text }
       elseif result.input_kind == "ask" then
         local label = result.option.value and result.option.label or nil
-        action = { kind = "clarify", text = require("forge.views.harness.question_presentation").clarification_text(result.text, label) }
+        local question_presentation = require("forge.views.harness.question_presentation")
+        action = { kind = "clarify", text = question_presentation.clarification_text(result.text, label) }
       elseif result.option.id == "other" then action = { kind = "answer", answer = { kind = "other", text = result.text } }
       else action = { kind = "answer", answer = { kind = "selected", option_id = result.option.value, feedback = result.text ~= "" and result.text or nil } } end
-      if action.kind == "answer" then stage_answer(state, question, action)
-      else submit(state, question, action) end
+      local attachments = result.draft and #result.draft.attachments > 0 and result.draft.attachments or nil
+      if action.kind == "answer" then stage_answer(state, question, action, attachments)
+      else submit(state, question, action, attachments) end
       return false
     end,
     on_close = function(resume) state.question_picker_resume = resume end,

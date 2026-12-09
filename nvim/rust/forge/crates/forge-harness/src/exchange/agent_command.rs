@@ -8,6 +8,7 @@ use super::command::{Command, CommandFailure};
 use super::queue::QueuedCommand;
 use super::services::OwnerServices;
 use crate::agent::{AgentCoordinator, AgentOperation, AgentRequest, AgentSource, AgentTarget};
+use crate::agent::AgentPromptSelection;
 
 /// Control one child without holding the parent slot for the child's answer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -24,6 +25,48 @@ pub(crate) enum AgentCommand {
 }
 
 impl AgentCommand {
+    /// Retain manual model intent on the live command before it enters the FIFO.
+    pub(crate) fn with_selection(mut self, selection: Option<AgentPromptSelection>) -> Self {
+        match &mut self {
+            Self::Start(start) => start.selection = selection,
+            Self::FollowUp(message) => message.selection = selection,
+            Self::SendMessage(_) | Self::Interrupt(_) => {}
+        }
+        self
+    }
+
+    /// Keep the authored retry key when leading skill resolution expanded its delivery body.
+    pub(crate) fn with_authored_text(mut self, authored: Option<String>) -> Self {
+        match &mut self {
+            Self::Start(start) => start.authored = authored,
+            Self::FollowUp(message) | Self::SendMessage(message) => message.authored = authored,
+            Self::Interrupt(_) => {}
+        }
+        self
+    }
+
+    /// Match retries against the captured manual selection.
+    pub(crate) fn matches_selection(&self, selection: &Option<AgentPromptSelection>) -> bool {
+        match self {
+            Self::Start(start) => &start.selection == selection,
+            Self::FollowUp(message) => &message.selection == selection,
+            Self::SendMessage(_) | Self::Interrupt(_) => selection.is_none(),
+        }
+    }
+
+    /// Compare the child prompt choices that exist only inside this live owner.
+    pub(crate) fn matches_live_prompt(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Start(left), Self::Start(right)) => {
+                left.selection == right.selection && left.authored == right.authored
+            }
+            (Self::FollowUp(left), Self::FollowUp(right))
+            | (Self::SendMessage(left), Self::SendMessage(right)) => {
+                left.selection == right.selection && left.authored == right.authored
+            }
+            _ => true,
+        }
+    }
     /// Get whether public admission must reserve a pending child-task slot before FIFO entry.
     pub(crate) fn creates_task(&self) -> bool {
         match self {
@@ -96,17 +139,18 @@ impl AgentCommand {
     pub(crate) fn matches_operation(&self, operation: &AgentOperation) -> bool {
         match (self, operation) {
             (Self::Start(start), AgentOperation::Spawn(request)) => {
-                start.profile == request.profile
-                    && start.text == request.text
+                !request.fork
+                    && start.profile == request.profile
+                    && start.authored.as_ref().unwrap_or(&start.text) == &request.text
                     && start.access == request.access
             }
             (Self::SendMessage(saved), AgentOperation::Message { target, message }) => {
                 (saved.selector == *target || saved.target.agent_id() == target)
-                    && saved.text == *message
+                    && saved.authored.as_deref().unwrap_or(saved.text.as_str()) == message.as_str()
             }
             (Self::FollowUp(saved), AgentOperation::Followup { target, message }) => {
                 (saved.selector == *target || saved.target.agent_id() == target)
-                    && saved.text.as_str() == message
+                    && saved.authored.as_deref().unwrap_or(saved.text.as_str()) == message
             }
             (
                 Self::Interrupt(AgentTargets::One {
@@ -139,6 +183,10 @@ pub(crate) struct AgentStartRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     access: Option<crate::agent::SpawnAccess>,
     text: String,
+    #[serde(skip)]
+    selection: Option<AgentPromptSelection>,
+    #[serde(skip)]
+    authored: Option<String>,
 }
 
 /// Retain informational or follow-up input with its captured child identity.
@@ -148,6 +196,10 @@ pub(crate) struct AgentMessage {
     target: AgentTarget,
     selector: String,
     text: Arc<String>,
+    #[serde(skip)]
+    selection: Option<AgentPromptSelection>,
+    #[serde(skip)]
+    authored: Option<String>,
 }
 
 impl TryFrom<crate::agent::SpawnAgentRequest> for AgentStartRequest {
@@ -176,6 +228,8 @@ impl TryFrom<crate::agent::SpawnAgentRequest> for AgentStartRequest {
             profile,
             access,
             text,
+            selection: None,
+            authored: None,
         })
     }
 }
@@ -187,6 +241,8 @@ impl From<AgentStartRequest> for crate::agent::SpawnAgentRequest {
             profile,
             access,
             text,
+            selection: _,
+            authored: _,
         } = request;
         Self {
             profile,
@@ -224,6 +280,8 @@ impl TryFrom<StoredAgentMessage> for AgentMessage {
             target,
             selector,
             text,
+            selection: None,
+            authored: None,
         })
     }
 }
@@ -467,11 +525,13 @@ async fn run(
             Ok(AgentOutcome::Interrupted { targets: outcomes })
         }
         AgentCommand::Start(start) => {
+            let selection = start.selection.clone();
             let value = request(
                 &children,
                 &operation_id,
                 AgentOperation::Spawn(start.into()),
                 None,
+                selection,
                 task_admission,
             )
             .await?;
@@ -486,6 +546,7 @@ async fn run(
                     message: Arc::unwrap_or_clone(message.text),
                 },
                 Some(message.target),
+                message.selection,
                 task_admission,
             )
             .await?;
@@ -501,6 +562,7 @@ async fn run(
                     message: message.text,
                 },
                 Some(message.target),
+                None,
                 task_admission,
             )
             .await?;
@@ -517,6 +579,7 @@ async fn request(
     operation_id: &str,
     operation: AgentOperation,
     target: Option<AgentTarget>,
+    selection: Option<AgentPromptSelection>,
     task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<serde_json::Value, AgentFailure> {
     if let Some(target) = &target {
@@ -528,6 +591,7 @@ async fn request(
         .sender()
         .request_captured(
             AgentRequest {
+                selection,
                 operation_id: operation_id.into(),
                 source: AgentSource::User,
                 operation,
@@ -567,6 +631,7 @@ async fn interrupt(
             target: target.agent_id().into(),
         },
         Some(target.clone()),
+        None,
         None,
     )
     .await

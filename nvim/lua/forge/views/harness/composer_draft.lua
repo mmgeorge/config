@@ -8,21 +8,26 @@ local attachment = require("forge.views.harness.attachment")
 function M.prepend_restored(buffer, drafts)
   if not buffer or not vim.api.nvim_buf_is_valid(buffer) or #drafts == 0 then return false end
   local current = attachment.capture(buffer)
-  local selection, text = {}, {}
+  local selection, placement, text = {}, {}, {}
+  local offset = 0
 
   for _, draft in ipairs(drafts) do
-    vim.list_extend(selection, draft.attachments or {})
+    for index, path in ipairs(draft.attachments or {}) do
+      local point = draft.placement and draft.placement[index]
+      selection[#selection + 1] = path
+      placement[#placement + 1] = { offset = offset + (point and point.offset or #draft.text), label = point and point.label }
+    end
     text[#text + 1] = draft.text
+    offset = offset + #draft.text + 2
   end
   local lines = vim.split(table.concat(text, "\n\n"), "\n", { plain = true })
-  if current.text == "" and #current.attachments == 0 then
+  if current.text == "" and #current.attachments == 0 and not attachment.pending(buffer) then
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
   else
-    vim.list_extend(selection, current.attachments)
     lines[#lines + 1] = ""
     vim.api.nvim_buf_set_lines(buffer, 0, 0, false, lines)
   end
-  attachment.restore(buffer, selection)
+  attachment.insert(buffer, selection, placement)
   return true
 end
 
@@ -75,10 +80,18 @@ end
 ---Restoration never overwrites later composer work, as `observe` defines it.
 ---@param buffer integer
 ---@param source string[] draft lines to restore
----@param attachments table[] draft attachments to restore
+---@param attachments ForgeAttachmentSelection[] draft attachments to restore
 ---@param is_current fun(): boolean whether the composer still belongs to the submitting view
+---@param placement? ForgeAttachmentPlacement[]
 ---@return fun(check_only?: boolean): boolean restore
-function M.take(buffer, source, attachments, is_current)
+function M.take(buffer, source, attachments, is_current, placement)
+  local draft = attachment.capture(buffer)
+  if not placement and draft.placement and vim.deep_equal(attachments, draft.attachments)
+    and (table.concat(source, "\n") == draft.text
+      or vim.deep_equal(source, vim.api.nvim_buf_get_lines(buffer, 0, -1, false))) then
+    source = vim.split(draft.text, "\n", { plain = true })
+    placement = draft.placement
+  end
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "" })
   attachment.restore(buffer, {})
   local composer_free = M.observe(buffer)
@@ -86,7 +99,7 @@ function M.take(buffer, source, attachments, is_current)
     if not (is_current() and composer_free()) then return false end
     if check_only then return true end
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, source)
-    attachment.restore(buffer, attachments)
+    attachment.restore(buffer, attachments, placement)
     return true
   end
 end

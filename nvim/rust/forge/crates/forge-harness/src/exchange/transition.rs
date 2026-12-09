@@ -1523,6 +1523,7 @@ async fn interrupt_children(
     children
         .sender()
         .request(crate::agent::AgentRequest {
+            selection: None,
             operation_id: format!("{}:collect-children", id.operation_id()),
             source: crate::agent::AgentSource::User,
             operation: crate::agent::AgentOperation::InterruptAll,
@@ -1594,6 +1595,7 @@ mod tests {
             text: "bounded task".into(),
         };
         let request = AgentRequest {
+            selection: None,
             operation_id: "collected-child".into(),
             source: AgentSource::User,
             operation: AgentOperation::Spawn(spawn.clone()),
@@ -1678,6 +1680,7 @@ mod tests {
             text: "bounded task".into(),
         };
         let request = AgentRequest {
+            selection: None,
             operation_id: "queued-child".into(),
             source: AgentSource::User,
             operation: AgentOperation::Spawn(spawn.clone()),

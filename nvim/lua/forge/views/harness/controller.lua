@@ -167,6 +167,7 @@ local function cancel_exchange(state, reserved)
   end
   local epoch = state.runtime_epoch
   local operation_id = reserved and reserved.operation_id or require("forge.command").identity()
+  local restore_positions = input_state.capture_stop_drafts(state, operation_id)
   local previous_control
   if reserved then previous_control = reserved.previous
   else previous_control = state.input and state.input.pause_operation_id end
@@ -193,6 +194,9 @@ local function cancel_exchange(state, reserved)
     if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
       or state.stop_request_id ~= operation_id then return end
     state.stop_request_id = nil
+    if result and type(result.restored_drafts) == "table" and type(result.restored_draft_ids) == "table" then
+      restore_positions(result.restored_drafts, result.restored_draft_ids)
+    end
     -- The reply holds the queue as the Stop committed it. Apply it before the Stop reads as
     -- settled, because the matching `input_changed` event can arrive after this reply.
     if state.input and result and type(result.input) == "table" and type(result.input.revision) == "number" then
@@ -258,6 +262,7 @@ end
 ---@field column_headers? string[]
 ---@field flexible_column? integer
 ---@field preview? ForgeHarnessExchangePreview
+---@field host? table
 
 ---@param options? ForgeHarnessChoicePickerOptions
 local function open_choice_picker(state, title, subtitle, option_list, callback, options)
@@ -269,7 +274,7 @@ local function open_choice_picker(state, title, subtitle, option_list, callback,
     end
   end
   picker.open({
-    host = picker_host(state),
+    host = options.host or picker_host(state),
     height_ratio = options.height_ratio,
     page_list = {
       {
@@ -304,8 +309,7 @@ end
 ---@param buf integer
 ---@return string
 local function composer_text(buf)
-  if not (buf and vim.api.nvim_buf_is_valid(buf)) then return "" end
-  return vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
+  return vim.trim(attachment.capture(buf).text)
 end
 
 ---@param buffer integer?
@@ -333,14 +337,14 @@ end
 
 ---@param buf integer
 ---@param text string
-local function set_composer_text(buf, text, attachments)
+local function set_composer_text(buf, text, attachments, placement)
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
   dismiss_composer_completion(buf)
   vim.bo[buf].modifiable = true
   local last_row = vim.api.nvim_buf_line_count(buf) - 1
   local last = vim.api.nvim_buf_get_lines(buf, last_row, last_row + 1, false)[1]
   vim.api.nvim_buf_set_text(buf, 0, 0, last_row, #last, vim.split(text, "\n", { plain = true }))
-  attachment.restore(buf, attachments)
+  attachment.restore(buf, attachments, placement)
 end
 
 ---@param state ForgeHarnessPresentationState
@@ -1396,16 +1400,29 @@ function M.present_plan_question(force)
     allow_ask = true,
     continue_on_last_answer = accepting_plan,
     clarification_draft = draft,
+    prompt_target = function(current, question)
+      return {
+        kind = "turn", session = state, session_id = session_id, workspace = state.session.workspace or vim.fn.getcwd(),
+        question_id = question.id, revision = current.revision,
+        is_current = function()
+          local shown = state.active_elicitation and state.active_elicitation.elicitation
+          return shown and shown.revision == current.revision
+            and shown.question_set.id == current.question_set.id
+        end,
+      }
+    end,
     answer = function(params, callback) settle_question("session.question.answer", params, callback) end,
     skip = function(params, callback) settle_question("session.question.skip", params, callback) end,
     ask = function(params)
       state.plan_question_open = false
-      prompt_history.record(params.text)
+      local authored = params.draft or { text = params.text, attachments = {} }
+      prompt_history.record(authored)
       local pending_draft = { owner_id = owner_id, question_set_id = elicitation.question_set.id,
-        question_id = params.question_id, option_label = params.option_label, text = params.text }
+        question_id = params.question_id, option_label = params.option_label, text = params.text, authored = authored }
       state.question_draft = pending_draft
       state.question_clarification = pending_draft
-      input_state.submit(state, question_presentation.clarification_text(params.text, params.option_label), {}, "auto", nil, function(failure)
+      input_state.submit(state, question_presentation.clarification_text(authored.text, params.option_label),
+        authored.attachments, "auto", nil, function(failure)
         if not failure and state.question_draft == pending_draft then state.question_draft = nil end
         question_presentation.reset(state)
         -- The clarification suppresses plan-question popups only until this read settles, whether
@@ -1594,20 +1611,20 @@ end
 ---submitted as soon as the aside's view is bound to its session.
 ---@param aside_state table
 ---@param aside_session_id string?
----@param prompt string
+---@param prompt ForgePromptDraft
 local function submit_aside_prompt(aside_state, aside_session_id, prompt)
   local input = aside_state.input
   if not (aside_session_id and input and input.session_id == aside_session_id) then
     -- The aside's view did not bind to its session, so no view exists to queue the question in.
     notifications.warn("The aside's tab could not be opened, so its question was not sent. "
-      .. "Resume the aside from /sessions and ask again: " .. prompt, "Harness aside")
+      .. "Resume the aside from /sessions and ask again: " .. prompt.text, "Harness aside")
     return
   end
-  input_state.submit(aside_state, prompt, {}, "auto")
+  input_state.submit(aside_state, prompt.text, prompt.attachments, "auto")
 end
 
 ---@class ForgeHarnessForkOptions
----@field aside_prompt string? Opens the fork as an aside of the current session and sends this question to it.
+---@field aside_prompt ForgePromptDraft? Opens the fork as an aside and sends this draft to it.
 ---@field exchange_id? string Exchange owning the selected historical turn.
 ---@field turn_id? string Settled turn supplying the fork cutoff.
 ---@field restore_draft? fun(): boolean Returns the submitted `/fork` or `/btw` command to the
@@ -2229,6 +2246,7 @@ local function select_agent_timeline(state, target_run_id, navigation, exchange_
   local previous_run_id, previous_exchange_id = state.selected_agent_run_id, state.selected_agent_exchange_id
   state.selected_agent_run_id = target_run_id
   state.selected_agent_exchange_id = exchange_id
+  M.attach_prompt(state)
   -- Composer input goes to the selected timeline, so a selection the presentation failed to show
   -- reverts: otherwise Ctrl-S would address a child under a transcript still showing Main. The
   -- presentation reports that failure through this callback, as a failure string or as `false`
@@ -2239,6 +2257,7 @@ local function select_agent_timeline(state, target_run_id, navigation, exchange_
       or state.selected_agent_exchange_id ~= exchange_id then return end
     state.selected_agent_run_id = previous_run_id
     state.selected_agent_exchange_id = previous_exchange_id
+    M.attach_prompt(state)
     M.with_state(state, M.render)
   end
   if state.presentation then
@@ -2276,40 +2295,54 @@ end
 ---@param profile string|ForgeSpawnRequest
 ---@param text? string
 ---@param access? ForgeSpawnAccess
-function M.spawn_agent(profile, text, access)
+---@param completed? fun(failure?: string)
+function M.spawn_agent(profile, text, access, completed)
   local state = harness_state()
   local request = type(profile) == "table" and profile or { profile = profile, text = text, access = access }
+  local draft = request.draft
+  local params = { profile = request.profile, access = request.access, text = draft and draft.text or request.text,
+    attachments = draft and #draft.attachments > 0 and draft.attachments or nil,
+    selection = request.selection and next(request.selection) and request.selection or nil }
   if state.presentation then state.presentation.follow_tail() end
-  client.request({ session_id = state.session.id, method = "session.agent.start", params = request }, function(result, request_error)
+  client.request({ session_id = state.session.id, method = "session.agent.start", params = params }, function(result, request_error)
     if request_error then notifications.error(request_error, "Harness agent") end
     if result and result.warning then notifications.warn(result.warning, "Subagent profiles") end
-    synchronize_state()
+    synchronize_state(nil, state)
+    if completed then completed(request_error) end
   end)
 end
 
 ---Open the provider-backed child-agent timeline selector.
 ---@param action string
 ---@param run_id string?
----@param message string?
+---@param message string|ForgePromptDraft|nil
 ---@param on_result? fun(failure_message: string?) Receives why the host could not carry the action out, or nil.
 function M.agent_action(action, run_id, message, on_result)
   local state = harness_state()
-  local params = { target = run_id, message = message }
+  local draft = type(message) == "table" and message or nil
+  local text = type(message) == "string" and message or draft and draft.text
+  local buffer = state.composer_buf
+  local from_composer = type(message) == "string" and not state.queue_edit and buffer and vim.api.nvim_buf_is_valid(buffer)
+    and composer_text(buffer) == message
+  if from_composer then draft = attachment.capture(buffer) end
+  local paths = draft and draft.attachments
+  local pending_selection = run_id and state.child_prompt_selection and state.child_prompt_selection[run_id]
+  local selection = action == "followup" and pending_selection or nil
+  local params = { target = run_id, message = text, attachments = paths and #paths > 0 and paths or nil,
+    selection = selection }
   if action == "interrupt" and run_id and state.agent then
     local summary = (state.agent.summary or {})[run_id]
     params.task_id = summary and summary.latest_exchange_id
   end
   if action == "tools" then M.configure({ subagent_tools = state.subagent_tools ~= true }) return end
   if action == "message" or action == "followup" then
-    if not message or message:match("^%s*$") then return end
+    if (not text or text:match("^%s*$")) and not params.attachments then return end
   end
   local method = action == "message" and "session.agent.message.send" or "session.agent." .. action
   -- A message typed in the composer leaves it at submission, as a root prompt does, so a second
   -- submit before the reply finds an empty composer instead of sending the message again.
   local restore_draft = function() return false end
-  local buffer = state.composer_buf
-  if message and not state.queue_edit and buffer and vim.api.nvim_buf_is_valid(buffer)
-    and composer_text(buffer) == message then
+  if from_composer then
     dismiss_composer_completion(buffer)
     restore_draft = require("forge.views.harness.composer_draft").take(buffer,
       vim.api.nvim_buf_get_lines(buffer, 0, -1, false), attachment.capture(buffer).attachments,
@@ -2326,6 +2359,10 @@ function M.agent_action(action, run_id, message, on_result)
     -- a child that could not be interrupted is named here rather than passing silently.
     local target_failure = require("forge.views.harness.agent_catalog").interrupt_failure(result)
     if target_failure then notifications.warn(target_failure, "Harness child " .. action) end
+    if selection and run_id and state.child_prompt_selection
+      and state.child_prompt_selection[run_id] == selection then
+      state.child_prompt_selection[run_id] = nil
+    end
     synchronize_state(nil, state)
     if on_result then on_result(target_failure) end
   end)
@@ -2335,11 +2372,18 @@ function M.open_agent_picker()
   local state = harness_state()
   require("forge.views.harness.agent_picker").open({
     host = picker_host(state),
-    state_provider = harness_state,
+    state_provider = function() return state end,
     on_select = function(run_id)
-      M.select_agent(run_id and run_id or "main")
+      M.with_state(state, function() M.select_agent(run_id and run_id or "main") end)
     end,
-    on_action = M.agent_action,
+    on_action = function(action, run_id, message, on_result)
+      M.with_state(state, function() M.agent_action(action, run_id, message, on_result) end)
+    end,
+    on_draft = function(action, run_id, draft, _, on_result)
+      M.with_state(state, function()
+        M.agent_action(action, run_id, draft, on_result)
+      end)
+    end,
   })
 end
 
@@ -2354,7 +2398,11 @@ function M.open_spawn_picker(profile, access)
     if failure then notifications.error(failure, "Subagent profiles") return end
     if type(snapshot.error) == "string" then notifications.warn(snapshot.error, "Subagent profiles") end
     require("forge.views.harness.spawn_picker").open({
-      host = picker_host(state), profile = profile, access = access, document = snapshot.document, on_spawn = M.spawn_agent,
+      host = picker_host(state), profile = profile, access = access, document = snapshot.document, session = state,
+      on_spawn = function(request, completed)
+        M.with_state(state, function() M.spawn_agent(request, nil, nil, completed) end)
+        return true
+      end,
     })
   end)
 end
@@ -2363,15 +2411,16 @@ function M.open_session_picker()
   require("forge.views.harness.session_picker").open(picker_host(harness_state()), { manage_sessions = true })
 end
 
-function M.open_config()
+function M.open_config(editor)
   local state = harness_state()
   local window = vim.api.nvim_get_current_win()
   local current_buffer = vim.api.nvim_win_get_buf(window)
-  if not state.session or (current_buffer ~= state.transcript_buf and current_buffer ~= state.composer_buf) then
+  if not state.session or (not editor and current_buffer ~= state.transcript_buf and current_buffer ~= state.composer_buf) then
     require("forge.views.harness.global_settings").open({ window_list = { window }, control_win = window })
     return
   end
-  require("forge.views.harness.settings").open(state, picker_host(state))
+  local host = editor and { window_list = { window }, control_win = window } or picker_host(state)
+  require("forge.views.harness.settings").open(state, host)
 end
 
 ---List provider-owned background shells and terminate only the selected shell.
@@ -2441,7 +2490,7 @@ local function finish_queue_edit(state, text, unqueue)
       end
       if failure then
         edit.entry = entry
-        set_composer_text(state.composer_buf, draft)
+        set_composer_text(state.composer_buf, draft, selected, edit.placement and edit.placement[entry])
         notifications.warn("Queued message " .. index .. ": " .. failure, "ForgeHarness")
         M.refresh_winbar()
         return
@@ -2450,22 +2499,23 @@ local function finish_queue_edit(state, text, unqueue)
     end
   end
   local selected_attachments = edit.attachments[edit.entry]
-  local original, failure, attachments, recovered = queue_editor.finish(state, text, unqueue)
+  local selected_placement = edit.placement and edit.placement[edit.entry]
+  local original, failure, attachments, recovered, placement = queue_editor.finish(state, text, unqueue)
   if failure then notifications.warn(failure, "ForgeHarness") return end
   local saved_draft
-  if recovered == "edited" and edit.original_draft:find("%S") then
-    saved_draft = { text = edit.original_draft, attachments = edit.original_attachments }
+  if recovered == "edited" and (edit.original_draft:find("%S") or #(edit.original_attachments or {}) > 0) then
+    saved_draft = { text = edit.original_draft, attachments = edit.original_attachments, placement = edit.original_placement }
     prompt_history.record(saved_draft)
   elseif unqueue and not recovered then
     -- The composer takes the unqueued message, so the draft it held before editing moves into prompt
     -- history, where Up recalls it.
-    if original and original:find("%S") then
-      saved_draft = { text = original, attachments = attachments or {} }
+    if original and (original:find("%S") or #(attachments or {}) > 0) then
+      saved_draft = { text = original, attachments = attachments or {}, placement = placement }
       prompt_history.record(saved_draft)
     end
-    original, attachments = text, selected_attachments
+    original, attachments, placement = text, selected_attachments, selected_placement
   elseif text ~= "" and not recovered then prompt_history.record(text) end
-  set_composer_text(state.composer_buf, original, attachments)
+  set_composer_text(state.composer_buf, original, attachments, placement)
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     layout.resize_composer(state.composer_buf, state.composer_win)
     if unqueue then vim.api.nvim_set_current_win(state.composer_win) end
@@ -2561,6 +2611,9 @@ function M.submit()
   -- Enter submitted instead of accepting a completion, so the menu closes on every outcome,
   -- including a refused or rejected submit that leaves its text in the composer.
   dismiss_composer_completion(state.composer_buf)
+  local shared_prompt = require("forge.shared.prompt")
+  local editor = state.composer_buf and shared_prompt.get(state.composer_buf)
+  if editor and editor.target.child_id and shared_prompt.dispatch_command(editor) then return end
   local text = composer_text(state.composer_buf)
   if handle_activation_command(state, text) then return end
   if not admit_composer_input(state) then return end
@@ -2822,9 +2875,22 @@ function M.submit()
       return
     end
     local spawn_profile, spawn_task = (arguments or spawn_arguments):match("^(%S+)%s*(.*)$")
-    set_composer_text(state.composer_buf, "")
-    if spawn_task and spawn_task ~= "" then M.spawn_agent(spawn_profile, spawn_task, access)
-    else M.open_spawn_picker(spawn_profile, access) end
+    local buffer = state.composer_buf
+    local draft = attachment.capture(buffer)
+    local authored_text = draft.text
+    draft.text = spawn_task or ""
+    if draft.text ~= "" or #draft.attachments > 0 then
+      local restore = require("forge.views.harness.composer_draft").take(buffer,
+        vim.split(authored_text, "\n", { plain = true }), draft.attachments,
+        function() return state.composer_buf == buffer and not state.queue_edit end, draft.placement)
+      local function settled(failure) if failure then restore() end end
+      if #draft.attachments > 0 then
+        M.spawn_agent({ profile = spawn_profile, text = draft.text, access = access, draft = draft }, nil, nil, settled)
+      else M.spawn_agent(spawn_profile, draft.text, access, settled) end
+    else
+      set_composer_text(buffer, "")
+      M.open_spawn_picker(spawn_profile, access)
+    end
     return
   end
   local agent_selector = text:match("^/agents%s+(%S+)%s*$")
@@ -2873,7 +2939,9 @@ function M.submit()
   end
   local aside_prompt = text:match("^/btw%s+(.+)$")
   if aside_prompt then
-    M.fork_session(nil, { aside_prompt = vim.trim(aside_prompt), restore_draft = take_fork_command(state) })
+    local draft = attachment.capture(state.composer_buf)
+    draft.text = vim.trim(aside_prompt)
+    M.fork_session(nil, { aside_prompt = draft, restore_draft = take_fork_command(state) })
     return
   end
   local new_name = text:match("^/new%s+(.+)$")
@@ -3003,7 +3071,8 @@ function M.queue_submit()
   if not attachments_ready(state.composer_buf) then return end
   state.execution_notice = nil
   if state.queue_edit then finish_queue_edit(state, text, true) return end
-  local attachments = attachment.capture(state.composer_buf).attachments
+  local draft = attachment.capture(state.composer_buf)
+  local attachments = draft.attachments
   if text == "" and #attachments == 0 then return end
   local accepted, admission_failure = require("forge.views.harness.completion.command_source").accepts_prompt(text)
   if not accepted then notifications.warn(assert(admission_failure), "ForgeHarness") return end
@@ -3018,7 +3087,8 @@ function M.queue_submit()
   local authored = state.prompt_recall and prompt and prompt ~= text and { text = text, attachments = attachments } or nil
   local restore = require("forge.views.harness.composer_draft").take(state.composer_buf,
     vim.api.nvim_buf_get_lines(state.composer_buf, 0, -1, false), attachments, function() return not state.queue_edit end)
-  input_state.submit(state, prompt or text, attachments, "queue", captured_config, nil, restore, nil, authored)
+  input_state.submit(state, prompt or text, attachments, "queue", captured_config, nil, restore, nil, authored,
+    attachment.placement_for_text(draft, prompt or text))
   M.refresh_winbar()
 end
 
@@ -3027,11 +3097,11 @@ function M.edit_queued(direction)
   if not attachments_ready(state.composer_buf) then return end
   if queue_editor.delivered(state) then M.settle_delivered_edit(state) return end
   local draft = composer_text(state.composer_buf)
-  local text, failure, attachments, recovered = queue_editor.move(state, draft, direction)
+  local text, failure, attachments, recovered, placement = queue_editor.move(state, draft, direction)
   if failure then notifications.warn(failure, "ForgeHarness") return end
   if not text then return end
   vim.cmd.stopinsert()
-  set_composer_text(state.composer_buf, text, attachments)
+  set_composer_text(state.composer_buf, text, attachments, placement)
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     layout.resize_composer(state.composer_buf, state.composer_win)
     vim.api.nvim_set_current_win(state.composer_win)
@@ -3153,9 +3223,10 @@ function M.change_effort(direction, state)
   end, state)
 end
 
-function M.select_effort()
-  if harness_state().capability.effort_selection ~= true then
-    harness_state().configuration_error = "The current provider does not support reasoning effort selection"
+function M.select_effort(editor)
+  local state = not editor and harness_state() or editor.target.session
+  if not editor and state.capability.effort_selection ~= true then
+    state.configuration_error = "The current provider does not support reasoning effort selection"
     M.refresh_winbar()
     return
   end
@@ -3166,39 +3237,48 @@ function M.select_effort()
     high = "Deeper reasoning for complex changes.",
     xhigh = "Maximum reasoning for the hardest work.",
   }
-  local state = harness_state()
-  local session_id = state.session and state.session.id
+  local shared_prompt = editor and require("forge.shared.prompt")
+  local session_id = state and state.session and state.session.id
   local loading_owner = "harness-effort-loading-" .. tostring(session_id)
-  local loading = state.model_provider ~= (state.session and state.session.provider) or type(state.model_list) ~= "table"
+  local loading = not editor and (state.model_provider ~= (state.session and state.session.provider)
+    or type(state.model_list) ~= "table")
   if loading then
     picker.open({ owner = loading_owner, host = picker_host(state), page_list = { {
       id = "effort-loading", title = "Select Reasoning Effort", option_list = {}, empty_text = "Loading reasoning options...",
     } }, on_confirm = function() return false end })
   end
-  require("forge.views.harness.provider_catalog").models(false, function(model_list, failure)
+  local current = editor and shared_prompt.capture_owner(editor)
+    or function() return harness_state() == state and state.session and state.session.id == session_id end
+  local function show(model_list, failure)
+    if not current() then return end
     if failure then
       if loading and picker.is_open(loading_owner) then picker.close() end
       notifications.error(failure, "Harness effort")
       return
     end
-    if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
     if loading and not picker.is_open(loading_owner) then return end
-    local model_id = selected_setting(state, "model")
-    if model_id == "default" then model_id = state.session.resolved_model or model_id end
-    local choice = {}
-    for _, model in ipairs(model_list or {}) do
-      if model.id == model_id or (model_id == "default" and model.is_default) then
-        choice = require("forge.views.harness.model_options").reasoning_choices(model)
-        break
-      end
-    end
+    local selection = editor and shared_prompt.selection(editor) or M.prompt_selection(state)
+    local model_options = require("forge.views.harness.model_options")
+    local choice = model_options.reasoning_choices(model_options.find(model_list, selection.model))
     local options = vim.tbl_map(function(effort)
       return { label = effort, detail = detail_list[effort] or "Provider-advertised reasoning choice", value = effort }
     end, choice)
-    open_choice_picker(state, "Select Reasoning Effort", nil, options, function(effort)
-      M.configure({ effort = effort })
-    end, { empty_text = "The selected model advertises no reasoning choices." })
-  end)
+    local function open(host)
+      open_choice_picker(state, "Select Reasoning Effort", nil, options, function(effort)
+        if not current() then return end
+        if editor then shared_prompt.configure(editor, { effort = effort }) else M.configure({ effort = effort }) end
+      end, { host = host, selected_index = math.max(1, vim.fn.index(choice, selection.effort or "default") + 1),
+        empty_text = "The selected model advertises no reasoning choices." })
+    end
+    if not editor then open() return end
+    local window = editor.target.window or vim.fn.bufwinid(editor.buffer)
+    if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_get_current_buf() ~= editor.buffer then return end
+    shared_prompt.open_picker(editor, function()
+      open({ window_list = { editor.target.parent or window }, control_win = window })
+    end)
+  end
+  if editor then shared_prompt.models(editor, show)
+  else require("forge.views.harness.provider_catalog").models(false, show, state) end
 end
 
 ---@param tier "default"|"fast"|"ultrafast"
@@ -3289,6 +3369,16 @@ function M.select_model(on_confirm)
   end)
 end
 
+---Get the session settings for an editor that owns this destination.
+---@param state ForgeHarnessPresentationState
+function M.prompt_selection(state)
+  local selection = selected_settings(state)
+  if selection.model == "default" and state.session then
+    selection.model = state.session.resolved_model or selection.model
+  end
+  return selection
+end
+
 ---Use future defaults when the provider declares that it cannot edit an open binding.
 local function resource_defaults_only(state, capability)
   local integration = state.capability.integration or {}
@@ -3297,23 +3387,34 @@ local function resource_defaults_only(state, capability)
   end)
 end
 
-function M.open_skill_picker()
+function M.open_skill_picker(editor)
   local state = harness_state()
   local session_id = state.session and state.session.id
   if not (state.capability.catalog and state.capability.catalog.skill) then
     notifications.warn("The current provider does not advertise provider skills", "Harness skills")
     return
   end
+  local shared_prompt = editor and require("forge.shared.prompt")
+  local window = vim.api.nvim_get_current_win()
   provider_picker.open_skills({
-    host = picker_host(state),
-    is_current = function() return harness_state() == state and (state.session and state.session.id) == session_id end,
+    host = editor and { window_list = { window }, control_win = window } or picker_host(state),
+    state = state,
+    is_current = editor and shared_prompt.capture_owner(editor)
+      or function() return harness_state() == state and (state.session and state.session.id) == session_id end,
     future_defaults = resource_defaults_only(state, "skill_mutation"),
     workspace = state.session and state.session.workspace,
-    on_insert = function(text) set_composer_text(harness_state().composer_buf, text) end,
+    on_insert = function(text)
+      if not editor then set_composer_text(state.composer_buf, text) return end
+      if shared_prompt.current(editor) then
+        local first = vim.api.nvim_buf_get_lines(editor.buffer, 0, 1, false)[1] or ""
+        local prefix = first == "" and text or text .. " "
+        vim.api.nvim_buf_set_text(editor.buffer, 0, 0, 0, 0, { prefix })
+      end
+    end,
   })
 end
 
-function M.open_mcp_picker()
+function M.open_mcp_picker(editor)
   local state = harness_state()
   local session_id = state.session and state.session.id
   local function owns_session()
@@ -3324,9 +3425,11 @@ function M.open_mcp_picker()
     notifications.warn("The current provider does not advertise MCP management", "Harness MCP")
     return
   end
+  local window = vim.api.nvim_get_current_win()
   provider_picker.open_mcp({
-    host = picker_host(state),
-    is_current = owns_session,
+    host = editor and { window_list = { window }, control_win = window } or picker_host(state),
+    state = state,
+    is_current = editor and require("forge.shared.prompt").capture_owner(editor) or owns_session,
     future_defaults = resource_defaults_only(state, "mcp_mutation"),
     workspace = state.session and state.session.workspace,
   })
@@ -3784,6 +3887,39 @@ function M.composer_command_set()
   return set
 end
 
+---Bind the composer controls to the selected Main or managed child timeline.
+---@param state ForgeHarnessPresentationState
+function M.attach_prompt(state)
+  local buffer = state.composer_buf
+  if not (buffer and vim.api.nvim_buf_is_valid(buffer)) then return end
+  local shared_prompt = require("forge.shared.prompt")
+  local run = selected_agent_run(state)
+  local previous = shared_prompt.get(buffer)
+  if previous and previous.target.session == state and previous.target.child_id == (run and run.id) then
+    previous.target.window = state.composer_win
+    return
+  end
+  local set = M.composer_command_set()
+  ---@type ForgePromptTarget
+  local target = { kind = "main", session = state, composer = true }
+  if run and state.session then
+    local selection = run.selection or {}
+    target = { kind = "turn", session = state, session_id = state.session.id, composer = true,
+      workspace = state.session.workspace or vim.fn.getcwd(), child_id = run.id, provider = selection.provider,
+      selection = { model = selection.model, effort = selection.reasoning_effort,
+        service_tier = selection.service_tier, context_window = selection.context_window } }
+    command_set.unregister(set, "model")
+  end
+  target.window = state.composer_win
+  target.is_current = function()
+    return state.composer_buf == buffer and state.selected_agent_run_id == (run and run.id)
+  end
+  target.resize = function()
+    if state.composer_win then layout.resize_composer(buffer, state.composer_win) end
+  end
+  shared_prompt.attach(buffer, target, set)
+end
+
 function M.attach()
   local state = harness_state()
   input_state.attach(state, function()
@@ -3796,14 +3932,13 @@ function M.attach()
     if active ~= state then session.activate_harness(active) end
   end)
   local composer_buffer = state.composer_buf
-  attachment.attach(composer_buffer, function()
-    if state.composer_win then layout.resize_composer(composer_buffer, state.composer_win) end
-  end)
+  M.attach_prompt(state)
   attachment.decorate(state.transcript_buf)
   local edit = state.queue_edit
   if edit and edit.buffer ~= composer_buffer then
     set_composer_text(composer_buffer, edit.drafts[edit.entry] or edit.entry.text,
-      edit.attachments[edit.entry] or edit.entry.attachments)
+      edit.attachments[edit.entry] or edit.entry.attachments,
+      edit.placement and edit.placement[edit.entry] or edit.entry.placement)
     edit.buffer = composer_buffer
   end
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufLeave", "BufWipeout" }, {
@@ -3819,7 +3954,6 @@ function M.attach()
   if client.host_is_accepting() then state.host_error = nil end
   state.command_set = M.command_set()
   M.attach_transcript(state.transcript_buf)
-  keymaps.setup_view_keymaps(state.composer_buf, "harness", M.composer_command_set())
   require("forge.views.harness.composer_interrupt").attach(composer_buffer,
     function() return harness_state() == state and state.composer_buf == composer_buffer end,
     function(reserved) M.cancel_turn(reserved) end, M.reserve_stop, M.withdraw_reserved_stop)

@@ -12,6 +12,19 @@ fn edit_summary(edits: &[PlanEdit]) -> String {
         .join("\n")
 }
 
+fn prepare_overall_comment(
+    data_root: &Path,
+    session: &crate::session::HarnessSession,
+    comment: Option<&str>,
+    attachments: Vec<crate::attachment::AttachmentSelection>,
+) -> Result<Option<String>> {
+    if comment.is_none() && attachments.is_empty() {
+        return Ok(None);
+    }
+    crate::plan::prepare_review_body(data_root, session, comment.unwrap_or_default(), attachments)
+        .map(Some)
+}
+
 /// Retain normalized execution configuration while approval decisions and owned collection settle.
 pub(crate) struct ValidatedPlanExecution {
     request: crate::task::command::ExecuteSelection,
@@ -47,7 +60,13 @@ struct ExecutionCapture {
     reviewed: crate::plan::review_source::PlanReviewSource,
     approval_mode: ApprovalMode,
     approval_modes: Vec<ApprovalMode>,
-    feedback: Option<(Vec<crate::plan::PlanAnnotationInput>, Option<String>)>,
+    feedback: Option<ExecutionFeedback>,
+}
+
+struct ExecutionFeedback {
+    annotations: Vec<crate::plan::PlanAnnotationInput>,
+    comment: Option<String>,
+    attachments: Vec<crate::attachment::AttachmentSelection>,
 }
 
 impl BrokerObserver {
@@ -387,14 +406,27 @@ impl BrokerObserver {
                     "saved plan source changed after the review action"
                 );
             }
+            let session = store
+                .load_session(&self.session_id)?
+                .context("session is missing")?;
             let stale_paths = if let Some(design) = &reviewed.document.design {
-                let session = store
-                    .load_session(&self.session_id)?
-                    .context("session is missing")?;
                 Self::design_baseline_drift(&store, &session, &plan.id, design)?.paths()
             } else {
                 Vec::new()
             };
+            let annotation = crate::plan::prepare_review_annotations(
+                &self.data_root,
+                &session,
+                &reviewed.rendered,
+                review.annotations.clone(),
+            )?;
+            let comment = prepare_overall_comment(
+                &self.data_root,
+                &session,
+                review.comment.as_deref(),
+                review.attachments.clone(),
+            )?;
+            let mut feedback = crate::plan::render_review_feedback(&reviewed.document, &annotation)?;
             {
                 self.prepare_review_revision(
                     &mut plan,
@@ -405,12 +437,6 @@ impl BrokerObserver {
                 )?;
                 plan.user_revision += 1;
                 {
-                    let annotation = crate::plan::resolve_annotations(
-                        &reviewed.rendered,
-                        review.annotations.clone(),
-                    )?;
-                    let mut feedback =
-                        crate::plan::render_review_feedback(&reviewed.document, &annotation)?;
                     if !stale_paths.is_empty() {
                         if !feedback.trim().is_empty() {
                             feedback.push_str("\n\n");
@@ -427,7 +453,7 @@ impl BrokerObserver {
                     }
                     let instruction = PlanPrompt::revision(
                         feedback.clone(),
-                        review.comment.as_deref(),
+                        comment.as_deref(),
                         plan.manual_changes.clone(),
                         &plan.unplaced_review_comments,
                     );
@@ -440,7 +466,7 @@ impl BrokerObserver {
                         };
                         execution.record.findings.push(format!(
                             "Revise the pending design using this review feedback: {}\n{feedback}",
-                            review.comment.as_deref().unwrap_or_default()
+                            comment.as_deref().unwrap_or_default()
                         ));
                         execution.record.pending_revision_reason = None;
                         if execution.record.resume_after_review {
@@ -742,6 +768,9 @@ impl BrokerObserver {
             }
             if validated.request.comment.is_none() {
                 validated.request.comment = review.overall_comment.clone();
+                if let Some(frozen) = &review.execution_request {
+                    validated.request.attachments.clone_from(&frozen.attachments);
+                }
             }
             if validated.request.annotations.is_empty() {
                 validated.request.annotations = review.annotations.clone();
@@ -931,7 +960,11 @@ impl BrokerObserver {
         drop(metadata);
         // Capture review feedback before any collection or artifact writes.
         let feedback = if !selection.annotations.is_empty() {
-            Some((selection.annotations.clone(), selection.comment.clone()))
+            Some(ExecutionFeedback {
+                annotations: selection.annotations.clone(),
+                comment: selection.comment.clone(),
+                attachments: selection.attachments.clone(),
+            })
         } else if let Some(acceptance) = plan
             .review
             .as_ref()
@@ -943,18 +976,27 @@ impl BrokerObserver {
                         == Some(reviewed.saved_digest.as_str()),
                 "accepted feedback no longer matches the reviewed plan"
             );
-            Some((
-                acceptance.annotations.clone(),
-                acceptance.overall_comment.clone(),
-            ))
+            Some(ExecutionFeedback {
+                annotations: acceptance.annotations.clone(),
+                comment: acceptance.overall_comment.clone(),
+                attachments: acceptance
+                    .execution_request
+                    .as_ref()
+                    .map(|request| request.attachments.clone())
+                    .unwrap_or_default(),
+            })
         } else {
             // Comments saved in the review reach acceptance through no request field: the
             // editor saves them beside the working document before it submits the decision.
             let saved = self.plan_file.saved_review_comments(&reviewed)?;
-            (!saved.is_empty()).then(|| (saved, selection.comment.clone()))
+            (!saved.is_empty()).then(|| ExecutionFeedback {
+                annotations: saved,
+                comment: selection.comment.clone(),
+                attachments: selection.attachments.clone(),
+            })
         };
-        if let Some((annotations, _)) = &feedback {
-            crate::plan::resolve_annotations(&reviewed.rendered, annotations.clone())?;
+        if let Some(feedback) = &feedback {
+            crate::plan::resolve_annotations(&reviewed.rendered, feedback.annotations.clone())?;
         }
         Ok(ExecutionCapture {
             session,
@@ -998,6 +1040,12 @@ impl BrokerObserver {
             .review_digest
             .clone()
             .context("submitted plan digest is missing")?;
+        let prepared_comment = prepare_overall_comment(
+            &self.data_root,
+            &session,
+            feedback.as_ref().map_or(selection.comment.as_deref(), |feedback| feedback.comment.as_deref()),
+            feedback.as_ref().map_or_else(|| selection.attachments.clone(), |feedback| feedback.attachments.clone()),
+        )?;
         // Preserve the execution identity when a manual approval resumes implementation.
         if feedback.is_none()
             && let Some(current) = session.active_task.as_ref()
@@ -1036,7 +1084,7 @@ impl BrokerObserver {
                 digest,
                 manual_verification,
                 crate::task::ExecutionRevisionApproval::Manual {
-                    comment: selection.comment.clone(),
+                    comment: prepared_comment.clone(),
                 },
                 anchor.clone(),
                 now_ms,
@@ -1045,7 +1093,7 @@ impl BrokerObserver {
                 &plan,
                 anchor,
                 PlanLifecycleKind::Accepted,
-                selection.comment.clone(),
+                prepared_comment,
                 Vec::new(),
                 now_ms,
             ));
@@ -1054,7 +1102,7 @@ impl BrokerObserver {
             return Ok((crate::task::Task::try_from(task)?, effects));
         }
         // Prepare captured feedback before admitting implementation work.
-        if let Some((annotations, comment)) = feedback {
+        if let Some(ExecutionFeedback { annotations, comment, attachments }) = feedback {
             let prepared = self.prepare_review_change(
                 &crate::task::command::SessionAction::RequestChanges {
                     review: crate::task::command::PlanReviewRequest {
@@ -1062,6 +1110,7 @@ impl BrokerObserver {
                         digest: Some(digest),
                         saved_source_digest: Some(reviewed.saved_digest.clone()),
                         comment: comment.clone(),
+                        attachments,
                         annotations,
                         ..Default::default()
                     },
@@ -1081,7 +1130,7 @@ impl BrokerObserver {
                     executor: session.plan_executor,
                     compact: session.plan_compact,
                 },
-                comment,
+                comment: prepared_comment,
             });
             return Ok((crate::task::Task::try_from(task)?, prepared.effects));
         }
@@ -1136,8 +1185,7 @@ impl BrokerObserver {
         if plan.state != PlanState::Accepted {
             PlanStateMachine::apply(&mut plan, PlanEvent::Accepted, now_ms)?;
         }
-        let comment = selection
-            .comment
+        let comment = prepared_comment
             .as_deref()
             .map(str::trim)
             .filter(|comment| !comment.is_empty())

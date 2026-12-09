@@ -101,6 +101,7 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
         .questions
         .apply(crate::question::QuestionCommand {
             operation_id: "automatic-answer".into(),
+            attachments: Vec::new(),
             question_id: ids[0].clone(),
             revision: 1,
             action: crate::question::QuestionAction::Answer {
@@ -394,6 +395,7 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
             .change(crate::exchange::QuestionChange::user(
                 crate::question::QuestionCommand {
                     operation_id: "fast-answer".into(),
+                    attachments: Vec::new(),
                     question_id: question.id,
                     revision: 2,
                     action: crate::question::QuestionAction::Answer {

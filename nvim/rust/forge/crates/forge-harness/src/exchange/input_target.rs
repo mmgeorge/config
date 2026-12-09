@@ -123,6 +123,7 @@ pub(super) fn prepare(
                 .questions
                 .apply(crate::question::QuestionCommand {
                     operation_id: operation.id.clone(),
+                    attachments: Vec::new(),
                     question_id: question_id.clone(),
                     revision: revision.get(),
                     action: crate::question::QuestionAction::Clarify {

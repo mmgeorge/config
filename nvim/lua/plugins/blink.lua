@@ -140,7 +140,7 @@ return {
     opts = {
       fuzzy = {
         sorts = function()
-          if vim.bo.filetype == "ForgeHarnessInput"
+          if require("forge.shared.prompt").get(vim.api.nvim_get_current_buf())
             and vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2]):match("@[^%s@]*$") then
             return { "sort_text", "score" }
           end
@@ -273,7 +273,7 @@ return {
       -- Default list of enabled providers defined so that you can extend it
       -- elsewhere in your config, without redefining it, due to `opts_extend`
       sources = {
-        default = { 'lsp', 'path', 'custom_snippets', 'forge_reviewers', 'github_issues', 'spell' },
+        default = { 'lsp', 'path', 'custom_snippets', 'forge_reviewers', 'github_issues', 'spell', 'harness_commands', 'harness_files' },
         per_filetype = {
           ForgeHarnessInput = { 'harness_commands', 'harness_files' },
         },

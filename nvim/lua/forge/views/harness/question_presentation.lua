@@ -6,7 +6,10 @@ local M = {}
 ---@param option_label? string
 ---@return string
 function M.clarification_text(text, option_label)
-  return option_label and ("Option: " .. option_label .. "\n\n" .. text) or text
+  if not option_label then return text end
+  local option = "Option: " .. option_label
+  if require("forge.shared.prompt").has_leading_skill(text) then return text .. "\n\n" .. option end
+  return option .. "\n\n" .. text
 end
 
 ---Put recommended choices first without changing the labels or values sent on submission.

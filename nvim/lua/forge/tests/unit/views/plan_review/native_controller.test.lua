@@ -561,6 +561,7 @@ T["stale accept response carries the typed comment into the refresh request"] = 
   eq(vim.bo[buffer].filetype, "ForgePlanDecision")
   buffer_support.set(buffer, { "Overall feedback" })
   keymap.invoke("<CR>", { buffer = buffer, mode = "i" })
+  wait_until(function() return scene.host.requests[1] end, "Plan decision did not submit")
 
   local request = scene.host.requests[1]
   eq(request.method, "session.plan.accept")
@@ -680,8 +681,8 @@ T["review effort keys follow the plan session's jumplist"] = function()
   eq(vim.api.nvim_buf_get_changedtick(buf), tick)
 end
 
-T["review prompt controls configure only the Ask model"] = function()
-  local scene = question_review()
+T["review question prompt controls configure the Ask model"] = function()
+  local scene = question_review(true)
   local state = require("forge.session").harness
   state.session.provider, state.session.model = "mock", "mock-main"
   state.session.effort, state.session.service_tier = "low", "fast"
@@ -755,6 +756,7 @@ T["review prompt controls configure only the Ask model"] = function()
   keymap.invoke("<C-s>")
   eq(#scene.host.answers, 0)
   settings[3].confirm()
+  wait_until(function() return scene.host.answers[1] end, "Plan question did not submit")
   eq(#scene.host.answers, 1)
   eq(state.ask_model, settings[3].params.ask_model)
   eq({ state.session.model, state.session.effort, state.session.service_tier }, { "mock-main", "low", "fast" })
@@ -1359,6 +1361,7 @@ T["a refused decision keeps the review open and reports the host's reason"] = fu
   local decision_buf = vim.api.nvim_get_current_buf()
   eq(vim.bo[decision_buf].filetype, "ForgePlanDecision")
   keymap.invoke("<CR>", { buffer = decision_buf, mode = "i" })
+  wait_until(function() return scene.host.requests[1] end, "Plan decision did not submit")
   eq({ window = vim.api.nvim_get_current_win(), shown = vim.fn.win_findbuf(review.buf) },
     { window = review.win, shown = { review.win } })
   scene.host.complete_request(1, reason)
@@ -1393,6 +1396,7 @@ T["submitting a decision keeps focus in the review until the host accepts"] = fu
       or window == harness.composer_win and "composer" or "other"
   end })
   keymap.invoke("<CR>", { buffer = decision_buf, mode = "i" })
+  wait_until(function() return scene.host.requests[1] end, "Plan decision did not submit")
   eq({ order = order, mode = vim.api.nvim_get_mode().mode }, { order = { "review" }, mode = "n" })
   scene.host.complete_request(1)
   eq(order[#order], "composer")
@@ -1478,6 +1482,7 @@ T["an acceptance recorded while paused names /task resume once nothing is left t
     end
     scene.review.command_set.action_by_id.accept.run({})
     keymap.invoke("<CR>", { buffer = vim.api.nvim_get_current_buf(), mode = "i" })
+    wait_until(function() return scene.host.requests[1] end, "Plan decision did not submit")
     local request = assert(scene.host.requests[1], "acceptance sent no request")
     request.callback({ id = "accept", state = "completed", outcome = { outcome = "task", result = {
       disposition = "awaiting_input", source = { id = "plan" }, task = { id = "task", revision = 2 },

@@ -26,7 +26,7 @@ pub use coordinator::{
     AgentSettlementDisposition, AgentWork, SpawnAccess, SpawnAgentRequest, SubagentLimit,
 };
 pub use profile::{AgentProfileAccess, AgentProfileStore};
-pub use selection::AgentSelection;
+pub use selection::{AgentPromptSelection, AgentSelection};
 pub(crate) use selection::{effective_access, repository_access};
 pub use task::{AgentMessage, AgentSource, AgentTask, MessageDelivery};
 

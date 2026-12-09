@@ -5,6 +5,7 @@ local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
 local activity = require("forge.views.harness.activity")
 local input_state = require("forge.views.harness.input_state")
+local prompt_editor = require("forge.shared.prompt")
 local prompt_submission = require("forge.views.harness.prompt_submission")
 
 local command_options = {
@@ -22,13 +23,22 @@ local command_options = {
 
 ---@class ForgeEditorPrompt
 ---@field title string
----@field text string
+---@field draft ForgePromptDraft
+---@field target ForgePromptTarget
+---@field completed fun(applied: boolean)
+---@field restore? fun(): boolean
 
----@type ForgeEditorPrompt[]?
-local opening_prompts
+---@class ForgeEditorCommandArguments
+---@field args string
+---@field range integer
+---@field line1 integer
+---@field line2 integer
+
+---@type table<string, ForgeEditorPrompt[]>
+local opening_prompts = {}
 
 ---@param buffer integer
----@param command? vim.api.keyset.create_user_command.command_args
+---@param command? ForgeEditorCommandArguments
 ---@return string location
 ---@return string[] lines
 local function excerpt(buffer, command)
@@ -94,37 +104,95 @@ local function submit(session_id, prompt)
   local failure = state and (state.start_failure or state.host_error or activity.unavailable_reason(state))
   if failure then
     notifications.error(failure, prompt.title)
+    prompt.completed(false)
   elseif not (state and input_state.is_current(state)) then
     notifications.warn("Open the destination Harness session before sending another prompt.", prompt.title)
+    prompt.completed(false)
   else
-    prompt_submission.start(state, { text = prompt.text }, function() end)
+    prompt_submission.start(state, { text = prompt.draft.text, attachments = prompt.draft.attachments,
+      placement = prompt.draft.placement, restore = prompt.restore },
+      function(_, send_failure) prompt.completed(not send_failure) end)
   end
 end
 
 ---@param prompt ForgeEditorPrompt
 local function open_session(prompt)
-  if opening_prompts then
-    table.insert(opening_prompts, prompt)
+  local target = prompt.target
+  assert(target.kind == "profile")
+  local selected = target.selection or {}
+  local key = table.concat({ target.workspace, target.provider or "", selected.model or "",
+    selected.effort or "", selected.service_tier or "", tostring(selected.context_window or "") }, "\0")
+  if opening_prompts[key] then
+    table.insert(opening_prompts[key], prompt)
     return
   end
   local prompts = { prompt }
-  opening_prompts = prompts
-  client.session_create(nil, function(result, failure)
-    opening_prompts = nil
+  opening_prompts[key] = prompts
+  client.session_create({ provider = target.provider, workspace = target.workspace }, function(result, failure)
+    opening_prompts[key] = nil
     if failure or not (result and result.session and result.session.id) then
       notifications.error(failure or "Harness did not return the new session.", prompt.title)
+      for _, pending in ipairs(prompts) do pending.completed(false) end
       return
     end
     local state = require("forge.views.harness.session_navigation").retain(result)
     -- An explicit activation during startup takes precedence over the implicit selection.
     if not session.active_session_id() then require("forge.views.harness.controller").activate_for_editor(state) end
-    for _, pending in ipairs(prompts) do submit(result.session.id, pending) end
+    local function send_all()
+      for _, pending in ipairs(prompts) do submit(result.session.id, pending) end
+    end
+    if next(selected) == nil then send_all() return end
+    local controller = require("forge.views.harness.controller")
+    controller.with_state(state, function()
+      controller.configure(selected, function(applied)
+        if applied then send_all()
+        else for _, pending in ipairs(prompts) do pending.completed(false) end end
+      end)
+    end)
   end)
+end
+
+---@param title string
+---@param target ForgePromptTarget
+---@param send fun(draft: ForgePromptDraft, completed: fun(applied: boolean), restore?: fun(): boolean)
+local function open_editor(title, target, send)
+  local popup = require("forge.infra.popup_window")
+  if vim.fn.mode():match("^[vV\22]") then vim.cmd("normal! " .. vim.keycode("<Esc>")) end
+  local buffer, window = popup.open({
+    title = title, width = math.min(80, math.max(1, vim.o.columns - 4)), height = 4,
+    filetype = "ForgeEditorPrompt", wrap = true, linebreak = true, winfixbuf = true,
+  })
+  target.window = window
+  local editor = prompt_editor.attach(buffer, target)
+  local sending = false
+  local function submit_draft()
+    if sending then return end
+    if prompt_editor.dispatch_command(editor) then return end
+    prompt_editor.submit(editor, function(draft)
+      if vim.trim(draft.text) == "" and #draft.attachments == 0 then return end
+      local tick = vim.api.nvim_buf_get_changedtick(buffer)
+      local function unchanged()
+        return vim.api.nvim_win_is_valid(window) and prompt_editor.current(editor)
+          and vim.api.nvim_buf_get_changedtick(buffer) == tick
+      end
+      sending = true
+      send(draft, function(applied)
+        sending = false
+        if applied and unchanged() then popup.close(window) end
+      end, unchanged)
+    end)
+  end
+  for _, key in ipairs(require("forge.shared.keymaps").view_keys_for("harness", "submit")) do
+    vim.keymap.set({ "n", "i" }, key, submit_draft, { buffer = buffer, desc = "Send editor prompt" })
+  end
+  vim.keymap.set("n", "<CR>", submit_draft, { buffer = buffer, desc = "Send editor prompt" })
+  vim.keymap.set("n", "<Esc>", function() popup.close(window) end, { buffer = buffer, desc = "Cancel editor prompt" })
+  vim.cmd("startinsert")
 end
 
 ---Capture the source and submit an ordinary prompt to the session selected for editor actions.
 ---@param kind "edit"|"ask"
----@param command vim.api.keyset.create_user_command.command_args
+---@param command ForgeEditorCommandArguments
 function M.open(kind, command)
   local options = command_options[kind]
   local buffer = vim.api.nvim_get_current_buf()
@@ -134,12 +202,21 @@ function M.open(kind, command)
     return
   end
   local session_id = session.active_session_id()
+  local destination = session_id and session.harness_by_id[session_id]
+  ---@type ForgePromptTarget
+  local target = destination and { kind = "main", session = destination } or {
+    kind = "profile", workspace = vim.fs.root(path, ".git") or vim.fs.dirname(path) or vim.fn.getcwd(),
+    provider = require("forge.infra.config").options.harness.provider,
+  }
   local location, lines = excerpt(buffer, command)
   local code = vim.tbl_map(function(line) return "    " .. line end, lines)
   local modified = vim.bo[buffer].modified
-  local function send(request)
-    if not request or vim.trim(request) == "" then return end
-    local context = { options.instruction, vim.trim(request), ("File: %s\nLocation: %s"):format(path, location) }
+  local function send(draft, completed, restore)
+    local request = vim.trim(draft.text)
+    if request == "" and #draft.attachments == 0 then return end
+    local context = { options.instruction, request, ("File: %s\nLocation: %s"):format(path, location) }
+    local invokes_skill = prompt_editor.has_leading_skill(request)
+    if invokes_skill then context[1], context[2] = request, options.instruction end
     if modified then
       local note = "The editor excerpt includes unsaved changes."
       if kind == "edit" then
@@ -148,12 +225,18 @@ function M.open(kind, command)
       context[#context + 1] = note
     end
     context[#context + 1] = table.concat(code, "\n")
-    local prompt = { title = options.title, text = table.concat(context, "\n\n") }
-    local destination = session_id or session.active_session_id()
-    if destination then submit(destination, prompt) else open_session(prompt) end
+    local placement = require("forge.views.harness.attachment").placement_for_text(draft, request)
+    if placement and not invokes_skill then
+      placement = vim.tbl_map(function(point)
+        return { offset = point.offset + #context[1] + 2, label = point.label }
+      end, placement)
+    end
+    local prompt = { title = options.title, target = target, completed = completed, restore = restore,
+      draft = { text = table.concat(context, "\n\n"), attachments = draft.attachments, placement = placement } }
+    if session_id then submit(session_id, prompt) else open_session(prompt) end
   end
-  if command.args == "" then vim.ui.input({ prompt = options.input }, send)
-  else send(command.args) end
+  if command.args == "" then open_editor(vim.trim(options.input), target, send)
+  else send({ text = command.args, attachments = {} }, function() end) end
 end
 
 return M

@@ -46,7 +46,7 @@ A review opened or reopened in a new tab draws no number, sign, fold, or status 
 
 ## Navigation
 
-The PlanReview winbar shows visibility filters and read-only or unavailable states. The document counts draft and saved review comments as it renders annotations, so folding a thread does not change the count. The winbar puts a positive count just left of `? help`. The help popup reads the registered commands and configured bindings. Walkthrough progress stays on the cards. The review buffer routes the shared Harness effort commands to the session that owns the plan without showing the model in the winbar. The comment composer still controls the separate Ask settings.
+The PlanReview winbar shows visibility filters and read-only or unavailable states. The document counts draft and saved review comments as it renders annotations, so folding a thread does not change the count. The winbar puts a positive count just left of `? help`. The help popup reads the registered commands and configured bindings. Walkthrough progress stays on the cards. The review buffer routes the shared Harness effort commands to the session that owns the plan without showing the model in the winbar. Question editors bind the shared prompt controls to Ask. Feedback and decision editors bind them to the planner.
 
 Press `z` or `]w` for the next walkthrough step and `y` or `[w` for the previous step. Starting forward goes to the first comment, and starting backward goes to the last. Steps follow JSON order, so a jump can return to an earlier file. Navigation stops at either end. A jump loads a deferred body, opens the destination folds, and places the cursor on the frame. Files opened by earlier jumps stay open. When the cursor is already inside a frame, navigation starts from that frame's step.
 
@@ -109,19 +109,17 @@ the same bytes as an ordinary empty row.
 Opening the review folds existing threads. While the review is open it keeps fold
 choices by root message ID. A folded thread projects one
 summary row counting its question and comment annotations, and incoming answers update
-the underlying thread while it stays folded. The popup tracks the footer across redraws. Confirming a nonempty input appends a new
-annotation to the review. Saving uses the existing annotation queue and submits unanswered
-questions. Canceling discards the popup buffer.
+the underlying thread while it stays folded. The popup tracks the footer across redraws. Confirming text or an attachment appends a new annotation to the review. Saving uses the existing annotation queue and submits unanswered questions. The annotation JSON retains the selected paths in order. The live editor keeps their inline positions until the draft is saved or closed. Canceling discards the popup buffer.
 
 A follow-up question or comment carries its ancestors, oldest first and each with its answer, as conversation context (`ReviewAnnotationStore::thread_context`); its own body follows that context once, and its siblings and its own follow-ups stay out, so every saved comment reaches the revising model exactly once as its own requested change. Revision requests carry structured comment anchors. Feedback formatting finishes before the broker changes plan state, so an invalid anchor cannot drop comments from a revision.
 
 `session.plan.question.answer` assigns a fork of the source session on the first Ask in an annotation chain. Follow-ups reuse that chain’s provider conversation, including after reopening the review. The plan ID and root annotation identify the chain within the source session. New annotations get fresh IDs even when an earlier card at the same location was deleted. Questions in one chain run in order, and separate chains can answer concurrently. Saving a plain comment records revision feedback without starting a provider turn.
 
-The answer session receives the question as user text. When the provider copied planner history, `<instructions>` identifies the read-only fork and tells the model to use the inherited discussion as background. The instructions keep read-only tool use for questions the supplied context cannot resolve. A session opened without inherited history omits the fork notice.
+The answer session receives the authored question and selected attachments. The host parses a leading skill selector before adding the review context. For planner feedback, it resolves the selected skill and includes the selected paths with the owning comment. When the provider copied planner history, `<instructions>` identifies the read-only fork and tells the model to use the inherited discussion as background. The instructions keep read-only tool use for questions the supplied context cannot resolve. A session opened without inherited history omits the fork notice.
 
 The separate `<plan_review_context>` element carries the saved design, plan ID, version, source digest, selection, and earlier discussion as evidence. For a diff selection, the model sees the same caption as the reviewer and the selected diff text with old/new coordinates. Revision feedback uses that same saved excerpt. For prose, the model receives numbered canonical plan lines and up to three surrounding lines on each side. Neither selection reads current workspace files.
 
-Answer sessions cannot write files or change the plan. New and reopened answer sessions skip [Git workspace checkpoints](checkpoints.md) without changing the source session’s checkpoints or the provider’s conversation checkpoints. Answers persist in the annotation store. Editing a question invalidates its answer, so a late response cannot attach to different text.
+Answer sessions cannot write files or change the plan. New and reopened answer sessions skip [Git workspace checkpoints](checkpoints.md) without changing the source session’s checkpoints or the provider’s conversation checkpoints. Answers persist in the annotation store. A reply can publish only while the question text and ordered source paths match the draft sent to the answer session.
 
 `/config` exposes a provider-local Ask model, thinking level, and speed. Forge reads these settings for each Ask. Changing them applies to the next request in the same provider conversation. Clearing the override restores the source session’s current model and tuning.
 

@@ -31,7 +31,7 @@ pub(crate) struct PlanReviewQuestion {
     /// Stable identity of the question's annotation.
     pub id: String,
     /// Exact editable text captured at submission.
-    pub body: String,
+    pub draft: crate::attachment::PromptDraft,
     /// Saved declaration design and anchored review excerpt supplied to the model.
     pub prompt: String,
 }
@@ -318,7 +318,8 @@ impl PlanReviewStore {
             .find(|annotation| {
                 annotation.id == question.id
                     && annotation.kind == ReviewAnnotationKind::Question
-                    && annotation.source.body == question.body
+                    && annotation.source.body == question.draft.text
+                    && annotation.attachments == question.draft.attachments
             })
             .context("plan question changed before its answer arrived")?;
         Ok(annotation.reply.is_none())
@@ -834,6 +835,7 @@ impl EditablePlanReview<'_> {
                     saved.id == annotation.id
                         && saved.kind == annotation.kind
                         && saved.source.body == annotation.source.body
+                        && saved.attachments == annotation.attachments
                 })
                 .and_then(|saved| saved.reply.clone());
             let start = document
@@ -865,15 +867,10 @@ impl EditablePlanReview<'_> {
             serde_json::json!({"plan_id":document.source.document.plan_id,
             "digest":super::digest(&crate::plan::codec::to_vec(&document.source.document)?),
             "saved_source_digest":document.source.saved_digest,
-            "annotations":document.annotation.annotation().iter().filter(|annotation| annotation.kind == ReviewAnnotationKind::Comment && !annotation.source.body.trim().is_empty())
-                .map(|annotation| {
-                    let mut source = annotation.source.clone();
-                    if annotation.parent_id.is_some() {
-                        let (_, thread) = document.annotation.thread_context(annotation)?;
-                        source.body = format!("Conversation context:\n{thread}Requested change:\n{}", source.body);
-                    }
-                    Ok::<_, anyhow::Error>(source)
-                }).collect::<Result<Vec<_>>>()? }),
+            "annotations":document.annotation.annotation().iter().filter(|annotation| annotation.kind == ReviewAnnotationKind::Comment
+                && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty()))
+                .map(|annotation| document.annotation.feedback_input(annotation))
+                .collect::<Result<Vec<_>>>()? }),
         )
     }
 
@@ -907,7 +904,7 @@ impl EditablePlanReview<'_> {
             .filter(|annotation| {
                 annotation.kind == ReviewAnnotationKind::Question
                     && annotation.reply.is_none()
-                    && !annotation.source.body.trim().is_empty()
+                    && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
             })
         {
             let evidence = if let Some(diff) = &annotation.source.diff {
@@ -953,7 +950,10 @@ impl EditablePlanReview<'_> {
             question.push(PlanReviewQuestion {
                 answer_session,
                 id: annotation.id.clone(),
-                body: annotation.source.body.clone(),
+                draft: crate::attachment::PromptDraft {
+                    text: annotation.source.body.clone(),
+                    attachments: annotation.attachments.clone(),
+                },
                 prompt,
             });
         }
@@ -973,11 +973,13 @@ impl EditablePlanReview<'_> {
             .find(|annotation| {
                 annotation.id == question.id
                     && annotation.kind == ReviewAnnotationKind::Question
-                    && annotation.source.body == question.body
+                    && annotation.source.body == question.draft.text
+                    && annotation.attachments == question.draft.attachments
             })
             .context("plan question changed before its answer arrived")?;
         selected.reply = Some(ReviewQuestionReply {
-            question_body: question.body.clone(),
+            question_body: question.draft.text.clone(),
+            question_attachments: question.draft.attachments.clone(),
             body,
             duration_ms: Some(duration_ms),
         });
@@ -3513,12 +3515,15 @@ mod tests {
         )
         .unwrap()
         .replace(vec![ReviewAnnotation {
+            attachments: Vec::new(),
             parent_id: None,
             id: "comment".into(),
             kind: ReviewAnnotationKind::Comment,
             reply: None,
             anchor: None,
             source: crate::plan::PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line: start,
                 end_line: end,
                 body: "Explain both rules.".into(),
@@ -3775,6 +3780,7 @@ mod tests {
         )
         .unwrap()
         .replace(vec![ReviewAnnotation {
+            attachments: Vec::new(),
             parent_id: None,
             id: "comment".into(),
             kind: ReviewAnnotationKind::Comment,
@@ -3784,6 +3790,8 @@ mod tests {
                 end: target(end),
             }),
             source: crate::plan::PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line: start,
                 end_line: end,
                 body: "Explain both rules.".into(),
@@ -4009,12 +4017,15 @@ mod tests {
         let admission = store.admit(id.clone()).unwrap();
         store.insert(document, admission).unwrap();
         let mut question = ReviewAnnotation {
+            attachments: Vec::new(),
             parent_id: None,
             id: "question".into(),
             kind: ReviewAnnotationKind::Question,
             reply: None,
             anchor: None,
             source: crate::plan::PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line: line,
                 end_line: line,
                 body: "Why use this owner?".into(),
@@ -4043,6 +4054,8 @@ mod tests {
             let mut annotation = question.clone();
             annotation.id = format!("prose-{index}");
             annotation.source = crate::plan::PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line,
                 end_line,
                 body: "why?".into(),
@@ -4094,11 +4107,11 @@ mod tests {
             questions[0]
                 .prompt
                 .contains("File: src/lib.rs (plan revision 1)\n+ new:1 | pub struct State;")
-                && questions[0].body == "Why use this owner?"
+                && questions[0].draft.text == "Why use this owner?"
         );
         assert!(
             !questions[0].prompt.contains("Selected plan lines:")
-                && !questions[0].prompt.contains(&questions[0].body)
+                && !questions[0].prompt.contains(&questions[0].draft.text)
         );
         {
             let documents = store.document.lock().unwrap();
@@ -4259,7 +4272,7 @@ mod tests {
         );
         input.sequence = InputSequence(6);
         assert_eq!(
-            store.questions("session", input).unwrap()[0].body,
+            store.questions("session", input).unwrap()[0].draft.text,
             question.source.body
         );
         assert_eq!(

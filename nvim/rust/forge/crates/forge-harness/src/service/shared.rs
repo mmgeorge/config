@@ -240,6 +240,14 @@ async fn settings(
             value["model_catalog"] =
                 settings_defaults::catalog(&registry, provider, &workspace).await?;
         }
+        if request.params["include_skills"] == true {
+            ensure!(
+                session_id.is_none(),
+                "workspace skill catalog does not accept a session"
+            );
+            value["skill_catalog"] =
+                settings_defaults::skills(&registry, provider, &workspace).await?;
+        }
         message_sink
             .send_response(Response::success(request.id, value)?)
             .await?;
@@ -723,6 +731,15 @@ pub(super) async fn create_session(
         .or(session_id.as_deref())
         .map(|source| registry.saved_root(source))
         .transpose()?;
+    let workspace = request
+        .params
+        .get("workspace")
+        .map(|value| value.as_str().context("workspace must be a path"))
+        .transpose()?;
+    ensure!(
+        source.is_none() || workspace.is_none(),
+        "an inherited session uses its source workspace"
+    );
     if let Some(source) = &source
         && selected.is_none_or(|provider| provider == source.provider)
     {
@@ -736,6 +753,9 @@ pub(super) async fn create_session(
         .await;
     }
     let mut initialize = registry.initialize.clone();
+    if let Some(workspace) = workspace {
+        initialize.workspace = workspace.to_owned();
+    }
     if let Some(selected) = selected {
         let launch = registry.runtime.provider_launch(selected)?;
         ensure!(

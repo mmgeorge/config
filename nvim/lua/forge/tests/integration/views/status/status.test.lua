@@ -980,6 +980,66 @@ T["stash_restore_moves_only_the_selected_lines_back"] = function()
   MiniTest.expect.equality(repository.run({ "show", "stash@{0}:source.txt" }), "start\nkeep in stash\nend\n")
 end
 
+T["diff_prompt_controls_use_captured_session"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local session = require("forge.session")
+  local origin = session.harness
+  origin.session = { id = "origin", provider = "mock", workspace = temp.directory("diff-prompt"),
+    model = "mock-model", effort = "low" }
+  origin.capability = { catalog = { skill = true } }
+  session.harness_by_id.origin = origin
+  session.activate_session("origin", "Mock model")
+  local other = session.new_harness_state()
+  other.session = { id = "other", provider = "mock", workspace = temp.directory("other-prompt") }
+  session.harness_by_id.other = other
+  local captured
+  local input = require("forge.views.harness.input_state")
+  stub(input, "perform", function(state, action, _, target)
+    captured = { session_id = state.session.id, text = action.message.text,
+      attachments = action.message.attachments, action = target.action }
+  end)
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+    ["session.provider.skill.list"] = { { name = "review", enabled = true } },
+    ["session.provider.model.list"] = { { id = "mock-model", reasoning = { "low", "high" } } },
+    ["session.configure"] = {},
+  }, { unknown = "record" })
+  input.attach(origin)
+  local render = require("forge.status_render")
+  local replica = render.open("captured-diff-prompt", {})
+  local questions = require("forge.views.status.diff_questions").attach(replica)
+  MiniTest.finally(function()
+    questions.close()
+    render.close(replica)
+  end)
+  vim.api.nvim_set_current_buf(replica.buffer)
+  MiniTest.expect.equality(render.apply_snapshot(replica, fixture.snapshot(replica.document)).kind, "Applied")
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "source.txt")), 0 })
+  questions.open(false, "ask")
+  local composer = vim.api.nvim_get_current_buf()
+  MiniTest.expect.equality(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
+  session.activate_harness(other)
+  session.activate_session("other", "Other model")
+  local result
+  require("forge.views.harness.completion.command_source").new():get_completions(
+    { bufnr = composer, cursor = { 1, 2 }, line = "$r" }, function(value) result = value end)
+  MiniTest.expect.equality(result.items[1].label, "$review")
+  local effort_key = require("forge.shared.keymaps").view_keys_for("harness", "effort_up")[1]
+  keymap.invoke(effort_key, { buffer = composer })
+  local source = temp.file("diff-source.txt", { "Evidence" })
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "$review Explain this diff." })
+  require("forge.views.harness.attachment").restore(composer, { source })
+  keymap.invoke("<CR>", { buffer = composer })
+  wait_until(function() return captured end, "Captured diff question did not submit")
+  MiniTest.expect.equality(captured, { session_id = "origin", text = "$review Explain this diff.",
+    attachments = { source }, action = "ask" })
+  local by_method = {}
+  for _, request in ipairs(requests) do by_method[request.spec.method] = request.spec end
+  MiniTest.expect.equality(by_method["session.provider.skill.list"].session_id, "origin")
+  MiniTest.expect.equality(by_method["session.configure"].session_id, "origin")
+  MiniTest.expect.equality(by_method["session.configure"].params.effort, "high")
+end
+
 T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
   dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
     ["markdown.preview"] = function(spec, callback)
@@ -1006,15 +1066,15 @@ T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
   MiniTest.finally(function() answers.unavailable, answers.submit, model.attach = unavailable, submit, attach end)
   local prompts = {}
   answers.unavailable = function() end
-  answers.submit = function(_, prompt, update, _, target)
-    prompts[#prompts + 1] = { text = prompt, target = target }
+  answers.submit = function(_, draft, update, _, target)
+    prompts[#prompts + 1] = { text = draft.text, target = target }
     update({ text = "Answer " .. #prompts .. ": **selected** text [source](nested/linked-source.txt#L2)" })
     return function() end
   end
   local title
   model.attach = function(options)
     title = options.title
-    return { slash = {}, when_configured = function(callback) callback() end, refresh_header = function() end }
+    return attach(options)
   end
   local replica = render.open("selectable-card", {})
   local repository = git_repository.create({ files = { ["nested/linked-source.txt"] = { "first", "target" } } })
@@ -1061,6 +1121,7 @@ T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
     local start = buffer.line(composer, last) == "" and last - 1 or last
     vim.api.nvim_buf_set_lines(composer, start, -1, false, { body })
     keymap.invoke("<CR>", { buffer = composer })
+    wait_until(function() return not vim.api.nvim_buf_is_valid(composer) end, "Diff question did not submit")
   end
   vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "second")), 0 })
   keymap.feed("v2lA")

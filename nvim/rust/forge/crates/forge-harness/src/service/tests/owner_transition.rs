@@ -171,6 +171,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     };
     controller.questions.apply(QuestionCommand {
         operation_id: "outbox-answer".into(),
+        attachments: Vec::new(),
         question_id: questions[0].clone(),
         revision: 1,
         action: QuestionAction::Answer {

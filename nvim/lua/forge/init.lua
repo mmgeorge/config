@@ -208,6 +208,8 @@ highlights.setup()
 ---@field default_folded boolean
 
 ---@class ForgeStatusCommandSpec
+---@field prompt_slash? string Slash command registered on agent-facing prompts.
+---@field prompt_picker? string Harness controller method for a prompt picker.
 ---@field id string
 ---@field label string
 ---@field desc string

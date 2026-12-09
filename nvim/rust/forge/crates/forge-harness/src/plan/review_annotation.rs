@@ -10,6 +10,9 @@ pub struct ReviewAnnotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub source: PlanAnnotationInput,
+    /// Ordered source paths selected for this annotation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachment::AttachmentSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<ReviewAnnotationAnchor>,
     #[serde(default, skip_serializing_if = "ReviewAnnotationKind::is_comment")]
@@ -37,11 +40,14 @@ impl ReviewAnnotationKind {
     }
 }
 
-/// Binds a persisted answer to the exact question text it answered.
+/// Binds a persisted answer to the question text and selected paths it answered.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ReviewQuestionReply {
     /// Exact question body used to generate this answer.
     pub question_body: String,
+    /// Ordered source paths used to generate this answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub question_attachments: Vec<crate::attachment::AttachmentSelection>,
     /// Concise explanation shown in the attached read-only box.
     pub body: String,
     /// Execution duration recorded by the question's main-conversation exchange.
@@ -202,6 +208,26 @@ impl ReviewAnnotationStore {
         }
         Ok((root, context))
     }
+
+    /// Capture planner feedback without prefixing generated context to an authored skill selector.
+    pub(crate) fn feedback_input(&self, annotation: &ReviewAnnotation) -> Result<PlanAnnotationInput> {
+        let mut input = annotation.source.clone();
+        input.attachments.clone_from(&annotation.attachments);
+        if input.body.trim().is_empty() && !input.attachments.is_empty() {
+            input.body = "Inspect the selected sources.".into();
+        }
+        if annotation.parent_id.is_some() {
+            let (_, thread) = self.thread_context(annotation)?;
+            if input.attachments.is_empty()
+                && matches!(crate::provider::parse_user_input(&input.body), forge_provider_api::PromptInput::Text(_))
+            {
+                input.body = format!("Conversation context:\n{thread}Requested change:\n{}", input.body);
+            } else {
+                input.thread_context = Some(thread);
+            }
+        }
+        Ok(input)
+    }
 }
 
 /// Resolve the saved row or a uniquely relocated semantic target.
@@ -276,6 +302,7 @@ fn validate(annotation: &[ReviewAnnotation]) -> Result<()> {
             ensure!(
                 annotation.kind == ReviewAnnotationKind::Question
                     && reply.question_body == annotation.source.body
+                    && reply.question_attachments == annotation.attachments
                     && !reply.body.trim().is_empty()
                     && !reply.body.contains('\0'),
                 "invalid plan question reply"
@@ -387,7 +414,7 @@ pub(crate) fn resolve_annotations(
                 "plan annotation range is outside the reviewed source"
             );
             anyhow::ensure!(
-                !input.body.trim().is_empty(),
+                !input.body.trim().is_empty() || !input.attachments.is_empty(),
                 "plan annotation body cannot be empty"
             );
             anyhow::ensure!(
@@ -437,6 +464,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_attachment_metadata_is_optional_in_both_reader_directions() {
+        #[derive(Deserialize)]
+        struct PreviousAnnotation {
+            id: String,
+            source: PreviousSource,
+            reply: PreviousReply,
+        }
+
+        #[derive(Deserialize)]
+        struct PreviousSource {
+            start_line: u32,
+            end_line: u32,
+            body: String,
+        }
+
+        #[derive(Deserialize)]
+        struct PreviousReply {
+            question_body: String,
+            body: String,
+        }
+
+        let original = serde_json::json!({
+            "id": "question",
+            "kind": "question",
+            "source": {"start_line": 1, "end_line": 1, "body": "Why here?"},
+            "reply": {"question_body": "Why here?", "body": "This owns the state."},
+        });
+        let mut annotation: ReviewAnnotation = serde_json::from_value(original.clone()).unwrap();
+        assert!(annotation.attachments.is_empty());
+        assert!(annotation.reply.as_ref().unwrap().question_attachments.is_empty());
+        assert_eq!(serde_json::to_value(&annotation).unwrap(), original);
+
+        annotation.attachments = vec!["second.txt".into(), "first.txt".into()];
+        annotation.reply.as_mut().unwrap().question_attachments = annotation.attachments.clone();
+        validate(std::slice::from_ref(&annotation)).unwrap();
+        let current = serde_json::to_value(&annotation).unwrap();
+        let legacy: PreviousAnnotation = serde_json::from_value(current.clone()).unwrap();
+        assert_eq!(legacy.id, "question");
+        assert_eq!((legacy.source.start_line, legacy.source.end_line), (1, 1));
+        assert_eq!(legacy.reply.question_body, legacy.source.body);
+        assert_eq!(legacy.reply.body, "This owns the state.");
+        let mut saved: ReviewAnnotation = serde_json::from_value(current).unwrap();
+        assert_eq!(saved.attachments, annotation.attachments);
+        saved.attachments.reverse();
+        assert!(validate(&[saved]).is_err());
+    }
+
+    #[test]
     fn annotation_restart_preserves_text_and_rejects_concurrent_or_source_changes() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("working.json");
@@ -445,12 +520,15 @@ mod tests {
         let mut first = ReviewAnnotationStore::open(source.clone(), checksum.clone()).unwrap();
         let mut stale = ReviewAnnotationStore::open(source.clone(), checksum.clone()).unwrap();
         let annotation = vec![ReviewAnnotation {
+            attachments: Vec::new(),
             parent_id: None,
             kind: Default::default(),
             reply: None,
             anchor: None,
             id: "comment".into(),
             source: PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line: 1,
                 end_line: 2,
                 body: "literal ** text\n".into(),
@@ -477,9 +555,12 @@ mod tests {
         std::fs::write(&source, b"canonical").unwrap();
         let mut store = ReviewAnnotationStore::open(source, digest(b"canonical")).unwrap();
         let annotation = |id: &str, parent_id: Option<&str>, body: &str| ReviewAnnotation {
+            attachments: Vec::new(),
             id: id.into(),
             parent_id: parent_id.map(Into::into),
             source: PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line: 4,
                 end_line: 4,
                 body: body.into(),
@@ -492,6 +573,7 @@ mod tests {
         let mut question = annotation("question", None, "Why this rounding rule?");
         question.kind = ReviewAnnotationKind::Question;
         question.reply = Some(ReviewQuestionReply {
+            question_attachments: Vec::new(),
             question_body: "Why this rounding rule?".into(),
             body: "The first shares absorb the remainder.".into(),
             duration_ms: None,

@@ -299,7 +299,7 @@ local function submit(review, method, params, settle)
   local controller = require("forge.views.harness.controller")
   controller.refresh_winbar()
   review.owner.submit(method, params, function(result, failure, detail)
-    local handled = settle and settle(detail)
+    local handled = settle and settle(detail, failure)
     if session.harness ~= submitted_state or not submitted_state.session
       or submitted_state.session.id ~= review.session_id then return end
     controller.refresh_winbar()
@@ -410,16 +410,16 @@ local function capture_decision(review)
   end
 end
 
-local function prompt_decision(review, view, title, is_current, receive)
+local function prompt_decision(review, view, title, is_current, receive, draft)
   review.decision_window = require("forge.views.plan_review.decision").open({
-    title = title, parent_win = view.window,
-  }, function(comment)
+    title = title, parent_win = view.window, harness = review.harness, draft = draft,
+  }, function(draft)
     review.decision_window = nil
-    if comment ~= nil and not is_current() then
+    if draft ~= nil and not is_current() then
       notice("Plan changed while the review comment was open. Review it again before submitting.")
-      comment = nil
+      draft = nil
     end
-    receive(comment and vim.trim(comment))
+    receive(draft)
   end)
 end
 
@@ -433,15 +433,16 @@ local function approve(review)
   local function settle()
     review.approval_pending = nil
   end
-  local function confirm_refresh(paths, comment)
+  local function confirm_refresh(paths, draft)
     local lines = vim.list_extend({}, paths)
     lines[#lines + 1] = ""
     lines[#lines + 1] = "Ask the planner to refresh and resubmit?"
     require("forge.infra.confirm").open(lines, function()
       if not is_current() then settle() return end
       local request = "Refresh and resubmit the plan against the current workspace."
-      if comment and comment ~= "" then request = request .. "\n\n" .. comment end
-      submit(review, "session.plan.changes.request", { comment = request }, settle)
+      local comment = draft and vim.trim(draft.text) or ""
+      if comment ~= "" then request = comment .. "\n\n" .. request end
+      submit(review, "session.plan.changes.request", { comment = request, attachments = draft and draft.attachments }, settle)
     end, settle, { title = "Plan is stale" })
   end
 
@@ -452,17 +453,19 @@ local function approve(review)
       return
     end
     if failure then settle() report_refusal(tostring(failure)) return end
-    if #result.paths > 0 then confirm_refresh(result.paths) return end
-    prompt_decision(review, view, "Approval comment (optional)", is_current, function(comment)
-      if comment == nil then settle() return end
-      submit(review, "session.plan.accept", { comment = comment }, function(detail)
-        if detail and detail.code == "plan_stale" and type(detail.data) == "table" and vim.islist(detail.data.paths) then
-          if is_current() then confirm_refresh(detail.data.paths, comment) else settle() end
-          return true
-        end
-        settle()
-      end)
-    end)
+    if #result.paths > 0 then confirm_refresh(result.paths, review.approval_draft) return end
+    prompt_decision(review, view, "Approval comment (optional)", is_current, function(draft)
+      if not draft then settle() return end
+      submit(review, "session.plan.accept", { comment = vim.trim(draft.text), attachments = draft.attachments },
+        function(detail, failure)
+          review.approval_draft = failure and draft or nil
+          if detail and detail.code == "plan_stale" and type(detail.data) == "table" and vim.islist(detail.data.paths) then
+            if is_current() then confirm_refresh(detail.data.paths, draft) else settle() end
+            return true
+          end
+          settle()
+        end)
+    end, review.approval_draft)
   end)
 end
 
@@ -494,9 +497,11 @@ local function commands(review)
   command_set.register(set, "request_changes", function()
     local view = decision_view(review)
     if not view then return end
-    prompt_decision(review, view, "Request changes comment (optional)", capture_decision(review), function(comment)
-      if comment ~= nil then submit(review, "session.plan.changes.request", { comment = comment }) end
-    end)
+    prompt_decision(review, view, "Request changes comment (optional)", capture_decision(review), function(draft)
+      if not draft then return end
+      submit(review, "session.plan.changes.request", { comment = vim.trim(draft.text), attachments = draft.attachments },
+        function(_, failure) review.changes_draft = failure and draft or nil end)
+    end, review.changes_draft)
   end)
   local function change_effort(direction)
     local harness = review.harness

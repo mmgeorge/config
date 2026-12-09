@@ -394,7 +394,8 @@ function M.attach(replica)
         end
         submission.context.thread[#submission.context.thread + 1] = { request = message.body, replies = replies }
       end
-      card.close, card.input_id = prompt_answer.submit(harness, card.annotation.body,
+      local draft = { text = card.annotation.body, attachments = card.annotation.attachments or {} }
+      card.close, card.input_id = prompt_answer.submit(harness, draft,
         function(update) update_answer(card, update) end, function(input_id)
           card.input_id = input_id
           by_input[active_id .. ":" .. input_id] = card
@@ -407,6 +408,7 @@ function M.attach(replica)
           end)
         end, submission)
     end, harness, { heading = "Diff question", filetype = "ForgeDiffQuestionInput", session_model = true,
+      is_current = function() return not closed end,
       source_caption = (action == "ask" and "Ask" or "Request changes") .. " · " .. caption })
   end
 

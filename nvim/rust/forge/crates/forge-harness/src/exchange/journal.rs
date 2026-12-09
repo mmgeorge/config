@@ -274,7 +274,12 @@ impl CommandJournal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = records.records.get(&request.id) {
-            if serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
+            let different_live_prompt = matches!(
+                (&previous.request.command, &request.command),
+                (Command::Agent(previous), Command::Agent(request))
+                    if !previous.matches_live_prompt(request)
+            );
+            if different_live_prompt || serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
                 return Err(CommandJournalError::IdentityConflict);
             }
             return Ok(CommandAdmissionReceipt {

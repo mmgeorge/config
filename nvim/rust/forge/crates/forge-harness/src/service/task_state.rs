@@ -157,8 +157,57 @@ async fn apply_owned_command(
         } else {
             None
         };
+        let mut action = command.action.clone();
+        let mut prepare_sources = || -> Result<()> {
+            use crate::task::command::SessionAction;
+            let mut selected = Vec::new();
+            match &mut action {
+                SessionAction::NewGoal { text } | SessionAction::NewPlan { text } => {
+                    if let Some(attachments) = command.metadata.get("attachments") {
+                        selected.push((text, serde_json::from_value(attachments.clone())?));
+                    }
+                }
+                SessionAction::RequestChanges { review } | SessionAction::CancelPlan { review } => {
+                    if !review.attachments.is_empty() {
+                        selected.push((
+                            review.comment.get_or_insert_with(String::new),
+                            std::mem::take(&mut review.attachments),
+                        ));
+                    }
+                    for annotation in &mut review.annotations {
+                        selected.push((&mut annotation.body, std::mem::take(&mut annotation.attachments)));
+                    }
+                }
+                _ => {}
+            }
+            selected.retain(|(_, attachments)| !attachments.is_empty());
+            if selected.is_empty() {
+                return Ok(());
+            }
+            // The command journal stores text. Retry normalization must still work
+            // after a selected file changes or disappears.
+            let store = crate::storage::HistoryReader::current(&controller.data_root)?;
+            let session = store
+                .load_session(controller.observer.session_id())?
+                .context("task session is missing")?;
+            let workspace = std::path::Path::new(&session.workspace);
+            for (text, selections) in selected {
+                let attachments = crate::attachment::resolve_selections(workspace, selections)?;
+                if previous.is_none() {
+                    crate::attachment::validate_source_references(&attachments)?;
+                }
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&crate::attachment::format_source_references(&attachments));
+            }
+            Ok(())
+        };
+        prepare_sources().map_err(|error| {
+            ExecuteCommandError::Failed(CommandFailure::Task(TaskCommandFailure::preparation(&error)))
+        })?;
         let intent = TaskCommand::from_session_action(
-            &command.action,
+            &action,
             current.as_ref(),
             source_plan.as_ref(),
             previous.as_ref().map(|record| &record.request.command),

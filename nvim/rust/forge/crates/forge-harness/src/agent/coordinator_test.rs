@@ -30,6 +30,7 @@ fn request(operation_id: &str, task_name: &str) -> (AgentRequest, SpawnAgentRequ
     };
     (
         AgentRequest {
+            selection: None,
             operation_id: operation_id.into(),
             source: AgentSource::User,
             operation: AgentOperation::Spawn(spawn.clone()),
@@ -151,6 +152,7 @@ fn followups_serialize_and_interruption_cancels_pending_without_restarting() {
         .unwrap();
     for ordinal in 0..MAX_PENDING_TASKS {
         let request = AgentRequest {
+            selection: None,
             operation_id: format!("followup-{ordinal}"),
             source: AgentSource::User,
             operation: AgentOperation::Followup {
@@ -165,6 +167,7 @@ fn followups_serialize_and_interruption_cancels_pending_without_restarting() {
         commit(admission).unwrap();
     }
     let overflow = AgentRequest {
+        selection: None,
         operation_id: "overflow".into(),
         source: AgentSource::User,
         operation: AgentOperation::Followup {
@@ -233,6 +236,7 @@ fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
         text: "bounded task".into(),
     };
     let request = AgentRequest {
+        selection: None,
         operation_id: "model-spawn".into(),
         source: AgentSource::Model,
         operation: AgentOperation::Spawn(spawn.clone()),
@@ -260,6 +264,7 @@ fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
 
 fn model_followup(operation_id: &str, target: &str) -> AgentRequest {
     AgentRequest {
+        selection: None,
         operation_id: operation_id.into(),
         source: AgentSource::Model,
         operation: AgentOperation::Followup {
@@ -305,6 +310,7 @@ fn model_followup_of_stopped_child_is_rejected_without_reservation() {
     assert_eq!(coordinator.collection_count().queued, 0);
     // A user grant naming the exact stopped task still admits one launchable task.
     let user = AgentRequest {
+        selection: None,
         operation_id: "user-followup".into(),
         source: AgentSource::User,
         operation: AgentOperation::Followup {
@@ -401,6 +407,7 @@ async fn send_interrupt(
         .sender()
         .send(AgentCommand::Request {
             request: Box::new(AgentRequest {
+                selection: None,
                 operation_id: format!("interrupt-{source:?}"),
                 source,
                 operation: AgentOperation::Interrupt {
@@ -493,6 +500,7 @@ fn stale_user_interrupt_target_signals_nothing() {
         .unwrap();
     let stale = coordinator.capture_target(&work.agent.id).unwrap();
     let followup = AgentRequest {
+        selection: None,
         operation_id: "followup".into(),
         source: AgentSource::User,
         operation: AgentOperation::Followup {

@@ -167,6 +167,7 @@ local function skill_name_start(prefix)
 end
 
 function CommandSource:enabled()
+  if not require("forge.shared.prompt").get(vim.api.nvim_get_current_buf()) then return false end
   local line = vim.api.nvim_get_current_line()
   local cursor_column = vim.api.nvim_win_get_cursor(0)[2]
   local prefix = line:sub(1, cursor_column)
@@ -215,7 +216,24 @@ local function effort_completion_list(row, start_character, end_character, allow
 end
 
 ---@param callback fun(model_list: table[])
-function CommandSource:request_model_list(callback)
+---@param editor? ForgePrompt
+function CommandSource:request_model_list(callback, editor)
+  if editor then
+    local prompt = require("forge.shared.prompt")
+    local current = prompt.capture_owner(editor)
+    prompt.models(editor, function(models, failure)
+      if not current() or failure then callback({}) return end
+      local selected = editor.target.session and editor.target.session.session
+      local provider = editor.target.provider or (selected and selected.provider)
+      if not provider then callback(models or {}) return end
+      local function ordered(pins)
+        callback(current() and model_order.order(models or {}, pins) or {})
+      end
+      local pins = model_pins.get(provider)
+      if pins then ordered(pins) else model_pins.refresh(provider, ordered) end
+    end)
+    return
+  end
   local provider = session.harness.session and session.harness.session.provider or "active"
   local state = session.harness
   local session_id = state.session and state.session.id
@@ -269,24 +287,39 @@ function CommandSource:request_model_list(callback)
   end)
 end
 
-function CommandSource:get_completions(_, callback)
-  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
-  local cursor_column = vim.api.nvim_win_get_cursor(0)[2]
-  local line = vim.api.nvim_get_current_line()
+function CommandSource:get_completions(context, callback)
+  local prompt = require("forge.shared.prompt")
+  local buffer = context.bufnr or vim.api.nvim_get_current_buf()
+  local editor = prompt.get(buffer)
+  local state = editor and editor.target.session or session.harness
+  local capability = editor and prompt.capability(editor) or state.capability or {}
+  local current = editor and prompt.capture_owner(editor)
+  local receive = callback
+  callback = function(result)
+    if current and not current() then result.items = {} end
+    receive(result)
+  end
+  local cursor = context.cursor or vim.api.nvim_win_get_cursor(0)
+  local row = cursor[1] - 1
+  local cursor_column = cursor[2]
+  local line = context.line or vim.api.nvim_get_current_line()
   local prefix = line:sub(1, cursor_column)
   local command_start = prefix:find("/")
   local items = {}
   local skill_start = skill_name_start(prefix)
   if skill_start then
-    local capability = session.harness.capability or {}
-    if not (capability.catalog and capability.catalog.skill) then
+    if not editor and not (capability.catalog and capability.catalog.skill) then
       callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
       return
     end
     local suffix = line:sub(cursor_column + 1):match("^" .. skill_name_pattern)
     local skill_end = cursor_column + #suffix
     local separator = skill_end == #line and " " or ""
-    provider_catalog.skills(false, function(skill_list, request_error)
+    local function complete_skills(skill_list, request_error)
+      if current and not current() then
+        callback({ items = {}, is_incomplete_backward = false, is_incomplete_forward = false })
+        return
+      end
       if request_error then
         notifications.error("Failed to complete Harness skill: " .. request_error, "ForgeHarness")
         callback({ items = {}, is_incomplete_backward = false, is_incomplete_forward = false })
@@ -310,10 +343,17 @@ function CommandSource:get_completions(_, callback)
         end
       end
       callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
-    end)
+    end
+    if editor then prompt.skills(editor, complete_skills)
+    else provider_catalog.skills(false, complete_skills, state) end
     return
   end
   if prefix:match("^%s*%$") then
+    callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
+    return
+  end
+  local command_label = prefix:match("^%s*(/%S+)%s+")
+  if editor and command_label and not prompt.supports_command(editor, command_label) then
     callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
     return
   end
@@ -321,7 +361,7 @@ function CommandSource:get_completions(_, callback)
   local spawn_start = prefix:match("^%s*/agents%s+spawn%s+()([^%s]*)$")
   local profile_action, profile_start = edit_start and "edit" or "spawn", edit_start or spawn_start
   if profile_start then
-    local selected = session.harness.session
+    local selected = state.session
     client.request({ session_id = selected and selected.id, method = "agent.profile.get", params = {} }, function(snapshot, failure)
       if not failure and snapshot and snapshot.document then
         for name, profile in pairs(snapshot.document.profiles) do
@@ -367,7 +407,7 @@ function CommandSource:get_completions(_, callback)
         is_incomplete_backward = false,
         is_incomplete_forward = false,
       })
-    end)
+    end, editor)
     return
   end
   local model_start = prefix:match("^%s*/model%s+()([^%s]*)$")
@@ -387,7 +427,7 @@ function CommandSource:get_completions(_, callback)
         model_completion_list[#model_completion_list].sortText = ("%06d"):format(index)
       end
       callback({ items = model_completion_list, is_incomplete_backward = false, is_incomplete_forward = false })
-    end)
+    end, editor)
     return
   end
   if prefix:match("^%s*/model%s+") then
@@ -397,7 +437,7 @@ function CommandSource:get_completions(_, callback)
   local effort_start = prefix:match("^%s*/effort%s+()([^%s]*)$")
   if effort_start then
     self:request_model_list(function(model_list)
-      local selected = session.harness.session
+      local selected = editor and prompt.selection(editor) or state.session
       local model_id = selected and (selected.resolved_model or selected.model)
       local choice = {}
       for _, model in ipairs(model_list or {}) do
@@ -408,7 +448,7 @@ function CommandSource:get_completions(_, callback)
         is_incomplete_backward = false,
         is_incomplete_forward = false,
       })
-    end)
+    end, editor)
     return
   end
   if prefix:match("^%s*/effort%s+") then
@@ -416,17 +456,16 @@ function CommandSource:get_completions(_, callback)
     return
   end
   local function complete_commands(model_list)
-    local state = session.harness
-    local selected = state.session or {}
+    local selected = (editor and prompt.selection(editor)) or state.session or {}
     local model_id = selected.model or "default"
-    local speed_list = model_options.speeds(model_options.find(model_list, model_id), state.capability or {})
+    local speed_list = model_options.speeds(model_options.find(model_list, model_id), capability)
     if command_start then
       local parent_command = prefix:match("^%s*(/%S+)%s+")
       for _, command in ipairs(command_list) do
+        if editor and not prompt.supports_command(editor, command.label) then goto continue end
         if parent_command and command.label:sub(1, #parent_command + 1) ~= parent_command .. " " then
           goto continue
         end
-        local capability = session.harness.capability or {}
         if command.capability
           and command.capability ~= "skill_catalog" and command.capability ~= "mcp_catalog"
           and capability[command.capability] ~= true
@@ -462,8 +501,8 @@ function CommandSource:get_completions(_, callback)
     -- top-level list would otherwise be fuzzy-filtered against the argument word.
     callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = true })
   end
-  if command_start and (session.harness.capability or {}).ultrafast_mode then
-    self:request_model_list(complete_commands)
+  if command_start and capability.ultrafast_mode then
+    self:request_model_list(complete_commands, editor)
   else
     complete_commands({})
   end

@@ -1846,6 +1846,7 @@ async fn active_cancel_collects_native_terminal_and_preserves_queued_input() -> 
                 .questions
                 .apply(crate::question::QuestionCommand {
                     operation_id: "required-after-cancel".into(),
+                    attachments: Vec::new(),
                     question_id: question_ids[0].clone(),
                     revision: 1,
                     action: crate::question::QuestionAction::Answer {
@@ -1860,6 +1861,7 @@ async fn active_cancel_collects_native_terminal_and_preserves_queued_input() -> 
             .questions
             .apply(crate::question::QuestionCommand {
                 operation_id: "optional-after-cancel".into(),
+                attachments: Vec::new(),
                 question_id: question_ids[1].clone(),
                 revision: 1,
                 action: crate::question::QuestionAction::Answer {
@@ -2423,6 +2425,7 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
         .change(crate::exchange::QuestionChange::user(
             crate::question::QuestionCommand {
                 operation_id: "answer-scope".into(),
+                attachments: Vec::new(),
                 question_id: question.id,
                 revision: question.content.revision,
                 action: crate::question::QuestionAction::Answer {

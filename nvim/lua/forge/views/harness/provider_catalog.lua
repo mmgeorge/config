@@ -62,21 +62,23 @@ end
 
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
-function M.skills(force, callback)
-  request_catalog(skill_cache, "session.provider.skill.list", force, callback)
+---@param owner? ForgeHarnessPresentationState
+function M.skills(force, callback, owner)
+  request_catalog(skill_cache, "session.provider.skill.list", force, callback, owner)
 end
 
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
-function M.mcp(force, callback)
-  request_catalog(mcp_cache, "session.provider.mcp.list", force, callback)
+function M.mcp(force, callback, owner)
+  request_catalog(mcp_cache, "session.provider.mcp.list", force, callback, owner)
 end
 
 ---@param name string
 ---@param callback fun(rows: table[]?, error: string?)
-function M.mcp_details(name, callback)
+function M.mcp_details(name, callback, owner)
+  local active = (owner or session.harness).session
   client.request({
-    session_id = session.harness.session and session.harness.session.id,
+    session_id = active and active.id,
     method = "session.provider.mcp.list",
     params = { details = name },
   }, callback)
@@ -157,9 +159,10 @@ function M.invalidate_models(state)
   state.model_list_provisional = true
 end
 
-local function mutate(method, cache, name, enabled, callback, resource_id, scope)
-  local owner_session_id = session.harness.session and session.harness.session.id
-  local key = cache_key()
+local function mutate(method, cache, name, enabled, callback, resource_id, scope, owner)
+  local active = (owner or session.harness).session
+  local owner_session_id = active and active.id
+  local key = cache_key(owner)
   client.request({ session_id = owner_session_id, method = method,
     params = { name = name, enabled = enabled, resource_id = resource_id, scope = scope } }, function(result, failure)
     cache[key] = nil
@@ -172,8 +175,8 @@ end
 ---@param callback fun(result: table?, error: string?)
 ---@param resource_id string?
 ---@param scope ForgeResourceScope?
-function M.set_skill_enabled(name, enabled, callback, resource_id, scope)
-  mutate("settings.skill.set_enabled", skill_cache, name, enabled, callback, resource_id, scope)
+function M.set_skill_enabled(name, enabled, callback, resource_id, scope, owner)
+  mutate("settings.skill.set_enabled", skill_cache, name, enabled, callback, resource_id, scope, owner)
 end
 
 ---@param name string
@@ -181,8 +184,8 @@ end
 ---@param callback fun(result: table?, error: string?)
 ---@param resource_id string?
 ---@param scope ForgeResourceScope?
-function M.set_mcp_enabled(name, enabled, callback, resource_id, scope)
-  mutate("settings.mcp.set_enabled", mcp_cache, name, enabled, callback, resource_id, scope)
+function M.set_mcp_enabled(name, enabled, callback, resource_id, scope, owner)
+  mutate("settings.mcp.set_enabled", mcp_cache, name, enabled, callback, resource_id, scope, owner)
 end
 
 ---Edit the next binding's settings without addressing the current provider session.

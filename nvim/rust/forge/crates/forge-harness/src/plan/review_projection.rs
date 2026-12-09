@@ -1553,12 +1553,15 @@ mod tests {
             .find(|anchor| anchor.json_path == "/overview")
             .unwrap();
         let annotation = ReviewAnnotation {
+            attachments: Vec::new(),
             parent_id: None,
             kind: Default::default(),
             reply: None,
             anchor: None,
             id: "note".into(),
             source: PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line: anchor.line,
                 end_line: anchor.line,
                 body: "literal **comment**\n".into(),

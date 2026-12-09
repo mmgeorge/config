@@ -295,8 +295,13 @@ impl SqliteStore {
             },
             ..staged_assignment
         };
+        let selection = if task.ordinal > 1 && task.source == AgentSource::User {
+            agent.selection.as_ref()
+        } else {
+            None
+        };
         let Admission::Inserted { child_exchange_id } =
-            assignment.admit(&transaction, task.created_at_ms)?
+            assignment.admit(&transaction, task.created_at_ms, selection)?
         else {
             anyhow::bail!("child assignment changed during admission");
         };
@@ -320,6 +325,21 @@ impl SqliteStore {
         admitted.id = child_exchange_id;
         admitted.parent_exchange_id = parent_exchange_id;
         Ok(admitted)
+    }
+
+    /// Read the model controls captured for the exact follow-up at its admission.
+    pub(crate) fn managed_assignment_selection(
+        &self,
+        child_id: &str,
+        exchange_id: &str,
+    ) -> Result<Option<crate::agent::AgentSelection>> {
+        let details = self.connection.query_row(
+            "SELECT details FROM session_event WHERE session_id = ?1
+             AND exchange_id = ?2 AND kind = 'assignment_opened'",
+            params![child_id, exchange_id],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten();
+        details.as_deref().map(serde_json::from_str).transpose().map_err(Into::into)
     }
 
     /// Read the durable managed-agent profiles and continuation gates for one root.

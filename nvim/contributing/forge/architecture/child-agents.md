@@ -190,6 +190,8 @@ A saved model override replaces the definition's model settings as a unit. Choic
 
 Each child persists its resolved selection, so editing a definition or override does not change an existing child. Follow-up admission still requires an enabled definition with the child's saved profile name. Removed profiles, including names retired with `subagents.json`, remain visible in history but cannot accept follow-ups. `AgentProviderFactory::request` computes each dispatch's access through `agent::effective_access`: current root policy with write scope narrowed to the selection's if the selection is stricter. Approval mode narrows the same way. Read scope, directory grants, and sandboxing follow the current root.
 
+The shared child prompt editor binds its model choices to the selected profile or child. Manual spawn resolves them when it creates the child's selection. A follow-up can carry its own resolved model in the existing assignment-opening record, so a queued assignment uses the settings selected for it. An informational message stays in the child's inbox until its next task. Child requests retain selected file paths as references in the text they deliver.
+
 In v108 the `subagent` row stores the profile, model, and service tier used by historical Agents rows. The operational selection still carries the full instructions and authority needed to restore execution. The child session's fixed task name determines its `/root/<name>` address. Its immediate spawning parent stays fixed across follow-ups, while each child exchange records the exchange that assigned that work.
 
 ## Repository reservations

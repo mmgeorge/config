@@ -116,6 +116,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             .remove(0);
         let answer = QuestionCommand {
             operation_id: "answer".into(),
+            attachments: Vec::new(),
             question_id: question_id.clone(),
             revision: 1,
             action: QuestionAction::Answer {

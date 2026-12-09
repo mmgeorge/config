@@ -183,7 +183,7 @@ impl SqliteStore {
             let files = crate::plan::PlanFileStore::new(&self.data_root, std::path::PathBuf::new())
                 .map_err(PlanQuestionAnswerError::State)?;
             let result =
-                super::event_questions::answer_plan(&transaction, &files, session_id, request)?;
+                super::event_questions::answer_plan(&transaction, &files, &self.data_root, session_id, request)?;
             transaction.commit()?;
             self.publish_admission(session_id)
                 .map_err(PlanQuestionAnswerError::State)?;

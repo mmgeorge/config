@@ -17,20 +17,46 @@ local function edit_message(instance, action, context)
   local run = context.option and context.option.value.run
   if not run then return end
   instance.editing = true
+  local state = instance.state_provider()
+  local session = state.session
+  local selection = run.selection or {}
+  local summary = state.agent and (state.agent.summary or {})[run.id]
+  local target = session and {
+    kind = "turn", session_id = session.id, turn_id = summary and summary.latest_exchange_id,
+    workspace = session.workspace or vim.fn.getcwd(), session = state, child_id = run.id,
+    provider = selection.provider,
+    selection = { model = selection.model, effort = selection.reasoning_effort,
+      service_tier = selection.service_tier, context_window = selection.context_window },
+    is_current = function()
+      if active ~= instance or not instance.editing or instance.state_provider() ~= state then return false end
+      return vim.iter((state.agent and state.agent.run) or {}):any(function(candidate) return candidate.id == run.id end)
+    end,
+  }
+  local sending = false
   picker.update({
     owner = "agent", host = instance.host, initial_input_kind = "other",
     page_list = { {
       id = "agent-message", title = (action == "message" and "Message " or "Follow up with ") .. agent_summary.label(run),
-      allow_input = true, input_height = 5, column_headers = { "Action", "Details" },
+      allow_input = true, input_height = 5, column_headers = { "Action", "Details" }, prompt_target = target,
       option_list = { { id = action, label = action == "message" and "Informational message" or "Follow-up task",
         input_kind = "other", detail = action == "message" and "Waits in the inbox until the child's next task. An idle child remains idle."
           or "Queued for this child's next turn. Retains only its own conversation history." } },
     } },
     on_confirm = function(result)
-      if not result.text or result.text:match("^%s*$") then return false end
-      instance.on_action(action, run.id, result.text)
-      instance.editing = false
-      picker.update(build_spec(instance))
+      if sending or result.text == nil then return false end
+      local function complete(failure)
+        sending = false
+        if failure or active ~= instance or not picker.is_open("agent") then return end
+        instance.editing = false
+        picker.update(build_spec(instance))
+      end
+      if target and result.draft and instance.on_draft then
+        sending = true
+        instance.on_draft(action, run.id, result.draft, target, complete)
+      else
+        instance.on_action(action, run.id, result.text)
+        complete()
+      end
       return false
     end,
     on_close = function()
@@ -219,7 +245,8 @@ end
 ---@field host table
 ---@field state_provider fun(): table
 ---@field on_select fun(run_id: string?)
----@field on_action? fun(action: string, run_id: string?, message: string?)
+---@field on_action? fun(action: string, run_id: string?, message: string?, complete: fun(error?: string)?)
+---@field on_draft? fun(action: string, run_id: string, draft: ForgePromptDraft, target: ForgeTurnPromptTarget, complete: fun(error?: string))
 ---@field on_close? fun()
 
 ---@param options ForgeAgentPickerOptions
@@ -233,6 +260,7 @@ function AgentPicker.open(options)
     state_provider = options.state_provider,
     on_select = options.on_select,
     on_action = options.on_action,
+    on_draft = options.on_draft,
     on_close = options.on_close,
     interrupt_by_run_id = {},
     timer = vim.uv.new_timer(),

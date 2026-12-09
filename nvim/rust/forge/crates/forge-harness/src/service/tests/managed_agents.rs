@@ -4,6 +4,7 @@ use super::bootstrap::{initialize, service};
 use super::owner_transition::{settle_exchanges, submit_input};
 use crate::buffer::session::PresentationRequest;
 use crate::provider::mock_response::MockResponseCommand;
+use crate::session::SessionStore;
 use anyhow::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
@@ -15,6 +16,82 @@ use forge_protocol::{message::Request, outbound};
 use forge_provider_api::testing::{TestPromptScript, TestPromptStep, TestPromptTerminal};
 use serde_json::json;
 use std::time::Duration;
+
+/// Deliver source paths as part of the captured child assignment and inbox message.
+#[tokio::test]
+async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
+    use super::super::question_event_test::controller_fixture;
+    use crate::protocol::RuntimeMethod;
+
+    let (root, controller) = controller_fixture().await?;
+    std::fs::write(root.path().join("child & source.txt"), "Child requirements")?;
+    controller.agent_coordinator.set_enabled(true);
+    let (sink, mut output) = outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<_, anyhow::Error>(())
+    });
+    controller.attach_agents(&sink).await?;
+    let request = |id, method: &str, params| Request { id, method: method.into(), params };
+    let spawn = request(1, "session.agent.start", json!({
+        "operation_id":"child-source-spawn", "profile":"worker", "text":"Inspect",
+        "attachments":["child & source.txt"], "selection":{"model":"mock-alternate"}
+    }));
+    super::super::owner_commands::apply(&controller, &spawn, RuntimeMethod::SessionAgentStart, &sink)
+        .await?;
+    let session = controller.observer.session_id();
+    let store = crate::storage::HistoryReader::current(&controller.data_root)?;
+    let first = store.list_agent_task(session)?.into_iter().next().context("spawn assignment missing")?;
+    assert_eq!(
+        store.load_session(&first.agent_id)?.context("child missing")?.model,
+        "mock-alternate"
+    );
+    assert_ne!(
+        store.load_session(session)?.context("parent missing")?.model,
+        "mock-alternate"
+    );
+    let send = |id, method, operation| request(id, method, json!({
+        "operation_id":operation, "target":first.agent_id, "message":"Use this source",
+        "attachments":["child & source.txt"]
+    }));
+    let message = send(2, "session.agent.message.send", "child-source-message");
+    super::super::owner_commands::apply(
+        &controller, &message, RuntimeMethod::SessionAgentMessageSend, &sink,
+    )
+    .await?;
+    let mut followup = send(3, "session.agent.followup", "child-source-followup");
+    followup.params["selection"] = json!({"model":"mock-model"});
+    super::super::owner_commands::apply(
+        &controller, &followup, RuntimeMethod::SessionAgentFollowup, &sink,
+    )
+    .await?;
+    let assignments = store.list_agent_task(session)?;
+    assert_eq!(assignments.len(), 2);
+    for task in &assignments {
+        assert_eq!(task.agent_id, first.agent_id);
+        assert_eq!(task.message.matches("child &amp; source.txt").count(), 1);
+    }
+    let second = assignments.iter().find(|task| task.ordinal == 2).context("follow-up missing")?;
+    let storage = crate::storage::SqliteStore::read_only(&controller.data_root)?;
+    assert_eq!(
+        storage.managed_assignment_selection(&first.agent_id, &second.id)?
+            .context("follow-up settings missing")?.model,
+        "mock-model"
+    );
+    assert_eq!(
+        store.load_session(&first.agent_id)?.context("child missing")?.model,
+        "mock-alternate"
+    );
+    std::fs::remove_file(root.path().join("child & source.txt"))?;
+    super::super::owner_commands::apply(
+        &controller, &followup, RuntimeMethod::SessionAgentFollowup, &sink,
+    )
+    .await?;
+    assert_eq!(store.list_agent_task(session)?.len(), 2);
+    controller.finish_exchange_owner().await?;
+    reader.abort();
+    Ok(())
+}
 
 /// A refreshed Main transcript keeps the saved Agents link and opens the child's assignment.
 #[tokio::test]

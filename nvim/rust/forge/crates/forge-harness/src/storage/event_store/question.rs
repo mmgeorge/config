@@ -66,6 +66,7 @@ struct PlanAnswer {
 pub(in crate::storage) fn answer_plan(
     connection: &Connection,
     files: &crate::plan::PlanFileStore,
+    data_root: &std::path::Path,
     session_id: &str,
     request: &crate::plan::PlanQuestionAnswerRequest,
 ) -> std::result::Result<crate::plan::PlanQuestionAnswerCommit, crate::plan::PlanQuestionAnswerError>
@@ -93,6 +94,20 @@ pub(in crate::storage) fn answer_plan(
         }
         return PlanQuestionAnswerCommit::recover(request, &receipt.result);
     }
+    let rendered;
+    let request = if request.needs_prompt_preparation() {
+        let (workspace, provider): (String, String) = connection.query_row(
+            "SELECT workspace_path, provider FROM session WHERE id = ?1 AND deleted = 0",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut answer = request.clone();
+        answer.prepare_prompt(data_root, &workspace, session_id, &provider)?;
+        rendered = answer;
+        &rendered
+    } else {
+        request
+    };
     if matches!(request.owner(), PlanQuestionOwner::Interaction) {
         let (_, mut elicitation) = interaction::active(connection, session_id, request.source_id())
             .map_err(PlanQuestionAnswerError::State)?

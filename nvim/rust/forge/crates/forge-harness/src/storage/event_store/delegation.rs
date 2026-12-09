@@ -66,7 +66,12 @@ impl Assignment<'_> {
     ///
     /// The caller verifies delegation permission and holds the parent owner. Roll back
     /// the transaction on error. A retry can reuse the operation after the parent closes.
-    pub(super) fn admit(&self, connection: &Connection, occurred_at_ms: i64) -> Result<Admission> {
+    pub(super) fn admit(
+        &self,
+        connection: &Connection,
+        occurred_at_ms: i64,
+        selection: Option<&crate::agent::AgentSelection>,
+    ) -> Result<Admission> {
         ensure!(
             !connection.is_autocommit(),
             "delegation admission requires a transaction"
@@ -131,9 +136,10 @@ impl Assignment<'_> {
             params![self.parent.session_id, self.parent.exchange_id, child_exchange_id, occurred_at_ms, detail, stream_id],
         )?;
         connection.execute(
-            "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, stream_id)
-             VALUES (?1, ?2, ?2, 'assignment_opened', ?3, ?4)",
-            params![self.child_session_id, child_exchange_id, occurred_at_ms, stream_id],
+            "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, stream_id, details)
+             VALUES (?1, ?2, ?2, 'assignment_opened', ?3, ?4, ?5)",
+            params![self.child_session_id, child_exchange_id, occurred_at_ms, stream_id,
+                selection.map(serde_json::to_string).transpose()?],
         )?;
         Ok(Admission::Inserted {
             child_exchange_id: child_exchange_id.to_owned(),
@@ -427,11 +433,11 @@ mod tests {
             source: AgentSource::Model,
             instruction: "Inspect the file",
         };
-        let Admission::Inserted { child_exchange_id } = request.admit(&transaction, 2)? else {
+        let Admission::Inserted { child_exchange_id } = request.admit(&transaction, 2, None)? else {
             anyhow::bail!("first assignment did not allocate an exchange");
         };
         assert_eq!(
-            request.admit(&transaction, 3)?,
+            request.admit(&transaction, 3, None)?,
             Admission::Replayed {
                 child_exchange_id: child_exchange_id.clone()
             },
@@ -440,7 +446,7 @@ mod tests {
             instruction: "Read the other file",
             ..request
         };
-        assert!(different.admit(&transaction, 3).is_err());
+        assert!(different.admit(&transaction, 3, None).is_err());
         let child = ExchangeOwner {
             session_id: "child",
             exchange_id: &child_exchange_id,
@@ -510,7 +516,7 @@ mod tests {
         };
         let Admission::Inserted {
             child_exchange_id: cancelled_id,
-        } = request.admit(&transaction, 2)?
+        } = request.admit(&transaction, 2, None)?
         else {
             anyhow::bail!("first assignment did not allocate an exchange");
         };
@@ -521,7 +527,7 @@ mod tests {
         };
         let Admission::Inserted {
             child_exchange_id: live_id,
-        } = live.admit(&transaction, 3)?
+        } = live.admit(&transaction, 3, None)?
         else {
             anyhow::bail!("second assignment did not allocate an exchange");
         };

@@ -216,7 +216,7 @@ function M.create_composer_buffer(timeline_key)
   vim.bo[buf].swapfile = false
   if vim.bo[buf].filetype ~= "ForgeHarnessInput" then
     -- Text correction wraps the composer's Backspace mapping during FileType.
-    require("forge.shared.accepted_completion").attach(buf)
+    require("forge.shared.prompt").prepare_buffer(buf)
   end
   vim.bo[buf].filetype = "ForgeHarnessInput"
   vim.bo[buf].modifiable = true

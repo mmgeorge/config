@@ -179,6 +179,7 @@ impl PlanSession {
             .change(crate::exchange::QuestionChange::user(
                 crate::question::QuestionCommand {
                     operation_id: format!("answer-{}", question.id.as_str()),
+                    attachments: Vec::new(),
                     question_id: question.id.clone(),
                     revision: question.content.revision,
                     action: crate::question::QuestionAction::Answer {
@@ -235,6 +236,63 @@ impl PlanSession {
         let _ = self.reader.await;
         Ok(())
     }
+}
+
+/// Keep the selected source in the native answer, and recover an unobserved answer once.
+#[tokio::test]
+async fn freeform_prompt_sources_reach_the_question_owner() -> Result<()> {
+    use super::super::question_event_test::{context, creation, fixture};
+    use crate::exchange::QuestionChange;
+    use crate::question::{QuestionCommand, QuestionResolution};
+
+    let (root, controller, exchange) = fixture().await?;
+    let source = root.path().join("answer & source.txt");
+    std::fs::write(&source, "Workspace requirements")?;
+    for operation in ["observed-source", "resumed-source"] {
+        let wait = controller
+            .exchange_owner
+            .question_events()
+            .begin_wait(creation(&context(&controller, &exchange), &exchange, operation)?)
+            .await?;
+        let id = wait.question_ids()[0].clone();
+        let change = |revision| -> Result<QuestionChange> {
+            let command: QuestionCommand = serde_json::from_value(json!({
+                "operation_id": format!("{operation}-answer"),
+                "question_id": id.as_str(),
+                "revision": revision,
+                "attachments": ["answer & source.txt"],
+                "action": {"kind":"answer", "answer":{"kind":"other", "text":"Use this"}}
+            }))?;
+            Ok(QuestionChange::user(command)?)
+        };
+        let events = controller.exchange_owner.question_events();
+        assert!(events.change(change(2)?).await.is_err());
+        let answered = events.change(change(1)?).await?;
+        let answer = answered.questions.iter().find(|question| question.id == id)
+            .context("answer lost its question")?;
+        let QuestionResolution::Answered { answer: crate::question::QuestionAnswer::Other { text }, .. } =
+            &answer.resolution else {
+                anyhow::bail!("the question has no freeform answer");
+            };
+        assert_eq!(text.matches("answer &amp; source.txt").count(), 1);
+        assert!(controller.questions.outbox()?.is_empty());
+        if operation == "observed-source" {
+            let delivered = wait.answers().await?;
+            assert_eq!(delivered[0].id, id);
+            assert_eq!(delivered[0].discussion[0].text, *text);
+        } else {
+            drop(wait);
+            controller.exchange_owner.reconcile_questions(None).await?;
+            let outbox = controller.questions.outbox()?;
+            assert_eq!(outbox.len(), 1);
+            assert_eq!(outbox[0].question_id, id);
+            assert_eq!(outbox[0].text.matches("answer &amp; source.txt").count(), 1);
+            std::fs::remove_file(&source)?;
+            events.change(change(1)?).await?;
+            assert_eq!(controller.questions.outbox()?.len(), 1);
+        }
+    }
+    controller.finish_exchange_owner().await
 }
 
 /// A question the planner asked holds the planning loop until the user answers it.

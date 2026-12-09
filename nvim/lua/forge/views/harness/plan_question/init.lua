@@ -78,7 +78,7 @@ local function question_page_list(elicitation, host)
       for entry_index, option in ipairs(options) do
         if option.value == draft.option_label then
           selected_index = entry_index
-          option.ask_draft = draft.text
+          option.ask_draft = draft.authored or draft.text
           break
         end
       end
@@ -94,6 +94,7 @@ local function question_page_list(elicitation, host)
       selected_index = selected_index,
       question_input = { allow_ask = host.allow_ask ~= false and host.ask ~= nil },
       allow_input = true,
+      prompt_target = host.prompt_target and host.prompt_target(elicitation, question),
       input_height = config.options.picker.input_height,
       content_list = failure and { { text = "Answer not saved: " .. failure, group = "DiagnosticError" } } or nil,
     }
@@ -173,7 +174,7 @@ local function build_spec(elicitation, host)
       local entry_kind = result.option.entry_kind
       if result.input_kind == "ask" then
         picker.close(false, "user")
-        host.ask({ question_id = question_id, option_label = result.option.value, text = result.text })
+        host.ask({ question_id = question_id, option_label = result.option.value, text = result.text, draft = result.draft })
         return false
       end
       local response = entry_kind == "other"
@@ -189,7 +190,8 @@ local function build_spec(elicitation, host)
         submission.replica.remove(previous)
         submission.failed[previous] = nil
       end
-      local intent = { question_id = question_id, response = response, operation_id = identity }
+      local attachments = result.draft and #result.draft.attachments > 0 and result.draft.attachments or nil
+      local intent = { question_id = question_id, response = response, operation_id = identity, attachments = attachments }
       submission.by_question[question_id] = identity
       submission.replica.begin(identity, intent)
       active_elicitation = submission.replica.view()

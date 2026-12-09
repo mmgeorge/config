@@ -1227,21 +1227,9 @@ impl PlanFileStore {
             .iter()
             .filter(|annotation| {
                 annotation.kind == super::ReviewAnnotationKind::Comment
-                    && !annotation.source.body.trim().is_empty()
+                    && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
             })
-            .map(|annotation| {
-                let mut source = annotation.source.clone();
-                if annotation.parent_id.is_some() {
-                    let (_, thread) = store.thread_context(annotation)?;
-                    source.body = format!(
-                        "Conversation context:
-{thread}Requested change:
-{}",
-                        source.body
-                    );
-                }
-                Ok(source)
-            })
+            .map(|annotation| store.feedback_input(annotation))
             .collect()
     }
 }

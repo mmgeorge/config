@@ -52,6 +52,7 @@ local input_state = require("forge.views.harness.input_state")
 ---@field purpose? table
 ---@field config? table
 ---@field attachments? ForgeAttachmentSelection[]
+---@field placement? ForgeAttachmentPlacement[]
 
 ---@class ForgeQueueEdit
 ---@field entry ForgeQueuedPrompt Entry currently displayed in the composer.
@@ -59,6 +60,8 @@ local input_state = require("forge.views.harness.input_state")
 ---@field original_draft string Composer draft restored when editing finishes.
 ---@field attachments table<ForgeQueuedPrompt, ForgeAttachmentSelection[]>
 ---@field original_attachments ForgeAttachmentSelection[]
+---@field placement? table<ForgeQueuedPrompt, ForgeAttachmentPlacement[]>
+---@field original_placement? ForgeAttachmentPlacement[]
 ---@field buffer? integer Composer buffer currently displaying the active edit.
 ---@field reservation string Edit identity the host records on every message this edit holds.
 ---@field reserving? table<string, true> Messages whose reservation awaits the host's answer.
@@ -138,6 +141,7 @@ end
 ---@param entry ForgeQueuedPrompt
 function M.release(state, edit, entry)
   edit.drafts[entry], edit.attachments[entry] = nil, nil
+  if edit.placement then edit.placement[entry] = nil end
   if edit.reserving and edit.reserving[entry.id] then
     edit.release_after = edit.release_after or {}
     edit.release_after[entry.id] = true
@@ -170,15 +174,19 @@ end
 ---@return string? failure
 ---@return ForgeAttachmentSelection[]? attachments
 ---@return ("sent"|"edited")? recovered See `M.finish`.
+---@return ForgeAttachmentPlacement[]? placement
 function M.move(state, draft, direction)
   local edit = state.queue_edit
+  local current = attachment.capture(state.composer_buf)
+  current.placement = attachment.placement_for_text(current, draft)
   if not edit and state.failed_queue_edit then
     edit = state.failed_queue_edit
     state.failed_queue_edit = nil
     state.queue_edit = edit
     edit.original_draft = draft
-    edit.original_attachments = attachment.capture(state.composer_buf).attachments
-    return edit.drafts[edit.entry] or queued_text(edit.entry), nil, edit.attachments[edit.entry] or edit.entry.attachments
+    edit.original_attachments, edit.original_placement = current.attachments, current.placement
+    return edit.drafts[edit.entry] or queued_text(edit.entry), nil, edit.attachments[edit.entry] or edit.entry.attachments,
+      nil, edit.placement and edit.placement[edit.entry] or edit.entry.placement
   end
   if direction > 0 and not edit then return nil, "No queued prompt is being edited" end
   ---@type integer?
@@ -206,15 +214,17 @@ function M.move(state, draft, direction)
   end
   if edit then
     local left = edit.entry
-    local left_attachments = attachment.capture(state.composer_buf).attachments
+    local left_attachments = current.attachments
     if not left.local_only and unchanged(left, draft, left_attachments) then
       M.release(state, edit, left)
     else
       edit.drafts[left], edit.attachments[left] = draft, left_attachments
     end
+    edit.placement = edit.placement or {}
+    edit.placement[left] = current.placement
   else edit = { entry = entry, drafts = {}, attachments = {}, original_draft = draft,
     reservation = input_state.reservation(),
-    original_attachments = attachment.capture(state.composer_buf).attachments, buffer = state.composer_buf } end
+    original_attachments = current.attachments, original_placement = current.placement, buffer = state.composer_buf } end
   edit.entry = entry
   state.queue_edit = edit
   if edit.release_after then edit.release_after[entry.id] = nil end
@@ -228,7 +238,8 @@ function M.move(state, draft, direction)
       reserve(state, edit, entry)
     end
   end
-  return edit.drafts[entry] or queued_text(entry), nil, edit.attachments[entry] or entry.attachments
+  return edit.drafts[entry] or queued_text(entry), nil, edit.attachments[entry] or entry.attachments,
+    nil, edit.placement and edit.placement[entry] or entry.placement
 end
 
 ---Save the active draft without changing its reserved position.
@@ -236,8 +247,11 @@ end
 ---@param draft string
 function M.remember(state, draft)
   if state.queue_edit then
-    state.queue_edit.drafts[state.queue_edit.entry] = draft
-    state.queue_edit.attachments[state.queue_edit.entry] = attachment.capture(state.composer_buf).attachments
+    local edit = state.queue_edit
+    local current = attachment.capture(state.composer_buf)
+    edit.drafts[edit.entry], edit.attachments[edit.entry] = draft, current.attachments
+    edit.placement = edit.placement or {}
+    edit.placement[edit.entry] = attachment.placement_for_text(current, draft)
   end
 end
 
@@ -250,33 +264,40 @@ end
 ---@return ForgeAttachmentSelection[]? attachments
 ---@return ("sent"|"edited")? recovered Why an edit whose message left the queue ended: its
 ---  unchanged text gave way to the earlier draft, or its changed text became an ordinary draft.
+---@return ForgeAttachmentPlacement[]? placement
 function M.finish(state, draft, unqueue)
   local edit = state.queue_edit
   if not edit then
     return nil, "The queued message being edited is no longer available"
   end
-  local restored, restored_attachments = edit.original_draft, edit.original_attachments
+  local restored, restored_attachments, restored_placement = edit.original_draft, edit.original_attachments,
+    edit.original_placement
+  local current = attachment.capture(state.composer_buf)
+  current.placement = attachment.placement_for_text(current, draft)
   local recovered
   if not position(state.queue, edit.entry) then
     require("forge.infra.perf").diagnostic("ui.queue.recovered", { reason = "entry_missing",
       entry_id = edit.entry.id, reservation_id = edit.reservation, session_id = state.input and state.input.session_id })
     -- Delivery can win the race with this reservation while earlier edits still hold theirs.
     -- Retire the missing entry and commit the surviving reservations below.
-    local attachments = attachment.capture(state.composer_buf).attachments
+    local attachments = current.attachments
     recovered = "sent"
-    if draft ~= "" and not unchanged(edit.entry, draft, attachments) then
-      restored, restored_attachments, recovered = draft, attachments, "edited"
+    if (draft ~= "" or #attachments > 0) and not unchanged(edit.entry, draft, attachments) then
+      restored, restored_attachments, restored_placement, recovered = draft, attachments, current.placement, "edited"
     end
     edit.delivered_entry = edit.entry
     if edit.reserving then edit.reserving[edit.entry.id] = nil end
     if edit.failure_entry == edit.entry then edit.failure, edit.failure_entry = nil, nil end
     edit.drafts[edit.entry], edit.attachments[edit.entry] = nil, nil
+    if edit.placement then edit.placement[edit.entry] = nil end
   else
-    if not unqueue and edit.failure and draft ~= "" then
+    if not unqueue and edit.failure and (draft ~= "" or #current.attachments > 0) then
       return nil, edit.failure .. ". Unqueue to retain this draft separately."
     end
     edit.drafts[edit.entry] = unqueue and "" or draft
-    edit.attachments[edit.entry] = attachment.capture(state.composer_buf).attachments
+    edit.attachments[edit.entry] = unqueue and {} or current.attachments
+    edit.placement = edit.placement or {}
+    edit.placement[edit.entry] = not unqueue and current.placement or nil
   end
   local entries = {}
   for _, entry in ipairs(state.queue) do
@@ -285,14 +306,16 @@ function M.finish(state, draft, unqueue)
   state.queue_edit = nil
   if recovered and #entries == 0 then
     input_state.perform(state, { kind = "release", reservation = edit.reservation })
-    return restored, nil, restored_attachments, recovered
+    return restored, nil, restored_attachments, recovered, restored_placement
   end
   -- The host answers the commit later, and later still when it waits for a reservation, so each
   -- saved row shows its saved text from this frame instead of the host's old copy.
   for _, entry in ipairs(entries) do
     local selected = edit.attachments[entry] or entry.attachments or {}
     if not entry.local_only and (edit.drafts[entry] ~= "" or #selected > 0) then
-      input_state.hold_saved_edit(state, entry.id, edit.drafts[entry])
+      input_state.hold_saved_edit(state, entry.id, edit.drafts[entry], nil, {
+        text = edit.drafts[entry], attachments = selected, placement = edit.placement and edit.placement[entry],
+      })
     end
   end
   local function failed(failure)
@@ -322,8 +345,12 @@ function M.finish(state, draft, unqueue)
       end
     end
     for _, sent in ipairs(edits) do
-      if state.input.saved_edit[sent.id] then
-        input_state.hold_saved_edit(state, sent.id, state.input.saved_edit[sent.id].text, sent.revision)
+      local saved = state.input.saved_edit[sent.id]
+      if saved then
+        local draft = saved.draft
+        input_state.hold_saved_edit(state, sent.id, saved.text, sent.revision, draft and {
+          text = sent.text, attachments = sent.attachments, placement = attachment.placement_for_text(draft, sent.text),
+        })
       end
     end
     for _, entry in ipairs(entries) do
@@ -332,14 +359,15 @@ function M.finish(state, draft, unqueue)
         input_state.discard_rejected(state, entry.id)
         local selected = edit.attachments[entry] or entry.attachments or {}
         if updated:find("%S") or #selected > 0 then
-          input_state.submit(state, updated, selected, "queue", entry.config)
+          input_state.submit(state, updated, selected, "queue", entry.config, nil, nil, nil, nil,
+            edit.placement and edit.placement[entry])
         end
       end
     end
     input_state.perform(state, { kind = "commit", reservation = edit.reservation, edits = edits }, failed)
   end
   if edit.reserving and next(edit.reserving) then edit.commit = commit else commit() end
-  return restored, nil, restored_attachments, recovered
+  return restored, nil, restored_attachments, recovered, restored_placement
 end
 
 ---Mark the reserved entry in the status split without changing queued payloads.

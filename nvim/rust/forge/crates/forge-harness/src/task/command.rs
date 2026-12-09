@@ -91,6 +91,9 @@ pub(crate) struct ExecuteSelection {
     pub plan_compact: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Ordered source selections for the overall decision comment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachment::AttachmentSelection>,
     /// Retain inline review feedback for revision before execution admission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<crate::plan::PlanAnnotationInput>,
@@ -110,6 +113,9 @@ pub(crate) struct PlanReviewRequest {
     pub approval_mode: Option<crate::session::ApprovalMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Ordered source selections for the overall decision comment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachment::AttachmentSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<crate::plan::PlanAnnotationInput>,
     #[serde(flatten)]
@@ -241,6 +247,12 @@ impl SessionCommand {
                     let mut command = Self::parse_text(&message.text, Some(id))?;
                     if let Some(command) = &mut command {
                         preserve_command_metadata(command, &request.params);
+                        if command.starts_task() && !message.attachments.is_empty() {
+                            command.metadata.insert(
+                                "attachments".into(),
+                                serde_json::to_value(message.attachments)?,
+                            );
+                        }
                     }
                     Ok(command)
                 }
@@ -330,10 +342,15 @@ impl SessionCommand {
         if action == "execute" && params.get("plan_id").and_then(Value::as_str) == Some("last") {
             params.remove("plan_id");
         }
-        let metadata = params
+        let mut metadata = params
             .remove("_command")
             .map(|value| BTreeMap::from([("_command".into(), value)]))
             .unwrap_or_default();
+        if matches!(action, "goal" | "plan")
+            && let Some(attachments) = params.remove("attachments")
+        {
+            metadata.insert("attachments".into(), attachments);
+        }
         let action: SessionAction = serde_json::from_value(Value::Object(params))?;
         action.validate()?;
         Ok(Some(Self {
@@ -343,6 +360,13 @@ impl SessionCommand {
             display_text,
             metadata,
         }))
+    }
+
+    fn starts_task(&self) -> bool {
+        matches!(
+            self.action,
+            SessionAction::NewGoal { .. } | SessionAction::NewPlan { .. }
+        )
     }
 
     pub(crate) fn parse_text(text: &str, operation_id: Option<&str>) -> Result<Option<Self>> {
@@ -490,6 +514,13 @@ fn operation_id(params: &Value) -> Option<&str> {
 fn preserve_command_metadata(command: &mut SessionCommand, params: &Value) {
     if let Some(metadata) = params.get("_command") {
         command.metadata.insert("_command".into(), metadata.clone());
+    }
+    if command.starts_task()
+        && let Some(attachments) = params.get("attachments")
+    {
+        command
+            .metadata
+            .insert("attachments".into(), attachments.clone());
     }
 }
 

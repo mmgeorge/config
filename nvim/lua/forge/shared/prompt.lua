@@ -1,0 +1,528 @@
+local attachment = require("forge.views.harness.attachment")
+local commands = require("forge.shared.view_command_set")
+local keymaps = require("forge.shared.keymaps")
+local notifications = require("forge.infra.notifications")
+
+local M = {}
+
+---@alias ForgePromptTarget ForgeSessionPromptTarget|ForgeProfilePromptTarget|ForgeTurnPromptTarget
+
+---@class ForgePromptDestination
+---@field window? integer
+---@field is_current? fun(): boolean
+---@field on_settings_changed? fun()
+---@field resize? fun()
+---@field parent? integer
+---@field composer? boolean
+
+---@class ForgeSessionPromptTarget: ForgePromptDestination
+---@field kind "main"|"ask"
+---@field session ForgeHarnessPresentationState
+
+---@class ForgeProfilePromptTarget: ForgePromptDestination
+---@field kind "profile"
+---@field workspace string
+---@field provider? string
+---@field profile? string
+---@field session? ForgeHarnessPresentationState
+---@field selection? ForgePromptModelSelection
+---@field selection_changed? boolean
+
+---@class ForgeTurnPromptTarget: ForgePromptDestination
+---@field kind "turn"
+---@field session_id string
+---@field turn_id? string
+---@field workspace string
+---@field question_id? string
+---@field revision? integer
+---@field session? ForgeHarnessPresentationState
+---@field child_id? string
+---@field provider? string
+---@field selection? ForgePromptModelSelection
+---@field selection_changed? boolean
+
+---@class ForgePromptModelSelection
+---@field model? string
+---@field effort? string
+---@field service_tier? string
+---@field context_window? string|userdata
+
+---@class ForgePrompt
+---@field buffer integer
+---@field target ForgePromptTarget
+---@field commands ForgeViewCommandSet
+---@field session_id? string
+---@field provider? string
+---@field pending integer
+---@field ask_configuring? boolean
+---@field failed? boolean
+---@field after_configured? fun()
+---@field selection? ForgePromptModelSelection
+---@field model_catalog? table
+---@field skill_catalog? table[]
+
+---@type table<integer, ForgePrompt>
+local owner_by_buffer = {}
+
+local function controller()
+  return require("forge.views.harness.controller")
+end
+
+---Whether adding a preamble would displace the draft's skill invocation.
+---@param text string
+---@return boolean
+function M.has_leading_skill(text)
+  local token = text:match("^%s*(%S+)")
+  return token ~= nil and token:match("^%$[%w_.:%-]+$") ~= nil
+end
+
+---@param buffer integer
+function M.prepare_buffer(buffer)
+  if vim.b[buffer].forge_atomic_completion then return end
+  require("forge.text").detach(buffer)
+  require("forge.shared.accepted_completion").attach(buffer)
+end
+
+---@param buffer integer
+---@return ForgePrompt?
+function M.get(buffer)
+  return owner_by_buffer[buffer]
+end
+
+---@param editor ForgePrompt
+function M.workspace(editor)
+  local target = editor.target
+  return target.workspace or (target.session and target.session.session and target.session.session.workspace)
+    or vim.b[editor.buffer].forge_workspace
+    or vim.api.nvim_buf_call(editor.buffer, vim.fn.getcwd)
+end
+
+---@param editor ForgePrompt
+function M.current(editor)
+  local target = editor.target
+  local state = target.session
+  local active = state and state.session
+  return owner_by_buffer[editor.buffer] == editor and vim.api.nvim_buf_is_valid(editor.buffer)
+    and (not target.is_current or target.is_current())
+    and ((target.composer and not target.child_id) or (editor.session_id == (active and active.id)
+      and editor.provider == (active and active.provider)))
+end
+
+---@param editor ForgePrompt
+---@return fun(): boolean
+function M.capture_owner(editor)
+  local state = editor.target.session
+  local active = state and state.session
+  local session_id, provider = active and active.id, active and active.provider
+  local runtime_epoch = state and state.runtime_epoch
+  return function()
+    local current = state and state.session
+    return M.current(editor) and session_id == (current and current.id) and provider == (current and current.provider)
+      and runtime_epoch == (state and state.runtime_epoch)
+  end
+end
+
+---@param editor ForgePrompt
+---@return ForgePromptModelSelection
+function M.selection(editor)
+  local target = editor.target
+  if editor.selection then return editor.selection end
+  if target.kind == "profile" then
+    return vim.tbl_extend("force", { model = "default", effort = "default", service_tier = "default" },
+      target.selection or {})
+  end
+  if target.kind == "turn" and target.child_id then
+    local pending = target.session and target.session.child_prompt_selection
+    if pending and pending[target.child_id] then return pending[target.child_id] end
+    return target.selection or {}
+  end
+  local state = target.session
+  if not (state and state.session) then return {} end
+  if target.kind == "ask" then
+    local selected = require("forge.views.harness.ask_model").selection(state, state.model_list)
+    return { model = selected.model, effort = selected.effort, service_tier = selected.service_tier }
+  end
+  return controller().prompt_selection(state)
+end
+
+---@param editor ForgePrompt
+---@return table
+function M.capability(editor)
+  local target = editor.target
+  if editor.model_catalog then return editor.model_catalog.capability or {} end
+  if target.provider then
+    local provider = require("forge.client").provider_map()[target.provider]
+    if provider then return provider.capability or {} end
+  end
+  local state = editor.target.session
+  return (state and state.capability) or {}
+end
+
+---@param editor ForgePrompt
+---@param callback fun(skills?: table[], failure?: string)
+function M.skills(editor, callback)
+  local target = editor.target
+  local state = target.session
+  if state and state.session and (not target.provider or target.provider == state.session.provider) then
+    local capability = state.capability or {}
+    if not (capability.catalog and capability.catalog.skill) then callback({}) return end
+    require("forge.views.harness.provider_catalog").skills(false, callback, state)
+    return
+  end
+  if editor.skill_catalog then callback(editor.skill_catalog) return end
+  local current = M.capture_owner(editor)
+  require("forge.client").request({ method = "settings.get", params = {
+    workspace = M.workspace(editor), provider = target.provider, include_skills = true,
+  } }, function(result, failure)
+    if not current() then callback({}) return end
+    if failure then callback(nil, failure) return end
+    editor.skill_catalog = result and result.skill_catalog or {}
+    callback(editor.skill_catalog)
+  end)
+end
+
+local function open_profile_skills(editor)
+  local window = editor.target.window or vim.fn.bufwinid(editor.buffer)
+  if not vim.api.nvim_win_is_valid(window) then return end
+  M.open_picker(editor, function()
+    require("forge.views.harness.provider_picker").open_skills({
+      host = { window_list = { editor.target.parent or window }, control_win = window },
+      load = function(completed) M.skills(editor, completed) end,
+      is_current = M.capture_owner(editor),
+      on_insert = function(text)
+        vim.api.nvim_buf_set_text(editor.buffer, 0, 0, 0, 0, { text })
+      end,
+    })
+  end)
+end
+
+---@param editor ForgePrompt
+---@param callback fun(list?: table[], failure?: string)
+function M.models(editor, callback)
+  local target = editor.target
+  if target.kind ~= "profile" and not target.child_id and target.session then
+    require("forge.views.harness.provider_catalog").models(false, callback, target.session)
+    return
+  end
+  if editor.model_catalog then callback(editor.model_catalog.models) return end
+  local current = M.capture_owner(editor)
+  local client = require("forge.client")
+  local function receive(result, failure)
+    if not current() then callback({}) return end
+    if failure then callback(nil, failure) return end
+    local catalog = result and (result.model_catalog or result)
+    if not catalog then callback(nil, "The provider model catalog is unavailable") return end
+    editor.model_catalog = catalog
+    if target.kind == "profile" and result and result.selected_provider then
+      target.provider = target.provider or result.selected_provider
+      local defaults = type(result.provider) == "table" and result.provider or {}
+      target.selection = vim.tbl_extend("force", {
+        model = defaults.model, effort = defaults.effort, service_tier = defaults.service_tier,
+        context_window = defaults.context_window,
+      }, target.selection or {})
+    end
+    callback(catalog.models or {})
+  end
+  if (target.profile or target.child_id) and target.session and target.session.session and target.provider then
+    client.request({ session_id = target.session.session.id, method = "session.agent.model.list",
+      params = { provider = target.provider } }, receive)
+  else
+    client.request({ method = "settings.get", params = { workspace = M.workspace(editor),
+      provider = target.provider, include_models = true } }, receive)
+  end
+end
+
+local function settled(editor, failed)
+  editor.pending = editor.pending - 1
+  editor.failed = editor.failed or failed
+  if editor.pending ~= 0 then return end
+  editor.selection = nil
+  if editor.target.on_settings_changed and M.current(editor) then editor.target.on_settings_changed() end
+  local action = editor.after_configured
+  editor.after_configured = nil
+  if action and not editor.failed and M.current(editor) then action() end
+end
+
+local function begin_configuration(editor)
+  if editor.pending == 0 then editor.failed = nil end
+  editor.pending = editor.pending + 1
+end
+
+---@param editor ForgePrompt
+---@param action fun()
+function M.when_configured(editor, action)
+  if editor.pending > 0 then editor.after_configured = action else action() end
+end
+
+---@param editor ForgePrompt
+---@param selection ForgePromptModelSelection
+function M.configure(editor, selection)
+  if not M.current(editor) then return end
+  local target = editor.target
+  if target.kind == "profile" or (target.kind == "turn" and target.child_id) then
+    local selected = vim.tbl_extend("force", M.selection(editor), selection)
+    if target.child_id and target.session then
+      local state = target.session
+      state.child_prompt_selection = state.child_prompt_selection or {}
+      state.child_prompt_selection[target.child_id] = selected
+    else
+      target.selection = selected
+      target.selection_changed = true
+    end
+    if target.on_settings_changed then target.on_settings_changed() end
+    return
+  end
+  local state = target.session
+  if not (state and state.session) then return end
+  editor.selection = vim.tbl_extend("force", M.selection(editor), selection)
+  if target.on_settings_changed then target.on_settings_changed() end
+  if target.kind == "ask" then
+    if editor.ask_configuring then return end
+    begin_configuration(editor)
+    editor.ask_configuring = true
+    local current = M.capture_owner(editor)
+    local function write(selected)
+      require("forge.views.harness.ask_model").configure(state, {
+        model = selected.model, effort = selected.effort, service_tier = selected.service_tier,
+      }, function(failure)
+        if current() and editor.selection and editor.selection ~= selected then
+          write(editor.selection)
+          return
+        end
+        editor.ask_configuring = nil
+        if failure and current() then notifications.error(failure, "Ask model") end
+        settled(editor, failure ~= nil or not current())
+      end)
+    end
+    write(editor.selection)
+    return
+  end
+  begin_configuration(editor)
+  if target.kind == "turn" then
+    require("forge.views.harness.input_state").submit(state, "", {}, "queue", selection,
+      function(failure)
+        if failure and M.current(editor) then notifications.error(failure, "Prompt model") end
+        settled(editor, failure ~= nil)
+      end)
+  else
+    controller().with_state(state, function()
+      controller().configure(selection, function(applied) settled(editor, not applied) end)
+    end)
+  end
+end
+
+---@param editor ForgePrompt
+---@param present fun()
+function M.open_picker(editor, present)
+  if not M.current(editor) then return end
+  local picker = require("forge.views.picker")
+  if picker.present_from_prompt then picker.present_from_prompt(editor.buffer, present)
+  else picker.present_from(require("forge.infra.popup_window").capture_origin(), present) end
+end
+
+local function with_models(editor, action)
+  local current = M.capture_owner(editor)
+  begin_configuration(editor)
+  M.models(editor, function(models, failure)
+    if current() then
+      if failure then notifications.error(failure, "Prompt model")
+      else action(models or {}) end
+    end
+    settled(editor, failure ~= nil or not current())
+  end)
+end
+
+local function select_model(editor)
+  local target = editor.target
+  if target.kind ~= "profile" and not target.child_id and M.capability(editor).model_selection ~= true then return end
+  local current = M.capture_owner(editor)
+  M.models(editor, function(models, failure)
+    if not current() or vim.api.nvim_get_current_buf() ~= editor.buffer then return end
+    if failure then notifications.error(failure, "Prompt model") return end
+    local window = target.window or vim.fn.bufwinid(editor.buffer)
+    if not vim.api.nvim_win_is_valid(window) then return end
+    local state = target.session
+    local selected = M.selection(editor)
+    local options = require("forge.views.harness.model_options")
+    local model = options.find(models, selected.model)
+    if model then model.selected_reasoning = options.thinking(model, selected.effort) end
+    M.open_picker(editor, function()
+      require("forge.views.harness.model_picker").open({
+        host = { window_list = { target.parent or window }, control_win = window },
+        model_list = models,
+        provider = target.provider or (state and state.session and state.session.provider),
+        capability = M.capability(editor), current_model = selected.model, current_speed = selected.service_tier,
+        is_current = current, hide_context = target.kind ~= "main",
+        on_confirm = function(selection)
+          if current() then M.configure(editor, selection) end
+        end,
+      })
+    end)
+  end)
+end
+
+local function change_effort(editor, direction)
+  local target = editor.target
+  if target.kind == "main" and target.composer then
+    controller().change_effort(direction, target.session)
+    return
+  end
+  with_models(editor, function(models)
+    local selected = M.selection(editor)
+    local options = require("forge.views.harness.model_options")
+    local model = options.find(models, selected.model)
+    local effort = options.step_thinking(model, selected.effort, direction)
+    if effort and effort ~= options.thinking(model, selected.effort) then M.configure(editor, { effort = effort }) end
+  end)
+end
+
+local function toggle_speed(editor, speed)
+  with_models(editor, function(models)
+    local selected = M.selection(editor)
+    local options = require("forge.views.harness.model_options")
+    if vim.tbl_contains(options.speeds(options.find(models, selected.model), M.capability(editor)), speed) then
+      M.configure(editor, { service_tier = selected.service_tier == speed and "default" or speed })
+    else
+      notifications.warn("The selected model does not support " .. speed .. " mode", "Forge prompt")
+    end
+  end)
+end
+
+local function register_controls(editor)
+  local set, target = editor.commands, editor.target
+  if not commands.action(set, "model") then
+    commands.register(set, "model", function() select_model(editor) end)
+  end
+  commands.register(set, "effort", function() controller().select_effort(editor) end)
+  commands.register(set, "effort_down", function() change_effort(editor, -1) end)
+  commands.register(set, "effort_up", function() change_effort(editor, 1) end)
+  commands.register(set, "delete_completed_path", function()
+    require("forge.shared.accepted_completion").delete_at_cursor()
+  end)
+  commands.register(set, "help", function() keymaps.show_view_help("harness", set, "Forge prompt") end)
+  if target.kind == "profile" or target.child_id then
+    commands.register(set, "skills", function() open_profile_skills(editor) end)
+  end
+  if not (target.session and target.session.session) or target.composer then return end
+  for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
+    local method = spec.prompt_picker
+    if method and not commands.action(set, spec.id) then
+      commands.register(set, spec.id, function()
+        M.open_picker(editor, function()
+          controller().with_state(target.session, function()
+            if method == "open_config" or method == "open_mcp_picker" or method == "open_skill_picker" then
+              controller()[method](editor)
+            else
+              controller()[method]()
+            end
+          end)
+        end)
+      end)
+    end
+  end
+end
+
+---@param buffer integer
+---@param target ForgePromptTarget
+---@param command_set? ForgeViewCommandSet
+---@return ForgePrompt
+function M.attach(buffer, target, command_set)
+  local active = target.session and target.session.session
+  local editor = {
+    buffer = buffer, target = target, commands = command_set or commands.new(),
+    session_id = active and active.id, provider = active and active.provider, pending = 0,
+  }
+  owner_by_buffer[buffer] = editor
+  M.prepare_buffer(buffer)
+  attachment.attach(buffer, target.resize or function() end)
+  require("forge.text").attach(buffer, { kind = "prompt", root = M.workspace(editor) })
+  register_controls(editor)
+  keymaps.setup_view_keymaps(buffer, "harness", editor.commands)
+  vim.api.nvim_create_autocmd("BufWipeout", { buffer = buffer, once = true, callback = function()
+    if owner_by_buffer[buffer] == editor then owner_by_buffer[buffer] = nil end
+  end })
+  return editor
+end
+
+---@param editor ForgePrompt
+---@param publish fun(draft: ForgePromptDraft)
+function M.submit(editor, publish)
+  local current = M.capture_owner(editor)
+  require("forge.views.harness.composer_draft").after_pending_paste(function() return editor.buffer end, function()
+    if not current() then return end
+    local tick = vim.api.nvim_buf_get_changedtick(editor.buffer)
+    M.when_configured(editor, function()
+      if not current() or tick ~= vim.api.nvim_buf_get_changedtick(editor.buffer) then return end
+      if attachment.pending(editor.buffer) then
+        notifications.warn("Wait for the attachment selection to finish", "Forge prompt")
+        return
+      end
+      require("forge.text").invalidate(editor.buffer)
+      publish(attachment.capture(editor.buffer))
+    end)
+  end)()
+end
+
+---@param editor ForgePrompt
+---@param label string
+function M.supports_command(editor, label)
+  if editor.target.composer then return true end
+  for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
+    if spec.prompt_slash == label and commands.action(editor.commands, spec.id) then return true end
+  end
+  return label == "/fast" or label == "/ultrafast"
+end
+
+---@param editor ForgePrompt
+---@return boolean
+function M.dispatch_command(editor)
+  if not M.current(editor) or (editor.target.composer and not editor.target.child_id) then return false end
+  local line = vim.trim(vim.api.nvim_get_current_line())
+  local prefix, argument = line:match("^(%S+)%s+(.+)$")
+  if (prefix == "/model" or prefix == "/effort") and M.supports_command(editor, prefix) then
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local tick = vim.api.nvim_buf_get_changedtick(editor.buffer)
+    with_models(editor, function(models)
+      if tick ~= vim.api.nvim_buf_get_changedtick(editor.buffer) then return end
+      local options = require("forge.views.harness.model_options")
+      local selected = M.selection(editor)
+      local selection, failure
+      if prefix == "/model" then
+        local configured, _, reason = options.resolve_command(models, argument, false)
+        selection, failure = configured, reason
+        if selection and selection.model ~= selected.model then
+          selection.effort = selection.effort or "default"
+          selection.service_tier = "default"
+        end
+      else
+        local reasoning = options.reasoning_choices(options.find(models, selected.model))
+        if vim.tbl_contains(reasoning, argument) or argument == "default" and #reasoning > 0 then
+          selection = { effort = argument }
+        else
+          failure = "Choose a thinking level offered by the selected model"
+        end
+      end
+      if not selection then
+        notifications.warn(failure or "Choose an available model and thinking level", "Forge prompt")
+        return
+      end
+      vim.api.nvim_buf_set_lines(editor.buffer, row - 1, row, true, { "" })
+      M.configure(editor, selection)
+    end)
+    return true
+  end
+  if line == "/fast" or line == "/ultrafast" then
+    vim.api.nvim_set_current_line("")
+    toggle_speed(editor, line:sub(2))
+    return true
+  end
+  for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
+    if spec.prompt_slash == line and commands.action(editor.commands, spec.id) then
+      vim.api.nvim_set_current_line("")
+      return commands.dispatch(editor.commands, spec.id, {})
+    end
+  end
+  return false
+end
+
+return M

@@ -888,6 +888,7 @@ async fn question_outbox_retains_headless_answers_while_dispatch_is_blocked() ->
         .questions
         .apply(crate::question::QuestionCommand {
             operation_id: "headless-answer".into(),
+            attachments: Vec::new(),
             question_id: questions[0].clone(),
             revision: 1,
             action: crate::question::QuestionAction::Answer {
@@ -3423,6 +3424,7 @@ async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<(
     };
     let reservation = coordinator.reserve_spawn(
         &crate::agent::AgentRequest {
+            selection: None,
             operation_id: "inspect-sources".into(),
             source: crate::agent::AgentSource::Model,
             operation: crate::agent::AgentOperation::Spawn(spawn.clone()),

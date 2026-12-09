@@ -75,6 +75,9 @@ pub use review_annotation::{
     ReviewAnnotation, ReviewAnnotationAnchor, ReviewAnnotationKind, ReviewQuestionReply,
 };
 pub(crate) use review_feedback::render as render_review_feedback;
+pub(crate) use review_feedback::{
+    prepare_annotations as prepare_review_annotations, prepare_body as prepare_review_body,
+};
 pub(crate) mod execution;
 pub(crate) mod review_answer;
 pub(crate) mod review_document;
@@ -1011,6 +1014,12 @@ pub struct PlanAnnotationInput {
     pub start_line: u32,
     pub end_line: u32,
     pub body: String,
+    /// Ordered source selections from the authored feedback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachment::AttachmentSelection>,
+    /// Earlier messages supplied separately so leading skill selectors stay at the start of the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_context: Option<String>,
     /// Preserve the displayed diff independently of editable feedback and internal plan offsets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ReviewDiffExcerpt>,

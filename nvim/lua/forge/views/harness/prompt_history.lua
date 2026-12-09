@@ -9,13 +9,6 @@ local attachment = require("forge.views.harness.attachment")
 ---@return ForgeHarnessPresentationState
 local function state() return session.harness end
 
----@param buf integer?
----@return string
-local function buffer_text(buf)
-  if not (buf and vim.api.nvim_buf_is_valid(buf)) then return "" end
-  return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-end
-
 ---@param harness ForgeHarnessPresentationState
 ---@param draft string|ForgePromptDraft
 local function replace_buffer(harness, draft)
@@ -26,7 +19,7 @@ local function replace_buffer(harness, draft)
   local last_row = vim.api.nvim_buf_line_count(buf) - 1
   local last = vim.api.nvim_buf_get_lines(buf, last_row, last_row + 1, false)[1]
   vim.api.nvim_buf_set_text(buf, 0, 0, last_row, #last, vim.split(text, "\n", { plain = true }))
-  attachment.restore(buf, draft.attachments)
+  attachment.restore(buf, draft.attachments, draft.placement)
   local win = harness.composer_win
   if win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
     local line_list = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
@@ -205,17 +198,24 @@ end
 function M.record(entry)
   local harness = state()
   local draft
-  if type(entry) == "table" then draft = { text = entry.text, attachments = entry.attachments or {} }
+  if type(entry) == "table" then
+    draft = { text = entry.text, attachments = entry.attachments or {}, placement = entry.placement }
   else
     draft = attachment.capture(harness.composer_buf)
-    if draft.text ~= entry then draft = { text = entry, attachments = {} } end
+    if vim.trim(draft.text) == entry then
+      draft.placement = attachment.placement_for_text(draft, entry)
+      draft.text = entry
+    elseif draft.text ~= entry then
+      draft = { text = entry, attachments = {} }
+    end
   end
   local settled = M.track_admission(harness)
   if not settled then
     table.insert(harness.prompt_history, 1, draft)
     reset_navigation(harness)
   end
-  client.request({ session_id = harness.session.id, method = "session.prompt.history.record", params = draft }, function(result, request_error)
+  client.request({ session_id = harness.session.id, method = "session.prompt.history.record",
+    params = { text = draft.text, attachments = draft.attachments } }, function(result, request_error)
     if settled and not settled() then return end
     if request_error then
       notifications.error(request_error, "Harness prompt history")
@@ -321,8 +321,11 @@ function M.attach(buf)
         return
       end
       local selected = harness.prompt_history[harness.prompt_history_index]
-      if type(selected) == "table" then selected = selected.text end
-      if harness.prompt_history_index > 0 and buffer_text(buf) ~= selected then
+      local current = attachment.capture(buf)
+      local expected_text = type(selected) == "table" and selected.text or selected
+      local expected_attachments = type(selected) == "table" and selected.attachments or {}
+      if harness.prompt_history_index > 0
+        and (current.text ~= expected_text or not vim.deep_equal(current.attachments, expected_attachments)) then
         reset_navigation(harness)
       end
     end,

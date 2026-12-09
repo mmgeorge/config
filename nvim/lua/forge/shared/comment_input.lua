@@ -1,12 +1,14 @@
 local M = {}
 local popup = require("forge.infra.popup_window")
+local prompt = require("forge.shared.prompt")
 
 --- Open the composer directly below the selected card or source line. A buffer-relative
 --- anchor follows the parent viewport as Neovim scrolls it to reveal the insertion point.
 ---@class ForgeCommentComposerOptions
 ---@field heading? string
 ---@field filetype? string
----@field session_model? boolean Display the active session model without changing its settings.
+---@field session_model? boolean Use the main session settings and submit on Enter.
+---@field is_current? fun(): boolean
 ---@field replica? ForgeStatusReplica Include diff gutters in quotes selected with the gutter command.
 ---@field source_caption? string Captured selection shown in the title instead of quoted into the draft.
 
@@ -46,11 +48,17 @@ function M.open(target, question, save, harness, options)
   local height = reveal(row, offset or 1)
   local buf, win = popup.open({ parent_win = parent, bufpos = { row, 0 }, row = offset or 1, col = indent,
     width = width, height = height, filetype = options.filetype or "ForgePlanCommentInput", wrap = true, linebreak = true })
+  local reposition
   local model = require("forge.shared.comment_model").attach({
     buffer = buf, window = win, parent = parent, title = options.source_caption or (question and "Ask" or "Comment"), harness = harness,
-    session_model = options.session_model,
+    kind = question and not options.session_model and "ask" or "main",
+    is_current = function()
+      return vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf
+        and (not options.is_current or options.is_current())
+    end,
+    resize = function() if reposition then reposition() end end,
   })
-  local function reposition()
+  reposition = function()
     if not vim.api.nvim_win_is_valid(win) then return end
     local footer, left, interior, below = target.placement()
     if footer and left and interior then
@@ -64,28 +72,13 @@ function M.open(target, question, save, harness, options)
   vim.api.nvim_create_autocmd("WinClosed", { pattern = tostring(win), once = true, callback = function()
     if target.state.reposition_input == reposition then target.state.reposition_input = nil end
   end })
-  local function slash_command()
-    if vim.api.nvim_get_current_win() ~= win then return end
-    local row = vim.api.nvim_win_get_cursor(win)[1]
-    local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
-    return model.slash[line:match("^(/%a+)%s*$")], row, line
-  end
-  local function run_slash_command()
-    local action, row, line = slash_command()
-    if not action then return false end
-    vim.api.nvim_buf_set_text(buf, row - 1, 0, row - 1, #line, { "" })
-    action()
-    return true
-  end
   local function finish(submit)
-    if run_slash_command() then return end
-    local body = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-    if vim.trim(body) == "" then popup.close(win) return end
-    local changedtick = vim.api.nvim_buf_get_changedtick(buf)
-    model.when_configured(function()
-      if vim.api.nvim_get_current_win() ~= win or vim.api.nvim_buf_get_changedtick(buf) ~= changedtick then return end
+    if prompt.dispatch_command(model.editor) then return end
+    prompt.submit(model.editor, function(draft)
+      if vim.api.nvim_get_current_win() ~= win then return end
+      if vim.trim(draft.text) == "" and #draft.attachments == 0 then popup.close(win) return end
       target.state.reposition_input = nil
-      if not target.append(body, question and "question" or nil, heading) then
+      if not target.append(draft.text, question and "question" or nil, heading, draft.attachments) then
         target.state.reposition_input = reposition
         return
       end
@@ -103,13 +96,11 @@ function M.open(target, question, save, harness, options)
   end
   vim.keymap.set("n", "<CR>", function() finish(options.session_model == true) end, { buffer = buf,
     desc = options.session_model and "Send diff question" or "Keep draft in plan review" })
-  if next(model.slash) then
-    local prompt_command = "<Plug>(ForgeReviewPromptCommand)"
-    vim.keymap.set("i", prompt_command, run_slash_command, { buffer = buf })
-    vim.keymap.set("i", "<CR>", function()
-      return slash_command() and prompt_command or "<CR>"
-    end, { buffer = buf, expr = true, desc = "Run a review prompt command or insert a newline" })
-  end
+  local prompt_command = "<Plug>(ForgeReviewPromptCommand)"
+  vim.keymap.set("i", prompt_command, function() prompt.dispatch_command(model.editor) end, { buffer = buf })
+  vim.keymap.set("i", "<CR>", function()
+    return prompt.supports_command(model.editor, vim.trim(vim.api.nvim_get_current_line())) and prompt_command or "<CR>"
+  end, { buffer = buf, expr = true, desc = "Run a review prompt command or insert a newline" })
   vim.keymap.set("n", "<Esc>", cancel, { buffer = buf, desc = "Cancel draft" })
   vim.keymap.set({ "n", "i" }, "<C-c>", cancel, { buffer = buf, desc = "Cancel draft" })
   if quote then

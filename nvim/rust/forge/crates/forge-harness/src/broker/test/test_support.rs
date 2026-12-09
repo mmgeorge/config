@@ -365,6 +365,7 @@ pub(super) fn admit_child_fixture(
         text: "Inspect".into(),
     };
     let request = crate::agent::AgentRequest {
+        selection: None,
         operation_id: name.into(),
         source: crate::agent::AgentSource::User,
         operation: crate::agent::AgentOperation::Spawn(spawn.clone()),

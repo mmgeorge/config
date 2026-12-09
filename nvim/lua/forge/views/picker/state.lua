@@ -36,6 +36,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field toggle_on_confirm? boolean Also toggle boolean fields with the confirm command.
 ---@field confirm_description? string Explain the page's confirmation behavior in shared key help.
 ---@field question_input? {allow_ask: boolean} Offer answer instructions and optional clarification for the highlighted row.
+---@field prompt_target? ForgePromptTarget Destination that receives authored input on this page.
 ---@field show_item_counter? boolean Show the current item and total in the picker title.
 ---@field [string] any Existing field, search, and input options.
 
@@ -45,7 +46,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field page_id string Selected page identity.
 ---@field selected_index_by_page table<string, integer> Fallback row positions.
 ---@field selected_option_id_by_page table<string, string> Stable selected row identities.
----@field draft_by_page table<string, string> Unsubmitted page drafts.
+---@field draft_by_page table<string, string|ForgePromptDraft> Unsubmitted page drafts.
 ---@field selected_set_by_page table<string, table<string, boolean>> Multi-selection identities.
 ---@field query_by_page table<string, string> Page search text.
 ---@field field_by_page table<string, table<string, string>> Field identities by page and row.
@@ -53,7 +54,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@class ForgePickerState
 ---@field page_index integer
 ---@field selected_index_by_page table<string, integer>
----@field draft_by_page table<string, string>
+---@field draft_by_page table<string, string|ForgePromptDraft>
 ---@field selected_set_by_page table<string, table<string, boolean>>
 ---@field query_by_page table<string, string>
 ---@field field_by_page table<string, table<string, string>>

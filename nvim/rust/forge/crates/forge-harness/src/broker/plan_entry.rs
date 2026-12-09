@@ -64,7 +64,12 @@ impl HarnessBroker {
             .capture_plan_review(&plan.id, digest)
             .context("read the review pending on the discussed plan")?;
         let saved = self.plan_file.saved_review_comments(&reviewed)?;
-        let annotation = crate::plan::resolve_annotations(&reviewed.rendered, saved)?;
+        let annotation = crate::plan::prepare_review_annotations(
+            &self.data_root,
+            &self.session,
+            &reviewed.rendered,
+            saved,
+        )?;
         let comments = if annotation.is_empty() {
             String::new()
         } else {

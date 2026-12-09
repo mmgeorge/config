@@ -87,6 +87,38 @@ pub(crate) fn resolve_selections(
         .collect()
 }
 
+/// Render selected paths for delivery surfaces that carry text.
+pub(crate) fn render_source_references(
+    workspace: &Path,
+    selections: Vec<AttachmentSelection>,
+) -> Result<String> {
+    let attachments = resolve_selections(workspace, selections)?;
+    validate_source_references(&attachments)?;
+    Ok(format_source_references(&attachments))
+}
+
+/// Verify that each selected path can be opened as a source file.
+pub(crate) fn validate_source_references(attachments: &[InputAttachment]) -> Result<()> {
+    for attachment in attachments {
+        attachment.prepare(ImageAttachmentDelivery::SourcePath)?;
+    }
+    Ok(())
+}
+
+/// Format stable source identities without reading their contents.
+pub(crate) fn format_source_references(attachments: &[InputAttachment]) -> String {
+    attachments
+        .iter()
+        .map(|attachment| {
+            format!(
+                "<file path=\"{}\">\nUse file-reading tools to inspect the attached file.\n</file>",
+                escape(&attachment.path().to_string_lossy())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Resolve a direct request's selected paths against its workspace.
 pub(crate) fn resolve_input(workspace: &Path, params: &Value) -> Result<Vec<InputAttachment>> {
     let selections = params

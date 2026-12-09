@@ -121,6 +121,7 @@ impl PlanFileStore {
         previous: ReviewCommentSnapshot,
         delivery: &ReviewDelivery,
         rendered: &RenderedPlan,
+        prepare_body: impl Fn(&str, Vec<crate::attachment::AttachmentSelection>) -> Result<String>,
     ) -> Result<Vec<String>> {
         let ReviewCommentSnapshot {
             rendered: previous_rendered,
@@ -130,7 +131,7 @@ impl PlanFileStore {
             .into_iter()
             .filter(|annotation| {
                 annotation.kind == ReviewAnnotationKind::Comment
-                    && !annotation.source.body.trim().is_empty()
+                    && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
                     && !delivery.comment_ids.contains(&annotation.id)
             })
             .collect::<Vec<_>>();
@@ -139,6 +140,16 @@ impl PlanFileStore {
         };
         let (retained, unplaced) =
             super::review_annotation::relocate_annotations(&previous_rendered, rendered, pending);
+        let unplaced = unplaced
+            .into_iter()
+            .map(|annotation| {
+                let body = prepare_body(&annotation.source.body, annotation.attachments)?;
+                Ok(match annotation.source.diff {
+                    Some(diff) => diff.feedback(&body),
+                    None => body,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         if !retained.is_empty() {
             let path = self.plan_dir(session_id, plan_id).join("working.json");
             let mut store = ReviewAnnotationStore::open(path.clone(), digest(&fs::read(&path)?))?;
@@ -151,13 +162,7 @@ impl PlanFileStore {
             );
             store.replace(merged)?;
         }
-        Ok(unplaced
-            .into_iter()
-            .map(|annotation| match annotation.source.diff {
-                Some(diff) => diff.feedback(&annotation.source.body),
-                None => annotation.source.body,
-            })
-            .collect())
+        Ok(unplaced)
     }
 }
 
@@ -232,9 +237,12 @@ mod tests {
 
     fn comment(id: &str, line: u32, body: &str) -> ReviewAnnotation {
         ReviewAnnotation {
+            attachments: Vec::new(),
             id: id.into(),
             parent_id: None,
             source: crate::plan::PlanAnnotationInput {
+                attachments: Vec::new(),
+                thread_context: None,
                 start_line: line,
                 end_line: line,
                 body: body.into(),
@@ -308,7 +316,10 @@ mod tests {
         )
         .await?;
         let unplaced =
-            files.carry_review_comments("session", &plan_id, snapshot, &delivery, &rendered)?;
+            files.carry_review_comments(
+                "session", &plan_id, snapshot, &delivery, &rendered,
+                |body, _| Ok(body.to_owned()),
+            )?;
         assert_eq!(unplaced, ["Order by what?"]);
         let carried = ReviewAnnotationStore::open(working.clone(), digest(&fs::read(&working)?))?
             .annotation()

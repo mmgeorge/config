@@ -36,6 +36,12 @@ end
 
 local function attach_detected(buffer)
   if not vim.api.nvim_buf_is_loaded(buffer) then return end
+  local prompts = package.loaded["forge.shared.prompt"]
+  local editor = prompts and prompts.get(buffer)
+  if editor then
+    M.attach(buffer, { kind = "prompt", root = prompts.workspace(editor) })
+    return
+  end
   local options = vim.bo[buffer]
   local filetype = options.filetype
   if filetype ~= "" and (options.buftype == "" or prompt_filetypes[filetype]) then M.attach(buffer) end

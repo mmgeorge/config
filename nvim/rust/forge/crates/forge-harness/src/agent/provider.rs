@@ -49,6 +49,67 @@ pub struct AgentProviderFactory {
 }
 
 impl AgentProviderFactory {
+    /// Get the provider that will receive a newly spawned child's prompt.
+    pub(crate) fn profile_provider(&self, profile: Option<&str>) -> Result<ProviderId> {
+        Ok(self.profiles.resolve(profile)?.1.provider)
+    }
+
+    /// Resolve manual controls against the destination child's catalog.
+    pub(crate) async fn resolve_prompt_selection(
+        &self,
+        root: ProviderRequest,
+        mut selection: AgentSelection,
+        prompt: Option<&super::AgentPromptSelection>,
+    ) -> Result<AgentSelection> {
+        let Some(prompt) = prompt else { return Ok(selection) };
+        let catalog = self.catalog(selection.provider.clone(), root).await?;
+        fn explicit(value: Option<&String>) -> Option<&String> {
+            value.filter(|value| value.as_str() != "inherit")
+        }
+        let model = explicit(prompt.model.as_ref()).unwrap_or(&selection.model);
+        let model = if model == "default" {
+            catalog.models.iter().find(|candidate| candidate.is_default)
+        } else {
+            ensure!(
+                catalog.capability.model_selection || *model == selection.model,
+                "this child provider does not support model selection"
+            );
+            catalog.models.iter().find(|candidate| candidate.id == *model)
+        }
+        .context("the selected child model is unavailable")?;
+        let changed = model.id != selection.model;
+        let effort = explicit(prompt.effort.as_ref())
+            .map(String::as_str)
+            .or_else(|| (!changed).then_some(selection.reasoning_effort.as_str()))
+            .unwrap_or("default");
+        let context = explicit(prompt.context_window.as_ref())
+            .or_else(|| (!changed).then_some(selection.context_window.as_ref()).flatten())
+            .filter(|value| value.as_str() != "default");
+        let tier = explicit(prompt.service_tier.as_ref())
+            .map(|tier| serde_json::from_value(serde_json::json!(tier)))
+            .transpose()?
+            .unwrap_or(selection.service_tier);
+        tier.validate(&catalog.capability)?;
+        tier.validate_model(model)?;
+        ensure!(
+            effort == "default" || model.reasoning.iter().any(|candidate| candidate == effort),
+            "the selected thinking level is unavailable for this child model"
+        );
+        ensure!(
+            context.is_none_or(|context| model.context_window.iter().any(|tier| &tier.id == context)),
+            "the selected context window is unavailable for this child model"
+        );
+        selection.reasoning_effort = if effort == "default" {
+            model.default_reasoning.clone().unwrap_or_else(|| effort.to_owned())
+        } else {
+            effort.to_owned()
+        };
+        selection.context_window = context.cloned().or_else(|| model.default_context_window.clone());
+        selection.model.clone_from(&model.id);
+        selection.service_tier = tier;
+        Ok(selection)
+    }
+
     pub fn new(
         root: ProviderLaunch,
         configured: HashMap<ProviderId, ProviderLaunch>,
@@ -262,8 +323,10 @@ impl AgentProviderFactory {
         spawn: &SpawnAgentRequest,
         provider: &Provider,
         point: Option<AgentForkPoint>,
+        prompt: Option<&super::AgentPromptSelection>,
     ) -> Result<PreparedAgentSpawn> {
         let selection = self.resolve(&root, root_provider, spawn).await?;
+        let selection = self.resolve_prompt_selection(root.clone(), selection, prompt).await?;
         if !spawn.fork {
             return Ok(PreparedAgentSpawn::fresh(selection));
         }

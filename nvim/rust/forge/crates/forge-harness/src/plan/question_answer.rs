@@ -99,6 +99,7 @@ enum AnswerReceipt {
 }
 
 /// Retain one validated answer and the exact old receipt representation for safe retries.
+#[derive(Clone)]
 pub(crate) struct PlanQuestionAnswerRequest {
     request: RawPlanQuestionAnswer,
     receipt: Value,
@@ -161,6 +162,52 @@ impl PlanQuestionAnswerRequest {
     /// Get the normalized user response, including explicit skipping.
     pub(crate) fn response(&self) -> &PlanQuestionResponse {
         &self.request.response
+    }
+
+    /// Check whether the answer includes explicit source selections.
+    pub(crate) fn needs_prompt_preparation(&self) -> bool {
+        !self.request.attachments.is_empty() || self.authored_text().is_some_and(|text| matches!(
+            crate::provider::parse_user_input(text), forge_provider_api::PromptInput::Skill { .. }
+        ))
+    }
+
+    fn authored_text(&self) -> Option<&str> {
+        match &self.request.response {
+            PlanQuestionResponse::Other { text } => Some(text),
+            PlanQuestionResponse::Selected { feedback, .. } => feedback.as_deref(),
+            PlanQuestionResponse::Skipped => None,
+        }
+    }
+
+    /// Render source selections into the committed response, leaving the receipt intact.
+    pub(crate) fn prepare_prompt(
+        &mut self,
+        data_root: &std::path::Path,
+        workspace: &str,
+        session_id: &str,
+        provider: &str,
+    ) -> Result<(), PlanQuestionAnswerError> {
+        let text = match &mut self.request.response {
+            PlanQuestionResponse::Other { text } => text,
+            PlanQuestionResponse::Selected { feedback: Some(text), .. } if !text.trim().is_empty() => text,
+            _ => return Err(PlanQuestionAnswerError::InvalidAnswer(anyhow::anyhow!(
+                "only freeform question replies accept attachments"
+            ))),
+        };
+        *text = crate::skill::expand_text_prompt(data_root, workspace, session_id, provider, text)
+            .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
+        let references = crate::attachment::render_source_references(
+            std::path::Path::new(workspace),
+            std::mem::take(&mut self.request.attachments),
+        )
+        .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
+        if !references.is_empty() {
+            if !text.trim().is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&references);
+        }
+        Ok(())
     }
 
     /// Get the optional writer-local answer sequence used to reject late answers.
@@ -273,17 +320,19 @@ struct AnswerCommitFields<'answer> {
     active_elicitation: &'answer ActiveElicitation,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RawPlanQuestionAnswer {
     operation_id: String,
     target: RawQuestionTarget,
     question_id: String,
     response: PlanQuestionResponse,
     #[serde(default)]
+    attachments: Vec<crate::attachment::AttachmentSelection>,
+    #[serde(default)]
     answer_order: Option<(String, u64)>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RawQuestionTarget {
     owner: PlanQuestionOwner,
     id: String,

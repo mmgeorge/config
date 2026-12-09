@@ -1566,6 +1566,7 @@ impl HarnessBroker {
         transaction.failure_child_collection = true;
         let request = OwnedAgentRequest {
             request: crate::agent::AgentRequest {
+                selection: None,
                 operation_id: format!("{parent_exchange_id}:failure-collect-children"),
                 source: crate::agent::AgentSource::User,
                 operation: crate::agent::AgentOperation::InterruptAll,

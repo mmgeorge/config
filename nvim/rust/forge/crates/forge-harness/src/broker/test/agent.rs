@@ -33,6 +33,7 @@ fn admitted_request_fixture(
         .context("fixture agent has no task")?;
     coordinator.retain(agent.clone(), task)?;
     let operation = crate::agent::AgentRequest {
+        selection: None,
         operation_id: "request-fixture".into(),
         source: crate::agent::AgentSource::User,
         operation: crate::agent::AgentOperation::Followup {
@@ -65,6 +66,7 @@ async fn query_child(
     broker
         .handle_agent_request(
             crate::agent::AgentRequest {
+                selection: None,
                 operation_id: Uuid::new_v4().to_string(),
                 source: crate::agent::AgentSource::User,
                 operation,
@@ -444,6 +446,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
             text: "Inspect".into(),
         };
         let request = crate::agent::AgentRequest {
+            selection: None,
             operation_id: name.into(),
             source: crate::agent::AgentSource::User,
             operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
@@ -546,6 +549,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
     let message = broker
         .handle_agent_request(
             crate::agent::AgentRequest {
+                selection: None,
                 operation_id: "steering-race".into(),
                 source: crate::agent::AgentSource::User,
                 operation: crate::agent::AgentOperation::Message {
@@ -604,6 +608,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         Some("Child final response")
     );
     let request = crate::agent::AgentRequest {
+        selection: None,
         operation_id: "followup-event-test".into(),
         source: crate::agent::AgentSource::User,
         operation: crate::agent::AgentOperation::Followup {
@@ -1206,6 +1211,7 @@ pub(super) fn admit_model_task(
     operation: crate::agent::AgentOperation,
 ) -> Result<crate::agent::AgentWork> {
     let request = crate::agent::AgentRequest {
+        selection: None,
         operation_id: Uuid::new_v4().to_string(),
         source: crate::agent::AgentSource::Model,
         operation: operation.clone(),
@@ -1442,6 +1448,7 @@ async fn stopped_child_retry_rejects_without_blocking_parent_save() -> Result<()
         let retry = broker
             .handle_agent_request(
                 crate::agent::AgentRequest {
+                    selection: None,
                     operation_id: "model-retry".into(),
                     source: crate::agent::AgentSource::Model,
                     operation: crate::agent::AgentOperation::Followup {
@@ -1611,6 +1618,7 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
     let interrupted = broker
         .handle_agent_request(
             crate::agent::AgentRequest {
+                selection: None,
                 operation_id: "interrupt-all".into(),
                 source: crate::agent::AgentSource::User,
                 operation: crate::agent::AgentOperation::InterruptAll,
@@ -2098,6 +2106,7 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
     let delegation_before = parent.node_list.len();
 
     let request = crate::agent::AgentRequest {
+        selection: None,
         operation_id: "stale-grant".into(),
         source: crate::agent::AgentSource::User,
         operation: crate::agent::AgentOperation::Followup {
@@ -2409,6 +2418,7 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
         text: "Inspect".into(),
     };
     let request = crate::agent::AgentRequest {
+        selection: None,
         operation_id: "queued-spawn".into(),
         source: crate::agent::AgentSource::Model,
         operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
@@ -2456,6 +2466,7 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
     broker
         .handle_agent_request(
             crate::agent::AgentRequest {
+                selection: None,
                 operation_id: "cancel:collect-children".into(),
                 source: crate::agent::AgentSource::User,
                 operation: crate::agent::AgentOperation::InterruptAll,
@@ -2786,6 +2797,7 @@ async fn run_parent_with_user_cancelled_child(
                     coordinator
                         .sender()
                         .request(crate::agent::AgentRequest {
+                            selection: None,
                             operation_id: "user-interrupt-children".into(),
                             source: crate::agent::AgentSource::User,
                             operation,
@@ -3406,6 +3418,7 @@ async fn child_backlog_publishes_the_agent_snapshot_once_it_drains() -> Result<(
     sender
         .send(crate::agent::AgentCommand::Request {
             request: Box::new(crate::agent::AgentRequest {
+                selection: None,
                 operation_id: "list".into(),
                 source: crate::agent::AgentSource::User,
                 operation: crate::agent::AgentOperation::List { prefix: None },
@@ -3513,6 +3526,7 @@ async fn a_manual_followup_names_its_admission_exchange() -> Result<()> {
     let _ = broker
         .handle_agent_request(
             crate::agent::AgentRequest {
+                selection: None,
                 operation_id: "manual-followup".into(),
                 source: crate::agent::AgentSource::User,
                 operation: crate::agent::AgentOperation::Followup {

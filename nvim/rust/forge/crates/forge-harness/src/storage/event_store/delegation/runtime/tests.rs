@@ -52,7 +52,7 @@ fn nested_assignment_restores_under_its_coordinating_fork() -> Result<()> {
         source: AgentSource::Model,
         instruction: "Inspect the changes",
     })
-    .admit(&transaction, 2)?
+    .admit(&transaction, 2, None)?
     else {
         anyhow::bail!("fresh nested assignment was replayed");
     };

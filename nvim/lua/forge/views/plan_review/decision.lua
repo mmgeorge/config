@@ -1,14 +1,17 @@
 local M = {}
 local popup = require("forge.infra.popup_window")
+local prompt = require("forge.shared.prompt")
 local settle_namespace = vim.api.nvim_create_namespace("ForgePlanDecisionSettle")
 
 ---@class ForgePlanDecisionOptions
 ---@field title string
 ---@field parent_win integer
+---@field harness ForgeHarnessPresentationState
+---@field draft? ForgePromptDraft
 
 ---Collect an optional review comment and complete once, restoring focus on submit or cancellation.
 ---@param options ForgePlanDecisionOptions
----@param callback fun(comment: string?) Nil cancels the decision, while an empty string submits it.
+---@param callback fun(draft: ForgePromptDraft?) Nil cancels the decision. An empty draft submits it.
 ---@return integer window
 function M.open(options, callback)
   local buffer, window = popup.open({
@@ -19,6 +22,14 @@ function M.open(options, callback)
     wrap = true,
     linebreak = true,
   })
+  local editor = prompt.attach(buffer, { kind = "main", session = options.harness, window = window,
+    parent = options.parent_win, is_current = function()
+      return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
+    end })
+  if options.draft then
+    vim.api.nvim_buf_set_lines(buffer, 0, -1, false, vim.split(options.draft.text, "\n", { plain = true }))
+    require("forge.views.harness.attachment").restore(buffer, options.draft.attachments, options.draft.placement)
+  end
   vim.wo[window].winbar = "Enter / Ctrl-S submit · Esc cancel"
   local finished = false
   local parent_closed
@@ -53,7 +64,10 @@ function M.open(options, callback)
   end
   local function submit()
     if finished then return end
-    complete(table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n"))
+    if prompt.dispatch_command(editor) then return end
+    prompt.submit(editor, function(draft)
+      if vim.api.nvim_get_current_win() == window then complete(draft) end
+    end)
   end
   local function cancel() complete(nil) end
   for _, key in ipairs({ "<CR>", "<C-s>" }) do

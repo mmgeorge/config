@@ -14,11 +14,12 @@ local picker_state = require("forge.views.picker.state")
 local picker_window = require("forge.views.picker.window")
 local page_navigation = require("forge.views.picker.page_navigation")
 local field_input = require("forge.views.picker.field_input")
+local prompt = require("forge.shared.prompt")
+local attachment = require("forge.views.harness.attachment")
 
 local active = nil
 local install_action_keymaps
 local render_view
-local resize_group = vim.api.nvim_create_augroup("ForgePickerLayout", { clear = true })
 
 -- A picker that takes focus by itself, such as a permission review or a question, can open while
 -- the user is typing, and the next letters or Enter would then pick a decision the user never saw.
@@ -361,17 +362,25 @@ local function preserve_mapping(instance, buf, key)
   }
 end
 
-local function save_input_draft(instance, page, text)
-  instance.state.draft_by_page[page.id] = text
+local function save_input_draft(instance, page, draft)
+  instance.state.draft_by_page[page.id] = draft
   if instance.spec.save_input_draft then
     local option = picker_state.selected_option(instance.state, instance.spec)
-    instance.spec.save_input_draft(page.id, instance.input_kind or "feedback", text, option)
+    instance.spec.save_input_draft(page.id, instance.input_kind or "feedback", draft, option)
   end
+end
+
+local function capture_input(instance)
+  if not instance.input_buf then return nil end
+  local editor = prompt.get(instance.input_buf)
+  if editor and prompt.current(editor) then return attachment.capture(instance.input_buf) end
+  if not editor then return input.text(instance.input_buf) end
 end
 
 local function close_input(instance)
   if instance.input_buf and vim.api.nvim_buf_is_valid(instance.input_buf) then
-    save_input_draft(instance, picker_state.page(instance.state, instance.spec), input.text(instance.input_buf))
+    local draft = capture_input(instance)
+    if draft ~= nil then save_input_draft(instance, picker_state.page(instance.state, instance.spec), draft) end
   end
   popup_window.close(instance.input_win, false)
   instance.input_buf = nil
@@ -590,15 +599,25 @@ end
 local function submit_input(instance)
   local page = picker_state.page(instance.state, instance.spec)
   local option = picker_state.selected_option(instance.state, instance.spec)
-  local text = input.text(instance.input_buf)
+  if not option then return end
   local kind = instance.input_kind
   if page.question_input and kind ~= "ask" then kind = option.input_kind or "feedback" end
-  if (kind == "other" or kind == "ask") and text == "" then
-    notifications.warn("Enter a value before submitting this option.", "Picker")
-    return
+  local function submit(draft)
+    if active ~= instance or picker_state.page(instance.state, instance.spec).id ~= page.id
+      or picker_state.selected_option(instance.state, instance.spec) ~= option then return end
+    local text = type(draft) == "table" and draft.text or draft
+    local authored = type(draft) == "table" and draft or nil
+    if (kind == "other" or kind == "ask") and vim.trim(text) == "" and not (authored and #authored.attachments > 0) then
+      notifications.warn("Enter a value before submitting this option.", "Picker")
+      return
+    end
+    save_input_draft(instance, page, draft)
+    finish(instance, { page = page, option = option, text = text, draft = authored, input_kind = kind })
   end
-  save_input_draft(instance, page, text)
-  finish(instance, { page = page, option = option, text = text, input_kind = kind })
+  local editor = prompt.get(instance.input_buf)
+  if not editor then submit(input.text(instance.input_buf)) return end
+  if vim.api.nvim_get_current_buf() == editor.buffer and prompt.dispatch_command(editor) then return end
+  prompt.submit(editor, submit)
 end
 
 local function set_picker_cursor_hidden(instance, hidden)
@@ -668,9 +687,16 @@ local function open_input(instance, kind)
   local draft
   if instance.spec.read_input_draft then draft = instance.spec.read_input_draft(page.id, kind or "feedback")
   elseif page.question_input then
-    draft = instance.state.draft_by_page[page.id] or (kind == "ask" and option.ask_draft or option.answer_draft)
+    draft = instance.state.draft_by_page[page.id] or (option and (kind == "ask" and option.ask_draft or option.answer_draft))
   else draft = instance.state.draft_by_page[page.id] end
-  instance.input_buf, instance.input_win = input.open(instance.win, instance.frame, draft or "", instance.origin)
+  local target = page.prompt_target
+  instance.input_buf, instance.input_win = input.open(instance.win, instance.frame,
+    type(draft) == "table" and draft.text or draft or "", instance.origin)
+  if target then
+    target.window, target.parent = instance.input_win, instance.win
+    prompt.attach(instance.input_buf, target)
+    if type(draft) == "table" then attachment.restore(instance.input_buf, draft.attachments, draft.placement) end
+  end
   local function return_to_options()
     if page.question_input and input.text(instance.input_buf) == "" then close_input(instance) end
     focus_picker(instance)
@@ -808,7 +834,7 @@ local function confirm(instance, with_feedback)
   if page.selection_mode == "multiple" and option.action ~= "submit" then
     picker_state.toggle_selected(instance.state, instance.spec)
     render_view(instance)
-  elseif page.question_input and instance.input_kind and not with_feedback then
+  elseif instance.input_kind and not with_feedback and (page.question_input or page.prompt_target) then
     if valid_window(instance.input_win) then submit_input(instance)
     else open_input(instance, instance.input_kind) end
   elseif option.input_kind then
@@ -1095,6 +1121,50 @@ end
 
 ---@type ForgePopupOrigin? Where a picker opened by `Picker.present_from` returns when it closes.
 local presentation_origin = nil
+local presentation_prompt
+
+---Use the live picker editor when the prompt belongs to this picker.
+---@param buffer integer
+---@param present fun()
+function Picker.present_from_prompt(buffer, present)
+  local origin = {
+    win = vim.fn.bufwinid(buffer),
+    mode = vim.api.nvim_get_current_buf() == buffer and vim.fn.mode(1) or "n",
+  }
+  local previous = presentation_prompt
+  presentation_prompt = buffer
+  local presented, failure = pcall(Picker.present_from, origin, present)
+  presentation_prompt = previous
+  if not presented then error(failure, 0) end
+end
+
+local function hide_picker(instance, hidden)
+  for _, window in pairs({ instance.win, instance.input_win, instance.search_win, instance.help_win }) do
+    if valid_window(window) then vim.api.nvim_win_set_config(window, { hide = hidden }) end
+  end
+end
+
+local function suspend_prompt_picker(instance)
+  if not (presentation_prompt and presentation_prompt == instance.input_buf and valid_window(instance.input_win)) then return end
+  local editor = prompt.get(presentation_prompt)
+  if not editor or not prompt.current(editor) then return end
+  local parent = {
+    instance = instance,
+    current = prompt.capture_owner(editor),
+    origin = presentation_origin,
+  }
+  active = nil
+  if input_settle and input_settle.instance == instance then
+    input_settle = nil
+    instance.settling = false
+  end
+  clear_modal_keymaps(instance)
+  set_picker_cursor_hidden(instance, false)
+  vim.cmd("stopinsert")
+  if valid_window(instance.origin.win) then vim.api.nvim_set_current_win(instance.origin.win) end
+  hide_picker(instance, true)
+  return parent
+end
 
 ---Run `present`, and make a picker it opens return to `origin` when it closes, instead of to the
 ---window and mode at its open. A popup that waited while the user typed opens only after they
@@ -1114,7 +1184,9 @@ function Picker.open(spec)
   -- A picker that replaces another, such as the next step of a chain opened from a confirm
   -- callback, returns to where the chain began. The replaced picker's own restoration has only
   -- scheduled its Insert mode by now, so a fresh capture would record Normal mode.
-  local replaced_origin = active and active.origin
+  local previous = active
+  local parent = previous and (suspend_prompt_picker(previous) or previous.parent)
+  local replaced_origin = previous and previous.origin
   if active then active.replaced = true end
   Picker.close(true)
   spec.host = spec.host or {}
@@ -1139,6 +1211,7 @@ function Picker.open(spec)
     guicursor = vim.o.guicursor,
     mapping_list = {},
     input_visible = false,
+    parent = parent,
   }
   instance.buf, instance.win = picker_window.open(spec.host, width, height, title_chunks(instance, width), origin,
     spec.placement or (spec.size_ratio and "center" or nil))
@@ -1151,7 +1224,8 @@ function Picker.open(spec)
   update_deadline_timer(instance)
   render_view(instance)
   install_keymaps(instance)
-  vim.api.nvim_clear_autocmds({ group = resize_group })
+  local resize_group = vim.api.nvim_create_augroup("ForgePickerLayout" .. instance.buf, { clear = true })
+  instance.resize_group = resize_group
   vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, {
     group = resize_group,
     callback = function()
@@ -1219,10 +1293,16 @@ function Picker.update(spec)
   local next_page = picker_state.page(next_state, spec)
   local next_option = picker_state.selected_option(next_state, spec)
   local next_option_id = next_option and (next_option.id or next_option.value)
+  local editor = active.input_buf and prompt.get(active.input_buf)
+  local retired_prompt = editor and not prompt.current(editor)
   local retained_input = spec.preserve_input and valid_window(active.input_win)
+    and not retired_prompt
     and spec.owner == active.spec.owner and next_page.id == previous_page_id and next_page.allow_input
     and next_option_id ~= nil and tostring(next_option_id) == snapshot.selected_option_id_by_page[previous_page_id]
-  if not retained_input then close_input(active) end
+  if not retained_input then
+    close_input(active)
+    if retired_prompt then next_state.draft_by_page[previous_page_id] = nil end
+  end
   clear_modal_keymaps(active)
   active.spec = spec
   update_deadline_timer(active)
@@ -1293,15 +1373,29 @@ function Picker.close(notify, reason)
   end
   set_picker_cursor_hidden(instance, false)
   active = nil
-  vim.api.nvim_clear_autocmds({ group = resize_group })
+  vim.api.nvim_del_augroup_by_id(instance.resize_group)
   clear_modal_keymaps(instance)
   close_field_editor(instance)
   popup_window.close(instance.help_win, false)
   close_input(instance)
   close_search(instance)
-  popup_window.close(instance.win)
+  popup_window.close(instance.win, not (instance.parent and not instance.replaced))
   if instance.spec.on_dispose then instance.spec.on_dispose() end
   if notify ~= false and instance.spec.on_close then instance.spec.on_close(resume, reason or "programmatic") end
+  local parent = instance.parent
+  if parent and not instance.replaced and not active then
+    active = parent.instance
+    if parent.current() and valid_window(active.win) and valid_window(parent.origin.win) then
+      hide_picker(active, false)
+      render_view(active)
+      install_keymaps(active)
+      popup_window.restore_origin(parent.origin)
+    else
+      Picker.close(true, "programmatic")
+    end
+  elseif parent and not instance.replaced and active and not active.parent then
+    active.parent = parent
+  end
   if not active and #idle_waiter_list > 0 then
     local waiter_list = idle_waiter_list
     idle_waiter_list = {}
@@ -1325,8 +1419,9 @@ function Picker.capture_state()
   local snapshot = picker_state.capture(active.state, active.spec)
   local page = picker_state.page(active.state, active.spec)
   if valid_window(active.input_win) then
-    snapshot.draft_by_page[page.id] = input.text(active.input_buf)
-    save_input_draft(active, page, snapshot.draft_by_page[page.id])
+    local draft = capture_input(active)
+    snapshot.draft_by_page[page.id] = draft
+    if draft ~= nil then save_input_draft(active, page, draft) end
   end
   if valid_window(active.search_win) then snapshot.query_by_page[page.id] = search_input.text(active.search_buf) end
   return snapshot

@@ -1567,7 +1567,7 @@ mod tests {
             source: AgentSource::Model,
             instruction: "Inspect the patch",
         }
-        .admit(&transaction, 5)?) else {
+        .admit(&transaction, 5, None)?) else {
             anyhow::bail!("fresh assignment replayed");
         };
         let introduction: i64 = transaction.query_row(

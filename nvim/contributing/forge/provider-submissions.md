@@ -30,7 +30,12 @@ Live turn replacement uses the owning typed request and its selected input. An e
 
 ## Attachments
 
-The composer stores ordered source paths separately from prompt text. Harness resolves relative paths against the owning workspace and saves absolute paths with the authored prompt. Send and Retry resolve each current source path. Providers that require inline content read the file at handoff. A missing or unreadable source leaves an editable failed draft in the live queue, and recall still shows its authored path.
+Prompt editors capture ordered source paths separately from authored text. Harness resolves relative paths against the destination workspace and saves absolute paths with the authored prompt or owning review annotation. Send and Retry resolve each current source path. Providers that require inline content read the file at handoff. Text-based question, feedback, and child delivery can include escaped source references in the owning message. When a source is unavailable, the owning operation reports its path.
+
+Parse a leading skill selector from the authored body before adding source excerpts
+or other generated context. Ordinary requests and Ask use the provider's existing
+skill dispatch. A review or reply that combines authored entries preserves each
+entry's skill instruction in the context sent to its destination.
 
 ## Add a provider
 

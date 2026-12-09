@@ -13,6 +13,7 @@ async fn answer(
         .change(crate::exchange::QuestionChange::user(
             crate::question::QuestionCommand {
                 operation_id: message.into(),
+                attachments: Vec::new(),
                 question_id: question.clone(),
                 revision: 1,
                 action: crate::question::QuestionAction::Answer {

@@ -25,6 +25,7 @@ function FileSource:get_trigger_characters()
 end
 
 function FileSource:enabled()
+  if not require("forge.shared.prompt").get(vim.api.nvim_get_current_buf()) then return false end
   local prefix = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
   return prefix:match("@[^%s@]*$") ~= nil
 end
@@ -43,8 +44,8 @@ end
 
 ---@param query string
 ---@return { root: string, prefix: string, query: string, shallow: boolean }?
-local function search_scope(query, skip)
-  local root, depth = launch_root, 0
+local function search_scope(root, query, skip)
+  local depth = 0
   while query:sub(depth * 3 + 1, depth * 3 + 3) == "../" do
     root = vim.fs.dirname(root) or root
     depth = depth + 1
@@ -70,7 +71,10 @@ function FileSource:get_completions(context, callback)
     callback({ items = items, is_incomplete_backward = true, is_incomplete_forward = true })
   end
   if not start then finish({}) return end
-  local scope = search_scope((query:gsub("\\", "/")), self.skip)
+  local prompt = require("forge.shared.prompt")
+  local editor = prompt.get(context.bufnr)
+  local owns_prompt = editor and prompt.capture_owner(editor)
+  local scope = search_scope(editor and prompt.workspace(editor) or launch_root, (query:gsub("\\", "/")), self.skip)
   if not scope then finish({}) return end
   local limit = self.menu_limit or require("blink.cmp.config").completion.list.max_items
   local index = self.index
@@ -88,7 +92,7 @@ function FileSource:get_completions(context, callback)
   end
   self.cancel = cancel
   local function current()
-    return not cancelled and context.bufnr == vim.api.nvim_get_current_buf()
+    return not cancelled and context.bufnr == vim.api.nvim_get_current_buf() and (not owns_prompt or owns_prompt())
   end
   local function fail(message)
     vim.notify("Forge @ completion: " .. message, vim.log.levels.ERROR)

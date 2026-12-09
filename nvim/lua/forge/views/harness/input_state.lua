@@ -35,6 +35,7 @@ local command = require("forge.command")
 ---@field text string Draft the user saved, as the composer showed it.
 ---@field revision? integer Message revision the commit edits; the host publishes the edit at a
 ---  later revision. Unset while the commit waits for the edit's reservations.
+---@field draft? ForgePromptDraft Submitted text, paths, and live attachment positions.
 
 local function index_of(entries, id)
   for index, entry in ipairs(entries) do if entry.id == id then return index end end
@@ -54,11 +55,19 @@ function M.is_current(state)
 end
 
 -- Preserve display identity for editor-owned drafts without mutating the host projection.
-local function display_entry(input, entry)
+local function display_entry(input, entry, saved)
   local target = input.entry_by_id[entry.id] or {}
   input.entry_by_id[entry.id] = target
+  local placement = entry.placement
+  for _, candidate in ipairs({ target, saved and saved.draft }) do
+    if candidate.placement and entry.text == candidate.text
+      and vim.deep_equal(entry.attachments or {}, candidate.attachments or {}) then
+      placement = candidate.placement
+    end
+  end
   for key in pairs(target) do target[key] = nil end
   for key, value in pairs(entry) do if value ~= vim.NIL then target[key] = value end end
+  target.placement = placement
   return target
 end
 
@@ -81,11 +90,13 @@ local function render(state)
   local queue, steering, handoff, submitting, retained, known = {}, {}, {}, {}, {}, {}
   local function place(entry, destination)
     local saved = input.saved_edit[entry.id]
+    local committed
     if saved and saved.revision and (entry.revision or 0) > saved.revision then
-      input.saved_edit[entry.id], saved = nil, nil
+      committed, input.saved_edit[entry.id] = saved, nil
+      saved = nil
     end
     if destination then
-      local displayed = display_entry(input, entry)
+      local displayed = display_entry(input, entry, committed)
       displayed.saved_text = saved and saved.text
       destination[#destination + 1] = displayed
     end
@@ -178,6 +189,27 @@ function M.receive(state, update)
   project(state, input, update)
 end
 
+---Remember live positions before Stop can replace the original entries with recovery copies.
+function M.capture_stop_drafts(state, operation_id)
+  local input = state.input
+  if not input then return function() end end
+  local original = vim.tbl_extend("force", {}, input.entry_by_id)
+  return function(drafts, ids)
+    if state.input ~= input then return end
+    local prefix = ("stop-draft:%d:%s:"):format(#operation_id, operation_id)
+    for index, draft in ipairs(drafts) do
+      local id = ids[index] and ids[index].id
+      if type(id) == "string" and vim.startswith(id, prefix) then
+        local source_id = id:sub(#prefix + 1)
+        local entry = input.entry_by_id[source_id] or original[source_id]
+        if entry and entry.text == draft.text and vim.deep_equal(entry.attachments or {}, draft.attachments or {}) then
+          draft.placement = entry.placement
+        end
+      end
+    end
+  end
+end
+
 ---Release one removal mark; a message whose removal did not happen is drawn again.
 ---@param state table
 ---@param input ForgeInputViewState
@@ -250,7 +282,8 @@ end
 ---@param callback? fun(failure: string?, detail: table?)
 ---@param target? table
 ---@param restore? fun(check_only?: boolean): boolean Returns a rejected submission's text to the composer when it is free.
-function M.perform(state, action, callback, target, restore)
+---@param placement? ForgeAttachmentPlacement[]
+function M.perform(state, action, callback, target, restore, placement)
   local input = state.input
   local id = command.identity()
   local draft
@@ -258,6 +291,7 @@ function M.perform(state, action, callback, target, restore)
   if action.kind == "submit" then
     if state.prompt_recall then history_settled = require("forge.views.harness.prompt_history").track_admission(state) end
     draft = vim.deepcopy(action.message)
+    draft.placement = placement
     draft.local_only, draft.draft_state = true, "pending"
     draft.submission_target = target and vim.deepcopy(target)
     input.drafts[#input.drafts + 1] = draft
@@ -269,7 +303,7 @@ function M.perform(state, action, callback, target, restore)
   for _, edit in ipairs(action.kind == "commit" and action.edits or {}) do
     committing[#committing + 1] = edit.id
     input.committing[edit.id] = (input.committing[edit.id] or 0) + 1
-    if edit.text == "" and not edit.config then removing[#removing + 1] = edit.id end
+    if edit.text == "" and not edit.config and #(edit.attachments or {}) == 0 then removing[#removing + 1] = edit.id end
   end
   if action.kind == "remove" then removing[#removing + 1] = action.id end
   for _, removed_id in ipairs(removing) do input.removing[removed_id] = (input.removing[removed_id] or 0) + 1 end
@@ -371,8 +405,9 @@ end
 ---@param id string
 ---@param text string
 ---@param revision? integer
-function M.hold_saved_edit(state, id, text, revision)
-  state.input.saved_edit[id] = { text = text, revision = revision }
+---@param draft? ForgePromptDraft
+function M.hold_saved_edit(state, id, text, revision, draft)
+  state.input.saved_edit[id] = { text = text, revision = revision, draft = draft }
   render(state)
 end
 
@@ -435,7 +470,7 @@ function M.retry(state, entry)
   local input = state.input
   M.perform(state, { kind = "submit", message = message }, function(failure)
     if not failure and state.input == input and input.suspended then M.resume(state) end
-  end, entry.submission_target)
+  end, entry.submission_target, nil, entry.placement)
 end
 
 ---Resume delivery of a queue an interrupt paused, keeping its order.
@@ -479,10 +514,11 @@ end
 ---composer is still free.
 ---@param restore? fun(check_only?: boolean): boolean
 ---@param authored? ForgePromptDraft Exact composer draft when indexed delivery differs from it.
-function M.submit(state, text, attachments, intent, config, callback, restore, target, authored)
+---@param placement? ForgeAttachmentPlacement[]
+function M.submit(state, text, attachments, intent, config, callback, restore, target, authored, placement)
   local message = { id = command.identity(), text = text, attachments = attachments,
     purpose = { kind = "user" }, config = config, intent = intent, authored = state.prompt_recall and authored or nil }
-  M.perform(state, { kind = "submit", message = message }, callback, target, restore)
+  M.perform(state, { kind = "submit", message = message }, callback, target, restore, placement)
   return message.id
 end
 

@@ -1503,4 +1503,76 @@ T["popup_parity"] = function()
   assert(not vim.bo[replica.buffer].modifiable, "non-Issues status rows became editable")
 end
 
+T["prompt_picker_restores_active_draft"] = function()
+  local picker = require("forge.views.picker")
+  local prompt = require("forge.shared.prompt")
+  local attachment = require("forge.views.harness.attachment")
+  local window = vim.api.nvim_get_current_win()
+  local host = { control_win = window, window_list = { window } }
+  MiniTest.finally(function()
+    pcall(function()
+      while picker.is_open() do picker.close(false) end
+    end)
+  end)
+  local submitted
+  for _, kind in ipairs({ "answer", "assignment", "message" }) do
+    local current = true
+    local target = kind == "assignment" and { kind = "profile", provider = "mock", workspace = vim.fn.getcwd() }
+      or { kind = "turn", session_id = "session", turn_id = kind, workspace = vim.fn.getcwd() }
+    target.is_current = function() return current end
+    picker.open({
+      owner = kind, host = host, initial_page = 2, initial_input_kind = "other",
+      page_list = {
+        { id = "first", option_list = { { id = "first", label = "First" } } },
+        { id = "draft", allow_input = true, prompt_target = target, selected_index = 2,
+          option_list = { { id = "first", label = "First" }, { id = "write", label = "Write", input_kind = "other" } } },
+      },
+      on_confirm = function(result) submitted = result.draft return false end,
+    })
+    local parent = picker._state_for_test()
+    local editor = prompt.get(parent.input_buf)
+    vim.cmd("stopinsert")
+    vim.api.nvim_buf_set_lines(editor.buffer, 0, -1, false, { "Authored " .. kind })
+    local path = vim.fs.joinpath(vim.fn.getcwd(), "reference.png")
+    attachment.insert(editor.buffer, { path }, { { offset = 2 } })
+    vim.api.nvim_win_set_cursor(parent.input_win, { 1, 3 })
+    local draft = attachment.capture(editor.buffer)
+    eq(draft.text, "Authored " .. kind)
+    eq(draft.attachments, { path })
+    local function open_choices()
+      prompt.open_picker(editor, function()
+        picker.open({ owner = "choices", host = host, page_list = {
+          { id = "choice", option_list = { { id = "model", label = "Model" } } },
+        } })
+      end)
+      eq(picker.is_open("choices"), true)
+    end
+    local function check_restored()
+      eq(picker._state_for_test() == parent, true)
+      eq(picker.capture_state().page_id, "draft")
+      eq(picker.capture_state().selected_option_id_by_page.draft, "write")
+      eq(vim.api.nvim_get_current_win(), parent.input_win)
+      eq(vim.api.nvim_win_get_cursor(parent.input_win), { 1, 3 })
+      eq(vim.fn.mode(1), "n")
+      eq(attachment.capture(editor.buffer), draft)
+    end
+    open_choices()
+    picker.close(true, "user")
+    check_restored()
+    open_choices()
+    keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+    check_restored()
+    local submit_key = require("forge.shared.keymaps").view_keys_for("picker", "submit_input")[1]
+    keymap.invoke(submit_key, { buffer = editor.buffer })
+    wait_until(function() return submitted ~= nil end, "the restored picker did not publish its draft")
+    eq(submitted, draft)
+    submitted = nil
+    open_choices()
+    current = false
+    picker.close(true, "user")
+    eq(picker.is_open(), false)
+    eq(vim.api.nvim_buf_is_valid(editor.buffer), false)
+  end
+end
+
 return T

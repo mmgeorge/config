@@ -84,6 +84,8 @@ impl SpawnAgentRequest {
 #[derive(Clone, Debug)]
 /// Identifies an authenticated operation independently of model-supplied arguments.
 pub struct AgentRequest {
+    /// Carry resolved controls from manual prompt admission to the child owner.
+    pub selection: Option<super::AgentPromptSelection>,
     pub operation_id: String,
     pub source: AgentSource,
     pub operation: AgentOperation,
@@ -595,9 +597,11 @@ impl AgentAdmission {
         } else {
             state.pending_launches.push_back(task.id.clone());
         }
-        state
-            .agent_by_id
-            .insert(admission.agent.id.clone(), admission.agent.clone());
+        let mut agent = admission.agent.clone();
+        if let Some(previous) = state.agent_by_id.get(&agent.id) {
+            agent.selection.clone_from(&previous.selection);
+        }
+        state.agent_by_id.insert(agent.id.clone(), agent);
         if let Some(assignment) = self.builtin_assignment.take() {
             state
                 .builtin_assignment_by_task
@@ -1202,9 +1206,26 @@ impl AgentCoordinator {
         parent_exchange_id: &str,
         now_ms: i64,
     ) -> Result<AgentAdmission> {
+        self.reserve_followup_with_selection(request, target, message, parent_exchange_id, now_ms, None)
+    }
+
+    /// Reserve one exact assignment using validated controls for its next invocation.
+    pub(crate) fn reserve_followup_with_selection(
+        &self,
+        request: &AgentRequest,
+        target: &str,
+        message: &str,
+        parent_exchange_id: &str,
+        now_ms: i64,
+        selection: Option<super::AgentSelection>,
+    ) -> Result<AgentAdmission> {
         validate_message(message)?;
         let mut state = self.state.lock().expect("agent state poisoned");
         let mut agent = resolve_agent(&state, &self.session_id, target)?.clone();
+        if let Some(selection) = selection {
+            ensure!(request.source == AgentSource::User, "only manual assignments select model settings");
+            agent.selection = Some(selection);
+        }
         let continuation_authorization = if request.source == AgentSource::User {
             match agent.continuation.clone() {
                 AgentContinuationPolicy::RequiresAuthorization { task_id } => {

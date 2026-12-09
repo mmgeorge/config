@@ -719,7 +719,7 @@ impl ExchangeDriver {
                         broker.prepare_review_question(&scope, &selection, &catalog)?;
                     let transaction = broker.begin_review_question_dispatch(
                         prompt,
-                        scope.question.body.clone(),
+                        scope.question.draft.clone(),
                         sink.clone(),
                     )?;
                     drop(broker);

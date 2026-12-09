@@ -181,6 +181,11 @@ impl HarnessBroker {
         catalog: &[crate::provider::ProviderModel],
     ) -> Result<(String, ReviewAnswerProgress)> {
         scope.check()?;
+        let attachments = crate::attachment::resolve_selections(
+            Path::new(&self.session.workspace),
+            scope.question.draft.attachments.clone(),
+        )?;
+        crate::attachment::validate_source_references(&attachments)?;
         self.apply_review_model(selection, catalog)?;
         scope.check()?;
         let progress = ReviewAnswerProgress {

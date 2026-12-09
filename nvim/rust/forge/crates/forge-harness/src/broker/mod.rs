@@ -1192,6 +1192,7 @@ pub(crate) enum ForegroundJob {
         root_provider: crate::provider::ProviderId,
         provider: Arc<Provider>,
         fork_point: Option<crate::agent::AgentForkPoint>,
+        followup: Option<crate::agent::AgentSelection>,
         builtin_assignment: Option<crate::agent::BuiltinAssignment>,
         request: OwnedAgentRequest,
     },
@@ -1640,20 +1641,25 @@ impl ForegroundJob {
                 root_provider,
                 provider,
                 fork_point,
+                followup,
                 builtin_assignment,
                 request,
             } => {
-                let crate::agent::AgentOperation::Spawn(spawn) = &request.request.operation else {
-                    unreachable!("child preparation jobs own a spawn request");
+                let prepared = match followup {
+                    Some(selection) => factory
+                        .resolve_prompt_selection(*root, selection, request.request.selection.as_ref())
+                        .await
+                        .map(crate::agent::PreparedAgentSpawn::fresh),
+                    None => {
+                        let crate::agent::AgentOperation::Spawn(spawn) = &request.request.operation else {
+                            unreachable!("child preparation jobs own an assignment request");
+                        };
+                        Box::pin(factory.prepare_spawn(
+                            *root, root_provider, spawn, &provider, fork_point,
+                            request.request.selection.as_ref(),
+                        )).await
+                    }
                 };
-                let prepared = Box::pin(factory.prepare_spawn(
-                    *root,
-                    root_provider,
-                    spawn,
-                    &provider,
-                    fork_point,
-                ))
-                .await;
                 Ok(ForegroundSignal::AgentSpawnPrepared {
                     request,
                     prepared: Box::new(prepared),
@@ -3105,9 +3111,10 @@ impl HarnessBroker {
             trace.clone(),
         )?;
         let plan_file = Arc::new(PlanFileStore::new(&data_root, &session.workspace).unwrap());
-        let questions = Arc::new(crate::question::QuestionController::open(
+        let questions = Arc::new(crate::question::QuestionController::open_for_workspace(
             &data_root,
             &session.id,
+            Path::new(&session.workspace),
         )?);
         let input = Arc::new(crate::input::SessionInputQueue::open(
             &data_root,
@@ -3862,6 +3869,7 @@ impl HarnessBroker {
                 let result = self
                     .handle_agent_request(
                         crate::agent::AgentRequest {
+                            selection: None,
                             operation_id: Uuid::new_v4().to_string(),
                             source: crate::agent::AgentSource::User,
                             operation,
@@ -4183,6 +4191,7 @@ impl HarnessBroker {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let spawn: crate::agent::SpawnAgentRequest = serde_json::from_value(params)?;
         let request = crate::agent::AgentRequest {
+            selection: None,
             operation_id,
             source: crate::agent::AgentSource::User,
             operation: crate::agent::AgentOperation::Spawn(spawn),
@@ -4252,11 +4261,19 @@ impl HarnessBroker {
         {
             let agent = self.agent_coordinator.resolve(&task.agent_id)?;
             let same_work = match &request.operation {
-                AgentOperation::Spawn(spawn) => spawn.matches_admission(&agent, &task),
+                AgentOperation::Spawn(spawn) => spawn.matches_admission(&agent, &task)
+                    && request.selection.as_ref().is_none_or(|prompt| {
+                        agent.selection.as_ref().is_some_and(|selection| prompt.matches(selection))
+                    }),
                 AgentOperation::Followup { target, message } => {
                     task.ordinal > 1
                         && task.message == *message
                         && self.agent_coordinator.resolve(target)?.id == agent.id
+                        && match &request.selection {
+                            Some(prompt) => self.store.managed_assignment_selection(&agent.id, &task.id)?
+                                .is_some_and(|selection| prompt.matches(&selection)),
+                            None => true,
+                        }
                 }
                 _ => false,
             };
@@ -4491,6 +4508,9 @@ impl HarnessBroker {
                         spawn,
                     )
                     .await?;
+                let selection = self.agent_provider_factory
+                    .resolve_prompt_selection(root, selection, request.selection.as_ref())
+                    .await?;
                 anyhow::ensure!(
                     request.source != AgentSource::Model || self.agent_coordinator.enabled(),
                     "model-facing subagent tools are disabled"
@@ -4511,13 +4531,26 @@ impl HarnessBroker {
                 self.agent_provider_factory
                     .profiles
                     .require_enabled(&agent.definition)?;
+                let selection = if request.selection.is_some() {
+                    let root = self.provider_request(
+                        ProviderInput::from_user_text(String::new()), PromptMode::Chat,
+                    )?;
+                    Some(self.agent_provider_factory.resolve_prompt_selection(
+                        root,
+                        agent.selection.context("managed child has no model settings")?,
+                        request.selection.as_ref(),
+                    ).await?)
+                } else {
+                    None
+                };
                 self.agent_coordinator
-                    .reserve_followup(
+                    .reserve_followup_with_selection(
                         &request,
                         target,
                         message,
                         &admitted_parent.id,
                         self.clock.now_ms(),
+                        selection,
                     )
                     .inspect_err(|error| {
                         self.trace_child_lifecycle_failure("child_admission", error);
@@ -4951,10 +4984,17 @@ impl HarnessBroker {
                     request.execution_owner = Some(self.managed_execution_owner(&owner));
                     request.harness_session_id = child.id;
                     request.workspace = child.workspace;
-                    request.model = child.model;
-                    request.effort = child.effort;
-                    request.context_window = child.context_window;
-                    request.service_tier = child.service_tier;
+                    if let Some(selection) = self.store.managed_assignment_selection(&request.harness_session_id, &admission.task.id)? {
+                        request.model = selection.model;
+                        request.effort = selection.reasoning_effort;
+                        request.context_window = selection.context_window;
+                        request.service_tier = selection.service_tier;
+                    } else {
+                        request.model = child.model;
+                        request.effort = child.effort;
+                        request.context_window = child.context_window;
+                        request.service_tier = child.service_tier;
+                    }
                     request.provider_session_id = child
                         .provider_session_id
                         .map(TryInto::try_into)
@@ -8245,11 +8285,19 @@ impl HarnessBroker {
             let replay = (|| {
                 let agent = self.agent_coordinator.resolve(&task.agent_id)?;
                 let same = match &owned.request.operation {
-                    AgentOperation::Spawn(spawn) => spawn.matches_admission(&agent, &task),
+                    AgentOperation::Spawn(spawn) => spawn.matches_admission(&agent, &task)
+                        && owned.request.selection.as_ref().is_none_or(|prompt| {
+                            agent.selection.as_ref().is_some_and(|selection| prompt.matches(selection))
+                        }),
                     AgentOperation::Followup { target, message } => {
                         task.ordinal > 1
                             && task.message == *message
                             && self.agent_coordinator.resolve(target)?.id == agent.id
+                            && match &owned.request.selection {
+                                Some(prompt) => self.store.managed_assignment_selection(&agent.id, &task.id)?
+                                    .is_some_and(|selection| prompt.matches(&selection)),
+                                None => true,
+                            }
                     }
                     _ => false,
                 };
@@ -8338,9 +8386,36 @@ impl HarnessBroker {
                     root_provider,
                     provider: Arc::clone(&self.provider),
                     fork_point,
+                    followup: None,
                     builtin_assignment,
                     request: owned,
                 }))
+            }
+            AgentOperation::Followup { target, .. } if owned.request.selection.is_some() => {
+                let prepared = (|| {
+                    let selected = self.agent_coordinator.resolve(target)?
+                        .selection.context("managed child has no model settings")?;
+                    let root = self.provider_request(
+                        ProviderInput::from_user_text(String::new()), PromptMode::Chat,
+                    )?;
+                    Ok::<_, anyhow::Error>((root, selected))
+                })();
+                match prepared {
+                    Ok((root, selected)) => Ok(ForegroundAction::Effect(ForegroundJob::AgentSpawnPrepare {
+                        factory: self.agent_provider_factory.clone(),
+                        root: Box::new(root),
+                        root_provider: selected.provider.clone(),
+                        provider: Arc::clone(&self.provider),
+                        fork_point: None,
+                        followup: Some(selected),
+                        builtin_assignment: None,
+                        request: owned,
+                    })),
+                    Err(error) => {
+                        let _ = owned.response.send(Err(error));
+                        Ok(ForegroundAction::Wait)
+                    }
+                }
             }
             AgentOperation::Followup { .. } => {
                 self.commit_foreground_agent_admission(transaction, owned, None, None)
@@ -8628,12 +8703,13 @@ impl HarnessBroker {
                         .profiles
                         .require_enabled(&agent.definition)?;
                     self.agent_coordinator
-                        .reserve_followup(
+                        .reserve_followup_with_selection(
                             &owned.request,
                             target,
                             message,
                             &parent.id,
                             self.clock.now_ms(),
+                            prepared.map(|prepared| prepared.selection),
                         )
                         .inspect_err(|error| {
                             self.trace_child_lifecycle_failure("child_admission", error);

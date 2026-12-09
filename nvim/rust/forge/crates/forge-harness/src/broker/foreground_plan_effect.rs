@@ -747,6 +747,9 @@ impl HarnessBroker {
                     review_comments,
                     &delivery,
                     &rendered,
+                    |body, attachments| crate::plan::prepare_review_body(
+                        &self.data_root, &self.session, body, attachments,
+                    ),
                 )?;
                 plan.retire_delivered_review(delivery, unplaced);
                 PlanStateMachine::apply(&mut plan, PlanEvent::PlanSubmitted, self.clock.now_ms())?;

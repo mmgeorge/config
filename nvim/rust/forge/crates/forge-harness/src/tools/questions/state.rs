@@ -57,6 +57,7 @@ pub(super) async fn apply(
         .map(|call| call.operation_id().as_str().to_owned())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let command = crate::question::QuestionCommand {
+        attachments: Vec::new(),
         operation_id,
         question_id: invocation.arguments["question_id"]
             .as_str()

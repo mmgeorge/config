@@ -804,18 +804,24 @@ impl HarnessBroker {
     pub(crate) fn begin_review_question_dispatch(
         &mut self,
         context: String,
-        question: String,
+        draft: crate::attachment::PromptDraft,
         sink: publication::SessionUpdateSink,
     ) -> Result<TurnTransaction> {
+        let input = crate::provider::parse_user_input(&draft.text);
+        let attachments = crate::attachment::resolve_selections(
+            Path::new(&self.session.workspace),
+            draft.attachments,
+        )?;
         let inherited_planner_history = self
             .store
             .event_session_inherited_history(&self.session.id)?;
         let request = Request {
             id: 0,
             method: "session.prompt.submit".into(),
-            params: json!({"text":question}),
+            params: json!({"text":draft.text}),
         };
         let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
+        dispatch.set_attachments(attachments)?;
         let TurnTransaction::Admitting(admission) = &mut dispatch else {
             unreachable!()
         };
@@ -823,9 +829,9 @@ impl HarnessBroker {
         // instruction rather than a tracked context section; the user's question stays unwrapped.
         admission.local_interaction = Some((
             PromptMode::PlanQuestion,
-            Some(ExchangeAdmission::chat(question)),
+            Some(ExchangeAdmission::chat(draft.text)),
             ProviderInput::kind(forge_provider_api::forge::TurnKind::PlanReviewQuestion {
-                input: forge_provider_api::PromptInput::Text(admission.text.clone()),
+                input,
                 context,
                 inherited_planner_history,
             }),

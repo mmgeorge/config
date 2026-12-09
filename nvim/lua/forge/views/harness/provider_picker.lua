@@ -291,10 +291,12 @@ end
 function M.open_skills(options)
   skills_generation = skills_generation + 1
   local owner = owner .. "-skills-" .. skills_generation
+  local title = options.load and "Select Skill" or "Manage Skills"
+  local load = options.load or function(completed) provider_catalog.skills(true, completed, options.state) end
   picker.open({ owner = owner, host = options.host, page_list = { {
-    id = "provider-skills", title = "Manage Skills", option_list = {}, empty_text = "Loading skills...",
+    id = "provider-skills", title = title, option_list = {}, empty_text = "Loading skills...",
   } }, on_confirm = function() return false end })
-  provider_catalog.skills(true, function(skill_list, request_error)
+  load(function(skill_list, request_error)
     if not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
     if request_error then
       picker.close()
@@ -325,14 +327,14 @@ function M.open_skills(options)
         page_list = {
           {
             id = "provider-skills",
-            title = "Manage Skills",
+            title = title,
             subtitle = next(pending_by_id) and "Changes pending" or default_notice,
             column_headers = { "Skill", "Source", "Description" },
             option_list = option_list,
             empty_text = "The provider advertised no user-invocable skills.",
           },
         },
-        action_list = resource_actions(options, "skill", {
+        action_list = not options.load and resource_actions(options, "skill", {
             id = "toggle-skill",
             key = "<Space>",
             desc = "Enable or disable provider skill",
@@ -362,8 +364,8 @@ function M.open_skills(options)
                   if next(pending_by_id) then return end
                   current_skill_list = refreshed or {}
                   if picker.is_open(owner) then picker.update(spec()) end
-                end)
-              end, skill.resource_id, skill.scope)
+                end, options.state)
+              end, skill.resource_id, skill.scope, options.state)
             end,
           }, {
             id = "toggle-source",
@@ -382,6 +384,7 @@ function M.open_skills(options)
             picker.update(spec())
           end),
         on_confirm = function(result)
+          if options.is_current and not options.is_current() then return false end
           local skill = result.option and result.option.value
           if not skill then return false end
           if not skill.enabled then
@@ -392,7 +395,7 @@ function M.open_skills(options)
         end,
       }
     end
-    picker.open(spec())
+    picker.update(spec())
   end)
 end
 
@@ -455,7 +458,7 @@ function M.open_mcp(options)
         end
         detail.tool_error = failure or detail.tool_error
         picker.update(build_spec())
-      end)
+      end, options.state)
     end
 
     local function stop_animation()
@@ -492,7 +495,7 @@ function M.open_mcp(options)
         for _, row in ipairs(current_mcp_list) do load_details(row) end
         start_animation(nil)
         if picker.is_open(owner) then picker.update(build_spec()) end
-      end)
+      end, options.state)
     end
 
     start_animation = function(name)
@@ -587,7 +590,7 @@ function M.open_mcp(options)
                 if closed or not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
                 if next(pending_by_id) then picker.update(build_spec()) return end
                 refresh()
-              end, definition.resource_id, definition.scope)
+              end, definition.resource_id, definition.scope, options.state)
             end,
           }, {
             id = "toggle-tools",
@@ -613,9 +616,9 @@ function M.open_mcp(options)
         end,
       }
     end
-    picker.open(build_spec())
+    picker.update(build_spec())
     start_animation(nil)
-  end)
+  end, options.state)
 end
 
 return M

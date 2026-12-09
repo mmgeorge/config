@@ -893,6 +893,9 @@ T["card navigation and native visual selection exclude the frame"] = function()
     vim.opt.rtp:prepend(mini_runtime)
     MiniTest = require("mini.test")
     dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+      ["text.initialize"] = function(spec, reply)
+        reply({ profile = spec.params.profile, profile_revision = 1 })
+      end,
       ["markdown.preview"] = function(spec, reply)
         local params = spec.params
         reply({ generation = params.generation,
@@ -1010,6 +1013,79 @@ T["card navigation and native visual selection exclude the frame"] = function()
   child.api.nvim_ui_try_resize(26, 28)
   local narrow = painted_header()
   assert(vim.startswith(narrow.line, "╭─ Ask ") and vim.endswith(narrow.line, "… ─╮"), narrow.line)
+end
+
+T["review_prompt_targets_ask_and_planner"] = function()
+  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "pub fn requested_change();" }, use_harness_controller = true,
+  })
+  local state = require("forge.session").harness
+  state.session.provider = "mock"
+  state.session.workspace = temp.directory("review-prompt")
+  state.capability = { catalog = { skill = true } }
+  local client = require("forge.client")
+  local plan_request = client.request
+  local requests = mock_client.respond({
+    ["session.document"] = plan_request,
+    ["markdown.preview"] = plan_request,
+    ["session.plan.question.answer"] = plan_request,
+    ["session.plan.changes.request"] = plan_request,
+    ["session.provider.skill.list"] = { { name = "review", enabled = true } },
+    ["session.configure"] = function(spec, reply) reply({ ask_model = spec.params.ask_model }) end,
+  }, { unknown = "record" })
+  local review = plan_host.open()
+  local prompt = require("forge.shared.prompt")
+  local attachment = require("forge.views.harness.attachment")
+  local comments = require("forge.draft_comments")
+  local source = temp.file("review-reference.txt", { "Evidence" })
+  local function add(key, anchor, kind, text)
+    vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, anchor)), 0 })
+    keymap.invoke(key, { buffer = review.buf })
+    local composer = vim.api.nvim_get_current_buf()
+    local editor = assert(prompt.get(composer))
+    MiniTest.expect.equality(editor.target.kind, kind)
+    MiniTest.expect.equality(editor.target.session.session.id, state.session.id)
+    prompt.configure(editor, { effort = "low" })
+    vim.api.nvim_buf_set_lines(composer, 0, -1, false, { text })
+    attachment.restore(composer, { source })
+    keymap.invoke("<CR>", { buffer = composer })
+    wait_until(function() return not vim.api.nvim_buf_is_valid(composer) end, "Review draft did not transfer")
+  end
+  local question = "$review Why this declaration?"
+  add("A", "pub fn requested_change", "ask", question)
+  add("A", question, "ask", "What else?")
+  add("C", "pub fn requested_change", "main", "$review Keep this declaration.")
+  local annotations = comments.capture(review.buf)
+  MiniTest.expect.equality(annotations[2].parent_id, annotations[1].id)
+  for _, annotation in ipairs(annotations) do MiniTest.expect.equality(annotation.attachments, { source }) end
+  MiniTest.expect.equality(annotations[1].source.body, question)
+  vim.cmd("write")
+  MiniTest.expect.equality(plan_host.annotation[1].attachments, { source })
+  MiniTest.expect.equality(plan_host.answers[1].question_id, annotations[1].id)
+  plan_host.answer(1, "The caller owns it.")
+  plan_host.answer(2, "The successor handles retries.")
+  keymap.invoke("oN", { buffer = review.buf })
+  local decision = vim.api.nvim_get_current_buf()
+  local decision_editor = assert(prompt.get(decision))
+  MiniTest.expect.equality(decision_editor.target.kind, "main")
+  local completion
+  require("forge.views.harness.completion.command_source").new():get_completions(
+    { bufnr = decision, cursor = { 1, 2 }, line = "$r" }, function(result) completion = result end)
+  MiniTest.expect.equality(completion.items[1].label, "$review")
+  vim.api.nvim_buf_set_lines(decision, 0, -1, false, { "$review Please revise." })
+  attachment.restore(decision, { source })
+  keymap.invoke("<CR>", { buffer = decision })
+  wait_until(function() return plan_host.requests[1] end, "Decision draft did not submit")
+  MiniTest.expect.equality(plan_host.requests[1].params.comment, "$review Please revise.")
+  MiniTest.expect.equality(plan_host.requests[1].params.attachments, { source })
+  MiniTest.expect.equality(plan_host.requests[1].params.draft_annotation[3].attachments, { source })
+  local configurations = vim.iter(requests):filter(function(request) return request.spec.method == "session.configure" end)
+    :map(function(request) return { request.spec.session_id, request.spec.params } end):totable()
+  MiniTest.expect.equality(configurations, {
+    { state.session.id, { ask_model = { model = "mock-model", effort = "low" } } },
+    { state.session.id, { ask_model = { model = "mock-model", effort = "low" } } },
+    { state.session.id, { effort = "low" } },
+  })
 end
 
 T["a plan diff comment captures the visible sides outside its body"] = function()

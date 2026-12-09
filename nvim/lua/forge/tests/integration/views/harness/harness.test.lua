@@ -295,7 +295,6 @@ T["editor_ask_key_appends_to_the_active_draft_without_submitting"] = function()
 end
 
 T["editor_prompt_captures_visual_text_and_active_session_before_input"] = function()
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local session = require("forge.session")
   local requests = mock_client.respond({
     ["session.input.get"] = { revision = 0, messages = {}, suspended = false },
@@ -317,15 +316,16 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
   local other = bound_state("other")
   session.select_harness(other)
   session.activate_session("active", "mock")
-  local answer
-  stub(vim.ui, "input", function(_, callback) answer = callback end)
   vim.keymap.set("x", "<F6>", "<Cmd>ForgeAsk<CR>")
   vim.api.nvim_win_set_cursor(0, { 1, 6 })
-  keymap.feed("v4l<F6><Esc>")
-  eq(type(answer), "function")
+  keymap.feed("v4l<F6>")
+  local editor_buffer = vim.api.nvim_get_current_buf()
+  eq(vim.bo[editor_buffer].filetype, "ForgeEditorPrompt")
   buffer.set(source_buffer, { "Edited while the input was open" })
   session.activate_session("other", "mock")
-  answer("What does this name represent?")
+  buffer.set(editor_buffer, { "What does this name represent?" })
+  keymap.feed("<C-s>")
+  wait_until(function() return requests[3] end, "editor prompt did not submit")
   local submitted = requests[3].spec
   eq(submitted.session_id, "active")
   eq(submitted.method, "session.input.apply")
@@ -338,6 +338,92 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
   eq(buffer.text(active.composer_buf), "Unsent composer draft")
   eq(buffer.text(other.composer_buf), "Unsent composer draft")
   eq(vim.api.nvim_get_current_buf(), source_buffer)
+end
+
+T["editor_and_agent_prompts_share_prompt_setup"] = function()
+  local session = require("forge.session")
+  local prompts = require("forge.shared.prompt")
+  local model = { id = "different", label = "Different", reasoning = { "low", "high" } }
+  local requests = mock_client.respond({
+    ["session.input.get"] = { revision = 0, messages = {}, suspended = false },
+    ["session.input.apply"] = { revision = 1, suspended = false },
+    ["session.provider.skill.list"] = function(spec, callback)
+      callback({ { name = spec.session_id .. "-skill", enabled = true } })
+    end,
+    ["session.agent.model.list"] = { models = { model }, capability = { model_selection = true } },
+    ["session.configure"] = {},
+  })
+  require("plugins.forge")[1].config(nil, {})
+  local first_workspace, second_workspace = temp.directory("editor-destination"), temp.directory("child-destination")
+  local function state(id, workspace)
+    local owner = session.new_harness_state()
+    owner.session = { id = id, provider = "mock", workspace = workspace, model = model.id, effort = "low" }
+    owner.capability = { model_selection = true, catalog = { skill = true } }
+    owner.model_list, owner.model_provider = { model }, "mock"
+    session.register_harness(id, owner)
+    require("forge.views.harness.input_state").attach(owner, function() end)
+    return owner
+  end
+  local first, second = state("editor", first_workspace), state("child-parent", second_workspace)
+  local source = temp.file(".lua", { "local value = 42" })
+  local image = temp.file(".png", {})
+  vim.cmd.edit(vim.fn.fnameescape(source))
+  session.select_harness(first)
+  session.activate_session("editor", "mock")
+  vim.cmd("ForgeInline")
+  local editor = assert(prompts.get(vim.api.nvim_get_current_buf()))
+  eq(prompts.workspace(editor), first_workspace)
+  session.select_harness(second)
+  local function skill_labels(owner)
+    local result
+    require("forge.views.harness.completion.command_source").new():get_completions({
+      line = "$", cursor = { 1, 1 }, bufnr = owner.buffer,
+    }, function(response) result = vim.tbl_map(function(item) return item.label end, response.items) end)
+    wait_until(function() return result end, "skill lookup did not finish")
+    return result
+  end
+  eq(skill_labels(editor), { "$editor-skill" })
+  local function effort_up(owner)
+    require("forge.shared.view_command_set").dispatch(owner.commands, "effort_up", {})
+  end
+  effort_up(editor)
+  local configured = vim.iter(requests):find(function(request) return request.spec.method == "session.configure" end).spec
+  eq({ configured.session_id, configured.params.effort }, { "editor", "high" })
+  local function attach_image(owner)
+    vim.api.nvim_paste(image, false, -1)
+    wait_until(function() return #require("forge.views.harness.attachment").capture(owner.buffer).attachments == 1 end,
+      "image did not become an attachment")
+  end
+  attach_image(editor)
+  keymap.feed("<C-s>")
+  wait_until(function()
+    return vim.iter(requests):any(function(request)
+      return request.spec.method == "session.input.apply" and request.spec.params.action.message ~= nil
+    end)
+  end, "editor draft did not reach Harness")
+  local sent = vim.iter(requests):find(function(request)
+    return request.spec.method == "session.input.apply" and request.spec.params.action.message ~= nil
+  end).spec
+  eq({ sent.session_id, sent.params.action.message.attachments }, { "editor", { image } })
+
+  local spawned
+  require("forge.views.harness.spawn_picker").open({
+    host = { control_win = vim.api.nvim_get_current_win() },
+    session = second, profile = "worker", access = "read",
+    document = { default_profile = "worker", profiles = { worker = {
+      enabled = true, description = "Worker", provider = "mock", model = model.id, reasoning_effort = "low",
+    } } },
+    on_spawn = function(request) spawned = request end,
+  })
+  local child = assert(prompts.get(vim.api.nvim_get_current_buf()))
+  eq({ child.target.profile, prompts.workspace(child) }, { "worker", second_workspace })
+  eq(skill_labels(child), { "$child-parent-skill" })
+  effort_up(child)
+  eq(child.target.selection.effort, "high")
+  attach_image(child)
+  keymap.feed("<C-s>")
+  wait_until(function() return spawned end, "child draft did not submit")
+  eq({ spawned.profile, spawned.selection.effort, spawned.draft.attachments }, { "worker", "high", { image } })
 end
 
 -- requires-forge-host
@@ -658,6 +744,10 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   local draft = "Inspect Report"
   local newer = "C:/current/report.txt"
   local older = "C:/earlier/report.txt"
+  local label = "[File #1]"
+  local function recalled(path)
+    return { text = draft, attachments = { path }, placement = { { offset = #draft, label = label } } }
+  end
   local newest_cursor = "9007199254740995"
   local next_cursor = "9007199254740994"
   eq(#requests, 0)
@@ -671,11 +761,11 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   requests[1].callback({ recorded = true })
   eq(requests[2].spec, { session_id = "recall-session", method = "session.prompt.history.recall", params = {} })
   requests[2].callback({ entry = { cursor = newest_cursor, draft = { text = draft, attachments = { newer } } } })
-  eq(attachment.capture(state.composer_buf), { text = draft, attachments = { newer } })
+  eq(attachment.capture(state.composer_buf), recalled(newer))
   eq(requests[3].spec.params, { before = newest_cursor })
   requests[3].callback({ entry = { cursor = next_cursor, draft = { text = draft, attachments = { older } } } })
-  eq(attachment.capture(state.composer_buf), { text = draft, attachments = { older } })
-  eq(vim.api.nvim_win_get_cursor(state.composer_win), { 1, #draft - 1 })
+  eq(attachment.capture(state.composer_buf), recalled(older))
+  eq(vim.api.nvim_win_get_cursor(state.composer_win), { 1, #draft + #label - 1 })
   history.previous()
   eq(requests[4].spec.params, { before = next_cursor })
   requests[4].callback({ entry = vim.NIL })
@@ -684,7 +774,7 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   history.previous()
   eq(#requests, 4)
   history.next()
-  eq(attachment.capture(state.composer_buf), { text = draft, attachments = { newer } })
+  eq(attachment.capture(state.composer_buf), recalled(newer))
   history.next()
   eq(attachment.capture(state.composer_buf), { text = "", attachments = {} })
   history.previous()
@@ -2205,6 +2295,7 @@ client.request = function(request_specification, callback)
   local method = request_specification.method
   local params = request_specification.params or {}
 
+  if method == "text.initialize" then callback({ profile = params.profile, profile_revision = 1 }) return end
   assert(session_id == "native-controller")
   if method == "session.input.get" then
     callback({ revision = state.input and state.input.revision or 0, messages = {}, suspended = false })

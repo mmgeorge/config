@@ -179,7 +179,7 @@ impl AgentToolScope {
         tokio::select! {
             biased;
             _ = expired.changed() => anyhow::bail!("agent tool context expired"),
-            response = sender.request_authenticated(AgentRequest {operation_id,source:AgentSource::Model,operation},
+            response = sender.request_authenticated(AgentRequest {operation_id,source:AgentSource::Model,operation,selection:None},
                 super::coordinator::AgentRequestAuthority {owner:self.owner.clone(),parent_exchange_id:self.parent_exchange_id.clone(),expired:self.expired.subscribe(),task}) => response,
         }
     }

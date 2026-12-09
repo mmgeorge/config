@@ -19,6 +19,8 @@ pub(crate) struct QuestionDecision {
     pub(crate) question_id: QuestionId,
     pub(crate) revision: u64,
     pub(crate) action: DecisionAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attachments: Vec<crate::attachment::AttachmentSelection>,
 }
 
 /// An ordered, nonempty set with one operation identity and no duplicate questions.
@@ -55,6 +57,7 @@ impl QuestionBatch {
                 operation_id: format!("{}:{index}", self.operation_id),
                 question_id: answer.question_id,
                 revision: answer.revision,
+                attachments: answer.attachments,
                 action: match answer.action {
                     DecisionAction::Answer { answer } => QuestionAction::Answer { answer },
                     DecisionAction::Dismiss => QuestionAction::Dismiss,

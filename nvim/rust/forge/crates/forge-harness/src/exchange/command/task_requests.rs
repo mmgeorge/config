@@ -166,7 +166,7 @@ impl PlanReviewSelection {
         current: Option<&Task>,
         request: &PlanReviewRequest,
     ) -> Result<Self, TaskCommandFailure> {
-        if !request.metadata.is_empty() {
+        if !request.metadata.is_empty() || !request.attachments.is_empty() {
             return Err(TaskCommandFailure::InvalidPlanSelection);
         }
         Self::try_from(StoredReviewSelection {
@@ -206,6 +206,7 @@ impl PlanReviewSelection {
             saved_source_digest: self.request.saved_source_digest.clone(),
             approval_mode: self.request.approval_mode,
             comment: self.request.comment.clone(),
+            attachments: Vec::new(),
             annotations: self.request.annotations.clone(),
             metadata: Default::default(),
         }
@@ -219,6 +220,7 @@ impl PlanReviewSelection {
             saved_source_digest: self.request.saved_source_digest.clone(),
             approval_mode: self.request.approval_mode,
             comment: self.request.comment.clone(),
+            attachments: Vec::new(),
             annotations: self.request.annotations.clone(),
             metadata: Default::default(),
         }
@@ -226,6 +228,7 @@ impl PlanReviewSelection {
     /// Match identified retry intent without consulting current plan or task state.
     pub(crate) fn matches_request(&self, request: &PlanReviewRequest) -> bool {
         request.metadata.is_empty()
+            && request.attachments.is_empty()
             && self.request
                 == ReviewFeedback {
                     plan_id: request.plan_id.clone(),

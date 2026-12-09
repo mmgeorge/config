@@ -10,6 +10,7 @@ local namespace = vim.api.nvim_create_namespace("ForgeDraftComments")
 local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursorInput")
 
 ---@class ForgeDraftComment
+---@field attachments? string[]
 ---@field id integer|string
 ---@field parent_id string? Earlier editable message in the same conversation.
 ---@field source_line integer
@@ -24,8 +25,10 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field heading string? Per-comment heading overrides the view default.
 ---@field replies ForgeCommentBoxReply[]?
 ---@field replies_body string? Restricts replies to the parent body they answer.
+---@field replies_attachments? string[]
 
 ---@class ForgeDraftCommentCapture
+---@field attachments? string[]
 ---@field id string
 ---@field parent_id string? Parent message when the captured draft is a follow-up.
 ---@field source {start_line: integer, end_line: integer, body: string, diff?: ForgeDiffExcerpt}
@@ -187,7 +190,8 @@ end
 ---@param annotation ForgeDraftComment
 ---@return ForgeDraftCommentCapture
 local function capture_annotation(annotation)
-  return { id = tostring(annotation.id), kind = annotation.kind, parent_id = annotation.parent_id, source = {
+  return { id = tostring(annotation.id), kind = annotation.kind, parent_id = annotation.parent_id,
+    attachments = annotation.attachments and vim.deepcopy(annotation.attachments), source = {
     start_line = annotation.source_line, end_line = annotation.end_source_line, body = annotation.body, diff = annotation.diff } }
 end
 
@@ -533,7 +537,8 @@ local function build_projection(state, width, window)
       local thread_header = header[annotation]
       local folded = thread_header and thread_header.folded or false
       local replies = annotation.replies
-      if annotation.replies_body and annotation.replies_body ~= annotation.body then replies = nil end
+      if annotation.replies_body and (annotation.replies_body ~= annotation.body
+        or not vim.deep_equal(annotation.replies_attachments or {}, annotation.attachments or {})) then replies = nil end
       local body_preview, reply_preview = nil, {}
       if state.markdown and not folded then
         local content_width = annotation.focused and width or comment_box.inner_width(width + 1) - 2
@@ -1095,7 +1100,8 @@ function M.discard_empty(buf)
   local discarded
   for index = #state.annotation_list, 1, -1 do
     local annotation = state.annotation_list[index]
-    if vim.trim(annotation.body) == "" and not annotation.readonly and not followed[tostring(annotation.id)] then
+    if vim.trim(annotation.body) == "" and not (annotation.attachments and #annotation.attachments > 0)
+      and not annotation.readonly and not followed[tostring(annotation.id)] then
       discarded = annotation
       table.remove(state.annotation_list, index)
     end
@@ -1346,7 +1352,7 @@ end
 ---@field state ForgeCommentComposerState
 ---@field expand fun(): boolean Reveal the authored context before composing a reply.
 ---@field placement fun(): integer?, integer?, integer?, integer? Anchor row, column offset, interior width, and row offset.
----@field append fun(body: string, kind?: string, heading?: string): boolean
+---@field append fun(body: string, kind?: string, heading?: string, attachments?: string[]): boolean
 ---@field parent? ForgeDraftComment Captured parent when composing in a thread.
 
 --- Capture the selected source or message before moving the review viewport. A reply
@@ -1397,13 +1403,13 @@ function M.input_target(buf, prepare)
     end
     return row, 2, math.max(1, math.min(comment_box.inner_width(usable), usable - 4))
   end
-  local function append(body, kind, heading)
+  local function append(body, kind, heading, attachments)
     if state_by_buf[buf] ~= state or not displayed_window(state) or parent and not find_annotation(state, parent.id) then
       notifications.error("The plan changed. Copy your draft and reopen it on the current plan.", "Forge comments")
       return false
     end
     local annotation = { id = vim.text.hexencode(assert(vim.uv.random(16))), body = body, source_line = first, end_source_line = last,
-      kind = kind, heading = heading,
+      kind = kind, heading = heading, attachments = attachments and #attachments > 0 and attachments or nil,
       parent_id = parent and state.source_message[parent.source_line] ~= parent and tostring(parent.id) or nil }
     if prepare and not prepare(annotation) then return false end
     M.add(buf, annotation, false)
@@ -1434,7 +1440,7 @@ end
 
 --- Update thread presentation in one render without replacing local draft bodies.
 ---@param buf integer
----@param updates {id: integer|string, heading?: string, replies?: ForgeCommentBoxReply[], replies_body?: string}[]
+---@param updates {id: integer|string, heading?: string, replies?: ForgeCommentBoxReply[], replies_body?: string, replies_attachments?: string[]}[]
 function M.update(buf, updates)
   local state = state_by_buf[buf]
   if not state then return end
@@ -1445,6 +1451,7 @@ function M.update(buf, updates)
       annotation.heading = update.heading or annotation.heading
       annotation.replies = update.replies
       annotation.replies_body = update.replies_body
+      annotation.replies_attachments = update.replies_attachments
     end
   end
   render(state, { preserve_window = displayed_window(state) })

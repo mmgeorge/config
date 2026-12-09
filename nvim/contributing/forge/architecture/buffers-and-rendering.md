@@ -142,6 +142,18 @@ quota keeps the immutable display profile available for later rendering.
 
 ## Editable regions
 
+An agent-facing editor registers its buffer with `forge.shared.prompt` and gives
+it the destination of the authored input. The registration supplies the workspace
+for file completion, provider for skill and model choices, and session or profile
+for model changes and picker actions. The view owns its layout and submit action.
+An async response may update a prompt while that registration and its destination
+are current.
+
+The attachment editor binds each inline label to a source path. Draft capture
+returns authored text, ordered paths, and editor positions for the selected
+sources. A picker opened from that draft preserves the input and restores its
+focus when the destination still owns it.
+
 The Harness composer gives its visible Blink completion menu first use of the
 history keys. With the menu closed, prompt history starts only from an empty
 composer. Up uses native cursor movement while editing an unsent draft.
@@ -154,7 +166,9 @@ using the last returned cursor to ask for an older entry. Down revisits the draf
 already read and returns to the original composer. Pending admissions and explicit
 draft saves settle before a new recall starts. Replies apply only while the same
 session owner, composer buffer, and browsing action still hold their authority.
-Each submitted prompt retains its original text and attachment placements for recall.
+Each submitted prompt retains its original text and ordered attachment paths for
+recall. The editor uses exact placements while it holds the draft and appends
+labels in attachment order when recalling a saved path-only selection.
 
 Completion sources mark the inserted byte range of each accepted Harness `@`
 path or PR `#` issue and `@` mention with a buffer extmark. Insert-mode

@@ -619,6 +619,104 @@ async fn request_changes_sends_workspace_drift_with_review_feedback() -> Result<
     fixture.finish().await
 }
 
+/// Keep authored paths and skills with the review question and the planner's revision feedback.
+#[tokio::test]
+async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
+    use crate::plan::ReviewAnnotation;
+    use crate::plan::review_document::ReadOnlyPlanReview;
+    use forge_buffer::identity::{DocumentId, ViewId};
+
+    let fixture = ReviewFixture::open(true).await?;
+    let plan = fixture.plan_in_review().await?;
+    let workspace = fixture.root.path();
+    let skill = workspace.join(".rulesync/skills/review-draft");
+    std::fs::create_dir_all(&skill)?;
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: review-draft\ndescription: Review saved evidence.\n---\nInspect the selected evidence.\n",
+    )?;
+    std::fs::write(workspace.join("review-source.txt"), "Selected evidence")?;
+    std::fs::write(workspace.join("replacement.txt"), "Replacement evidence")?;
+    let files = crate::plan::PlanFileStore::new(&fixture.controller.data_root, workspace)?;
+    let source = files.capture_review_source(
+        &fixture.session_id,
+        &plan.id,
+        Some(plan.model_revision),
+        plan.review_digest.as_deref().context("review digest is missing")?,
+    )?;
+    let saved_digest = source.saved_digest.clone();
+    let line = source.rendered.navigation.anchor[0].line;
+    let document_id = DocumentId("review-draft".into());
+    let view = ViewId("plan".into());
+    let document =
+        ReadOnlyPlanReview::new(document_id.clone(), view.clone(), source, Default::default(), None)?;
+    let snapshot = document.snapshot();
+    let block = &snapshot.block[0];
+    let target = &block.metadata.target[0];
+    let review = json!({"document":document_id,"revision":snapshot.revision,"view":view,"sequence":1,
+        "action":"session.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
+    let store = &fixture.controller.plan_review;
+    store.insert(document, store.admit(document_id.clone())?)?;
+    let input = json!({"id":"question","kind":"question","attachments":["review-source.txt"],
+        "source":{"start_line":line,"end_line":line,"body":"$review-draft Explain this change"}});
+    let mut annotations: Vec<ReviewAnnotation> = serde_json::from_value(json!([input]))?;
+    store.save_annotations(&document_id, &saved_digest, annotations.clone())?;
+    let captured = store.questions(&fixture.session_id, serde_json::from_value(review.clone())?)?
+        .pop().context("question was not captured")?;
+    fixture.dispatch(20, "session.plan.question.answer", json!({"review":review,"question_ids":["question"]})).await?;
+    let response = fixture.response(20).await?;
+    assert_eq!(response["result"]["annotation"][0]["reply"]["question_attachments"], json!(["review-source.txt"]), "{response}");
+    let registry = fixture.service.registry().await?;
+    let children = registry.controller_by_id.read().await.clone();
+    let mut read_only_turn = None;
+    for child in children.keys().filter(|id| *id != &fixture.session_id) {
+        read_only_turn = fixture.submitted_inputs_for(child)?.into_iter()
+            .find(|input| input["turn"]["kind"]["kind"] == "plan_review_question");
+        if read_only_turn.is_some() {
+            break;
+        }
+    }
+    let input = read_only_turn.context("read-only question was not submitted")?;
+    let turn = &input["turn"];
+    assert_eq!(input["attachments"], json!([workspace.join("review-source.txt")]));
+    assert_eq!(
+        turn["kind"]["input"]["skill"],
+        json!({"name":"review-draft","arguments":"Explain this change"}),
+    );
+    assert!(turn["kind"]["context"].is_string());
+
+    annotations[0].attachments = vec!["replacement.txt".into()];
+    store.save_annotations(&document_id, &saved_digest, annotations)?;
+    assert!(store.annotations(&document_id)?[0].reply.is_none());
+    assert!(store.answer(&document_id, &captured, "Stale answer".into(), 1).is_err());
+
+    fixture
+        .script_prose_responses(usize::from(plan.generation.budget.max_consecutive_no_progress))
+        .await?;
+    fixture.dispatch(21, "session.command.apply", json!({
+        "action":"request_changes","operation_id":"review-draft-revision","plan_id":plan.id,
+        "attachments":["replacement.txt"],
+        "annotations":[{"start_line":line,"end_line":line,"body":"$review-draft Revise this change",
+            "attachments":["review-source.txt"],"thread_context":"Previous discussion\n"}],
+    })).await?;
+    let response = fixture.response(21).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    fixture.settled("review draft revision", |fixture| {
+        Ok(fixture.submitted_turns()?.iter().any(|turn| turn["kind"]["kind"] == "plan_review"))
+    }).await?;
+    let turn = fixture.submitted_turns()?.into_iter()
+        .find(|turn| turn["kind"]["kind"] == "plan_review")
+        .context("planner did not receive the review feedback")?;
+    let comment = turn["kind"]["review"]["feedback"]["comments"]
+        .as_str().context("planner feedback is missing")?;
+    assert!(turn["kind"]["review"]["feedback"]["overall"]
+        .as_str().is_some_and(|overall| overall.contains("replacement.txt")));
+    for expected in ["Previous discussion", "Inspect the selected evidence.", "Revise this change", "review-source.txt"] {
+        assert!(comment.contains(expected), "{comment}");
+    }
+    fixture.finish().await
+}
+
 /// A revision whose turns never resubmit returns the plan to review at its last submitted
 /// revision, records why the revision stopped, and keeps the review comments it was sent.
 #[tokio::test]
@@ -2335,6 +2433,13 @@ impl ReviewFixture {
     }
 
     fn submitted_turns_for(&self, session_id: &str) -> Result<Vec<Value>> {
+        Ok(self.submitted_inputs_for(session_id)?
+            .into_iter()
+            .map(|mut input| input["turn"].take())
+            .collect())
+    }
+
+    fn submitted_inputs_for(&self, session_id: &str) -> Result<Vec<Value>> {
         let history = crate::storage::test::raw_connection(&self.controller.data_root)?;
         let mut statement = history.prepare(
             "SELECT json_extract((
@@ -2342,7 +2447,7 @@ impl ReviewFixture {
                      SELECT CAST(chunk.bytes AS TEXT) AS piece FROM content_chunk AS chunk
                      WHERE chunk.stream_id = requested.stream_id ORDER BY chunk.byte_offset
                  )
-             ), '$.input.turn')
+             ), '$.input')
              FROM session_event AS requested
              WHERE requested.session_id = ?1 AND requested.kind = 'turn_requested'
              ORDER BY requested.event_id",

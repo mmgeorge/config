@@ -100,7 +100,7 @@ impl TryFrom<StoredExecutionSelection> for PlanExecutionSelection {
             || request.annotations.iter().any(|annotation| {
                 annotation.start_line == 0
                     || annotation.start_line > annotation.end_line
-                    || annotation.body.trim().is_empty()
+                    || (annotation.body.trim().is_empty() && annotation.attachments.is_empty())
             })
         {
             return Err(TaskCommandFailure::InvalidPlanSelection);

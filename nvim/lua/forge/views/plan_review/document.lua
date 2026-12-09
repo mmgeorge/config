@@ -243,11 +243,18 @@ function M.attach(options, callback)
   ---@param id string|integer
   ---@param body string
   ---@param reason string
-  local function unanswered(id, body, reason)
+  ---@param attachments? string[]
+  local function unanswered(id, body, reason, attachments)
     local save_key = require("forge.shared.keymaps").view_keys_for("plan_review", "save")[1]
     local regenerate = save_key and (" · %s to regenerate"):format(save_key) or ""
-    return { id = id, replies_body = body,
+    return { id = id, replies_body = body, replies_attachments = attachments,
       replies = { { heading = "Plan answer", body_lines = { "No answer · " .. reason .. regenerate } } } }
+  end
+  local function has_authored_input(item)
+    return vim.trim(item.source.body or "") ~= "" or #(item.attachments or {}) > 0
+  end
+  local function same_question(item, body, attachments)
+    return item.source.body == body and vim.deep_equal(item.attachments or {}, attachments or {})
   end
   local function show_answers(annotation)
     local updates = {}
@@ -256,16 +263,17 @@ function M.attach(options, callback)
         local id = tostring(item.id)
         local reply = item.reply ~= vim.NIL and item.reply or nil
         reply = reply or owner.reply_by_id[id]
-        if reply and reply.question_body ~= item.source.body then reply = nil end
+        if reply and not same_question(item, reply.question_body, reply.question_attachments) then reply = nil end
         owner.reply_by_id[id] = reply
         local pending = owner.pending_reply_by_id[id]
         local duration_ms = reply and tonumber(reply.duration_ms)
         local seconds = duration_ms and math.floor(duration_ms / 1000)
         local heading = seconds and ("Thought for %d %s"):format(seconds, seconds == 1 and "second" or "seconds") or "Answered"
         updates[#updates + 1] = reply and { id = item.id, replies_body = reply.question_body,
+          replies_attachments = reply.question_attachments,
           replies = { { heading = heading, body_lines = vim.split(reply.body, "\n", { plain = true }) } } }
-          or pending and pending.replies_body == item.source.body and pending
-          or vim.trim(item.source.body or "") ~= "" and unanswered(item.id, item.source.body, "interrupted")
+          or pending and same_question(item, pending.replies_body, pending.replies_attachments) and pending
+          or has_authored_input(item) and unanswered(item.id, item.source.body, "interrupted", item.attachments)
           or { id = item.id, replies = {} }
       end
     end
@@ -322,10 +330,11 @@ function M.attach(options, callback)
       for _, annotation in ipairs(operation.capture) do
         local reply = owner.reply_by_id[tostring(annotation.id)]
         local answering = owner.pending_reply_by_id[tostring(annotation.id)]
-        if annotation.kind == "question" and vim.trim(annotation.source.body) ~= ""
-          and (not reply or reply.question_body ~= annotation.source.body)
-          and (not answering or answering.replies_body ~= annotation.source.body) then
+        if annotation.kind == "question" and has_authored_input(annotation)
+          and (not reply or not same_question(annotation, reply.question_body, reply.question_attachments))
+          and (not answering or not same_question(annotation, answering.replies_body, answering.replies_attachments)) then
           pending[#pending + 1] = { id = annotation.id, replies_body = annotation.source.body,
+            replies_attachments = annotation.attachments,
             replies = { { heading = "Plan answer", status = answer_status() } } }
         end
       end
@@ -364,7 +373,8 @@ function M.attach(options, callback)
             end
             if answer_failure then
               local reason = vim.split(tostring(answer_failure), "\n", { plain = true })[1]
-              comments.update(options.buffer, { unanswered(update.id, update.replies_body, "failed: " .. reason) })
+              comments.update(options.buffer, { unanswered(update.id, update.replies_body, "failed: " .. reason,
+                update.replies_attachments) })
               if options.notice then options.notice(answer_failure) end
             else
               show_answers(answer_result.annotation)
@@ -438,14 +448,16 @@ function M.attach(options, callback)
     local captured = options.recovery and options.recovery.annotation or opened.annotation or {}
     local baseline = {}
     for _, item in ipairs(opened.annotation or {}) do
-      baseline[#baseline + 1] = { id = tostring(item.id), kind = item.kind, parent_id = item.parent_id, source = vim.deepcopy(item.source) }
+      baseline[#baseline + 1] = { id = tostring(item.id), kind = item.kind, parent_id = item.parent_id,
+        source = vim.deepcopy(item.source), attachments = vim.deepcopy(item.attachments) }
     end
     options.recovery = nil
     local annotation = {}
     for _, item in ipairs(captured) do
       annotation[#annotation + 1] = { id = item.id, source_line = item.source.start_line,
         end_source_line = item.source.end_line, body = item.source.body, kind = item.kind, parent_id = item.parent_id,
-        diff = item.source.diff, heading = item.kind == "question" and "Plan question" or nil }
+        diff = item.source.diff, attachments = vim.deepcopy(item.attachments),
+        heading = item.kind == "question" and "Plan question" or nil }
     end
     if not folded_thread then folded_thread = comments.folded_roots(annotation) end
     owner.comment_state = nil
@@ -956,6 +968,7 @@ function M.attach(options, callback)
       end
       require("forge.shared.comment_input").open(target, action == "question", save, options.harness, {
         source_caption = captured and ((action == "question" and "Ask" or "Comment") .. " · " .. captured.caption),
+        is_current = owner.attached,
       })
       receive({}, nil)
       return true

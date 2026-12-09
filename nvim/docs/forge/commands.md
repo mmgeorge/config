@@ -1539,17 +1539,22 @@ reports the delivery. Unchanged text was already sent, so the composer returns t
 draft it held before editing. Text you already changed stays as a normal draft, with a
 notice; submit it to send it as a new message. Recovery never sends it automatically.
 
-Paste an absolute file path into the Harness composer to attach the file. Terminal
+Paste an absolute file path into a Forge prompt to attach the file. Terminal
 drag-and-drop works when the terminal pastes the dropped paths. Quoted paths,
 paths containing spaces, file URIs, and multiple dropped files are supported.
 Normal-mode `p` and `P` also select pasted file paths. Ordinary text pastes keep
 their existing behavior. Clipboard image pixels stay outside this workflow.
 
-The composer checks each pasted path asynchronously, then shows the filename
-below the editable draft. Use `/detach` to remove a selection. Prompt history and
-queued-message editing keep the selected paths in order. Each send reads the
-source as it exists at that time. A missing or unreadable source fails the send
-with its path and leaves a draft you can correct and retry.
+Forge checks each pasted path asynchronously, then inserts an inline label such as
+`[Image #1]` at the paste position. Delete the label to remove its attachment.
+The Harness composer also offers `/detach`. Prompt history and queued-message
+editing keep the selected paths in order. Each send reads the source as it exists
+at that time. A missing or unreadable source fails the send with its path so you
+can correct it and retry.
+
+Forge prompts share completion for `$skill`, `@path`, and applicable slash commands.
+Model, thinking, and speed controls use the destination shown by the prompt.
+Opening a picker keeps the draft available when you return.
 
 Codex and image-capable ACP agents receive image inputs directly. Copilot receives
 native file attachments. PDFs and other files sent to Codex or ACP are source
@@ -1605,10 +1610,11 @@ Ask lists the current session's models. A Background settings failure
 disables only the Background rows.
 Ask serves Plan Review questions created with `A` and defaults to the main planning
 model. Turn on **Override** to select a separate model, thinking level, and speed.
-The **Ask** and **Comment** prompts show the Ask model and its settings in the header.
+The **Ask** prompt shows the Ask model in its header. The **Comment** prompt shows
+the planner's model.
 Use the main prompt's model and thinking shortcuts there, or type `/model` on its own
-line to open the picker. `/fast` and `/ultrafast` toggle supported speeds. These controls
-update the session's Ask settings. Comments become review feedback for the planner.
+line to open the picker. `/fast` and `/ultrafast` toggle supported speeds for the
+destination. Comments become review feedback for the planner.
 Answers run in a separate read-only session using the same provider. They use
 forked planner history when available and appear below their review questions
 without entering the main timeline. Answer sessions do not take Git workspace
