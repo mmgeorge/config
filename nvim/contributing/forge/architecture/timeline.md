@@ -251,8 +251,13 @@ A timeline entry owns its projected exchanges. A live replacement updates the
 addressed exchange inside that entry, with the other exchanges and their
 delegation rows retained in place. Each managed child exchange belongs to the
 parent delegation that admitted it. The child view uses a run index to read
-those exchanges in task order across parent entries. Preview and fork capture
-move their loaded exchange records into the projection.
+those exchanges in task order across parent entries. After an assigning
+exchange moves to saved history, the live timeline can retain the child run at
+the top level for selection and updates. Main projects the saved Agents link
+and leaves the child's blocks to the selected child view. The same rule applies
+when rebuilding or updating the open transcript, so following the saved link
+can install the child's blocks under their original identities. Preview and
+fork capture move their loaded exchange records into the projection.
 
 During structural replacement, the projection indexes source node identities
 once to carry forward projected questions. It shares immutable plan and

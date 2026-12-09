@@ -4019,15 +4019,14 @@ fn reflow(
             .entry_list()
             .iter()
             .filter(|entry| {
-                open.history.as_ref().is_none_or(|history| {
-                    if matches!(
-                        *entry,
-                        TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. }
-                    ) {
-                        return true;
+                open.history.as_ref().is_none_or(|history| match entry {
+                    TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. } => true,
+                    TimelineEntry::AgentLifecycle { .. } => false,
+                    _ => {
+                        let id = entry.id();
+                        !history.entries.contains(&id)
+                            && open.transcript.entry_position(&id).is_some()
                     }
-                    let id = entry.id();
-                    !history.entries.contains(&id) && open.transcript.entry_position(&id).is_some()
                 })
             })
             .map(ProjectionSource::Entry)
@@ -4204,6 +4203,8 @@ fn apply_projection<'operation>(
     let mut status = Vec::new();
     let mut changed = Vec::new();
     let indexed_root = open.history.is_some() && open.agent_scope.is_none();
+    let operations =
+        operations.filter(|operation| !indexed_root || indexed_root_projects(timeline, operation));
     if let Some(unsettled) = unsettled.filter(|&unsettled| open.unsettled_exchange != unsettled) {
         for id in open
             .unsettled_exchange
@@ -4997,6 +4998,26 @@ fn apply_projection<'operation>(
         open.status.apply(update)?;
     }
     Ok(())
+}
+
+/// Keep top-level managed runs available for selection while Main displays their assigning rows.
+fn indexed_root_projects(timeline: &TimelineStream, operation: &TimelineOperation) -> bool {
+    let id = match operation {
+        TimelineOperation::Insert { entry, .. }
+        | TimelineOperation::Replace { entry, .. }
+        | TimelineOperation::ToolLifecycle { entry, .. }
+        | TimelineOperation::ClockPaused { entry, .. }
+        | TimelineOperation::AgentWait { entry, .. }
+        | TimelineOperation::ExchangeUsage { entry, .. } => &entry.id,
+        TimelineOperation::ToolOutput { entry_id, .. }
+        | TimelineOperation::ToolOutputReplaced { entry_id, .. }
+        | TimelineOperation::Message { entry_id, .. } => entry_id,
+        TimelineOperation::Remove { .. } => return true,
+    };
+    !matches!(
+        timeline.entry(id),
+        Some(TimelineEntry::AgentLifecycle { .. })
+    )
 }
 
 /// Resolve live edits relative to the adjacent live entries in the shared transcript.

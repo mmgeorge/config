@@ -3,6 +3,7 @@ pub(super) mod bootstrap;
 mod compaction;
 mod configuration_start;
 mod fork;
+mod managed_agents;
 mod native_agents;
 mod owner_cancel;
 mod owner_dispatch;
