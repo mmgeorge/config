@@ -749,7 +749,9 @@ async fn native_mcp_permission_ignores_disabled_catalog_servers() {
                 "sessionId":"root",
                 "toolCall":{
                     "toolCallId":"fixture-call",
-                    "name":"mcp_project_tools_read_item"
+                    "name":"call_mcp_tool",
+                    "kind":"execute",
+                    "rawInput":{"ServerName":"project_tools","ToolName":"read_item","Arguments":{}}
                 },
                 "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
             }),
@@ -779,6 +781,13 @@ async fn native_host_mcp_uses_http_permission_boundary() {
             "query":"select:mcp__forge-harness-control__harness_config"
         }}),
         json!({"toolCallId":"host-call","name":"mcp_forge-harness-control_harness_config"}),
+        json!({
+            "toolCallId":"host-wrapped",
+            "name":"call_mcp_tool",
+            "kind":"execute",
+            "title":"MCP Tool harness_config",
+            "rawInput":{"ServerName":"forge-harness-control","ToolName":"harness_config","Arguments":{}}
+        }),
     ] {
         let response = state
             .request(

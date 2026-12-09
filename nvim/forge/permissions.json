@@ -3,6 +3,7 @@
   "permission": {
     "bash": {
       "= agy --help": "allow",
+      "= agy acp --help": "allow",
       "= codex --version": "allow",
       "= copilot --version": "allow",
       "= git --version": "allow",

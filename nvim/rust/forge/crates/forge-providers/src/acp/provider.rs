@@ -2652,14 +2652,14 @@ fn resolve_native_model(
         );
     }
     if resetting_effort
+        && (requested.model.is_none()
+            || resolved.model.as_ref() == retained.model.as_ref().or(initial.model.as_ref()))
         && let Some(model) = models
             .iter()
             .find(|model| resolved.model.as_deref() == Some(model.id.as_str()))
-        && model.default_reasoning.is_none()
         && !model.reasoning.is_empty()
     {
-        // For older peers with a separate effort control, the opening effort belongs to
-        // the opening model. Concrete variants already restore their own effort on selection.
+        // Only the opening model has a known effort to restore on an explicit reset.
         if initial.model.as_deref() != Some(model.id.as_str())
             || !matches!(&initial.reasoning, ReasoningSelection::Level(level) if model.reasoning.contains(level))
         {
@@ -3302,14 +3302,14 @@ mod tests {
         assert!(rows[0].tools.is_empty());
     }
 
-    /// Restore the native default without transferring effort from another model.
+    /// Restore the opening effort on reset and let the CLI choose effort on a model switch.
     #[test]
-    fn bundled_effort_default_uses_the_selected_variant() {
+    fn bundled_effort_default_uses_the_opening_model() {
         use forge_provider_api::{ModelSelection, generation::ReasoningSelection};
         use serde_json::json;
 
         let initial = ModelSelection {
-            model: Some("neon-xhigh".to_owned()),
+            model: Some("neon".to_owned()),
             reasoning: ReasoningSelection::Level("xhigh".to_owned()),
             ..Default::default()
         };
@@ -3330,7 +3330,7 @@ mod tests {
             }),
             false,
         );
-        for model in ["flash-low", "orchestrator"] {
+        for model in ["flash", "orchestrator"] {
             let requested = ModelSelection {
                 model: Some(model.to_owned()),
                 ..Default::default()
@@ -3343,7 +3343,7 @@ mod tests {
         let reset =
             resolve_native_model(&initial, &ModelSelection::default(), &initial, &models).unwrap();
         assert_eq!(reset.model, initial.model);
-        assert_eq!(reset.reasoning, ReasoningSelection::Default);
+        assert_eq!(reset.reasoning, initial.reasoning);
     }
 
     /// Create a fresh bounded host operation whose dropped cancellation source stays inert.

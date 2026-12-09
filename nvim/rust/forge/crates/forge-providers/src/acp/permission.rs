@@ -73,7 +73,7 @@ pub fn permission_request(
     let programmatic_name = nonempty_string(&tool["name"]);
     let name = programmatic_name.or_else(|| nonempty_string(&tool["title"]));
     let operation = tool["kind"].as_str();
-    let target_list = if let Some(target) = bundled_mcp_target(tool, server_names)? {
+    let target_list = if let Some(target) = bundled_mcp_target(tool, &input, server_names)? {
         vec![target]
     } else if operation == Some("fetch") {
         vec![PermissionTarget::Network {
@@ -108,9 +108,10 @@ pub fn permission_request(
     })
 }
 
-/// Resolve both MCP representations against the servers launched for this binding.
+/// Resolve native MCP identities against the servers launched for this binding.
 fn bundled_mcp_target(
     tool: &Value,
+    input: &Value,
     server_names: &[String],
 ) -> anyhow::Result<Option<PermissionTarget>> {
     let metadata = match &tool["_meta"] {
@@ -124,26 +125,27 @@ fn bundled_mcp_target(
             let server =
                 nonempty_string(&metadata["server"]).context("ACP MCP server is missing")?;
             let name = nonempty_string(&metadata["tool"]).context("ACP MCP tool is missing")?;
-            anyhow::ensure!(
-                server_names.iter().any(|launched| launched == server),
-                "ACP MCP server was not launched"
-            );
             Ok::<_, anyhow::Error>((server, name))
         })
         .transpose()?;
-    let bundled = name
-        .and_then(|name| name.strip_prefix("mcp_"))
-        .map(|name| {
-            let mut matches = server_names.iter().filter_map(|server| {
-                let name = name.strip_prefix(server.as_str())?.strip_prefix('_')?;
-                (!name.trim().is_empty()).then_some((server.as_str(), name))
-            });
-            match (matches.next(), matches.next()) {
-                (Some(identity), None) => Ok(identity),
-                _ => anyhow::bail!("ACP MCP tool name does not resolve to one launched server"),
-            }
-        })
-        .transpose()?;
+    let bundled = if name == Some("call_mcp_tool") {
+        let server = nonempty_string(&input["ServerName"]).context("ACP MCP server is missing")?;
+        let name = nonempty_string(&input["ToolName"]).context("ACP MCP tool is missing")?;
+        Some((server, name))
+    } else {
+        name.and_then(|name| name.strip_prefix("mcp_"))
+            .map(|name| {
+                let mut matches = server_names.iter().filter_map(|server| {
+                    let name = name.strip_prefix(server.as_str())?.strip_prefix('_')?;
+                    (!name.trim().is_empty()).then_some((server.as_str(), name))
+                });
+                match (matches.next(), matches.next()) {
+                    (Some(identity), None) => Ok(identity),
+                    _ => anyhow::bail!("ACP MCP tool name does not resolve to one launched server"),
+                }
+            })
+            .transpose()?
+    };
     if let (Some(structured), Some(_)) = (structured, name) {
         anyhow::ensure!(
             Some(structured) == bundled,
@@ -153,6 +155,10 @@ fn bundled_mcp_target(
     let Some((server, name)) = structured.or(bundled) else {
         return Ok(None);
     };
+    anyhow::ensure!(
+        server_names.iter().any(|launched| launched == server),
+        "ACP MCP server was not launched"
+    );
     Ok(Some(if server == HOST_TOOL_SERVER {
         PermissionTarget::HostTool { name: name.into() }
     } else {
@@ -422,11 +428,11 @@ mod tests {
             "mcp_forge-harness-control_harness_config",
         ] {
             let tool = serde_json::json!({"name":name,"kind":"other"});
-            assert!(bundled_mcp_target(&tool, &server_names).is_err());
+            assert!(bundled_mcp_target(&tool, &Value::Null, &server_names).is_err());
         }
         let host_metadata =
             json!({"_meta":{"mcp":{"server":HOST_TOOL_SERVER,"tool":"harness_config"}}});
-        assert!(bundled_mcp_target(&host_metadata, &server_names).is_err());
+        assert!(bundled_mcp_target(&host_metadata, &Value::Null, &server_names).is_err());
     }
 
     /// A malformed or contradictory MCP identity must never reach policy.
@@ -438,18 +444,51 @@ mod tests {
             json!({"mcp":{"server":"other_tools","tool":"read_item"}}),
         ] {
             let tool = json!({"name":"mcp_project_tools_read_item","_meta":metadata});
-            assert!(bundled_mcp_target(&tool, &server_names).is_err());
+            assert!(bundled_mcp_target(&tool, &Value::Null, &server_names).is_err());
         }
         let tool = json!({
             "name":"mcp_project_tools_read_item",
             "_meta":{"mcp":{"server":"project_tools","tool":"read_item"}}
         });
         assert_eq!(
-            bundled_mcp_target(&tool, &server_names).unwrap(),
+            bundled_mcp_target(&tool, &Value::Null, &server_names).unwrap(),
             Some(PermissionTarget::Mcp {
                 target: "project_tools/read_item".into()
             })
         );
+    }
+
+    /// Require a launched server and matching metadata for a wrapped MCP call.
+    #[test]
+    fn wrapped_mcp_calls_reject_unknown_and_conflicting_identities() {
+        let server_names = [HOST_TOOL_SERVER.into(), "project_tools".into()];
+        for (arguments, metadata) in [
+            (json!({"ServerName":"project_tools"}), Value::Null),
+            (
+                json!({"ServerName":"disabled","ToolName":"read_item"}),
+                Value::Null,
+            ),
+            (
+                json!({"ServerName":"project_tools","ToolName":"read_item"}),
+                json!({"mcp":{"server":HOST_TOOL_SERVER,"tool":"harness_config"}}),
+            ),
+        ] {
+            let tool = json!({
+                "name":"call_mcp_tool",
+                "kind":"execute",
+                "rawInput":arguments,
+                "_meta":metadata
+            });
+            assert!(
+                permission_request(
+                    ProviderKind::Antigravity,
+                    &tool,
+                    PermissionSubject::Unattached,
+                    &server_names,
+                )
+                .is_err()
+            );
+        }
     }
 
     /// A file move needs independent evidence of both endpoints.

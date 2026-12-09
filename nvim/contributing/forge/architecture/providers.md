@@ -524,7 +524,7 @@ An agent notice glued to the answer misreports a startup failure as model speech
 
 A tool update reports its execution start when the native status is `in_progress`, or when it reaches `completed` or `failed` without an `in_progress` update in between. An agent can report quick tools straight from `pending` to `completed`, and without a start the transcript rendered the row with an empty duration slot. A cancelled tool never ran and records no start.
 
-Antigravity reports MCP approval targets through `session/request_permission` as `mcp_<server>_<tool>`. Forge resolves the name against the launches sent when the binding opened. An unambiguous external name selects the `server/tool` permission rule. Unknown or ambiguous MCP names cancel the request. Disabled catalog entries have no effect on approval routing.
+Antigravity reports MCP approval targets through `session/request_permission` as `mcp_<server>_<tool>` or a `call_mcp_tool` invocation with `ServerName` and `ToolName` arguments. Forge resolves these identities against the servers launched for the binding. The mounted Forge endpoint authorizes its own operations on HTTP dispatch. An external target selects the `server/tool` permission rule. Unknown, ambiguous, or conflicting identities cancel the request. Antigravity can end the turn immediately after a native tool denial, before sending an answer.
 
 A child permission request uses its retained child authority. The root path
 reads its invocation scope and authorization handles under the active-turn

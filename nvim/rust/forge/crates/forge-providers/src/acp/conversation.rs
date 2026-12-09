@@ -283,7 +283,10 @@ impl AcpConversation {
                 else {
                     return Ok(ConfigurationOutcome::Cancelled);
                 };
-                confirm_model_selection(&response, &option["id"], model)?;
+                ensure!(
+                    option_selection(&response, &option["id"]) == Some(model),
+                    "ACP model setter did not confirm the requested selection",
+                );
                 self.state
                     .update_catalog(json!({"configOptions": response["configOptions"]}))
                     .await;
@@ -419,9 +422,8 @@ impl AcpConversation {
 
 /// Decode selectable model IDs and the reasoning levels offered for each model.
 ///
-/// The bundled CLI lists families in configuration updates and concrete variants in the opening
-/// model snapshot. Keep the concrete IDs for saved selections and use the current configuration
-/// to determine available families and the active family's reasoning choices.
+/// Use the configurable families as model IDs. The opening snapshot supplies reasoning levels for
+/// inactive families, while the live effort control describes the active family.
 pub(super) fn decode_model_catalog(catalog: &Value, vision: bool) -> Vec<ProviderModel> {
     let variants = catalog["models"]["availableModels"]
         .as_array()
@@ -429,31 +431,9 @@ pub(super) fn decode_model_catalog(catalog: &Value, vision: bool) -> Vec<Provide
         .unwrap_or_default();
     let families = find_option(catalog, "model").and_then(|option| option["options"].as_array());
     let current_model = current_model_id(catalog);
-    let selectable_variants = variants.iter().filter(|variant| {
-        families.is_none_or(|families| {
-            variant["modelId"]
-                .as_str()
-                .is_some_and(|id| model_family(id, families).is_some())
-        })
-    });
-    let families_without_variants = families.into_iter().flat_map(|families| {
-        families.iter().filter(move |family| {
-            family["value"].as_str().is_some_and(|family_id| {
-                !variants.iter().any(|variant| {
-                    variant["modelId"].as_str().is_some_and(|id| {
-                        if current_model == Some(family_id) {
-                            id == family_id
-                        } else {
-                            model_family(id, families) == Some(family_id)
-                        }
-                    })
-                })
-            })
-        })
-    });
-    let current_family =
-        find_option(catalog, "model").and_then(|option| option["currentValue"].as_str());
-    let current_efforts: Vec<&str> = effort_option(catalog)
+    let effort = effort_option(catalog);
+    let selected_effort = effort.and_then(|option| option["currentValue"].as_str());
+    let current_efforts: Vec<&str> = effort
         .and_then(|option| option["options"].as_array())
         .into_iter()
         .flatten()
@@ -465,38 +445,35 @@ pub(super) fn decode_model_catalog(catalog: &Value, vision: bool) -> Vec<Provide
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned)
     };
-    selectable_variants
-        .chain(families_without_variants)
+    families
+        .map_or(variants, Vec::as_slice)
+        .iter()
         .filter_map(|model| {
             let id = model["modelId"]
                 .as_str()
                 .or_else(|| model["value"].as_str())?;
-            let family = families.and_then(|families| model_family(id, families));
-            let variant_level = family.and_then(|family| variant_effort(id, family));
-            let mut efforts = match (family, families) {
-                (Some(family), Some(families)) if Some(family) != current_family => variants
+            let mut efforts = match families {
+                Some(families) if Some(id) != current_model => variants
                     .iter()
                     .filter_map(|variant| variant["modelId"].as_str())
-                    .filter(|variant| model_family(variant, families) == Some(family))
-                    .filter_map(|variant| variant_effort(variant, family))
+                    .filter(|variant| model_family(variant, families) == Some(id))
+                    .filter_map(|variant| variant_effort(variant, id))
                     .collect(),
                 _ => current_efforts.clone(),
             };
-            if family.is_some()
-                && family == current_family
-                && variant_level.is_some_and(|level| !efforts.contains(&level))
-            {
-                return None;
-            }
-            efforts.sort_by_key(|effort| match *effort {
-                "low" => 0,
-                "medium" => 1,
-                "high" => 2,
-                "xhigh" => 3,
-                _ => 4,
+            efforts.sort_by_key(|effort| {
+                let rank = match *effort {
+                    "low" => 0,
+                    "medium" => 1,
+                    "high" => 2,
+                    "xhigh" => 3,
+                    _ => 4,
+                };
+                (rank, *effort)
             });
             efforts.dedup();
-            let default_reasoning = variant_level.filter(|effort| efforts.contains(effort));
+            let default_reasoning = selected_effort
+                .filter(|effort| current_model == Some(id) && efforts.contains(effort));
             Some(ProviderModel {
                 service_tiers: vec![forge_provider_api::ServiceTier::Standard],
                 id: id.into(),
@@ -522,31 +499,15 @@ pub(super) fn supports_effort(catalog: &Value) -> bool {
         .any(|model| !model.reasoning.is_empty())
 }
 
-/// Resolve the selected bundled model and effort before consulting the legacy snapshot.
+/// Get the selected model from the current configuration or the model snapshot.
 pub(super) fn current_model_id(catalog: &Value) -> Option<&str> {
-    if let Some(family) =
-        find_option(catalog, "model").and_then(|option| option["currentValue"].as_str())
-    {
-        if let Some(level) =
-            effort_option(catalog).and_then(|option| option["currentValue"].as_str())
-        {
-            let selected = format!("{family}-{level}");
-            if let Some(variant) = catalog
-                .pointer("/models/availableModels")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|model| model["modelId"].as_str())
-                .find(|model| *model == selected)
-            {
-                return Some(variant);
-            }
-        }
-        return Some(family);
-    }
-    catalog
-        .pointer("/models/currentModelId")
-        .and_then(Value::as_str)
+    find_option(catalog, "model")
+        .and_then(|option| option["currentValue"].as_str())
+        .or_else(|| {
+            catalog
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+        })
 }
 
 /// Get the advertised family that owns a concrete model identifier.
@@ -736,20 +697,6 @@ fn option_selection<'catalog>(catalog: &'catalog Value, id: &Value) -> Option<&'
         .as_str()
 }
 
-/// Accept either an exact model value or Antigravity's family and effort acknowledgement.
-fn confirm_model_selection(response: &Value, id: &Value, requested: &str) -> Result<()> {
-    let family =
-        option_selection(response, id).context("ACP model setter omitted its model selection")?;
-    let effort =
-        effort_option(response).and_then(|option| option_selection(response, &option["id"]));
-    ensure!(
-        family == requested
-            || effort.is_some_and(|effort| variant_effort(requested, family) == Some(effort)),
-        "ACP model setter did not confirm the requested selection",
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,12 +748,7 @@ mod tests {
             let conversation = configuration_fixture(&peer, directory.path()).await;
             assert!(
                 conversation
-                    .configure(
-                        Some("flash-low"),
-                        Some("high"),
-                        ExecutionMode::Default,
-                        None
-                    )
+                    .configure(Some("flash"), Some("high"), ExecutionMode::Default, None)
                     .await
                     .is_err()
             );
@@ -843,9 +785,16 @@ mod tests {
                         if request["method"] != "session/set_config_option" {
                             return configuration_fixture_reply(request);
                         }
-                        let effort = match request["params"]["configId"].as_str() {
-                            Some("model") => "low",
-                            Some("replacement-effort") => reported_effort,
+                        let params = &request["params"];
+                        let effort = match params["configId"].as_str() {
+                            Some("model") => {
+                                assert_eq!(params["value"], "flash");
+                                "low"
+                            }
+                            Some("replacement-effort") => {
+                                assert_eq!(params["value"], "high");
+                                reported_effort
+                            }
                             _ => panic!("stale effort control used after switching models"),
                         };
                         let mut selection = configuration_options("flash", effort);
@@ -856,12 +805,7 @@ mod tests {
             );
             let conversation = configuration_fixture(&peer, directory.path()).await;
             let result = conversation
-                .configure(
-                    Some("flash-low"),
-                    Some("high"),
-                    ExecutionMode::Default,
-                    None,
-                )
+                .configure(Some("flash"), Some("high"), ExecutionMode::Default, None)
                 .await;
             assert_eq!(result.is_ok(), confirmed);
             let catalog = conversation.state.catalog().await;
@@ -915,7 +859,7 @@ mod tests {
         let conversation = configuration_fixture(&peer, directory.path()).await;
         let cancellation = PromptCancellation::default();
         let configuration = conversation.configure(
-            Some("flash-low"),
+            Some("flash"),
             Some("high"),
             ExecutionMode::Default,
             Some(&cancellation),
@@ -1058,10 +1002,10 @@ mod tests {
                 {"id": "thought_level", "currentValue": "low"}
             ]
         });
-        assert_eq!(current_model_id(&catalog), Some("gemini-3.8-flash-low"));
+        assert_eq!(current_model_id(&catalog), Some("gemini-3.8-flash"));
     }
 
-    /// Preserve concrete picker IDs while limiting effort to the advertised model family.
+    /// Publish one row per model family and expose its reasoning choices separately.
     #[test]
     fn bundled_catalog_keeps_reasoning_scoped_to_each_family() {
         let mut catalog = json!({
@@ -1074,13 +1018,14 @@ mod tests {
                     {"modelId": "gemini-3.8-flash-high"},
                     {"modelId": "gemini-3.8-flash-low"},
                     {"modelId": "orchestrator"},
+                    {"modelId": "orchestrator-neon"},
                     {"modelId": "retired-high"}
                 ]
             },
             "configOptions": [
                 {"id": "model", "currentValue": "gemini-4-neon", "options": [
-                    {"value": "gemini-4-neon"}, {"value": "gemini-3.8-flash"},
-                    {"value": "orchestrator"}, {"value": "new-family"}
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}, {"value": "gemini-3.8-flash"},
+                    {"value": "orchestrator"}, {"value": "orchestrator-neon"}, {"value": "new-family"}
                 ]},
                 {"id": "thought_level", "currentValue": "high", "options": [
                     {"value": "low"}, {"value": "high"}, {"value": "xhigh"}
@@ -1089,14 +1034,26 @@ mod tests {
         });
 
         let models = decode_model_catalog(&catalog, false);
-        let flash_low = models
-            .iter()
-            .find(|model| model.id == "gemini-3.8-flash-low")
-            .unwrap();
-        assert_eq!(flash_low.reasoning, ["low", "high"]);
-        assert_eq!(flash_low.default_reasoning.as_deref(), Some("low"));
-        assert!(models.iter().any(|model| model.id == "new-family"));
-        assert!(models.iter().all(|model| model.id != "retired-high"));
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "gemini-4-neon",
+                "gemini-3.8-flash",
+                "orchestrator",
+                "orchestrator-neon",
+                "new-family"
+            ]
+        );
+        assert_eq!(models[0].label.as_deref(), Some("Gemini 4 Neon"));
+        assert!(models[0].is_default);
+        assert_eq!(models[0].reasoning, ["low", "high", "xhigh"]);
+        assert_eq!(models[0].default_reasoning.as_deref(), Some("high"));
+        assert_eq!(models[1].reasoning, ["low", "high"]);
+        assert_eq!(models[1].default_reasoning, None);
+        assert!(models[2].reasoning.is_empty());
 
         catalog["configOptions"][0]["currentValue"] = json!("orchestrator");
         catalog["configOptions"].as_array_mut().unwrap().pop();
@@ -1109,7 +1066,7 @@ mod tests {
         assert!(supports_effort(&catalog));
         let neon = models
             .iter()
-            .find(|model| model.id == "gemini-4-neon-high")
+            .find(|model| model.id == "gemini-4-neon")
             .unwrap();
         assert_eq!(neon.reasoning, ["low", "high", "xhigh"]);
     }

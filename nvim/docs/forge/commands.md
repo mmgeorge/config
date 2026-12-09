@@ -1735,6 +1735,9 @@ until the provider session reports its model catalog. Before a Claude Code or
 Antigravity session's first message, `/model` starts a short-lived adapter to
 read the catalog, so the first listing takes a few seconds.
 
+Antigravity lists one row per model family. Use the **Reasoning** column to
+choose a thinking level, or pass the level after the family name in `/model`.
+
 Press `p` in the model picker to pin or unpin the highlighted model without
 selecting it. Pins are shared per provider. Both `/model` and **Model** in
 `/config` show pinned models first and mark them with a pin icon in the unlabeled
