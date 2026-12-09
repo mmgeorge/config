@@ -1327,12 +1327,11 @@ the children report, it steers into the turn that continues the parent with thei
 results, or, if that turn has already ended, runs once after it as a follow-up. Either
 way, on every provider, the parent's report and the message both reach the transcript.
 `Ctrl-I` (**Interrupt**) appears while user steering is pending on the active root turn.
-It stops the current root attempt and continues the same exchange, while checks and
-child agents keep running. Forge sends the steers still awaiting an echo together
-in the replacement turn, in order. A steer that echoes while the old turn is settling
-stays under that turn. The provider's confirmed replacement start confirms the
-carried steers together, and each steer keeps one transcript row. If the old turn received a
-steer without an echo Forge could match, the provider may see that steer again.
+Forge interrupts the root turn running when it handles the keypress and continues
+that exchange, while checks and child agents keep running. If the provider has
+already confirmed every selected steer, the command does nothing. Forge sends the
+steers still awaiting confirmation after the interrupt together in the replacement
+turn, in order.
 If sending the replacement fails before the provider reports a start, the carried
 steers become recoverable drafts with their attachments. Use the queue's
 retry or edit controls to recover them.

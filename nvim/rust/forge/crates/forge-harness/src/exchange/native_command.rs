@@ -69,6 +69,17 @@ impl NativeCommandRun {
             && matches!(self.stage, NativeCommandStage::PreparingReplacement { .. })
     }
 
+    /// Report whether this event can send the interrupt for pending steering.
+    pub(super) fn starts_steering_collection(&self, event: &NativeCommandEvent) -> bool {
+        matches!(self.work, NativeWork::SteeringInterrupt { .. })
+            && matches!(
+                event,
+                NativeCommandEvent::Transition(TransitionEvent::Acquired(
+                    super::transition::Acquisition::Ready(_)
+                ))
+            )
+    }
+
     /// Authorize only the replacement foreground prepared by this active command's current stage.
     pub(super) fn authorizes_foreground(&self, work: uuid::Uuid) -> bool {
         matches!(self.stage, NativeCommandStage::Scheduled { work: expected }
@@ -172,7 +183,12 @@ impl NativeCommandRun {
                 "native lifecycle owns only settings, execution policy, and compaction"
             ),
         };
-        let stage = if native_authority {
+        let stage = if matches!(work, NativeWork::SteeringInterrupt { .. }) {
+            let observation = services.clone();
+            NativeCommandStage::AcquiringObservation(tokio::spawn(async move {
+                Ok(observation.observe_provider_generation().await)
+            }))
+        } else if native_authority {
             let control = services.control.clone();
             NativeCommandStage::AcquiringControl(tokio::spawn(async move {
                 control
@@ -284,6 +300,7 @@ impl NativeCommandRun {
         &mut self,
         event: NativeCommandEvent,
         foreground: TurnStatus,
+        foreground_id: Option<uuid::Uuid>,
         broker: &mut HarnessBroker,
         services: &OwnerServices,
         can_commit: bool,
@@ -323,15 +340,7 @@ impl NativeCommandRun {
                     OperationFailure::Transition(TransitionFailure::Rejected(error))
                 })?);
                 if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
-                    let Some(scope) = self
-                        .command
-                        .stop_target
-                        .as_ref()
-                        .and_then(|target| target.invocation.as_ref())
-                    else {
-                        return Ok(no_steering_work());
-                    };
-                    if !matches!(&foreground, TurnStatus::Running(current) if current == scope) {
+                    if matches!(foreground, TurnStatus::Blocked) {
                         return Ok(no_steering_work());
                     }
                     return self.begin_collection(
@@ -422,20 +431,16 @@ impl NativeCommandRun {
                         TransitionEvent::Acquired(super::transition::Acquisition::Ready(_))
                     )
                 {
-                    let scope = self
-                        .command
-                        .stop_target
-                        .as_ref()
-                        .and_then(|target| target.invocation.as_ref())
-                        .expect("steering collection captured its invocation");
-                    if !matches!(&foreground, TurnStatus::Running(current) if current == scope) {
+                    let (Some(foreground_id), TurnStatus::Running(scope)) =
+                        (foreground_id, &foreground)
+                    else {
                         return Ok(no_steering_work());
-                    }
+                    };
                     // This acquisition task has already yielded. Retain its result on any
                     // fallible preparation so cleanup never tries to await that task twice.
                     let preparation = (|| -> anyhow::Result<_> {
-                        let queue = services.input.snapshot()?;
                         let pending = broker.pending_restart_steering(scope, inputs)?;
+                        let queue = services.input.snapshot()?;
                         Ok((queue, pending))
                     })();
                     let (queue, (acknowledged, events)) = match preparation {
@@ -459,6 +464,10 @@ impl NativeCommandRun {
                             updates: Vec::new(),
                         });
                     }
+                    self.command.stop_target = Some(super::queue::StopTarget {
+                        foreground: foreground_id,
+                        invocation: Some(scope.clone()),
+                    });
                 }
                 match self
                     .transition
@@ -826,7 +835,9 @@ impl NativeCommandRun {
         foreground: TurnStatus,
         services: &OwnerServices,
     ) -> Result<NativeCommandProgress, OperationFailure> {
-        if self.generation.is_none() || self.control.is_none() {
+        if self.generation.is_none()
+            || self.control.is_none() && !matches!(intent, StopIntent::SteeringInterrupt)
+        {
             return Err(OperationFailure::ExecutionUnavailable);
         }
         if matches!(foreground, TurnStatus::Blocked) {

@@ -129,7 +129,7 @@ immediately. The draft reply follows provider collection and any early
 conversation rewind. The opening draft comes first if Stop retracts it or
 successfully rewinds its exchange.
 
-`session.turn.interrupt` takes the session ID and needs no turn or input IDs from Lua. Rust captures the active root invocation and includes any earlier steers still in command intake, queued steers, and steers waiting for a provider echo. The owner revalidates that invocation before interrupting it. The reply reports the command outcome. The status and timeline update through the session document publications.
+`session.turn.interrupt` takes the session ID. Rust identifies earlier steers in command intake, queued steers, and steers waiting for a provider echo. The owner interrupts the root turn active when collection starts if any selected steers remain pending. The replacement carries steers still awaiting consumption after collection. The reply reports the command outcome. The status and timeline update through the session document publications.
 
 ### Mutation outcomes
 

@@ -719,6 +719,20 @@ async fn steering_interrupt_carries_input_admitted_during_collection() -> Result
 
 #[tokio::test]
 async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Result<()> {
+    steering_interrupt_checks_steer_consumption(false).await
+}
+
+/// Leave the successor running when the previous turn already consumed the steer.
+#[tokio::test]
+async fn steering_interrupt_is_noop_after_echo_and_successor_start() -> Result<()> {
+    steering_interrupt_checks_steer_consumption(true).await
+}
+
+/// Drive a late echo either during cancellation or before a different exchange starts.
+async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Result<()> {
+    use crate::exchange::command::{
+        CancellationOutcome, Command, CommandId, CommandOutcome, CommandRequest, InputControl,
+    };
     use crate::provider::test_support::{EventFixtureProvider, activity, host_fixture_provider};
     use forge_provider_api::{
         CoveredInput, ItemEvent, ItemId, ItemStart, ProviderEvent, UserMessageStart,
@@ -735,7 +749,11 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let covered = Arc::new(std::sync::Mutex::new(Vec::<CoveredInput>::new()));
     let steering = covered.clone();
-    let first = std::sync::atomic::AtomicBool::new(true);
+    let turn_count = std::sync::atomic::AtomicUsize::new(0);
+    let finish_opening = Arc::new(tokio::sync::Notify::new());
+    let finish = finish_opening.clone();
+    let interrupt_received = Arc::new(tokio::sync::Notify::new());
+    let interrupted = interrupt_received.clone();
     let native = EventFixtureProvider::new(
         forge_providers::registry::descriptor(
             &forge_providers::registry::nonselectable_id().unwrap(),
@@ -743,13 +761,20 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
         move |request, sink, start, mut cancelled| {
             let started = started.clone();
             let covered = covered.clone();
-            let opening = first.swap(false, Ordering::AcqRel);
+            let turn = turn_count.fetch_add(1, Ordering::AcqRel);
+            let finish = finish.clone();
+            let interrupted = interrupted.clone();
             async move {
                 start.observed(1).await?;
                 let _ = started.send(request.clone());
                 let mut input = request.input_coverage();
-                let outcome = if opening {
-                    let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+                let outcome = if turn == 0 {
+                    if turn_changes {
+                        finish.notified().await;
+                    } else {
+                        let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+                        interrupted.notify_one();
+                    }
                     let received = std::mem::take(&mut *covered.lock().unwrap());
                     let receipt = received
                         .first()
@@ -766,7 +791,23 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
                     })?)
                     .await?;
                     input.extend(received);
-                    TurnOutcome::Interrupted
+                    if turn_changes {
+                        TurnOutcome::Completed {
+                            stop_reason: TurnCompletionReason::Normal,
+                        }
+                    } else {
+                        TurnOutcome::Interrupted
+                    }
+                } else if turn_changes && turn == 1 {
+                    tokio::select! {
+                        _ = finish.notified() => TurnOutcome::Completed {
+                            stop_reason: TurnCompletionReason::Normal,
+                        },
+                        _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                            interrupted.notify_one();
+                            TurnOutcome::Interrupted
+                        }
+                    }
                 } else {
                     TurnOutcome::Completed {
                         stop_reason: TurnCompletionReason::Normal,
@@ -844,28 +885,56 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
     {
         tokio::task::yield_now().await;
     }
-    super::super::cancellation::apply(
-        &controller,
-        &Request {
-            id: 3,
-            method: "session.turn.interrupt".into(),
-            params: json!({}),
+    let captured = super::super::cancellation::capture_steering_interrupt(&controller)?
+        .context("pending steer was not captured")?;
+    if turn_changes {
+        controller
+            .coordinator
+            .submissions
+            .apply(serde_json::from_value(json!({
+                "id":"queued-successor",
+                "action":{"kind":"submit","message":{
+                    "id":"successor","text":"Run the next request","intent":"queue"
+                }}
+            }))?)?;
+        finish_opening.notify_one();
+        let successor = starts.recv().await.context("successor did not start")?;
+        assert_ne!(successor.scope.exchange_id, opening.scope.exchange_id);
+    }
+    let control = controller.coordinator.control.acquire().await?;
+    let mut interrupt = std::pin::pin!(controller.exchange_owner.execute_identified(
+        CommandRequest {
+            id: CommandId::new("interrupt-captured")?,
+            command: Command::CancelExchange(captured),
+            input_control: InputControl::default(),
         },
-        &sink,
-    )
-    .await?;
-    let replacement = starts
-        .recv()
-        .await
-        .context("interrupted exchange did not resume")?;
-    assert_eq!(replacement.scope.exchange_id, opening.scope.exchange_id);
-    assert!(replacement.input.restarted_steering_ids().next().is_none());
-    assert!(
-        !replacement
-            .input
-            .label()
-            .contains("Use the verified approach")
-    );
+        sink.clone(),
+    ));
+    let outcome = tokio::select! {
+        biased;
+        _ = interrupt_received.notified() => None,
+        response = &mut interrupt => Some(response?.outcome),
+    };
+    drop(control);
+    if turn_changes {
+        assert!(matches!(
+            outcome,
+            Some(CommandOutcome::Cancelled(CancellationOutcome::NoWork))
+        ));
+        finish_opening.notify_one();
+    } else {
+        assert!(outcome.is_none(), "interrupt never reached the provider");
+        assert!(matches!(
+            interrupt.await?.outcome,
+            CommandOutcome::Cancelled(CancellationOutcome::Stopped)
+        ));
+        let replacement = starts
+            .recv()
+            .await
+            .context("interrupted exchange did not resume")?;
+        assert_eq!(replacement.scope.exchange_id, opening.scope.exchange_id);
+        assert!(replacement.input.restarted_steering_ids().next().is_none());
+    }
     let exchange = crate::storage::HistoryReader::current(&controller.data_root)?
         .load_exchange(opening.scope.exchange_id.as_str())?
         .context("resumed exchange")?;

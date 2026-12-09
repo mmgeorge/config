@@ -125,7 +125,7 @@ pub(super) async fn apply(
     Ok(())
 }
 
-/// Interrupt the exact active root invocation when the host has pending user steering.
+/// Interrupt the root invocation active when the owner handles pending user steering.
 async fn interrupt_for_steering(
     controller: &SessionController,
     request_id: u64,
@@ -170,20 +170,11 @@ async fn interrupt_for_steering(
 pub(super) fn capture_steering_interrupt(
     controller: &SessionController,
 ) -> Result<Option<CancelExchangeRequest>> {
-    let foreground = controller
-        .observer
-        .activity
-        .read()
-        .map_err(|_| anyhow::anyhow!("session activity lock poisoned"))?
-        .foreground_id;
     let target = controller
         .parent_input
         .capture()
         .filter(crate::provider::SteeringTarget::is_open);
-    let (Some(foreground), Some(exchange_id)) = (
-        foreground,
-        target.as_ref().and_then(|target| target.exchange()),
-    ) else {
+    let Some(exchange_id) = target.as_ref().and_then(|target| target.exchange()) else {
         return Ok(None);
     };
     let admitted = controller.exchange_owner.admitted_prompts()?;
@@ -228,7 +219,7 @@ pub(super) fn capture_steering_interrupt(
     }
     Ok((!steering.is_empty()).then_some(CancelExchangeRequest {
         input: CancelledInputPolicy::Retain,
-        foreground: StopForeground::Exact(foreground),
+        foreground: StopForeground::Unspecified,
         steering,
     }))
 }

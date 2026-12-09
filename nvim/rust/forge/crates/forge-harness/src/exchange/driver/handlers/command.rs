@@ -630,6 +630,7 @@ impl ExchangeDriver {
                     Ok(()) => run.update(
                         event,
                         foreground_status.clone(),
+                        foreground.as_ref().map(|turn| turn.id),
                         &mut *broker.lock().await,
                         services,
                         !self.commands.storage_unavailable(),

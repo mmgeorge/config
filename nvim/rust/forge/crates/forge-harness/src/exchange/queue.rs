@@ -537,7 +537,7 @@ pub(super) struct QueuedCommand {
     pub(super) record: CommandRecord,
     /// Monotonic active-command admission; FIFO waiting does not consume its response budget.
     pub(super) admitted_at: tokio::time::Instant,
-    /// Foreground invocation selected when the stop entered the owner.
+    /// Foreground invocation selected for Stop or steering collection.
     pub(super) stop_target: Option<StopTarget>,
     /// Reserved child-task capacity acquired before this command entered its parent's FIFO.
     pub(super) task_admission: Option<tokio::sync::OwnedSemaphorePermit>,

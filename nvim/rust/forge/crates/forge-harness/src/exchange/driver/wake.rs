@@ -288,6 +288,7 @@ impl ExchangeDriver {
             }
         }
         let task_delivery = admission.task_delivery;
+        let steering_active = !self.steering.is_empty();
         let handoff = foreground.as_mut().and_then(ActiveTurn::pending_handoff);
         let question_gate_open = admission.open_question_tools;
         let question_tool_ready = self.question_tools.iter().any(|request| {
@@ -425,7 +426,7 @@ impl ExchangeDriver {
                 } => DriverWake::Shutdown(event),
                 prepared = async {
                     match command.as_mut() {
-                        Some(command) => command.next(&input_status, &foreground_status, task_delivery).await,
+                        Some(command) => command.next(&input_status, &foreground_status, task_delivery, steering_active).await,
                         None => std::future::pending().await,
                     }
                 } => DriverWake::Command(prepared),
@@ -451,6 +452,7 @@ impl ExchangeDriver {
         event_budget: usize,
     ) -> (Option<DriverWake>, TurnStatus) {
         let task_delivery = self.admission(&env.services, state, closed).task_delivery;
+        let steering_active = !self.steering.is_empty();
         let event_status = self.collection_status(state);
         let input_status = self.turn_status(state);
         let DriverState {
@@ -485,10 +487,29 @@ impl ExchangeDriver {
         }
         // Apply the owner's collection barrier before a previously buffered job result.
         // Native cleanup can already have cancelled that job after the command committed.
+        let steering_collection_ready = matches!(
+            (pending_wake.as_ref(), command.as_ref()),
+            (
+                Some(DriverWake::Command(CommandEvent::NativeCommand(event))),
+                Some(ActiveCommand::NativeCommand(run))
+            ) if run.starts_steering_collection(event)
+        );
         let mut ready_wake = foreground
             .as_mut()
             .and_then(|runtime| runtime.collection_signals.pop_front())
             .map(|signal| DriverWake::Foreground(ForegroundInput::Signal(Box::new(signal), false)))
+            .or_else(|| {
+                // Give a ready consumption echo the same priority as in the normal ready-event
+                // path, even when the waiting poll had already selected Ctrl-I.
+                if steering_collection_ready && event_budget > 0 {
+                    foreground
+                        .as_mut()
+                        .and_then(|runtime| runtime.next().now_or_never())
+                        .map(DriverWake::Foreground)
+                } else {
+                    None
+                }
+            })
             .or_else(|| pending_wake.take());
         if ready_wake.is_none() && event_budget > 0 {
             ready_wake = foreground
@@ -500,7 +521,7 @@ impl ExchangeDriver {
                     .as_mut()
                     .and_then(|command| {
                         command
-                            .next(&input_status, &event_status, task_delivery)
+                            .next(&input_status, &event_status, task_delivery, steering_active)
                             .now_or_never()
                     })
                     .map(DriverWake::Command);

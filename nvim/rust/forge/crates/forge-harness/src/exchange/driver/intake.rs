@@ -789,7 +789,8 @@ impl ExchangeDriver {
                 } else {
                     active.map(|command| command.observer_command(&request.id))
                 };
-                let stop_target = if matches!(request.command, Command::CancelExchange(_)) {
+                let stop_target = if matches!(&request.command, Command::CancelExchange(cancel) if cancel.steering.is_empty())
+                {
                     foreground_target
                 } else {
                     None

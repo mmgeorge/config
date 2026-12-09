@@ -164,6 +164,7 @@ impl ActiveCommand {
         foreground: &TurnStatus,
         collection: &TurnStatus,
         delivery: super::task_command::TaskDeliveryGate,
+        steering_active: bool,
     ) -> CommandEvent {
         match self {
             Self::Agent(run) => CommandEvent::Agent(run.next().await),
@@ -171,17 +172,21 @@ impl ActiveCommand {
             Self::Task(run) => CommandEvent::Task(run.next(collection.clone(), delivery).await),
             Self::Input(run) => CommandEvent::Input(run.next().await),
             Self::Configuration(_) => CommandEvent::Configuration,
-            Self::NativeCommand(run) => match run.handoff_input.as_mut() {
-                Some(input) => CommandEvent::Input(input.next().await),
-                None => {
-                    let status = if run.preserves_checks() {
-                        foreground
-                    } else {
-                        collection
-                    };
-                    CommandEvent::NativeCommand(run.next(status.clone()).await)
+            Self::NativeCommand(run) => {
+                if let Some(input) = run.handoff_input.as_mut() {
+                    return CommandEvent::Input(input.next().await);
                 }
-            },
+                // The replacement can adopt a queued steer only after its old delivery settles.
+                if steering_active && run.preparing_steering_replacement() {
+                    return std::future::pending().await;
+                }
+                let status = if run.preserves_checks() {
+                    foreground
+                } else {
+                    collection
+                };
+                CommandEvent::NativeCommand(run.next(status.clone()).await)
+            }
         }
     }
 }

@@ -838,14 +838,18 @@ output, and the turn keeps its explicit duration total as reports arrive.
 Loading the exchange rebuilds these indexes from its durable reports and
 completions.
 
-Ctrl-I targets the observed root invocation. The service selects awaiting
-steers from its resident exchange and combines them with queued and admitted
-user steers.
-After collecting it, the native command continues the parked exchange named by
-its scope. The history transaction adopts selected unsent steers and removes
-their queue entries together. Already recorded, unread steers keep their rows.
-One replacement request carries both groups in order. Uncertain delivery blocks
-the handoff. Active child work prevents the interrupt, and Ctrl-C can supersede it.
+Ctrl-I identifies pending user steers from the live exchange, input queue, and
+command intake. The owner selects the root invocation active when collection
+starts and applies available consumption reports before interrupting it. If the
+selected steers have all been consumed, the command does nothing. The interrupt
+can run while the session-control semaphore is held.
+
+After collection, the owner settles in-flight steering deliveries before it
+continues the selected exchange. The history
+transaction adopts unsent steers and removes their queue entries together.
+Unread steers in the selected exchange keep their rows. The replacement carries
+those steers in order and skips any that the old turn echoed during collection.
+Uncertain collection blocks the handoff, and Ctrl-C can supersede it.
 
 The transfer validates the selected queue entries and prepares their new
 exchange rows before retiring unused send attempts. It stages those rows and

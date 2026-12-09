@@ -330,14 +330,15 @@ impl ExchangeStop {
         .then(|| id.clone());
         let task = tokio::spawn(async move {
             let control = match admitted_control {
-                Some(control) => control,
+                Some(control) => Some(control),
+                None if matches!(intent, StopIntent::SteeringInterrupt) => None,
                 None => match control.acquire_owned().await {
-                    Ok(control) => control,
+                    Ok(control) => Some(control),
                     Err(_) => return Acquisition::Unavailable,
                 },
             };
             let ownership = ControlOwnership {
-                control: Some(control),
+                control,
                 children: match child_policy {
                     ChildCollectionPolicy::Collect => Some(children.begin_quiescence()),
                     ChildCollectionPolicy::Preserve => None,
