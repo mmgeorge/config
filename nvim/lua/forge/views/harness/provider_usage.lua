@@ -637,7 +637,7 @@ function M.open(state, host, refresh_winbar)
     return {
       owner = owner,
       host = host,
-      size_ratio = copilot and 0.3 or nil,
+      size_ratio = 0.3,
       width_ratio = 1,
       placement = "bottom",
       page_navigation = "tabs",

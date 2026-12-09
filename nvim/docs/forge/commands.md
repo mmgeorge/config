@@ -1110,7 +1110,8 @@ defaults to on. Changes from the timeline apply there immediately, and Forge
 uses the saved choice when opening a session.
 
 Enter `/usage` to inspect token usage and the active provider's account limits,
-even during a turn. **Overview** opens on account quotas, balances, and reset
+even during a turn. The picker occupies 30% of the host area's height, including
+its borders. **Overview** opens on account quotas, balances, and reset
 dates. **By session** shows total input and output tokens, followed by
 **Main agent** and **Subagents**. The subagent row includes all Forge-managed
 descendants and their follow-up runs. Token counts include reported usage and

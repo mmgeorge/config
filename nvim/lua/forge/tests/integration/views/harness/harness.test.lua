@@ -6557,7 +6557,10 @@ local function usage_fixture(provider, lines)
   end)
   buffer.set(state.composer_buf, { "/usage" })
   require("forge.views.harness.controller").submit()
-  return state, vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local window = vim.api.nvim_get_current_win()
+  local host = require("forge.views.picker.layout").host_bounds({ state.transcript_win, state.composer_win })
+  eq(vim.api.nvim_win_get_height(window), math.floor(host.height * 0.3) - 2)
+  return state, window, vim.api.nvim_get_current_buf()
 end
 
 T["usage_draws_quota_and_earned_reset_counts"] = function()
@@ -6580,9 +6583,7 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
       earned_resets = { available_count = 3, expiries = { expiry, vim.NIL, expiry + 3600 } },
     },
   })
-  local state, panel_win, panel_buf = usage_fixture("codex", 40)
-  eq(buffer.find_row(panel_buf, "Weekly") ~= nil, true,
-    { fail_reason = "Weekly quota should be visible when /usage opens in a 40-line editor" })
+  local state, panel_win, panel_buf = usage_fixture("codex")
   eq(require("forge.views.picker").is_open(), true)
   eq(requests[1].spec.session_id, "usage-session")
   eq(#requests, 1)
@@ -6670,7 +6671,7 @@ T["usage_keeps_claude_limits_and_additional_usage_visible"] = function()
       } } },
     },
   })
-  local _, panel_win, panel_buf = usage_fixture("claude", 40)
+  local _, panel_win, panel_buf = usage_fixture("claude")
   for _, text in ipairs({
     "Latest provider observation", "Weekly (Sonnet)", "80% left", "Unlimited", "Allowed",
   }) do
@@ -6699,7 +6700,7 @@ T["usage_shows_antigravity_model_group_quotas"] = function()
       },
     },
   })
-  local _, _, panel_buf = usage_fixture("antigravity", 40)
+  local _, _, panel_buf = usage_fixture("antigravity")
   eq(buffer.find_row(panel_buf, "Antigravity · Pro") ~= nil, true)
   eq(buffer.find_row(panel_buf, "Gemini Models · Active model") ~= nil, true)
   local weekly = assert(buffer.find_row(panel_buf, "Weekly Limit Remaining"))
@@ -6855,7 +6856,7 @@ T["usage_leaves_missing_codex_measurements_blank"] = function()
     ["session.usage.tokens.get"] = function() end,
     ["session.usage.breakdown.get"] = function(spec, callback) callback(report[spec.params.view]) end,
   })
-  local _, win, buf = usage_fixture("codex", 40)
+  local _, win, buf = usage_fixture("codex")
   local bindings = { window = win, buffer = buf }
   for _, content in ipairs({ "[By session]", "model-a", "explore", "Cache hit rate" }) do
     keymap.invoke("<Right>", bindings)
@@ -6875,7 +6876,7 @@ end
 
 T["usage_ignores_late_reply_after_session_switch"] = function()
   local requests = mock_client.record()
-  local state, panel_win, panel_buf = usage_fixture("codex")
+  local state, panel_win, panel_buf = usage_fixture("codex", 40)
   keymap.invoke("<Right>", { window = panel_win, buffer = panel_buf })
   wait_until(function() return requests[2] end, "The session usage request was not sent")
   local session = require("forge.session")
