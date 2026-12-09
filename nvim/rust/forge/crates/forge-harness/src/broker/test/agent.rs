@@ -1270,6 +1270,83 @@ pub(super) fn admit_model_task(
     Ok(work)
 }
 
+/// Keep a rejected live steering message in the original child session's inbox.
+#[tokio::test]
+async fn foreground_message_settles_against_child_inbox() -> Result<()> {
+    use super::super::{ForegroundAction, ForegroundSignal, OwnedAgentRequest};
+    use crate::agent::{AgentOperation, AgentSource, SpawnAgentRequest};
+
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.checkpoint = None;
+    broker.agent_coordinator.set_enabled(true);
+    let mut staged = broker.stage_foreground_interaction(
+        "Inspect the sources",
+        PromptMode::Chat,
+        Some(&ExchangeAdmission::chat("Inspect the sources".into())),
+        ProviderInput::from_user_text("Inspect the sources"),
+    )?;
+    broker.begin_exchange_runtime(&mut staged.exchange, broker.clock.now_ms())?;
+    let child = admit_model_task(
+        &mut broker,
+        &mut staged.exchange,
+        AgentOperation::Spawn(SpawnAgentRequest {
+            fork: false,
+            profile: Some("worker".into()),
+            access: None,
+            text: "Inspect the entry point".into(),
+        }),
+    )?;
+    let registry = broker.execution_registry();
+    let engine = registry
+        .owner(crate::provider::ThreadOwner::root(&broker.session.id))
+        .await?;
+    broker
+        .child_execution_by_agent
+        .insert(child.agent.id.clone(), registry);
+    let parent_id = staged.exchange.id.clone();
+    let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
+    let (response, reply) = tokio::sync::oneshot::channel();
+    let action = broker.prepare_foreground_agent_request(
+        &mut transaction,
+        OwnedAgentRequest {
+            request: crate::agent::AgentRequest {
+                selection: None,
+                operation_id: "foreground-message".into(),
+                source: AgentSource::User,
+                operation: AgentOperation::Message {
+                    target: child.agent.task_path.clone(),
+                    message: String::from("Check the entry point first").into(),
+                },
+            },
+            authority: None,
+            target: None,
+            response,
+            parent_id,
+            task_admission: None,
+        },
+    )?;
+    let ForegroundAction::Effect(job) = action else {
+        anyhow::bail!("registered child should receive a steering attempt");
+    };
+    let ForegroundSignal::AgentMessageSteered {
+        request,
+        recipient,
+        receipt,
+        result,
+    } = job.run().await?
+    else {
+        anyhow::bail!("expected the steering completion");
+    };
+    assert!(result.is_err(), "fixture has no active child provider turn");
+    broker.commit_foreground_agent_message(&mut transaction, request, recipient, receipt, result)?;
+    assert_eq!(reply.await??["delivery"], "queued");
+    let child = broker.agent_coordinator.resolve(&child.agent.id)?;
+    assert_eq!(child.inbox[0].message.as_str(), "Check the entry point first");
+    Ok(())
+}
+
 /// A child report that wakes during restart finalization belongs to the replacement turn.
 #[tokio::test]
 async fn child_report_stays_pending_during_restart_finalization() -> Result<()> {

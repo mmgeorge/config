@@ -759,7 +759,7 @@ pub(crate) enum ForegroundSignal {
     },
     AgentMessageSteered {
         request: OwnedAgentRequest,
-        owner: crate::provider::ThreadOwner,
+        recipient: crate::provider::AgentId,
         receipt: crate::agent::AgentMessage,
         result: Result<()>,
     },
@@ -1161,6 +1161,7 @@ pub(crate) struct AgentSpawnJob {
 pub(crate) struct AgentMessageSteerJob {
     registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
     owner: crate::provider::ThreadOwner,
+    recipient: crate::provider::AgentId,
     receipt: crate::agent::AgentMessage,
     request: OwnedAgentRequest,
 }
@@ -1623,6 +1624,7 @@ impl ForegroundJob {
                 let AgentMessageSteerJob {
                     registry,
                     owner,
+                    recipient,
                     receipt,
                     request,
                 } = *job;
@@ -1630,7 +1632,7 @@ impl ForegroundJob {
                     .authority
                     .as_ref()
                     .and_then(|authority| authority.task.clone());
-                let result = match registry.owner(owner.clone()).await {
+                let result = match registry.owner(owner).await {
                     Ok(engine) => engine
                         .steer_current_authorized(
                             crate::provider::SteeringInput::AgentMessage(Arc::clone(
@@ -1644,7 +1646,7 @@ impl ForegroundJob {
                 };
                 Ok(ForegroundSignal::AgentMessageSteered {
                     request,
-                    owner,
+                    recipient,
                     receipt,
                     result,
                 })
@@ -8623,15 +8625,13 @@ impl HarnessBroker {
                     return Ok(ForegroundAction::Wait);
                 }
                 if let Some(registry) = self.child_execution_by_agent.get(&agent_id) {
-                    let owner = crate::provider::ThreadOwner::new(
-                        self.session.id.clone().into(),
-                        crate::provider::AgentId::new(agent_id)?,
-                    )
-                    .expect("registered session and agent identities are nonempty");
+                    let recipient = crate::provider::AgentId::new(agent_id)?;
+                    let owner = crate::provider::ThreadOwner::root(recipient.as_str());
                     Ok(ForegroundAction::Effect(ForegroundJob::AgentMessageSteer(
                         Box::new(AgentMessageSteerJob {
                             registry: registry.clone(),
-                            owner: self.managed_execution_owner(&owner),
+                            owner,
+                            recipient,
                             receipt,
                             request: owned,
                         }),
@@ -8773,12 +8773,12 @@ impl HarnessBroker {
         &mut self,
         transaction: &mut ForegroundTransaction,
         owned: OwnedAgentRequest,
-        owner: crate::provider::ThreadOwner,
+        recipient: crate::provider::AgentId,
         mut receipt: crate::agent::AgentMessage,
         result: Result<()>,
     ) -> Result<ForegroundAction> {
         transaction.agent_command_active = false;
-        let agent_id = owner.agent_id().as_str();
+        let agent_id = recipient.as_str();
         let reply = (|| {
             let reply = serde_json::to_value(&receipt)?;
             match result {

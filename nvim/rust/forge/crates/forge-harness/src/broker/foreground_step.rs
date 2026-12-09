@@ -340,10 +340,10 @@ impl HarnessBroker {
             ),
             ForegroundSignal::AgentMessageSteered {
                 request,
-                owner,
+                recipient,
                 receipt,
                 result,
-            } => self.commit_foreground_agent_message(transaction, request, owner, receipt, result),
+            } => self.commit_foreground_agent_message(transaction, request, recipient, receipt, result),
             ForegroundSignal::ExecutionControl(control) => {
                 Ok(self.prepare_foreground_control(transaction, control))
             }
