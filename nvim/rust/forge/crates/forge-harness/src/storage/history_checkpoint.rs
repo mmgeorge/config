@@ -4,16 +4,16 @@ use rusqlite::Connection;
 use crate::checkpoint::CheckpointRecord;
 use crate::exchange::Exchange;
 
-use super::SqliteStore;
+use super::{ForegroundCloseCheckpoint, SqliteStore};
 use super::event_store::checkpoint::{ClosingCapture, capture_final};
 
 impl SqliteStore {
-    /// Write the closing checkpoint and exchange through an existing task transaction.
+    /// Write the closing checkpoint and exchange through the caller's transaction.
     pub(super) fn write_indexed_foreground_close(
         connection: &Connection,
         objects: &super::objects::ObjectStore,
         exchange: &Exchange,
-        checkpoint: Option<&super::ForegroundCloseCheckpoint<'_>>,
+        checkpoint: Option<&ForegroundCloseCheckpoint<'_>>,
     ) -> Result<()> {
         if let Some(closing) = checkpoint
             && matches!(
@@ -48,20 +48,16 @@ impl SqliteStore {
         writer.commit_borrowed(
             super::writer::WriteScope::Session(exchange.session_id.clone()),
             |transaction| {
-                let capture = capture_final(
+                Self::write_indexed_foreground_close(
                     transaction,
                     &self.objects,
                     exchange,
-                    checkpoint,
-                    previous_before,
-                    previous_after,
-                )?;
-                match capture {
-                    ClosingCapture::Prepared => {
-                        Self::write_event_exchange_close(transaction, exchange)
-                    }
-                    ClosingCapture::AlreadyCommitted => Ok(()),
-                }
+                    Some(&ForegroundCloseCheckpoint {
+                        checkpoint,
+                        previous_before,
+                        previous_after,
+                    }),
+                )
             },
         )
     }

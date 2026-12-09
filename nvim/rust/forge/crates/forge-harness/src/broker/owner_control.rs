@@ -410,55 +410,43 @@ impl HarnessBroker {
         inputs: &[crate::exchange::command::InputId],
     ) -> Result<Vec<SessionEvent>> {
         let mut events = self.drain_session_events()?;
-        let status_thoughts = self.observer.status_thoughts.load(Ordering::Relaxed);
+        let parked = self
+            .exchange_runtime
+            .as_mut()
+            .and_then(|runtime| runtime.parked.as_deref_mut())
+            .context("missing interrupted exchange")?;
+        anyhow::ensure!(
+            parked.id == scope.exchange_id.as_str()
+                && parked.is_parked()
+                && parked
+                    .turn
+                    .last()
+                    .is_some_and(|turn| &turn.provider().scope == scope),
+            "interrupted invocation no longer owns continuation"
+        );
+        let source_start = parked.source_node_count();
+        let update = queue.transfer_restart_steering(operation.as_str(), parked, inputs)?;
+        let parked = self
+            .exchange_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.parked.as_deref())
+            .expect("steering transfer retains the exchange");
+        let status = self.live_interaction_status(Some(parked))?;
         let projected = self
             .presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-            .commit_parked_steering(scope, status_thoughts, |exchange| {
-                let status = self.live_interaction_status(Some(exchange))?;
-                let update =
-                    queue.transfer_restart_steering(operation.as_str(), exchange, inputs)?;
-                Ok(Some((update, status)))
-            })?;
-        let (update, patch) = match projected {
-            Some(committed) => committed,
-            None => {
-                // The incremental patch can reject a derived tail. Reconcile from the same owner.
-                let mut exchange = self
-                    .presentation
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                    .live_exchange(scope.exchange_id.as_str())
-                    .cloned()
-                    .context("missing interrupted exchange")?;
-                anyhow::ensure!(
-                    exchange.is_parked()
-                        && exchange
-                            .turn
-                            .last()
-                            .is_some_and(|turn| &turn.provider().scope == scope),
-                    "interrupted invocation no longer owns continuation"
-                );
-                let update =
-                    queue.transfer_restart_steering(operation.as_str(), &mut exchange, inputs)?;
-                let patch = self.present_admitted_interaction(exchange)?;
-                (update, patch)
-            }
+            .publish_parked_steering(
+                scope,
+                parked,
+                source_start,
+                &status,
+                self.observer.status_thoughts.load(Ordering::Relaxed),
+            )?;
+        let patch = match projected {
+            Some(patch) => patch,
+            None => self.reconcile_committed_live_interaction(parked)?,
         };
-        if let Some(parked) = self
-            .exchange_runtime
-            .as_mut()
-            .and_then(|runtime| runtime.parked.as_deref_mut())
-            && parked.id == scope.exchange_id.as_str()
-            && let Some(current) = self
-                .presentation
-                .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                .live_exchange(&parked.id)
-        {
-            *parked = current.clone();
-        }
         events.push(self.event("input_changed", serde_json::to_value(update)?)?);
         if !patch.is_empty() {
             events.push(self.event("document_changed", patch.notification())?);

@@ -1106,7 +1106,12 @@ the once-per-turn decision before dispatch. Selection leaves transcript content
 and compaction summaries in their streams.
 
 When a manual compaction stops a turn, indexed history records the attempt
-inside the parked exchange before dispatch. Provider notifications and the
+inside the parked exchange before dispatch. The broker commits the transfer on
+the execution record and publishes only the adopted input rows to the live
+timeline. The timeline cannot supply a replacement execution record for this
+handoff, so it cannot overwrite the opening checkpoint. Late input receipts
+addressed to the paused exchange also update its execution record before
+publication. Provider notifications and the
 terminal result update that same item. Exchange recovery restores its position
 between the stopped turn and the restart.
 

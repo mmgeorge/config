@@ -37,66 +37,18 @@ struct StagedExchangeFinish {
 
 /// Own an admitted exchange while its display and workflow facts can still change.
 pub(crate) struct ActiveExchange {
-    record: Option<Exchange>,
-}
-
-/// Own the exchange facts staged for the closing transaction.
-pub(crate) struct CompletedExchange {
     record: Exchange,
 }
 
-/// Carry the active state back to its owner when a closing transaction fails.
-pub(crate) struct ExchangeCompletionFailure {
-    pub(crate) active: ActiveExchange,
-    pub(crate) error: anyhow::Error,
-}
-
 impl ActiveExchange {
-    /// Take ownership of the exchange at its closing boundary.
+    /// Own the exchange admitted to the foreground.
     pub(crate) fn new(record: Exchange) -> Self {
-        Self {
-            record: Some(record),
-        }
+        Self { record }
     }
 
-    /// Move the exchange into the synchronous closing transaction.
-    pub(crate) fn take(&mut self) -> Self {
-        Self::new(self.record.take().expect("owned foreground exchange"))
-    }
-
-    /// Recover the mutable record for a retry.
+    /// Release the record after foreground ownership ends.
     pub(crate) fn into_record(self) -> Exchange {
-        self.record.expect("owned foreground exchange")
-    }
-
-    /// Move the staged record through the writer and restore it if the writer fails.
-    pub(crate) fn commit_finish(
-        mut self,
-        outcome: ExchangeOutcome,
-        now_ms: i64,
-        commit: impl FnOnce(&CompletedExchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<()>,
-    ) -> Result<CompletedExchange, Box<ExchangeCompletionFailure>> {
-        let undo = match self.stage_finish(outcome, now_ms) {
-            Ok(undo) => undo,
-            Err(error) => {
-                return Err(Box::new(ExchangeCompletionFailure {
-                    active: self,
-                    error,
-                }));
-            }
-        };
-        let mut completed = CompletedExchange {
-            record: self.into_record(),
-        };
-        let receipt = undo.receipt(&completed.record);
-        if let Err(error) = commit(&completed, receipt) {
-            undo.restore(&mut completed.record);
-            return Err(Box::new(ExchangeCompletionFailure {
-                active: Self::new(completed.record),
-                error,
-            }));
-        }
-        Ok(completed)
+        self.record
     }
 }
 
@@ -104,25 +56,13 @@ impl std::ops::Deref for ActiveExchange {
     type Target = Exchange;
 
     fn deref(&self) -> &Self::Target {
-        self.record.as_ref().expect("owned foreground exchange")
+        &self.record
     }
 }
 
 impl std::ops::DerefMut for ActiveExchange {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.record.as_mut().expect("owned foreground exchange")
-    }
-}
-
-impl CompletedExchange {
-    /// Borrow the final facts for history admission and rendering.
-    pub(crate) fn record(&self) -> &Exchange {
-        &self.record
-    }
-
-    /// Move the committed record into presentation ownership.
-    pub(crate) fn into_record(self) -> Exchange {
-        self.record
+        &mut self.record
     }
 }
 
@@ -6083,30 +6023,27 @@ mod test {
         let (exchange, id) = collected()?;
         let initial = crate::codec::to_value(&exchange)?;
         let original_prompt = exchange.prompt.as_ptr();
-        let failure = ActiveExchange::new(exchange)
+        let mut exchange = ActiveExchange::new(exchange);
+        let failure = exchange
             .commit_finish(ExchangeOutcome::Complete, 10, |staged, _| {
-                assert!(staged.record().is_finished());
+                assert!(staged.is_finished());
                 assert_eq!(
-                    consumption(staged.record(), &id),
+                    consumption(staged, &id),
                     InputConsumption::Unconfirmed
                 );
-                Err(anyhow::anyhow!("checkpoint write refused"))
+                Err::<(), _>(anyhow::anyhow!("checkpoint write refused"))
             })
-            .err()
-            .expect("writer refused close");
-        assert_eq!(failure.error.to_string(), "checkpoint write refused");
-        assert!(failure.active.metrics.user_wait_resume);
-        assert!(failure.active.awaiting_inputs().any(|input| input.id == id));
-        assert_eq!(crate::codec::to_value(&*failure.active)?, initial);
+            .expect_err("writer refused close");
+        assert_eq!(failure.to_string(), "checkpoint write refused");
+        assert!(exchange.metrics.user_wait_resume);
+        assert!(exchange.awaiting_inputs().any(|input| input.id == id));
+        assert_eq!(crate::codec::to_value(&*exchange)?, initial);
         let (mut expected, _) = collected()?;
         expected.finish(ExchangeOutcome::Complete, 10)?;
-        let completed = failure
-            .active
-            .commit_finish(ExchangeOutcome::Complete, 10, |_, _| Ok(()));
-        let exchange = completed.map_err(|failure| failure.error)?.into_record();
+        exchange.commit_finish(ExchangeOutcome::Complete, 10, |_, _| Ok(()))?;
         assert!(exchange.awaiting_inputs().next().is_none());
         assert_eq!(
-            crate::codec::to_value(&exchange)?,
+            crate::codec::to_value(&*exchange)?,
             crate::codec::to_value(&expected)?
         );
         assert_eq!(exchange.prompt.as_ptr(), original_prompt);

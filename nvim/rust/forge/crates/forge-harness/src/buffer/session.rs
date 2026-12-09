@@ -1922,17 +1922,19 @@ impl SessionPresentation {
         Ok(patch)
     }
 
-    /// Commit and project queued steering through its retained parked owner.
-    pub(crate) fn commit_parked_steering(
+    /// Project the steering rows already committed by the exchange owner.
+    pub(crate) fn publish_parked_steering(
         &mut self,
         scope: &crate::provider::InvocationScope,
+        source: &Exchange,
+        source_start: usize,
+        status: &SessionPhase,
         status_thoughts: bool,
-        commit: impl FnOnce(&mut Exchange) -> Result<Option<(crate::input::InputUpdate, SessionPhase)>>,
-    ) -> Result<Option<(crate::input::InputUpdate, TimelinePatch)>> {
+    ) -> Result<Option<TimelinePatch>> {
         let committed = self
             .timeline
-            .commit_parked_steering(scope, status_thoughts, commit)?;
-        if let Some((_, patch)) = &committed {
+            .publish_parked_steering(scope, source, source_start, status, status_thoughts)?;
+        if let Some(patch) = &committed {
             self.project_patch(patch);
         }
         Ok(committed)

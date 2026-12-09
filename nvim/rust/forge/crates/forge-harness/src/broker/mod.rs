@@ -5505,11 +5505,14 @@ impl HarnessBroker {
                         .insert(owner.agent_id().to_string(), runtime);
                     anyhow::bail!("child receipt cannot mutate a newer task");
                 }
-                let applied = self.apply_durable_input_acceptance(
+                let applied = Self::apply_durable_input_acceptance(
+                    &mut self.store,
+                    &self.questions,
                     &mut runtime.exchange,
                     &scope,
                     &receipt,
                     &presentation,
+                    self.clock.now_ms(),
                 );
                 self.child_exchange_runtime_by_agent
                     .insert(owner.agent_id().to_string(), runtime);
@@ -9967,7 +9970,8 @@ impl HarnessBroker {
             // A task entry is the exchange's own prompt, so its acceptance is not provider
             // activity and an output-free cancellation may still retract it.
             InputPresentation::TaskStarted { start, prompt } => {
-                let task_event = match self.commit_accepted_task_start(
+                let task_event = match Self::commit_accepted_task_start(
+                    &mut self.store,
                     interaction,
                     scope,
                     &input_id,
@@ -10026,7 +10030,8 @@ impl HarnessBroker {
                 )?;
                 prepared
                     .retain_steering_attachments(*delivery, submission.request.input.attachments());
-                let (prompt_id, committed_placement) = self.commit_accepted_input(
+                let (prompt_id, committed_placement) = Self::commit_accepted_input(
+                    &mut self.store,
                     interaction,
                     scope,
                     receipt.receipt_id(),
@@ -10098,11 +10103,13 @@ impl HarnessBroker {
 
     /// Persist accepted input once under the journal's original owner, including after UI failure.
     fn apply_durable_input_acceptance(
-        &mut self,
+        store: &mut SqliteStore,
+        questions: &crate::question::QuestionController,
         interaction: &mut Exchange,
         scope: &crate::provider::InvocationScope,
         receipt: &Arc<crate::provider::submission::Submission>,
         presentation: &InputPresentation,
+        now_ms: i64,
     ) -> Result<()> {
         anyhow::ensure!(
             scope.exchange_id.as_str() == interaction.id
@@ -10115,15 +10122,13 @@ impl HarnessBroker {
             .input_message_id
             .clone()
             .unwrap_or_else(|| receipt.receipt_id().as_str().to_owned());
-        let now_ms = self.clock.now_ms();
         match presentation {
             InputPresentation::Message {
                 turn,
                 text,
                 delivery,
             } => {
-                let content =
-                    crate::question::input_content(turn, text, &self.questions.snapshot()?)?;
+                let content = crate::question::input_content(turn, text, &questions.snapshot()?)?;
                 let (intent, text) = content.exchange_input();
                 let mut prepared = interaction.prepare_accepted_input(
                     scope,
@@ -10136,7 +10141,8 @@ impl HarnessBroker {
                 )?;
                 prepared
                     .retain_steering_attachments(*delivery, submission.request.input.attachments());
-                self.commit_accepted_input(
+                Self::commit_accepted_input(
+                    store,
                     interaction,
                     scope,
                     receipt.receipt_id(),
@@ -10145,7 +10151,15 @@ impl HarnessBroker {
                 )?;
             }
             InputPresentation::TaskStarted { start, prompt } => {
-                self.commit_accepted_task_start(interaction, scope, &id, start, prompt, now_ms)?;
+                Self::commit_accepted_task_start(
+                    store,
+                    interaction,
+                    scope,
+                    &id,
+                    start,
+                    prompt,
+                    now_ms,
+                )?;
             }
         }
         receipt.mark_input_presented();
@@ -10154,7 +10168,7 @@ impl HarnessBroker {
 
     /// Record a task start and release its child wait before changing the retained exchange.
     fn commit_accepted_task_start(
-        &mut self,
+        store: &mut SqliteStore,
         interaction: &mut Exchange,
         scope: &crate::provider::InvocationScope,
         input_id: &str,
@@ -10163,8 +10177,8 @@ impl HarnessBroker {
         now_ms: i64,
     ) -> Result<TaskStartAcceptance> {
         let event = crate::timeline::SessionEventRecord {
-            id: format!("{}:task-start:{input_id}", self.session.id),
-            session_id: self.session.id.clone(),
+            id: format!("{}:task-start:{input_id}", interaction.session_id),
+            session_id: interaction.session_id.clone(),
             owner: crate::timeline::TimelineOwner::exchange(interaction),
             created_at_ms: now_ms,
             detail: SessionEventKind::TaskStarted {
@@ -10172,10 +10186,7 @@ impl HarnessBroker {
                 prompt: prompt.to_owned(),
             },
         };
-        if !self
-            .store
-            .save_task_start_acceptance(interaction, scope, &event, false)?
-        {
+        if !store.save_task_start_acceptance(interaction, scope, &event, false)? {
             return Ok(TaskStartAcceptance::Replay);
         }
         interaction.observe_blocker("agent_wait".into(), false, now_ms);
@@ -10184,7 +10195,7 @@ impl HarnessBroker {
 
     /// Persist a prepared acknowledgement, then apply its source edit to the live owner.
     fn commit_accepted_input(
-        &mut self,
+        store: &mut SqliteStore,
         interaction: &mut Exchange,
         scope: &crate::provider::InvocationScope,
         receipt: &forge_provider_api::SubmissionId,
@@ -10193,7 +10204,7 @@ impl HarnessBroker {
     ) -> Result<(String, Option<crate::exchange::CommittedInputPlacement>)> {
         let committed_placement =
             if let Some(edit) = interaction.accepted_input_source_edit(&prepared) {
-                self.store.save_addressed_input_acceptance(
+                store.save_addressed_input_acceptance(
                     interaction,
                     scope,
                     receipt,
@@ -10205,7 +10216,7 @@ impl HarnessBroker {
             } else {
                 {
                     // The queue can commit acceptance before the transcript observes the receipt.
-                    self.store.save_indexed_input_acceptance(
+                    store.save_indexed_input_acceptance(
                         interaction,
                         scope,
                         receipt,
@@ -12964,6 +12975,30 @@ impl HarnessBroker {
                 presentation,
             } => {
                 let exchange_id = scope.exchange_id.as_str();
+                let now_ms = self.clock.now_ms();
+                if let Some(parked) = self
+                    .exchange_runtime
+                    .as_mut()
+                    .and_then(|runtime| runtime.parked.as_deref_mut())
+                    .filter(|exchange| exchange.id == exchange_id)
+                {
+                    Self::apply_durable_input_acceptance(
+                        &mut self.store,
+                        &self.questions,
+                        parked,
+                        &scope,
+                        &receipt,
+                        &presentation,
+                        now_ms,
+                    )?;
+                    let source = parked.clone();
+                    let patch = self.present_admitted_interaction(source)?;
+                    return Ok(if patch.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![self.event("document_changed", patch.notification())?]
+                    });
+                }
                 let current = self.retained_settlement_exchange(exchange_id)?;
                 let resident = current.is_some();
                 let mut interaction = match current {
@@ -12973,21 +13008,16 @@ impl HarnessBroker {
                         .load_exchange(exchange_id)?
                         .context("accepted receipt has no original exchange")?,
                 };
-                self.apply_durable_input_acceptance(
+                Self::apply_durable_input_acceptance(
+                    &mut self.store,
+                    &self.questions,
                     &mut interaction,
                     &scope,
                     &receipt,
                     &presentation,
+                    now_ms,
                 )?;
                 let patch = if resident {
-                    if let Some(parked) = self
-                        .exchange_runtime
-                        .as_mut()
-                        .and_then(|runtime| runtime.parked.as_deref_mut())
-                        && parked.id == exchange_id
-                    {
-                        *parked = interaction.clone();
-                    }
                     self.present_admitted_interaction(interaction)?
                 } else {
                     self.recover_late_projection(exchange_id, None)?

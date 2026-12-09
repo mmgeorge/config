@@ -979,9 +979,18 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 
     let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
+    let workspace = tempfile::tempdir()?;
+    if replacement_start == ReplacementStart::Success {
+        forge_git::test_support::init_repository(workspace.path());
+        forge_git::test_support::set_identity(workspace.path());
+        std::fs::write(workspace.path().join("seed.txt"), "baseline\n")?;
+        forge_git::test_support::stage_and_commit(workspace.path(), &["seed.txt"], "Seed");
+    }
+    crate::checks::configure_fixture(workspace.path());
     let service = super::bootstrap::service();
-    service.open_session(1, initialize(&root, "mock")).await?;
+    let mut request = initialize(&root, "mock");
+    request.workspace = workspace.path().to_string_lossy().into_owned();
+    service.open_session(1, request).await?;
     let registry = service.registry().await?;
     let session = registry.initial_session_id().to_owned();
     let controller = registry.resolve(&session).await?;
@@ -1064,6 +1073,13 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         .await
         .set_provider_for_test(provider);
     let (sink, mut frames) = forge_protocol::outbound::channel();
+    let (errors, mut reported_errors) = tokio::sync::mpsc::unbounded_channel();
+    let sink = sink.observe_responses(move |response| {
+        if let Some(error) = response.error() {
+            let _ = errors.send(error.message.clone());
+        }
+        Ok(())
+    });
     let reader = tokio::spawn(async move {
         while frames.recv().await?.is_some() {}
         Ok::<_, anyhow::Error>(())
@@ -1106,7 +1122,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     );
 
     let (intake_sink, mut intake_frames) = forge_protocol::outbound::channel();
-    let file = root.path().join("new-steer.txt");
+    let file = workspace.path().join("new-steer.txt");
     std::fs::write(&file, "attachment submitted during the interrupt")?;
     let attachment = file.clone();
     let attachment = serde_json::to_value(&attachment)?;
@@ -1331,12 +1347,35 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
             .any(|line| line.contains("Steering active turn")),
         "{lines:?}"
     );
+    let baseline = exchange
+        .checkpoint_before
+        .context("the opening checkpoint was not saved")?;
     finish_replacement.add_permits(1);
-    let follow_up = starts
-        .recv()
-        .await
-        .context("the queued follow-up did not start")?;
+    let failed_close = async {
+        loop {
+            let current = history
+                .load_exchange(opening.scope.exchange_id.as_str())?
+                .context("the original exchange disappeared")?;
+            if current.finalization_outcome() == Some(crate::exchange::ExchangeOutcome::Failed)
+                || current.state() == crate::exchange::ExchangeState::Failed
+            {
+                anyhow::bail!("the replacement lost the opening checkpoint before it closed");
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let follow_up = tokio::select! {
+        follow_up = starts.recv() => follow_up.context("the queued follow-up did not start")?,
+        error = reported_errors.recv() => anyhow::bail!("the replacement did not close: {error:?}"),
+        failure = failed_close => failure?,
+    };
     assert_ne!(follow_up.scope.exchange_id, opening.scope.exchange_id);
+    let closed = history
+        .load_exchange(opening.scope.exchange_id.as_str())?
+        .context("the original exchange disappeared")?;
+    assert_eq!(closed.state(), crate::exchange::ExchangeState::Complete);
+    assert_eq!(closed.checkpoint_before.as_deref(), Some(baseline.as_str()));
+    assert!(closed.checkpoint_after.is_some());
     settle_exchanges(&controller, &session, 2).await?;
     service.shutdown(Duration::from_secs(5)).await?;
     reader.abort();

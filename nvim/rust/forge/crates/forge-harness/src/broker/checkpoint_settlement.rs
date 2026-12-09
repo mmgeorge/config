@@ -1,46 +1,6 @@
 use super::*;
 use std::collections::BTreeSet;
 
-enum ClosingExchange<'a> {
-    Owned(&'a mut crate::exchange::ActiveExchange),
-    Borrowed(&'a mut Exchange),
-}
-
-impl ClosingExchange<'_> {
-    fn record_mut(&mut self) -> &mut Exchange {
-        match self {
-            Self::Owned(exchange) => exchange,
-            Self::Borrowed(exchange) => exchange,
-        }
-    }
-
-    fn commit_finish(
-        &mut self,
-        outcome: crate::exchange::ExchangeOutcome,
-        now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<crate::exchange::CheckpointSettlement<'_>>) -> Result<()>,
-    ) -> Result<()> {
-        match self {
-            Self::Owned(owner) => {
-                let exchange = owner.take();
-                match exchange.commit_finish(outcome, now_ms, |completed, settlement| {
-                    commit(completed.record(), settlement)
-                }) {
-                    Ok(completed) => {
-                        **owner = crate::exchange::ActiveExchange::new(completed.into_record());
-                        Ok(())
-                    }
-                    Err(failure) => {
-                        **owner = failure.active;
-                        Err(failure.error)
-                    }
-                }
-            }
-            Self::Borrowed(exchange) => exchange.commit_finish(outcome, now_ms, commit),
-        }
-    }
-}
-
 /// Capture final workspace evidence without retaining mutable host state.
 pub(crate) struct FinalCheckpointJob {
     checkpoint: GitCheckpoint,
@@ -314,12 +274,7 @@ impl HarnessBroker {
         captured: FinalCheckpointResult,
     ) -> Result<FinalCheckpointCommit> {
         let outcome = captured.outcome;
-        self.commit_final_checkpoint_as(
-            ClosingExchange::Borrowed(interaction),
-            captured,
-            outcome,
-            None,
-        )
+        self.commit_final_checkpoint_as(interaction, captured, outcome, None)
     }
 
     /// Commit the capture with the outcome established by final owner settlement.
@@ -330,23 +285,17 @@ impl HarnessBroker {
         outcome: crate::exchange::ExchangeOutcome,
         task_events: &mut Vec<SessionEvent>,
     ) -> Result<FinalCheckpointCommit> {
-        self.commit_final_checkpoint_as(
-            ClosingExchange::Owned(interaction),
-            captured,
-            outcome,
-            Some(task_events),
-        )
+        self.commit_final_checkpoint_as(interaction, captured, outcome, Some(task_events))
     }
 
     fn commit_final_checkpoint_as(
         &mut self,
-        mut interaction: ClosingExchange<'_>,
+        interaction: &mut Exchange,
         captured: FinalCheckpointResult,
         outcome: crate::exchange::ExchangeOutcome,
         task_events: Option<&mut Vec<SessionEvent>>,
     ) -> Result<FinalCheckpointCommit> {
-        let Some(captured) = self.stage_final_checkpoint(interaction.record_mut(), captured)?
-        else {
+        let Some(captured) = self.stage_final_checkpoint(interaction, captured)? else {
             return Ok(FinalCheckpointCommit::Stale);
         };
         let checkpoint_id = captured.checkpoint.id.clone();
@@ -366,11 +315,10 @@ impl HarnessBroker {
             finalization_error: None,
         };
         let now = self.clock.now_ms();
-        let task_close =
-            task_events.is_some() && self.task_owns_exchange_progress(interaction.record_mut())?;
-        self.capture_settled_child_measurements(interaction.record_mut())?;
+        let task_close = task_events.is_some() && self.task_owns_exchange_progress(interaction)?;
+        self.capture_settled_child_measurements(interaction)?;
         let mut decision = None;
-        fields.swap_into(interaction.record_mut());
+        fields.swap_into(interaction);
         let committed = interaction.commit_finish(outcome, now, |settled, _| {
             if task_close {
                 decision = self.store.save_foreground_task_close(
@@ -392,14 +340,13 @@ impl HarnessBroker {
             }
         });
         if committed.is_err() {
-            fields.swap_into(interaction.record_mut());
+            fields.swap_into(interaction);
         }
         committed?;
-        self.remember_following_usage(interaction.record_mut());
+        self.remember_following_usage(interaction);
         self.resident_workspace_baseline.take();
         if !task_close {
-            self.store
-                .publish_checkpoint_exchange(interaction.record_mut())?;
+            self.store.publish_checkpoint_exchange(interaction)?;
         }
         if let Some(events) = task_events {
             self.publish_task_close(decision, events)?;
@@ -424,7 +371,7 @@ impl HarnessBroker {
         self.capture_settled_child_measurements(exchange)?;
         let task_close = self.task_owns_exchange_progress(exchange)?;
         let mut decision = None;
-        ClosingExchange::Owned(exchange).commit_finish(
+        exchange.commit_finish(
             outcome,
             self.clock.now_ms(),
             |closed, _| {

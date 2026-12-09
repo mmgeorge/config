@@ -358,20 +358,15 @@ impl TimelineStream {
         }))
     }
 
-    /// Commit steering through its retained parked root and publish the appended inputs.
-    pub(crate) fn commit_parked_steering(
+    /// Append the owner's committed steering rows to the retained timeline root.
+    pub(crate) fn publish_parked_steering(
         &mut self,
         scope: &crate::provider::InvocationScope,
+        source: &crate::exchange::Exchange,
+        source_start: usize,
+        status: &crate::session::state_machine::SessionPhase,
         status_thoughts: bool,
-        commit: impl FnOnce(
-            &mut crate::exchange::Exchange,
-        ) -> Result<
-            Option<(
-                crate::input::InputUpdate,
-                crate::session::state_machine::SessionPhase,
-            )>,
-        >,
-    ) -> Result<Option<(crate::input::InputUpdate, TimelinePatch)>> {
+    ) -> Result<Option<TimelinePatch>> {
         use crate::exchange::ExchangeNode;
 
         let Some(status_index) = self.live_status_index(status_thoughts) else {
@@ -388,17 +383,22 @@ impl TimelineStream {
         let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], id) else {
             return Ok(None);
         };
-        let source_start = exchange.source_node_count();
-        let source_tail = source_start
+        let projected_tail = source_start
             .checked_sub(1)
             .and_then(|position| exchange.source_node(position));
+        let committed_tail = source_start
+            .checked_sub(1)
+            .and_then(|position| source.source_node(position));
         // Trailing derived rows can move when the newly committed source changes their anchor.
-        if !exchange.is_parked()
+        if exchange.source_node_count() != source_start
+            || projected_tail.map(ExchangeNode::id) != committed_tail.map(ExchangeNode::id)
+            || !exchange.is_parked()
             || exchange
                 .turn
                 .last()
                 .is_none_or(|turn| &turn.provider().scope != scope)
-            || exchange.node_list.last().map(ExchangeNode::id) != source_tail.map(ExchangeNode::id)
+            || exchange.node_list.last().map(ExchangeNode::id)
+                != projected_tail.map(ExchangeNode::id)
         {
             return Ok(None);
         }
@@ -406,30 +406,31 @@ impl TimelineStream {
             self.revision < forge_buffer::MAX_COUNTER,
             "timeline revision exhausted"
         );
-        let Some((update, status)) = commit(exchange)? else {
-            return Ok(None);
-        };
-        let adopted_inputs = (source_start..exchange.source_node_count())
+        let rows = (source_start..source.source_node_count())
             .map(|position| {
-                exchange
+                source
                     .source_node(position)
-                    .expect("committed steer")
-                    .id()
-                    .to_owned()
+                    .filter(|node| matches!(node, ExchangeNode::ExchangeInput { .. }))
+                    .context("steering transfer published a non-input row")
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
+        let mut adopted_inputs = Vec::with_capacity(rows.len());
+        for row in rows {
+            adopted_inputs.push(row.id().to_owned());
+            exchange.append_content_node(row.clone());
+        }
         let mut patch = self.publish_scoped_exchange_change(
             index,
             id,
             !adopted_inputs.is_empty(),
-            Some((status_index, &status)),
+            Some((status_index, status)),
         );
         if !adopted_inputs.is_empty()
             && let Some(TimelineOperation::Replace { entry, .. }) = patch.operation.first_mut()
         {
             entry.adopted_inputs = adopted_inputs;
         }
-        Ok(Some((update, patch)))
+        Ok(Some(patch))
     }
 
     /// Append committed instruction or skill reads to their original root or managed exchange.
