@@ -864,6 +864,11 @@ impl ExchangeDriver {
                 }
                 let _ = reply.send(result);
             }
+            OwnerEvent::AttachPublications { messages: output } => {
+                if messages.as_ref().is_none_or(MessageSender::is_closed) {
+                    *messages = Some(output);
+                }
+            }
             OwnerEvent::ProviderReady {
                 messages: output,
                 reply,

@@ -221,6 +221,7 @@ pub(crate) async fn update(
                 )
             }
             PresentationRequest::Node { request } => {
+                presentation.flush_document()?;
                 let open =
                     OpenPresentation::document_mut(&mut presentation.open, &request.document)?;
                 let Some(root) = node_root(open, &request.node) else {

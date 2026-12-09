@@ -105,10 +105,24 @@ pub(crate) struct SessionPublications {
     recovery: Mutex<std::collections::VecDeque<PublicationRecovery>>,
     /// The newest undelivered document notification. It is never stored: a lost wake heals
     /// through the reconnect snapshot's timeline revision.
-    document_wake: Mutex<Option<SessionEvent>>,
+    document_wake: Mutex<DocumentWakes>,
     /// Whether a pending notification may exist. A drained delivery scan clears it.
     unadmitted: AtomicBool,
 }
+
+struct DocumentWake {
+    event: SessionEvent,
+    deadline: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct DocumentWakes {
+    pending: Option<DocumentWake>,
+    ready: Option<SessionEvent>,
+    ordered_flush: bool,
+}
+
+const DOCUMENT_UPDATE_WINDOW: std::time::Duration = std::time::Duration::from_millis(64);
 
 /// Keep transport work under the current owner. A replacement reconstructs state from domain facts.
 #[derive(Default)]
@@ -225,7 +239,7 @@ impl SessionPublications {
             reconciliation: Mutex::new(None),
             failed: AtomicBool::new(false),
             recovery: Mutex::new(std::collections::VecDeque::new()),
-            document_wake: Mutex::new(None),
+            document_wake: Mutex::default(),
             unadmitted: AtomicBool::new(true),
         })
     }
@@ -323,13 +337,72 @@ impl SessionPublications {
             .document_wake
             .lock()
             .map_err(|_| PublicationError::Unavailable)?;
-        *wake = Some(match wake.take() {
-            Some(older) => overlay_wake(older, event),
-            None => event,
+        wake.pending = Some(match wake.pending.take() {
+            Some(older) => DocumentWake {
+                event: overlay_wake(older.event, event),
+                deadline: older.deadline,
+            },
+            None => DocumentWake {
+                event,
+                deadline: tokio::time::Instant::now() + DOCUMENT_UPDATE_WINDOW,
+            },
         });
         drop(wake);
         self.changed.notify_one();
         Ok(())
+    }
+
+    /// Get the deadline of the first change in the current visual batch.
+    pub(super) fn document_deadline(&self) -> Option<tokio::time::Instant> {
+        let wakes = self.document_wake.lock().ok()?;
+        if wakes.ordered_flush {
+            Some(tokio::time::Instant::now())
+        } else {
+            wakes.pending.as_ref().map(|wake| wake.deadline)
+        }
+    }
+
+    /// Publish the pending visual batch at the next driver boundary.
+    pub(crate) fn expedite_document(&self) {
+        if let Ok(mut pending) = self.document_wake.lock()
+            && let Some(wake) = pending.pending.as_mut()
+        {
+            wake.deadline = tokio::time::Instant::now();
+            self.changed.notify_one();
+        }
+    }
+
+    /// Materialize a visual batch before making its notification eligible for delivery.
+    pub(crate) fn flush_document(
+        &self,
+        presentation: &mut crate::buffer::session::SessionPresentation,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        let mut wakes = self
+            .document_wake
+            .lock()
+            .map_err(|_| PublicationError::Unavailable)?;
+        if !force
+            && !wakes.ordered_flush
+            && !wakes
+                .pending
+                .as_ref()
+                .is_some_and(|wake| wake.deadline <= tokio::time::Instant::now())
+        {
+            return Ok(());
+        }
+        let result = presentation.flush_document();
+        let ordered = std::mem::take(&mut wakes.ordered_flush);
+        if let Some(wake) = wakes.pending.take() {
+            wakes.ready = Some(match wakes.ready.take() {
+                Some(older) => overlay_wake(older, wake.event),
+                None => wake.event,
+            });
+            self.changed.notify_one();
+        } else if ordered {
+            self.changed.notify_one();
+        }
+        result
     }
 
     /// An ordered hand-off also covers any older, unsent document revision.
@@ -338,10 +411,21 @@ impl SessionPublications {
             .document_wake
             .lock()
             .map_err(|_| PublicationError::Unavailable)?;
-        if let Some(retained) = wake.as_ref()
-            && retained.payload["revision"].as_u64() <= event.payload["revision"].as_u64()
+        let revision = event.payload["revision"].as_u64();
+        wake.ordered_flush = true;
+        if wake
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.event.payload["revision"].as_u64() <= revision)
         {
-            wake.take();
+            wake.pending = None;
+        }
+        if wake
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.payload["revision"].as_u64() <= revision)
+        {
+            wake.ready = None;
         }
         Ok(())
     }
@@ -355,6 +439,7 @@ impl SessionPublications {
             .document_wake
             .lock()
             .map_err(|_| PublicationError::Unavailable)?
+            .ready
             .take())
     }
 
@@ -529,7 +614,7 @@ impl SessionPublications {
     }
 
     /// Retain one logical notification group atomically before the owner offers any of its frames.
-    pub(super) fn publish_batch(&self, events: Vec<SessionEvent>) -> Result<(), PublicationError> {
+    pub(crate) fn publish_batch(&self, events: Vec<SessionEvent>) -> Result<(), PublicationError> {
         let mut ordered = Vec::new();
         for event in events {
             if handoff_wake(&event) {
@@ -691,6 +776,15 @@ impl SessionPublications {
             *drained = true;
             return Ok(None);
         };
+        if handoff_wake(&first.publication.event)
+            && self
+                .document_wake
+                .lock()
+                .map_err(|_| PublicationError::Unavailable)?
+                .ordered_flush
+        {
+            return Ok(None);
+        }
         let publication = RetainedPublication {
             sequence: first.publication.sequence,
             event: first.publication.event.clone(),
@@ -1056,12 +1150,13 @@ mod tests {
     }
 
     /// Document wakes merge in memory, never reach SQLite, and never pass a sequenced event.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn document_wakes_merge_outside_the_outbox_behind_sequenced_events()
     -> Result<(), PublicationError> {
         let publications = Arc::new(SessionPublications::new("session")?);
         let (sender, mut receiver) = forge_protocol::outbound::channel();
         let mut delivery = PublicationDelivery::default();
+        let mut presentation = crate::buffer::session::SessionPresentation::new("session".into());
         let mut received = move || {
             let frame = receiver.try_recv().ok()?;
             serde_json::from_slice::<SessionEvent>(frame.bytes()).ok()
@@ -1079,7 +1174,10 @@ mod tests {
                 )?
                 .is_none()
         );
+        let deadline = publications.document_deadline().unwrap();
+        tokio::time::advance(std::time::Duration::from_millis(32)).await;
         publications.publish_batch(vec![wake(serde_json::json!({"revision":9}))])?;
+        assert_eq!(publications.document_deadline(), Some(deadline));
         publications.publish_batch(vec![wake(serde_json::json!({
             "revision":6,"status":{"kind":"awaiting_input"}
         }))])?;
@@ -1087,6 +1185,15 @@ mod tests {
 
         admit_next(&mut delivery, &publications, &sender, first.sequence()).await?;
         assert_eq!(received().unwrap().payload["text"], "first");
+        publications
+            .flush_document(&mut presentation, false)
+            .unwrap();
+        delivery.update(&publications, Some(&sender))?;
+        assert!(received().is_none());
+        tokio::time::advance(std::time::Duration::from_millis(32)).await;
+        publications
+            .flush_document(&mut presentation, false)
+            .unwrap();
         delivery.update(&publications, Some(&sender))?;
         let merged = received().unwrap();
         assert_eq!(merged.event, "document_changed");
@@ -1099,6 +1206,10 @@ mod tests {
         // Deliver a later wake while the live queue is drained.
         publications.publish(wake(serde_json::json!({"revision":10})), Some(&sender))?;
         {
+            publications
+                .flush_document(&mut presentation, true)
+                .unwrap();
+            assert!(publications.document_deadline().is_none());
             delivery.update(&publications, Some(&sender))?;
             assert_eq!(received().unwrap().payload["revision"], 10);
         }
@@ -1110,6 +1221,23 @@ mod tests {
             admit_next(&mut delivery, &publications, &sender, second.sequence()).await?;
         }
         assert_eq!(received().unwrap().payload["text"], "second");
+        publications.publish(wake(serde_json::json!({"revision":11})), None)?;
+        let handoff = publications
+            .publish(
+                wake(serde_json::json!({
+                    "revision":12,"status":{"kind":"working","activity":"handing_off"}
+                })),
+                None,
+            )?
+            .unwrap();
+        assert!(delivery.update(&publications, Some(&sender))?.is_none());
+        assert!(received().is_none());
+        publications
+            .flush_document(&mut presentation, false)
+            .unwrap();
+        assert!(publications.document_deadline().is_none());
+        admit_next(&mut delivery, &publications, &sender, handoff.sequence()).await?;
+        assert_eq!(received().unwrap().payload["revision"], 12);
         assert!(received().is_none());
         Ok(())
     }

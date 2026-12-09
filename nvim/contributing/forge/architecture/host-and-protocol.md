@@ -161,6 +161,15 @@ owner replacement. Plan answers commit their result and retry receipt before
 entering this queue. The reconnect response carries the live boundary without a
 publication replay page.
 
+Ordinary `document_changed` notifications use a per-session slot that merges
+revisions and preserves the newest status metadata. The 64 ms presentation
+window controls when that slot becomes ready. A document sync or an ordered
+transition can make the batch ready early. The notification carries the
+revision and optional status metadata, and `session.document` sync returns the
+patch chain or a replacement snapshot. The hand-off notification retains its
+position among sequenced events so the next exchange keeps its established
+presentation order.
+
 The request reader cannot wait for output, because it also reads the `host.transport.consumed` acknowledgements that let the writer drain. Failures the reader produces itself, such as undecodable requests, `busy`, and generation admission rejections, use the reserved control lane and queue in order while that lane is full; the reader admits them as capacity returns, and shutdown delivers the remainder before its terminal response. A request whose response cannot be delivered is logged and affects only that request, and a request task that panics is answered with a failure response instead of closing the connection.
 
 `ReceiveCredit` gates the stdout writer, so at most 4096 unconsumed frames may be outstanding. The host and Lua receiver impose no aggregate byte ceiling. `forge/receive.lua` drains complete frames in FIFO batches on one scheduled callback, ends a batch after four milliseconds, continues from a timer after a batch that used its whole budget so redraw and input run between slow batches, then sends cumulative counts through `host.transport.consumed`, so credit describes completed client work rather than bytes accepted by the pipe. Regressing or mismatched counts reject the connection.

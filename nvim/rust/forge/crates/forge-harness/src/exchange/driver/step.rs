@@ -1087,6 +1087,9 @@ impl ExchangeDriver {
         };
         events.extend(cleanup_events);
         publish_control(events, &input, env.context(step), &id);
+        if stops_work {
+            services.publications.expedite_document();
+        }
         if stops_work
             && let Err(error) = publish_activity(
                 crate::exchange::ActivityPhase::Idle,

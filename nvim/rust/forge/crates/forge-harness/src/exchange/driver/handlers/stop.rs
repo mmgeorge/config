@@ -207,7 +207,10 @@ impl ExchangeDriver {
                     services.catalog_publish(catalog).await;
                 }
                 match result {
-                    Ok(events) => publish_control(events, None, env.context(step), &id),
+                    Ok(events) => {
+                        publish_control(events, None, env.context(step), &id);
+                        services.publications.expedite_document();
+                    }
                     Err(error) => {
                         trace.record(session_id, "exchange.rollback.recovery_failed", serde_json::json!({
                                 "command_id":id.as_str(),"error_code":error.code(),"update_step":step,

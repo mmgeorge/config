@@ -361,6 +361,12 @@ impl ExchangeDriver {
                         _ = publication_delivery.next() => {},
                         _ = services.publications.changed() => {},
                         _ = services.publications.reconciliation_expiry() => {},
+                        _ = async {
+                            match services.publications.document_deadline() {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {},
                     }
                 } => DriverWake::Publication,
                 observed = async { match steering_ready.take() { Some(observed) => observed, None => next_steering(&mut self.steering, input_status.clone()).await } } => {

@@ -854,6 +854,7 @@ pub fn project<'source>(
             excerpts: &Default::default(),
             leading_separator,
             show_token_usage: true,
+            render_status: true,
         },
         expansion,
         tool_limit,
@@ -2022,6 +2023,7 @@ pub(super) struct ProjectionOptions<'a> {
     pub excerpts: &'a super::source_excerpt::ExcerptCache,
     pub leading_separator: bool,
     pub show_token_usage: bool,
+    pub render_status: bool,
 }
 
 pub(super) fn project_with_options(
@@ -2218,10 +2220,11 @@ pub(super) fn project_with_options(
     }
     Ok(ProjectedEntry {
         status: match entry {
-            ProjectionSource::Entry(entry) => {
+            ProjectionSource::Entry(entry) if options.render_status => {
                 super::status::StatusProjection::render(entry, width, now_ms)?
             }
-            ProjectionSource::Exchange(_)
+            ProjectionSource::Entry(_)
+            | ProjectionSource::Exchange(_)
             | ProjectionSource::RetainedQuestion { .. }
             | ProjectionSource::RetainedPlanSubmission { .. }
             | ProjectionSource::RetainedRead { .. }
@@ -6089,6 +6092,7 @@ pub(crate) mod tests {
                 excerpts: &Default::default(),
                 leading_separator: false,
                 show_token_usage: true,
+                render_status: true,
             },
             &HashMap::new(),
             &HashMap::new(),

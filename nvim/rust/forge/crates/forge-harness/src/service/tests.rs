@@ -28,6 +28,72 @@ use super::*;
 use crate::provider::{ProviderCatalogRequest, TextGeneration};
 use bootstrap::{initialize, service};
 
+/// Deliver direct request document changes through the idle session publisher.
+#[tokio::test]
+async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    crate::checks::configure_fixture(fixture.path());
+    let service = service();
+    let opened = service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
+    let session = opened.result().context("session response missing")?["session"]["id"]
+        .as_str()
+        .context("session identity missing")?;
+    let controller = service.registry().await?.resolve(session).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    controller
+        .exchange_owner
+        .attach_publications(sink.clone())
+        .await?;
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    for revision in [4, 5] {
+        controller
+            .publish_request_event(
+                SessionEvent {
+                    session_id: session.to_owned(),
+                    event: "document_changed".into(),
+                    payload: json!({"session_id": session, "revision": revision}),
+                },
+                &sink,
+            )
+            .await?;
+        if revision == 4 {
+            tokio::time::advance(Duration::from_millis(40)).await;
+        }
+    }
+    tokio::time::advance(Duration::from_millis(23)).await;
+    while let Ok(frame) = output.try_recv() {
+        let event: Value = serde_json::from_slice(frame.bytes())?;
+        assert_ne!(event["event"], "document_changed", "early wake: {event}");
+    }
+
+    let event = tokio::time::timeout(Duration::from_millis(3), async {
+        loop {
+            let frame = output.recv().await?.context("visual publisher closed")?;
+            let event: Value = serde_json::from_slice(frame.bytes())?;
+            if event["event"] == "document_changed" {
+                return Ok::<_, anyhow::Error>(event);
+            }
+        }
+    })
+    .await??;
+    assert!((Duration::from_millis(64)..=Duration::from_millis(65)).contains(&started.elapsed()));
+    assert_eq!(event["payload"]["revision"], 5);
+    while let Ok(frame) = output.try_recv() {
+        let event: Value = serde_json::from_slice(frame.bytes())?;
+        assert_ne!(
+            event["event"], "document_changed",
+            "duplicate wake: {event}"
+        );
+    }
+
+    tokio::time::resume();
+    service.shutdown(Duration::from_secs(5)).await
+}
+
 /// Forward a normalized batch through admission and replay the same owner result.
 #[tokio::test]
 async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()> {

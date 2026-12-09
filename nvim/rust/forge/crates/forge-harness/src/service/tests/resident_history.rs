@@ -151,7 +151,17 @@ async fn resident_exchange() -> Result<()> {
         assert_eq!(active_checkpoint_count, initial_checkpoint_count + 1);
         drop(fixture.controller.broker.lock().await);
         let before_snapshot = *fixture.writer.commits().borrow();
-        assert!(contains(&fixture.snapshot().await?, "Applying resident work"));
+        let snapshot = fixture.snapshot().await?;
+        assert!(contains(&snapshot, "Applying resident work"));
+        let synchronized = Box::pin(fixture.service.document(
+            Some(fixture.session.clone()),
+            PresentationRequest::Sync {
+                document: fixture.document.clone(),
+                revision: snapshot.revision,
+            },
+            &fixture.sink,
+        )).await?;
+        assert!(synchronized["snapshot"].is_null());
         assert_eq!(*fixture.writer.commits().borrow(), before_snapshot, "redraw committed a history write");
         let resident = fixture.controller.presentation.lock().unwrap()
             .live_exchange(&exchange_id.to_string()).context("missing resident exchange")?.clone();

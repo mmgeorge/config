@@ -288,11 +288,18 @@ impl SectionProjection {
         }
         let mut splices = Vec::new();
         let mut node_updates = Vec::new();
+        let mut replaced_bodies = HashSet::new();
         for change in std::mem::take(&mut source.body_dirty) {
+            let node_id = &change.node.0;
             if source.dirty.contains(&change.owner) {
+                // The final entry rebuild replaces the splice but still changes its loaded body.
+                if source.block_owner(&BlockId(node_id.clone())) == Some(change.owner.as_str())
+                    && replaced_bodies.insert(node_id.clone())
+                {
+                    self.nodes.advance(node_id)?;
+                }
                 continue;
             }
-            let node_id = &change.node.0;
             let mut heading = self
                 .document
                 .document

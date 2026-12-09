@@ -258,6 +258,26 @@ impl TranscriptDocument {
         }
     }
 
+    /// Reproject an entry when multiple structural edits were staged against its earlier layout.
+    pub(super) fn combine_section_changes(&mut self) {
+        let structural_owners = self
+            .promoted_activity
+            .iter()
+            .map(|change| &change.owner)
+            .chain(self.replaced_fold_leaf.iter().map(|change| &change.owner))
+            .chain(self.checklist_dirty.iter().map(|change| &change.owner))
+            .chain(self.activated_activity.iter().map(|change| &change.owner))
+            .chain(self.appended_fold_child.iter().map(|change| &change.owner))
+            .chain(self.appended.iter().map(|(owner, _)| owner))
+            .chain(self.body_dirty.iter().map(|change| &change.owner));
+        let mut seen = HashSet::new();
+        for owner in structural_owners {
+            if !seen.insert(owner) {
+                self.dirty.insert(owner.clone());
+            }
+        }
+    }
+
     pub(super) fn entry_position(&self, id: &str) -> Option<usize> {
         self.entry_index.get(id).copied()
     }

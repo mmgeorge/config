@@ -236,6 +236,10 @@ async fn install(
     turn: &str,
     state: ProviderForkState,
 ) -> Result<crate::provider::ProviderForkRequest> {
+    child
+        .exchange_owner
+        .attach_publications(sink.clone())
+        .await?;
     let failure = match &state {
         ProviderForkState::BoundaryUnavailable { message, .. } => Some(message.clone()),
         _ => None,
@@ -262,7 +266,7 @@ async fn install(
         (request, events)
     };
     for event in events {
-        if let Err(error) = sink.send_event(event).await {
+        if let Err(error) = child.publish_request_event(event, sink).await {
             child.trace.record(
                 child.observer.session_id(),
                 "service.fork.status_failed",

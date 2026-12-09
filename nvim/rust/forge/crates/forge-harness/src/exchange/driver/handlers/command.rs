@@ -236,6 +236,12 @@ impl ExchangeDriver {
                             return WakeEnd::RestartStep;
                         }
                         publish_control(events, None, env.context(step), &id);
+                        if matches!(
+                            &outcome,
+                            Ok(crate::exchange::rollback::RollbackOutcome::Restored)
+                        ) {
+                            services.publications.expedite_document();
+                        }
                         self.commands.finish(
                             run.command,
                             outcome

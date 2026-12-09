@@ -346,7 +346,10 @@ impl ExchangeDriver {
                 serde_json::json!({"reason":error.to_string()}),
             );
         }
-        if let Err(error) = services.checks.install_owner(check_sender) {
+        if let Err(error) = services
+            .checks
+            .install_owner(check_sender, services.publications.clone())
+        {
             self.startup_fail(services, "Install check owner", &error);
             trace.record(
                 session_id,
@@ -399,6 +402,7 @@ impl ExchangeDriver {
                 .events_receive(&env, &mut state, step, continuing_event_phase, &mut closed)
                 .await;
             self.publications_flush(&env, &mut state, step).await;
+            flush_visual_batch(services, trace, session_id, step);
             self.history_failure_apply(&env, step);
             self.storage_failure_apply(&env, &mut state, step, closed)
                 .await;
@@ -485,6 +489,7 @@ impl ExchangeDriver {
                 .await;
             // Admission, an attempt's start, and a command's end all arrive as wakes.
             self.compaction_wait_publish(&env, &mut state, step).await;
+            flush_visual_batch(services, trace, session_id, step);
             if matches!(wake_end, WakeEnd::RestartStep) {
                 continue;
             }
@@ -1319,6 +1324,35 @@ struct CollectedCancellation {
 enum CancellationCleanupPhase {
     Native(Result<(), crate::provider::ProviderError>),
     HostDrained { collected: bool },
+}
+
+/// Materialize a due document batch before the next delivery opportunity.
+fn flush_visual_batch(services: &OwnerServices, trace: &TraceStore, session: &str, step: u64) {
+    if !services
+        .publications
+        .document_deadline()
+        .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+    {
+        return;
+    }
+    let result = services
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))
+        .and_then(|mut presentation| {
+            services
+                .publications
+                .flush_document(&mut presentation, false)
+        });
+    if let Err(error) = result {
+        trace.record(
+            session,
+            "exchange.document.projection_failed",
+            serde_json::json!({
+                "update_step":step, "reason":error.to_string(),
+            }),
+        );
+    }
 }
 
 /// Publish committed control observations without retaining the mutable broker guard.

@@ -42,6 +42,7 @@ pub struct SessionPresentation {
     timeline: TimelineStream,
     retracted_exchange: Option<Box<Exchange>>,
     open: Option<OpenPresentation>,
+    batch_section_refresh: bool,
     pending_input: Option<staging::PendingInputRows>,
     steering_availability: Option<SteeringAvailability>,
     show_token_usage: bool,
@@ -84,6 +85,9 @@ struct OpenPresentation {
     output: HashMap<DocumentId, OutputDocument>,
     pending: VecDeque<(BufferPatch, usize)>,
     pending_bytes: usize,
+    batch_section_refresh: bool,
+    section_refresh_pending: bool,
+    status_refresh_pending: bool,
     input: HashMap<ViewId, InputSequence>,
     failure: Option<String>,
 }
@@ -1003,6 +1007,12 @@ impl SessionPresentation {
 
     pub(crate) fn dispatch(&mut self, request: PresentationRequest) -> Result<serde_json::Value> {
         use serde_json::{json, to_value};
+        if !matches!(
+            &request,
+            PresentationRequest::Sync { .. } | PresentationRequest::Close { .. }
+        ) {
+            self.flush_document()?;
+        }
         let now_ms = self.clock.now_ms();
         match request {
             PresentationRequest::DiffInput { .. } => {
@@ -1314,6 +1324,7 @@ impl SessionPresentation {
             retracted_exchange: None,
             session_id,
             open: None,
+            batch_section_refresh: false,
             pending_input: None,
             steering_availability: None,
             show_token_usage: true,
@@ -1328,6 +1339,22 @@ impl SessionPresentation {
 
     pub fn revision(&self) -> u64 {
         self.timeline.revision()
+    }
+
+    /// Defer rendering loaded sections to the session's visual publication boundary.
+    pub(crate) fn enable_document_batching(&mut self) {
+        self.batch_section_refresh = true;
+        if let Some(open) = &mut self.open {
+            open.batch_section_refresh = true;
+        }
+    }
+
+    /// Render pending section changes before publication or explicit document demand.
+    pub(crate) fn flush_document(&mut self) -> Result<()> {
+        let Some(open) = self.open.as_mut() else {
+            return Ok(());
+        };
+        flush_open_document(open, &self.timeline, &self.session_id, self.clock.now_ms())
     }
 
     /// Check whether a document owns this presentation.
@@ -2456,6 +2483,7 @@ impl SessionPresentation {
         width: WidthProfile,
         indexed: Option<DocumentPage>,
     ) -> Result<PresentationOpen> {
+        self.flush_document()?;
         let now_ms = self.clock.now_ms();
         let started = std::time::Instant::now();
         let mut startup_timing = std::collections::BTreeMap::new();
@@ -2473,6 +2501,7 @@ impl SessionPresentation {
                     now_ms,
                     self.show_token_usage,
                 )?;
+                flush_open_document(open, &self.timeline, &self.session_id, now_ms)?;
             }
             open.sections.register(view.clone());
             open.input.entry(view).or_insert(InputSequence(0));
@@ -2547,6 +2576,7 @@ impl SessionPresentation {
                     excerpts: &Default::default(),
                     leading_separator: visible_entry,
                     show_token_usage: self.show_token_usage,
+                    render_status: true,
                 },
                 &HashMap::new(),
                 &HashMap::new(),
@@ -2646,6 +2676,9 @@ impl SessionPresentation {
             output: HashMap::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
+            batch_section_refresh: self.batch_section_refresh,
+            section_refresh_pending: false,
+            status_refresh_pending: false,
             input: HashMap::from([(view, InputSequence(0))]),
             failure: None,
         };
@@ -2700,14 +2733,14 @@ impl SessionPresentation {
         if let Some(open) = self.open.as_mut().filter(|open| {
             open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none()
         }) {
-            let previous = open.sections.document.document.revision();
+            let previous = open.transcript.document.revision();
             open.refresh_saved_history(
                 store,
                 &self.session_id,
                 &self.timeline,
                 self.show_token_usage,
             )?;
-            changed = previous != open.sections.document.document.revision();
+            changed = previous != open.transcript.document.revision();
         }
         let patch = self.timeline.indexed_document_change(changed)?;
         self.project_patch(&patch);
@@ -2744,6 +2777,7 @@ impl SessionPresentation {
         let activity_due_in_ms = self
             .activity_due_ms
             .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64);
+        self.flush_document()?;
         let open = self.document(document)?;
         let current = open.sections.document.document.revision();
         let exchange_speed = timeline_speed(&self.timeline, open.agent_scope.as_deref());
@@ -2790,6 +2824,7 @@ impl SessionPresentation {
         &mut self,
         document: &DocumentId,
     ) -> Result<Option<super::syntax::TranscriptSyntax>> {
+        self.flush_document()?;
         let open = OpenPresentation::document_mut(&mut self.open, document)?;
         // Prefer targets no earlier capture has taken. A captured target stays unfinished until
         // `apply_syntax` settles it, so a failed analysis is retried by a later request once no
@@ -3056,6 +3091,7 @@ impl SessionPresentation {
     }
 
     fn validate_input(&mut self, input: &DocumentInput) -> Result<&mut OpenPresentation> {
+        self.flush_document()?;
         input.validate()?;
         let open = self
             .open
@@ -3620,10 +3656,14 @@ fn refresh_activity<'source>(
     let mut blocks = Vec::new();
     let mut status = Vec::new();
     for entry in source {
-        if open.agent_scope.is_none() {
-            status.push(super::status::StatusProjection::render(
-                entry, &width, now_ms,
-            )?);
+        if open.agent_scope.is_none() && matches!(entry, TimelineEntry::Status { .. }) {
+            if open.batch_section_refresh {
+                open.status_refresh_pending = true;
+            } else {
+                status.push(super::status::StatusProjection::render(
+                    entry, &width, now_ms,
+                )?);
+            }
         }
         let entry_id = entry.id();
         blocks.extend(super::projection::timing_blocks(
@@ -4252,6 +4292,7 @@ fn reflow(
                 excerpts: &open.excerpts,
                 leading_separator: visible_entry,
                 show_token_usage,
+                render_status: !open.batch_section_refresh,
             },
             &open.sections.nodes.choice,
             &open.sections.nodes.tool_limit,
@@ -4337,7 +4378,9 @@ fn reflow(
     open.last_width = width;
     open.unsettled_exchange = unsettled;
     retain_patches(open, patch)?;
-    if matches!(status, super::status::StatusProjection::Unchanged) {
+    if open.batch_section_refresh {
+        open.status_refresh_pending = true;
+    } else if matches!(status, super::status::StatusProjection::Unchanged) {
         open.status.clear()?;
     } else {
         open.status.apply(status)?;
@@ -4690,6 +4733,14 @@ fn apply_projection<'operation>(
             _ => None,
         };
         if let Some((index, source, insert)) = changed_entry {
+            if open.batch_section_refresh
+                && matches!(
+                    source,
+                    ProjectionSource::Entry(TimelineEntry::Status { .. })
+                )
+            {
+                open.status_refresh_pending = true;
+            }
             let mut entry = project_with_options(
                 source,
                 &width,
@@ -4703,6 +4754,7 @@ fn apply_projection<'operation>(
                                 .as_ref()
                                 .is_some_and(|history| !history.entries.is_empty()),
                     show_token_usage,
+                    render_status: !open.batch_section_refresh,
                 },
                 &open.sections.nodes.choice,
                 &open.sections.nodes.tool_limit,
@@ -5051,7 +5103,11 @@ fn apply_projection<'operation>(
                 unreachable!("entry changes were projected above")
             }
             TimelineOperation::Remove { index, id } => {
-                status.push(super::status::StatusProjection::Remove { source: id.clone() });
+                if open.batch_section_refresh {
+                    open.status_refresh_pending |= *id == format!("{}:status", patch.session_id);
+                } else {
+                    status.push(super::status::StatusProjection::Remove { source: id.clone() });
+                }
                 changed.push(TranscriptChange::Remove {
                     index: *index,
                     id: id.clone(),
@@ -6968,6 +7024,43 @@ fn retain_patch(open: &mut OpenPresentation, patch: BufferPatch) -> Result<()> {
 }
 
 fn retain_patches(open: &mut OpenPresentation, _source_patches: Vec<BufferPatch>) -> Result<()> {
+    if open.batch_section_refresh {
+        open.section_refresh_pending = true;
+        return Ok(());
+    }
+    refresh_sections(open)
+}
+
+fn flush_open_document(
+    open: &mut OpenPresentation,
+    timeline: &TimelineStream,
+    session_id: &str,
+    now_ms: i64,
+) -> Result<()> {
+    if open.section_refresh_pending {
+        open.transcript.combine_section_changes();
+        refresh_sections(open)?;
+    }
+    if open.status_refresh_pending {
+        let status = open
+            .agent_scope
+            .is_none()
+            .then(|| timeline.entry(&format!("{session_id}:status")))
+            .flatten();
+        if let Some(entry) = status {
+            let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+            let projection = super::status::StatusProjection::render(entry, width, now_ms)?;
+            open.status.apply(projection)?;
+        } else {
+            open.status.clear()?;
+        }
+        open.status_refresh_pending = false;
+    }
+    Ok(())
+}
+
+fn refresh_sections(open: &mut OpenPresentation) -> Result<()> {
+    open.section_refresh_pending = false;
     if let Some(failure) = &open.failure {
         return Err(super::TranscriptProjectionFailure::new(failure.clone()).into());
     }
@@ -7112,6 +7205,233 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["history-event:1", "newer"],
         );
+        Ok(())
+    }
+
+    /// Materialize the final source state when a document sync joins several live edits.
+    #[test]
+    fn document_sync_flushes_pending_section_changes() -> Result<()> {
+        let mut presentation = SessionPresentation::new("session".into());
+        presentation.enable_document_batching();
+        presentation.initialize(vec![interaction_entry("first")])?;
+        let document = DocumentId("batched-sections".into());
+        let opened = presentation.open(
+            document.clone(),
+            ViewId("batched-sections".into()),
+            WidthProfile::default(),
+        )?;
+
+        presentation.reconcile(vec![
+            interaction_entry("first"),
+            interaction_entry("second"),
+        ])?;
+        presentation.reconcile(vec![
+            interaction_entry("second"),
+            interaction_entry("third"),
+        ])?;
+        let open = presentation.document(&document)?;
+        assert_eq!(
+            open.transcript.entry_ids().collect::<Vec<_>>(),
+            ["second", "third"]
+        );
+        assert_eq!(
+            open.sections.document.entry_ids().collect::<Vec<_>>(),
+            ["first"]
+        );
+
+        let sync = presentation.sync(&document, opened.transcript.revision)?;
+        assert!(sync.snapshot.is_none());
+        let revision = sync.patch.last().context("missing section patches")?.next;
+        let open = presentation.document(&document)?;
+        assert_eq!(
+            open.sections.document.entry_ids().collect::<Vec<_>>(),
+            ["second", "third"]
+        );
+        assert!(presentation.sync(&document, revision)?.patch.is_empty());
+        Ok(())
+    }
+
+    /// Expand an existing group while a new tool and commentary are waiting to render.
+    #[test]
+    fn expanding_tool_group_synchronizes_pending_tool_and_commentary() -> Result<()> {
+        use super::super::nodes::{NodeAction, NodeRequest};
+        use forge_buffer::node::NodeKind;
+        use forge_provider_api::{
+            AgentMessageRole, AgentMessageStart, InspectableArguments, ItemEvent, ItemId,
+            ItemStart, MessageClassification, ProviderEvent, TextUpdate, ToolDescriptor,
+            ToolItemEvent,
+        };
+
+        let mut exchange = crate::storage::test::running_exchange("batch-tool-group");
+        let address = crate::turn::test_support::address(&exchange, "turn");
+        exchange.start_turn(address.clone(), 40)?;
+        let scope = address.scope.clone().into();
+        let event = |id, event| ProviderEvent::Item {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            item_id: id,
+            event,
+        };
+        let tool = |title: &str| {
+            ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
+                semantics: Default::default(),
+                name: "shell".into(),
+                title: title.into(),
+                arguments: InspectableArguments::new(serde_json::json!({})),
+            }))
+        };
+        exchange.observe_provider_evidence(
+            &scope,
+            &event(ItemId::new("first")?, tool("First tool")),
+            41,
+            Vec::new(),
+        )?;
+
+        let mut owner = SessionPresentation::new(exchange.session_id.clone());
+        owner.enable_document_batching();
+        owner.update_live(Some(exchange.clone()), SessionPhase::Idle, false)?;
+        let document = DocumentId("batch-tool-group".into());
+        let view = ViewId("batch-tool-group-view".into());
+        let width = WidthProfile::default();
+        let opened = owner.open(document.clone(), view.clone(), width.clone())?;
+        let group = opened
+            .transcript
+            .block
+            .iter()
+            .find_map(|block| {
+                block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .filter(|node| node.kind == NodeKind::ToolGroup)
+            })
+            .context("missing folded tool group")?;
+
+        let second = exchange.observe_provider_evidence(
+            &scope,
+            &event(ItemId::new("second")?, tool("Pending tool")),
+            42,
+            Vec::new(),
+        )?;
+        owner.update_tool_lifecycle(&exchange, &second.tool_lifecycle.context("pending tool")?)?;
+        let message = exchange.observe_provider_evidence(
+            &scope,
+            &event(
+                ItemId::new("commentary")?,
+                ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                    text: Arc::new("Pending commentary".to_owned()),
+                    classification: MessageClassification::Known(AgentMessageRole::Commentary),
+                })),
+            ),
+            43,
+            Vec::new(),
+        )?;
+        owner.update_message(&exchange, &message.message.context("pending commentary")?)?;
+        assert_eq!(
+            owner.snapshot(&document)?.revision,
+            opened.transcript.revision
+        );
+
+        owner.dispatch(PresentationRequest::Node {
+            request: NodeRequest {
+                document: document.clone(),
+                view: view.clone(),
+                sequence: 1,
+                node: group.id.0.clone(),
+                generation: group.generation,
+                action: NodeAction::SetExpansion { expanded: true },
+                rows: 80,
+                width: width.clone(),
+            },
+        })?;
+        let sync = owner.sync(&document, opened.transcript.revision)?;
+        assert!(sync.snapshot.is_none());
+        let revision = sync.patch.last().context("missing combined update")?.next;
+        let snapshot = owner.snapshot(&document)?;
+        let transcript = serde_json::to_string(&snapshot)?;
+        assert!(transcript.contains("Pending tool"), "{transcript}");
+        assert!(transcript.contains("Pending commentary"), "{transcript}");
+        assert_eq!(snapshot.revision, revision);
+
+        let call = crate::turn::ToolAddress {
+            turn: address.clone(),
+            item_id: ItemId::new("second")?,
+        };
+        let output = |text: &str| ItemEvent::Tool {
+            event: ToolItemEvent::Output(TextUpdate::Append(text.into())),
+        };
+        let started = exchange.observe_provider_evidence(
+            &scope,
+            &event(
+                call.item_id.clone(),
+                ItemEvent::Tool {
+                    event: ToolItemEvent::ExecutionStarted,
+                },
+            ),
+            44,
+            Vec::new(),
+        )?;
+        owner.update_tool_lifecycle(
+            &exchange,
+            &started.tool_lifecycle.context("tool execution")?,
+        )?;
+        let seed = exchange.observe_provider_evidence(
+            &scope,
+            &event(call.item_id.clone(), output("initial output\n")),
+            45,
+            Vec::new(),
+        )?;
+        owner.append_tool_output(&exchange, seed.tool_output.context("initial output")?)?;
+        owner.sync(&document, revision)?;
+        let open = owner.document(&document)?;
+        let display = open
+            .tool_display(&exchange.id, &exchange.id, &call)
+            .context("tool display")?;
+        let id = format!("{display}:tool");
+        let generation = open
+            .sections
+            .nodes
+            .generation(&id)
+            .context("tool generation")?;
+        owner.dispatch(PresentationRequest::Node {
+            request: NodeRequest {
+                document: document.clone(),
+                view,
+                sequence: 2,
+                node: id.clone(),
+                generation,
+                action: NodeAction::SetExpansion { expanded: true },
+                rows: 80,
+                width,
+            },
+        })?;
+        owner.sync(&document, revision)?;
+        let snapshot = owner.snapshot(&document)?;
+        let tool = |snapshot: &BufferSnapshot| {
+            snapshot
+                .block
+                .iter()
+                .filter_map(|block| block.metadata.node.as_ref())
+                .find(|node| node.id.0 == id)
+                .map(|node| node.content_revision)
+                .context("missing tool heading")
+        };
+        let content_revision = tool(&snapshot)?;
+        for text in ["first held output\n", "second held output\n"] {
+            let observed = exchange.observe_provider_evidence(
+                &scope,
+                &event(call.item_id.clone(), output(text)),
+                46,
+                Vec::new(),
+            )?;
+            owner.append_tool_output(&exchange, observed.tool_output.context("held output")?)?;
+        }
+        owner.sync(&document, snapshot.revision)?;
+        let snapshot = owner.snapshot(&document)?;
+        assert_eq!(tool(&snapshot)?, content_revision + 1);
+        let transcript = serde_json::to_string(&snapshot)?;
+        assert!(transcript.contains("first held output"), "{transcript}");
+        assert!(transcript.contains("second held output"), "{transcript}");
         Ok(())
     }
 
@@ -7727,6 +8047,7 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     show_token_usage: true,
+                    render_status: true,
                 },
                 &HashMap::new(),
                 &HashMap::new(),
@@ -7943,6 +8264,7 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     show_token_usage: true,
+                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -8149,6 +8471,7 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     show_token_usage: true,
+                    render_status: true,
                 },
                 &HashMap::new(),
                 &HashMap::new(),
@@ -8478,6 +8801,7 @@ mod tests {
                 excerpts: &Default::default(),
                 leading_separator: false,
                 show_token_usage: true,
+                render_status: true,
             },
             &HashMap::new(),
             &HashMap::new(),
@@ -8827,6 +9151,7 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     show_token_usage: true,
+                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -9004,6 +9329,7 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     show_token_usage: true,
+                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -9340,6 +9666,7 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     show_token_usage: true,
+                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -10682,6 +11009,7 @@ mod tests {
                 excerpts: &Default::default(),
                 leading_separator: false,
                 show_token_usage: true,
+                render_status: true,
             },
             &open.sections.nodes.choice,
             &open.sections.nodes.tool_limit,

@@ -5,6 +5,7 @@ use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot, 
 use crate::{
     broker::publication::{SessionUpdate, SessionUpdateSink},
     buffer::session::SessionPresentation,
+    exchange::SessionPublications,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -82,9 +83,14 @@ pub struct CheckSupervisor {
     history_writer: OnceLock<crate::storage::writer::HistoryWriter>,
 
     notification: OnceLock<CheckNotification>,
-    owner: OnceLock<super::owner::CheckOwnerSender>,
+    owner: OnceLock<CheckOwner>,
     trace: Arc<crate::trace::TraceStore>,
     changed: tokio::sync::Notify,
+}
+
+struct CheckOwner {
+    sender: super::owner::CheckOwnerSender,
+    publications: Arc<SessionPublications>,
 }
 
 /// Check state and its matching presentation revision captured under one lock.
@@ -2795,20 +2801,19 @@ impl CheckSupervisor {
             })
             .filter(|event| state.notified.insert(event.id.clone()))
             .cloned();
+        // Queue under the check state lock so concurrent workers keep projection order.
+        if let (Some(error), Some(sink)) = (error, sink) {
+            self.notification().error(
+                sink,
+                SessionUpdate::CheckFailure {
+                    run_id: run.id.clone(),
+                    error: error.text,
+                },
+            );
+        }
+        self.publish_progress(sink, patch);
         drop(state);
         self.changed.notify_waiters();
-        self.publish_progress(sink, patch);
-        if let (Some(error), Some(sink)) = (error, sink) {
-            self.notification
-                .get_or_init(|| CheckNotification::new(self.trace.clone(), self.session_id.clone()))
-                .error(
-                    sink,
-                    SessionUpdate::CheckFailure {
-                        run_id: run.id.clone(),
-                        error: error.text.clone(),
-                    },
-                );
-        }
         Ok(())
     }
 
@@ -2828,7 +2833,6 @@ impl CheckSupervisor {
             .lock()
             .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
             .update_check_queue(state.check_status())?;
-        drop(state);
         self.publish_progress(Some(sink), patch);
         Ok(())
     }
@@ -2838,19 +2842,32 @@ impl CheckSupervisor {
         sink: Option<&SessionUpdateSink>,
         patch: crate::timeline::stream::TimelinePatch,
     ) {
-        if !patch.is_empty()
-            && let Some(sink) = sink
-        {
-            self.notification
-                .get_or_init(|| CheckNotification::new(self.trace.clone(), self.session_id.clone()))
-                .publish(sink, patch);
+        if !patch.is_empty() && (self.owner.get().is_some() || sink.is_some()) {
+            self.notification().publish(sink, patch);
         }
     }
 
-    /// Install the session owner's internal check route exactly once.
-    pub(crate) fn install_owner(&self, owner: super::owner::CheckOwnerSender) -> Result<()> {
+    fn notification(&self) -> &CheckNotification {
+        self.notification.get_or_init(|| {
+            CheckNotification::new(
+                self.trace.clone(),
+                self.session_id.clone(),
+                self.owner.get().map(|owner| owner.publications.clone()),
+            )
+        })
+    }
+
+    /// Install check admission and the shared visual publication route together.
+    pub(crate) fn install_owner(
+        &self,
+        sender: super::owner::CheckOwnerSender,
+        publications: Arc<SessionPublications>,
+    ) -> Result<()> {
         self.owner
-            .set(owner)
+            .set(CheckOwner {
+                sender,
+                publications,
+            })
             .map_err(|_| anyhow::anyhow!("check owner already installed"))
     }
 
@@ -2858,7 +2875,7 @@ impl CheckSupervisor {
     pub(crate) fn owner_sender(&self) -> Result<super::owner::CheckOwnerSender> {
         self.owner
             .get()
-            .cloned()
+            .map(|owner| owner.sender.clone())
             .context("check owner is unavailable")
     }
 

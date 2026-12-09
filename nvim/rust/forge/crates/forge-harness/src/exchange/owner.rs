@@ -569,6 +569,14 @@ impl ExchangeOwner {
             .map_err(|_| ProviderObservationError::ObservationLost)?
     }
 
+    /// Offer the editor transport to the publisher before a direct request or worker queues changes.
+    pub(crate) async fn attach_publications(&self, messages: MessageSender) -> Result<()> {
+        self.sender
+            .send(OwnerEvent::AttachPublications { messages })
+            .await
+            .map_err(|_| anyhow::anyhow!("session publication owner is closed"))
+    }
+
     /// Apply an internal input receipt fact and await its host commit acknowledgment.
     /// This is not a caller command and cannot recursively occupy the command FIFO.
     #[cfg(test)]
@@ -693,6 +701,9 @@ pub(super) enum OwnerEvent {
     ProviderReady {
         messages: Option<MessageSender>,
         reply: oneshot::Sender<Result<(), ProviderObservationError>>,
+    },
+    AttachPublications {
+        messages: MessageSender,
     },
     Status {
         id: CommandId,

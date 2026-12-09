@@ -573,7 +573,14 @@ impl HarnessService {
             let opened = presentation.open_with_history(store, document, view, width)?;
             return Ok(serde_json::to_value(opened)?);
         }
-        presentation.dispatch(request)
+        let synchronize = matches!(&request, PresentationRequest::Sync { .. });
+        let result = presentation.dispatch(request)?;
+        if synchronize {
+            controller
+                .publications
+                .flush_document(&mut presentation, true)?;
+        }
+        Ok(result)
     }
 
     /// Construct the owner without discovering repositories, opening stores, or launching providers.
@@ -1539,6 +1546,16 @@ struct SessionController {
 }
 
 impl SessionController {
+    /// Route document changes through the session's visual publication queue.
+    async fn publish_request_event(&self, event: SessionEvent, sink: &MessageSender) -> Result<()> {
+        if event.event == "document_changed" && event.session_id == self.observer.session_id() {
+            self.publications.publish(event, None)?;
+        } else {
+            sink.send_event(event).await?;
+        }
+        Ok(())
+    }
+
     /// Snapshot the current provider without retaining the generation lock across I/O.
     fn provider_handle(&self) -> Arc<crate::provider::Provider> {
         self.provider
@@ -1660,6 +1677,11 @@ impl SessionController {
         let publications = Arc::new(crate::exchange::SessionPublications::new(
             &catalog_request.harness_session_id,
         )?);
+        broker
+            .presentation()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .enable_document_batching();
         let controller = Arc::new(Self {
             publications,
             prompt_workers: Mutex::new(prompt::PromptWorkers::default()),
@@ -2526,6 +2548,10 @@ impl SessionControllerRegistry {
         controller: &Arc<SessionController>,
         message_sink: &MessageSender,
     ) -> Result<()> {
+        controller
+            .exchange_owner
+            .attach_publications(message_sink.clone())
+            .await?;
         let gate = {
             // The fork task lock serializes retries, so concurrent requests share one attempt.
             let mut fork_task = self.fork_task.lock().await;
@@ -2566,7 +2592,7 @@ impl SessionControllerRegistry {
                             for event in status_events {
                                 // A closed editor connection leaves nothing to show the row to;
                                 // the attempt still runs for the input that waits on it.
-                                let _ = message_sink.send_event(event).await;
+                                let _ = controller.publish_request_event(event, message_sink).await;
                             }
                             fork_task.spawn(run_provider_fork(
                                 Arc::clone(self),
@@ -2700,6 +2726,10 @@ async fn publish_provider_fork(
         let _ = announcement.await;
     }
     let mut readiness = result.as_ref().map(|_| ()).map_err(ToOwned::to_owned);
+    let transport = child_controller
+        .exchange_owner
+        .attach_publications(message_sink.clone())
+        .await;
     // The status that no longer names the preparation follows the outcome under the same
     // lock, so no turn's publication falls between them. A status that cannot be redrawn
     // leaves the committed outcome standing and is recorded instead.
@@ -2724,9 +2754,16 @@ async fn publish_provider_fork(
         })
     };
     match completion {
+        Ok(_) if transport.is_err() => {
+            readiness =
+                transport.map_err(|error| format!("attach provider fork publication: {error:#}"));
+        }
         Ok(events) => {
             for event in events {
-                if let Err(error) = message_sink.send_event(event).await {
+                if let Err(error) = child_controller
+                    .publish_request_event(event, &message_sink)
+                    .await
+                {
                     readiness = Err(format!("deliver provider fork outcome: {error:#}"));
                     break;
                 }
@@ -3397,6 +3434,10 @@ async fn route_request(
         return Ok(());
     }
 
+    controller
+        .exchange_owner
+        .attach_publications(message_sink.clone())
+        .await?;
     let (event_sink, mut event_stream) = crate::broker::publication::channel();
     let broker = if method == RuntimeMethod::SessionCheckIgnoreSet {
         None
@@ -3405,13 +3446,13 @@ async fn route_request(
     };
     let message_sink_for_event = message_sink.clone();
     let routed_session_id = session_id.clone();
+    let event_controller = Arc::clone(&controller);
     let event_forwarder = tokio::spawn(async move {
         while let Some(event) = event_stream.recv().await? {
-            message_sink_for_event
-                .send_event(crate::broker::publication::encode_session_event(
-                    &routed_session_id,
-                    &event,
-                )?)
+            let event =
+                crate::broker::publication::encode_session_event(&routed_session_id, &event)?;
+            event_controller
+                .publish_request_event(event, &message_sink_for_event)
                 .await?;
         }
         Ok::<(), anyhow::Error>(())
@@ -3437,7 +3478,9 @@ async fn route_request(
     };
     event_forwarder.await??;
     for event in result.event.drain(..) {
-        message_sink.send_event(event).await?;
+        controller
+            .publish_request_event(event, message_sink)
+            .await?;
     }
     let catalog_request = controller.broker.lock().await.provider_catalog_request()?;
     if catalog_request.provider_session_id.is_some() {
@@ -3456,9 +3499,6 @@ async fn route_request(
         .filter(|child_session_id| *child_session_id != session_id)
     {
         registry.resolve(child_session_id).await?;
-    }
-    for event in result.event {
-        message_sink.send_event(event).await?;
     }
     controller.coordinator.submissions.changed.notify_one();
     publish_execution_completion(message_sink, result.response, admission, shutdown).await

@@ -4,6 +4,22 @@ A transcript that Lua assembles from provider events can disagree with durable h
 
 ## Timeline stream
 
+### Visual publication
+
+The interactive session applies each committed observation to the resident
+timeline and source document in order. The presentation accumulates affected
+sections and refreshes the visible document once per batch. The first pending
+notification starts a 64 ms window. Further changes keep that deadline, and
+expiry wakes the session driver even when provider output is quiet. The driver
+publishes the latest revision through `document_changed` after the refresh.
+
+Neovim requests patches from its last applied document revision. A sync can
+refresh pending changes early, so the sync following a fold expansion can
+include both the expanded rows and provider output already committed to the
+same document. Stop, a committed rewind, and the exchange hand-off can also
+request an early refresh. Command acknowledgements and actionable notifications
+follow their own delivery order.
+
 ### Saved timeline hydration
 
 The saved timeline reader opens local exchange summaries and display rows under one SQLite snapshot. It opens referenced byte ranges and artifacts on demand. Saved rows sort by display timestamp, then by row kind and stable row ID. Owning IDs place questions and approval notices under their tool and plan submissions before the response in their own turn.
