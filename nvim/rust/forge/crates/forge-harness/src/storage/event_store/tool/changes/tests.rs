@@ -14,7 +14,7 @@ use crate::storage::{
 };
 
 #[test]
-fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<()> {
+fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
@@ -85,18 +85,7 @@ fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<(
             deleted_lines: 1,
         })
     );
-    let first = IndexedFileChanges::saved_tool("source", &first_changes.stream_id);
-
-    tool.changes(
-        &transaction,
-        5,
-        &changes("@@ -1,2 +1,2 @@\n-before\n+incomplete patch"),
-    )?;
-    let malformed = activity::visible_local_tool_by_id(&transaction, "source", saved.id)?
-        .and_then(|tool| tool.file_changes)
-        .context("missing malformed saved patch")?;
-    assert!(malformed.count.is_none());
-    let malformed = IndexedFileChanges::saved_tool("source", &malformed.stream_id);
+    let patch = IndexedFileChanges::saved_tool("source", saved.id);
     assert!(activity::visible_local_tool_by_id(&transaction, "foreign", saved.id)?.is_none());
     transaction.execute(
         "UPDATE exchange SET history_disposition = 1 WHERE id = 1",
@@ -105,11 +94,6 @@ fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<(
     assert!(activity::visible_local_tool_by_id(&transaction, "source", saved.id)?.is_none());
     transaction.commit()?;
 
-    assert!(first.load(directory.path())?.contains("+first patch"));
-    assert!(
-        malformed
-            .load(directory.path())?
-            .contains("+incomplete patch")
-    );
+    assert!(patch.load(directory.path())?.contains("+first patch"));
     Ok(())
 }

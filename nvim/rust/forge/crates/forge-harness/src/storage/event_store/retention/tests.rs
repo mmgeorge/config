@@ -147,15 +147,14 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     let mut store = crate::storage::SqliteStore::open(root.path())?;
     session(&store.connection, "source", None)?;
     store.connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id, opening_text_end_byte)
-         VALUES (1, 'source', 1, 0, 0, 'opening', 3)",
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id, opening_text_end_byte, opening_text)
+         VALUES (1, 'source', 1, 0, 0, 'opening', 3, 'abc')",
         [],
     )?;
     let transaction = store.connection.transaction()?;
     transaction.execute_batch(
         "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
-         VALUES (1, 1, 'mock', 4, 1, 2);
-         INSERT INTO content_chunk VALUES ('opening', 0, 0, x'616263');",
+         VALUES (1, 1, 'mock', 4, 1, 2);",
     )?;
     session(&transaction, "child", Some(("source", Some(1))))?;
     session(&transaction, "grandchild", Some(("child", None)))?;
@@ -176,7 +175,6 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     let transaction = store.connection.transaction()?;
     let retained = retained_history(&transaction, &["source".into()].into())?;
     assert!(retained.exchanges.contains(&1));
-    assert!(retained.streams.contains("opening"));
     let pending: String =
         transaction.query_row("SELECT id FROM pending_messages", [], |row| row.get(0))?;
     assert_eq!(pending, "live-message");
@@ -206,7 +204,7 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     )?;
     assert!(reopened.event_session_tombstones()?.is_empty());
     let exists: bool = reopened.connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM content_chunk WHERE stream_id = 'opening')",
+        "SELECT EXISTS(SELECT 1 FROM exchange WHERE opening_text = 'abc')",
         [],
         |row| row.get(0),
     )?;

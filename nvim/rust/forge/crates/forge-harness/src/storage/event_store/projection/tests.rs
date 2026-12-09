@@ -14,7 +14,7 @@ use forge_buffer::{
     width::WidthProfile,
 };
 
-use super::super::{activity, content};
+use super::super::activity;
 use super::display::body_page;
 use crate::buffer::projection::TranscriptAction;
 
@@ -49,10 +49,7 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
              INSERT INTO exchange (id, session_id, state, opened_at_ms,
                  closed_at_ms, opening_kind, assigning_exchange_id)
              VALUES (5, 'child', 3, 10, 12, 1, 1);
-         INSERT INTO content_chunk (stream_id, byte_offset, character_offset, bytes)
-         VALUES ('opening', 0, 0, X'68656c6c6f'),
-                ('answer', 0, 0, X'776f726c64'),
-                ('answer', 5, 5, X'21');
+         UPDATE exchange SET opening_text = 'hello' WHERE id = 1;
          INSERT INTO exchange_summary (
              exchange_id, thinking_has_detail,
              tool_count, tool_success_count, tool_failure_count, tool_denial_count,
@@ -79,49 +76,38 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
          VALUES (10, 1, 'mock', 2, 10, 12);
          INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 0, 10);
-         INSERT INTO content_chunk (stream_id, byte_offset, character_offset, bytes)
-             VALUES ('tool-output', 0, 0, X'6f6c64'), ('notice-body', 0, 0, X'64657461696c'),
-                    ('earlier-answer', 0, 0, X'6561726c69657220616e73776572'),
-                    ('question-wording', 0, 0, X'576869636820706174683f'),
-                    ('prompt:6', 0, 0, X'53746565722074657874'),
-                    ('prompt:7', 0, 0, X'5374656572206c61746572'),
-                    ('compact-detail', 0, 0, X'64657461696c73'),
-                    ('compact-summary', 0, 0, X'73756d6d617279');
-             INSERT INTO prompt (id, session_id, recall_eligible, authored_stream_id, authored_text_end_byte)
-             VALUES (6, 'session', 1, 'prompt:6', 10), (7, 'session', 1, 'prompt:7', 11);
+             INSERT INTO prompt (id, session_id, recall_eligible, authored_stream_id, authored_text_end_byte, authored_text)
+             VALUES (6, 'session', 1, 'prompt:6', 10, 'Steer text'), (7, 'session', 1, 'prompt:7', 11, 'Steer later');
              INSERT INTO steer (id, session_id, exchange_id, turn_id, prompt_id, display_at_ms, input_id, submission_id)
              VALUES (8, 'session', 1, 10, 6, 11, 'steer-one', 'steer-one'),
                     (9, 'session', 1, 10, 7, 13, 'steer-two', 'steer-two');
          INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title,
-             outcome, duration_ms, output_stream_id, output_end_byte,
-             completion_output_stream_id, completion_output_end_byte)
-         VALUES (8, 'session', 1, 10, 'tool', 12, 0, 'Fixture tool', 0, 1900, 'tool-output', 3,
-                 'tool-output', 3);
+             outcome, duration_ms)
+         VALUES (8, 'session', 1, 10, 'tool', 12, 0, 'Fixture tool', 0, 1900);
              INSERT INTO exchange_text (id, exchange_id, turn_id, item_id, native_item_id, display_at_ms,
-                 kind, stream_id, content_json, pending_check_ids_json, state, finished_at_ms, text_end_byte,
-                 text_end_character, append_sequence)
+                 kind, stream_id, content_json, pending_check_ids_json, state, finished_at_ms, text_end_byte, body)
              VALUES (3, 1, 10, 'earlier-answer', 'earlier-answer', 10, 1, 'earlier-answer',
-                     'null', '[]', 1, 11, 14, 14, 1);
+                     'null', '[]', 1, 11, 14, 'earlier answer'),
+                    (4, 1, 10, 'answer', 'answer', 11, 1, 'answer',
+                     'null', '[]', 1, 11, 6, 'world!');
              INSERT INTO question (id, exchange_id, asking_tool_call_id, question_set_id, ordinal,
                  display_at_ms, revision, header, stream_id, text_end_byte, requirement, allow_freeform,
-                 state)
+                 state, body)
              VALUES ('7:sessionfixture-question', 1, 8, 'fixture-set', 0, 10, 0, 'Choice',
-                     'question-wording', 11, 0, 1, 0);
+                     'question-wording', 11, 0, 1, 0, 'Which path?');
              INSERT INTO question_option (id, question_id, ordinal, label, description, recommended)
              VALUES ('yes', '7:sessionfixture-question', 0, 'Yes', 'Use the saved path', 1);
-             INSERT INTO checklist (id, exchange_id, scope_id, name, revision, complete)
-             VALUES (1, 1, 'fixture', 'Fixture checklist', 1, 1);
-             INSERT INTO checklist_item (checklist_id, item_id, ordinal, title, state,
-                 provider_ordinal, attributed, superseded)
-             VALUES (1, 'fixture-checklist-item', 0, 'Saved item', 2, 0, 0, 0);
+             INSERT INTO checklist (id, exchange_id, scope_id, name, revision, complete, items_json)
+             VALUES (1, 1, 'fixture', 'Fixture checklist', 1, 1,
+                 '[[{\"id\":\"fixture-checklist-item\",\"title\":\"Saved item\",\"status\":\"completed\",\"provider_ordinal\":0}],[]]');
              INSERT INTO compaction (id, session_id, item_id, provider_thread_id, provider_operation_id,
                  display_at_ms, observed_at_ms, result_json, state, manual, turn_restarted,
-                 detail_stream_id, detail_end_byte, summary_stream_id, summary_end_byte)
+                 detail_stream_id, detail_end_byte, summary_stream_id, summary_end_byte, detail_text, summary_text)
              VALUES (4, 'session', 'compaction', 'native', 'operation', 9, 9, '{}', 1, 1, 0,
-                 'compact-detail', 7, 'compact-summary', 7);
+                 'compact-detail', 7, 'compact-summary', 7, 'details', 'summary');
          INSERT INTO notice (id, session_id, exchange_id, turn_id, display_at_ms, kind,
-             heading, path, body_stream_id, body_end_byte)
-         VALUES (4, 'session', 1, 10, 12, 9, 'Read fixture', '/fixture', 'notice-body', 6);
+             heading, path, body_stream_id, body_end_byte, body_text)
+         VALUES (4, 'session', 1, 10, 12, 9, 'Read fixture', '/fixture', 'notice-body', 6, 'detail');
          INSERT INTO plan (id, session_id, title, state, draft_revision, submitted_revision)
          VALUES ('fixture-plan', 'session', 'Fixture plan', 3, 3, 2);
          INSERT INTO notice (id, session_id, exchange_id, turn_id, display_at_ms, kind,
@@ -137,12 +123,6 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
                  file_edits_unavailable_reason = 0, file_edits_diagnostic = 'Fixture patch error'
              WHERE exchange_id = 1;",
     )?;
-    connection.execute_batch(
-        "INSERT INTO content_chunk (stream_id, byte_offset, character_offset, bytes)
-         VALUES ('tool-output', 3, 3, X'6e6577');
-         UPDATE tool_call SET output_end_byte = 6 WHERE id = 8;",
-    )?;
-
     let event_read_count = Arc::new(AtomicUsize::new(0));
     let attempts = Arc::clone(&event_read_count);
     connection.authorizer(Some(move |context: AuthContext<'_>| {
@@ -332,21 +312,17 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
     ));
     let local_tool = activity::visible_local_tool_by_id(connection, "session", 8)?
         .context("missing local tool")?;
-    let output = local_tool.output.context("missing local output range")?;
-    assert_eq!(
-        content::read_bytes(connection, &output.stream_id, 0, output.end_byte)?.content,
-        b"oldnew"
-    );
+    assert_eq!(local_tool.title, "Fixture tool");
+    assert!(!expanded.action.values().any(|action| matches!(action, TranscriptAction::Tool { .. })));
 
     connection.execute_batch(
-        "INSERT INTO content_chunk (stream_id, byte_offset, character_offset, bytes)
-         VALUES ('revised-question', 0, 0, X'5265766973656420706174683f');
-         UPDATE question SET revision = 1, stream_id = 'revised-question', text_end_byte = 13
+        "UPDATE question SET revision = 1, stream_id = 'revised-question', text_end_byte = 13,
+             body = 'Revised path?'
          WHERE id = '7:sessionfixture-question';
          INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title, outcome)
          VALUES (10, 'session', 1, 10, 'later-tool', 13, 0, 'Post-fork tool', 0);
          UPDATE checklist SET name = 'Revised checklist', revision = 2 WHERE exchange_id = 1;
-         UPDATE checklist_item SET title = 'Revised item' WHERE checklist_id = 1;
+         UPDATE checklist SET items_json = json_set(items_json, '$[0][0].title', 'Revised item') WHERE id = 1;
          UPDATE exchange_summary SET checklist_name = 'Revised checklist'
          WHERE exchange_id = 1;",
     )?;

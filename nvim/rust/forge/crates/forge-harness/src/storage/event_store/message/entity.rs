@@ -1,18 +1,17 @@
-//! Persist the message and body range owned by a resident provider turn.
+//! Persist message identity and finished text under the owning provider turn.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use forge_provider_api::{AgentMessageRole, ItemId, MessageClassification};
 use rusqlite::{Connection, params};
 
 use crate::{
-    exchange::{Exchange, MessageAppend, MessagePredecessor},
+    exchange::{Exchange, MessagePredecessor},
     turn::{Message, MessageContent, MessageState, SavedMessage, StreamingMessageFinish},
 };
 
 use super::super::{
     activity::{StreamRange, TextKind},
     admission::row_id,
-    content,
     state_code::{StateCode, stored_state},
 };
 use super::MessageOwner;
@@ -34,7 +33,7 @@ pub(in crate::storage::event_store) struct SavedMessageRow {
 }
 
 impl MessageOwner<'_> {
-    /// Persist the admitted message and its initial body in the caller's transaction.
+    /// Persist the admitted message identity in the caller's transaction.
     pub(in crate::storage::event_store) fn open_entity(
         self,
         connection: &Connection,
@@ -46,12 +45,10 @@ impl MessageOwner<'_> {
             "message opening must name the new streaming item"
         );
         let stream = stream_id(self.item_id);
-        let characters = i64::try_from(message.text_character_count())?;
         connection.execute(
             "INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id, display_at_ms,
-                kind, content_json, pending_check_ids_json, state, stream_id, text_end_byte,
-                text_end_character, append_sequence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+                kind, content_json, pending_check_ids_json, state, stream_id, text_end_byte)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
             params![
                 row_id(self.turn.exchange_id)?,
                 row_id(self.turn.turn_id)?,
@@ -63,64 +60,9 @@ impl MessageOwner<'_> {
                 serde_json::to_string(&message.pending_check_results)?,
                 StateCode(MessageState::Streaming),
                 stream,
-                i64::try_from(message.text().len())?,
-                characters,
             ],
         )?;
-        if !message.text().is_empty() {
-            content::append_prepared(connection, &stream, 0, 0, message.text())?;
-        }
         Ok(())
-    }
-
-    /// Extend the original message from the resident byte and character frontiers.
-    pub(in crate::storage::event_store) fn append_entity(
-        self,
-        connection: &Connection,
-        append: &MessageAppend,
-    ) -> Result<()> {
-        require_transaction(connection)?;
-        let byte_offset = i64::try_from(append.offset)?;
-        let character_offset = i64::try_from(append.character_offset)?;
-        let sequence = i64::try_from(append.sequence)?;
-        ensure!(sequence > 0, "message append sequence must be positive");
-        let byte_end = byte_offset
-            .checked_add(i64::try_from(append.text.len())?)
-            .context("message byte range exceeds SQLite integer range")?;
-        let character_end = character_offset
-            .checked_add(i64::try_from(append.text.chars().count())?)
-            .context("message character range exceeds SQLite integer range")?;
-        let changed = connection.execute(
-            "UPDATE exchange_text
-             SET text_end_byte = ?7, text_end_character = ?8, append_sequence = ?9
-             WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3
-               AND state = ?4 AND text_end_byte = ?5 AND text_end_character = ?6
-               AND append_sequence = ?10 AND native_item_id = ?11",
-            params![
-                row_id(self.turn.exchange_id)?,
-                row_id(self.turn.turn_id)?,
-                self.item_id,
-                StateCode(MessageState::Streaming),
-                byte_offset,
-                character_offset,
-                byte_end,
-                character_end,
-                sequence,
-                sequence - 1,
-                append.item.as_str(),
-            ],
-        )?;
-        ensure!(
-            changed == 1,
-            "message append changed its committed predecessor"
-        );
-        content::append_prepared(
-            connection,
-            &stream_id(self.item_id),
-            byte_offset,
-            character_offset,
-            &append.text,
-        )
     }
 
     /// Apply accepted classification or completion at the original display position.
@@ -144,13 +86,6 @@ impl MessageOwner<'_> {
             updated,
             "message lifecycle changed its committed predecessor"
         );
-        if predecessor.replace_text {
-            let stream = stream_id(self.item_id);
-            connection.execute("DELETE FROM content_chunk WHERE stream_id = ?1", [&stream])?;
-            if !message.text().is_empty() {
-                content::append_prepared(connection, &stream, 0, 0, message.text())?;
-            }
-        }
         Ok(())
     }
 
@@ -176,7 +111,6 @@ impl MessageOwner<'_> {
                 bytes: message.text().len(),
                 sequence: message.append_sequence,
                 state: MessageState::Streaming,
-                replace_text: false,
             },
             message,
             false,
@@ -194,26 +128,29 @@ impl MessageOwner<'_> {
         let finished_at = (predecessor.state == MessageState::Streaming
             && message.state() != MessageState::Streaming)
             .then_some(occurred_at_ms);
+        if message.state() == MessageState::Streaming {
+            return Ok(true);
+        }
+        let body = (predecessor.state == MessageState::Streaming
+            && message.state() == MessageState::Completed)
+            .then(|| message.text());
         let changed = connection.execute(
-            "UPDATE exchange_text SET kind = ?7, content_json = ?8, pending_check_ids_json = ?9,
-                state = ?10, text_end_byte = ?11, text_end_character = ?12,
-                finished_at_ms = coalesce(?13, finished_at_ms)
-             WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3
-               AND state = ?4 AND text_end_byte = ?5 AND append_sequence = ?6
-               AND native_item_id = ?14",
+            "UPDATE exchange_text SET kind = ?5, content_json = ?6, pending_check_ids_json = ?7,
+                state = ?8, body = coalesce(?9, body),
+                text_end_byte = coalesce(length(CAST(?9 AS BLOB)), text_end_byte),
+                finished_at_ms = coalesce(?10, finished_at_ms)
+             WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3 AND state = ?4
+               AND native_item_id = ?11",
             params![
                 row_id(self.turn.exchange_id)?,
                 row_id(self.turn.turn_id)?,
                 self.item_id,
                 StateCode(predecessor.state),
-                i64::try_from(predecessor.bytes)?,
-                i64::try_from(predecessor.sequence)?,
                 display_kind(message, response_waits_for_check),
                 serde_json::to_string(&message.content)?,
                 serde_json::to_string(&message.pending_check_results)?,
                 StateCode(message.state()),
-                i64::try_from(message.text().len())?,
-                i64::try_from(message.text_character_count())?,
+                body,
                 finished_at,
                 message.provider_id().as_str(),
             ],
@@ -229,33 +166,45 @@ impl MessageOwner<'_> {
         edit: &StreamingMessageFinish,
     ) -> Result<()> {
         require_transaction(connection)?;
-        let content = edit
-            .settled_role
-            .map(|role| {
+        let role = edit.settled_role.or_else(|| match edit.classification {
+            MessageClassification::Known(role) => Some(role),
+            MessageClassification::Unclassified => None,
+        });
+        let content = role.map(|role| {
                 serde_json::to_string(&MessageContent::Agent {
                     classification: MessageClassification::Known(role),
                 })
             })
             .transpose()?;
-        let commentary = (edit.settled_role == Some(AgentMessageRole::Commentary))
-            .then_some(StateCode(TextKind::Commentary));
+        let kind = match role {
+            Some(AgentMessageRole::Commentary) => Some(StateCode(TextKind::Commentary)),
+            Some(AgentMessageRole::Response) if edit.body.is_some() => {
+                Some(StateCode(TextKind::EarlierAnswer))
+            }
+            _ => None,
+        };
+        let state = if edit.body.is_some() {
+            MessageState::Completed
+        } else {
+            MessageState::Interrupted
+        };
         let changed = connection.execute(
-            "UPDATE exchange_text SET state = ?8, finished_at_ms = ?9,
-                content_json = coalesce(?10, content_json), kind = coalesce(?11, kind)
+            "UPDATE exchange_text SET state = ?6, finished_at_ms = ?7,
+                content_json = coalesce(?8, content_json), kind = coalesce(?9, kind),
+                body = ?10, text_end_byte = coalesce(length(CAST(?10 AS BLOB)), 0)
              WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3 AND native_item_id = ?4
-               AND state = ?5 AND text_end_byte = ?6 AND append_sequence = ?7",
+               AND state = ?5",
             params![
                 row_id(self.turn.exchange_id)?,
                 row_id(self.turn.turn_id)?,
                 self.item_id,
                 edit.provider_id.as_str(),
                 StateCode(MessageState::Streaming),
-                i64::try_from(edit.bytes)?,
-                i64::try_from(edit.append_sequence)?,
-                StateCode(MessageState::Interrupted),
+                StateCode(state),
                 occurred_at_ms,
                 content,
-                commentary,
+                kind,
+                edit.body,
             ],
         )?;
         ensure!(
@@ -291,6 +240,9 @@ pub(in crate::storage::event_store) fn resident_response(
     exchange: &Exchange,
 ) -> Option<(StreamRange, i64)> {
     let (_, message) = exchange.response()?;
+    if message.state() != MessageState::Completed {
+        return None;
+    }
     Some((
         StreamRange {
             stream_id: stream_id(message.id()),
@@ -307,22 +259,17 @@ pub(in crate::storage::event_store) fn read_exchange(
 ) -> Result<Vec<SavedMessageRow>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, turn_id, item_id, native_item_id, display_at_ms, content_json,
-                pending_check_ids_json, state, stream_id, text_end_byte, text_end_character,
-                append_sequence
+                pending_check_ids_json, state, body, text_end_byte
          FROM exchange_text WHERE exchange_id = ?1 ORDER BY display_at_ms, id",
     )?;
     let mut rows = statement.query([exchange_id])?;
     let mut messages = Vec::new();
     while let Some(row) = rows.next()? {
-        let stream_id: String = row.get("stream_id")?;
-        let byte_end: usize = row.get("text_end_byte")?;
-        let text = if byte_end == 0 {
-            String::new()
-        } else {
-            let body = content::read_bytes(connection, &stream_id, 0, byte_end)?.content;
-            ensure!(body.len() == byte_end, "saved message body is truncated");
-            String::from_utf8(body)?
-        };
+        let text = row.get::<_, Option<String>>("body")?.unwrap_or_default();
+        ensure!(
+            text.len() == row.get::<_, usize>("text_end_byte")?,
+            "saved message body is incomplete"
+        );
         let message = Message::from_saved(SavedMessage {
             id: row.get("item_id")?,
             provider_id: ItemId::new(row.get::<_, String>("native_item_id")?)?,
@@ -333,12 +280,8 @@ pub(in crate::storage::event_store) fn read_exchange(
             state: row.get::<_, StateCode<MessageState>>("state")?.0,
             text,
             opened_at_ms: row.get("display_at_ms")?,
-            append_sequence: row.get("append_sequence")?,
+            append_sequence: 0,
         });
-        ensure!(
-            message.text_character_count() == row.get::<_, usize>("text_end_character")?,
-            "saved message character range disagrees with its body"
-        );
         messages.push(SavedMessageRow {
             id: row.get("id")?,
             turn_id: row.get("turn_id")?,

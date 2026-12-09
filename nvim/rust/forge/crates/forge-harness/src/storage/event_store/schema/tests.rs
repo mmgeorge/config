@@ -2,7 +2,7 @@ use super::*;
 use crate::storage::{database::HistoryConnection, preferences, state};
 use std::path::Path;
 
-const VERSION: u32 = 110;
+const VERSION: u32 = 111;
 
 #[test]
 fn detached_and_explicit_reads_seek_by_entity_owner() -> Result<()> {
@@ -55,7 +55,7 @@ fn detached_and_explicit_reads_seek_by_entity_owner() -> Result<()> {
 
 #[test]
 fn older_and_newer_databases_keep_their_version() -> Result<()> {
-    for existing_version in [109, 111] {
+    for existing_version in [110, 112] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -109,8 +109,8 @@ fn matching_version_rejects_a_missing_index_on_both_open_modes() -> Result<()> {
 fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let older = state::StateLease::open_version(root, 109)?;
-    let older_directory = state::version_directory(root, 109);
+    let older = state::StateLease::open_version(root, 110)?;
+    let older_directory = state::version_directory(root, 110);
     let older_database = older_directory.join("state.sqlite3");
     #[expect(
         clippy::disallowed_methods,
@@ -118,7 +118,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     )]
     let marker = Connection::open(&older_database)?;
     marker.pragma_update(None, "application_id", APPLICATION_ID)?;
-    marker.pragma_update(None, "user_version", 109)?;
+    marker.pragma_update(None, "user_version", 110)?;
     marker.execute_batch(
         "CREATE TABLE session (id TEXT PRIMARY KEY);
          INSERT INTO session VALUES ('retired-session');",
@@ -132,7 +132,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     preferences::host_set(root, "shared-setting", &"retained")?;
 
     let current = HistoryConnection::open_attaching(root, preferences::attach)?;
-    assert_eq!(state::database(root), root.join("state/v110/state.sqlite3"));
+    assert_eq!(state::database(root), root.join("state/v111/state.sqlite3"));
     let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, VERSION);
     let session_count: i64 =
@@ -171,7 +171,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
 }
 
 #[test]
-fn v110_declares_exactly_the_entity_history_tables() -> Result<()> {
+fn v111_declares_exactly_the_entity_history_tables() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let writer = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -192,11 +192,9 @@ fn v110_declares_exactly_the_entity_history_tables() -> Result<()> {
             "attachment",
             "check",
             "checklist",
-            "checklist_item",
             "checkpoint",
             "command_receipt",
             "compaction",
-            "content_chunk",
             "exchange",
             "exchange_summary",
             "exchange_text",

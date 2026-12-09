@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
 use crate::exchange::Exchange;
@@ -8,7 +8,6 @@ use crate::exchange::Exchange;
 use super::{
     admission::{read_id, row_id},
     exchange::hydrate,
-    tool,
 };
 
 /// Visit saved exchanges owned by the selected local session.
@@ -41,22 +40,6 @@ pub(in crate::storage) fn exchange(
         return Ok(None);
     }
     hydrate::load(connection, exchange, Some(root), true)
-}
-
-/// Visit only the UTF-8 output ranges of the addressed locally owned tool.
-pub(in crate::storage) fn output(
-    connection: &Connection,
-    session: &str,
-    exchange: &str,
-    turn: &str,
-    tool: &str,
-    visit: impl FnMut(&str) -> Result<()>,
-) -> Result<()> {
-    ensure!(
-        owned(connection, session, exchange)?,
-        "exchange does not belong to the selected session"
-    );
-    tool::runtime::visit_output(connection, exchange, turn, tool, visit)
 }
 
 fn owned(connection: &Connection, session: &str, exchange: &str) -> Result<bool> {

@@ -1,7 +1,6 @@
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
@@ -29,11 +28,9 @@ pub struct ToolOutputBatch {
 
 pub struct ToolOutputView {
     call_id: super::identity::DisplayId,
-    file: Option<(PathBuf, u64, u64)>,
     check_log: bool,
-    stored_check_log: Option<StoredCheckLog>,
+    live_check_log: Option<crate::checks::LiveCheckOutput>,
     structured_rows: usize,
-    database: Option<StoredOutput>,
     saved: crate::turn::ToolOutputText,
     parsed: OnceLock<std::result::Result<ParsedOutput, String>>,
     /// Source heading fields and the tool-clock reading captured with them, so an inline
@@ -49,36 +46,6 @@ pub struct ToolOutputView {
     /// The row marker state when Harness knows more than the provider reported, as when the
     /// tool deadline stopped a call the provider calls interrupted.
     heading_state: Option<crate::turn::ToolState>,
-}
-
-#[derive(PartialEq, Eq)]
-struct StoredCheckLog {
-    root: PathBuf,
-    run_id: String,
-    ordinal: usize,
-    structured: bool,
-    format: crate::checks::adapter::OutputFormat,
-}
-
-/// Locates retained output without keeping its bytes in the timeline.
-#[derive(Clone, PartialEq)]
-struct StoredOutput {
-    root: PathBuf,
-    address: StoredAddress,
-    total: Option<u64>,
-    loaded: u64,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum StoredAddress {
-    Legacy {
-        exchange: String,
-        turn: String,
-        tool: String,
-    },
-    Pinned {
-        stream_id: String,
-    },
 }
 
 /// Owns the writable parsed text and row index for one output reader.
@@ -174,107 +141,15 @@ impl Write for OutputCollector {
 }
 
 impl ToolOutputView {
-    pub(crate) fn stored(
-        call_id: super::identity::DisplayId,
-        root: &Path,
-        exchange: &str,
-        turn: &str,
-        tool: &str,
-    ) -> Self {
-        Self::stored_address(
-            call_id,
-            root,
-            StoredAddress::Legacy {
-                exchange: exchange.into(),
-                turn: turn.into(),
-                tool: tool.into(),
-            },
-        )
-    }
-
-    /// Open a saved tool view over the exact display range selected by the timeline.
-    pub(crate) fn pinned(root: &Path, tool_call_id: i64, range: Option<(&str, u64)>) -> Self {
-        let call_id = super::identity::DisplayId::indexed(tool_call_id);
-        let Some((stream_id, byte_end)) = range else {
-            return Self::new(call_id, "");
-        };
-        let mut output = Self::stored_address(
-            call_id,
-            root,
-            StoredAddress::Pinned {
-                stream_id: stream_id.to_owned(),
-            },
-        );
-        let stored = output
-            .database
-            .as_mut()
-            .expect("pinned output has a storage address");
-        stored.total = Some(byte_end);
-        output
-    }
-
-    fn stored_address(
-        call_id: super::identity::DisplayId,
-        root: &Path,
-        address: StoredAddress,
-    ) -> Self {
-        let mut output = Self::new(call_id, "");
-        output.database = Some(StoredOutput {
-            root: root.to_owned(),
-            address,
-            total: None,
-            loaded: 0,
-        });
-        output
-    }
-
-    /// Release the loaded bytes while retaining the selected saved range.
-    pub(super) fn release_pinned_prefix(&mut self) {
-        if let Some(source) = &mut self.database
-            && matches!(source.address, StoredAddress::Pinned { .. })
-        {
-            source.loaded = 0;
-            self.saved = Default::default();
-            self.parsed = OnceLock::new();
-        }
-    }
-
-    pub(super) fn file(call_id: super::identity::DisplayId, path: PathBuf, bytes: u64) -> Self {
-        let mut source = Self::new(call_id, "");
-        source.file = Some((path, bytes, 0));
-        source
-    }
-
-    /// Create a fixed-size display of a check log without changing its raw capture.
+    /// Keep the live capture until output is requested.
     pub(super) fn check_log(
         call_id: super::identity::DisplayId,
-        path: PathBuf,
-        bytes: u64,
+        capture: crate::checks::LiveCheckOutput,
     ) -> Self {
-        let mut source = Self::file(call_id, path, bytes);
+        let mut source = Self::new(call_id, "");
         source.check_log = true;
+        source.live_check_log = Some(capture);
         source
-    }
-
-    /// Keep a saved check log address until the user expands or opens the log.
-    pub(super) fn saved_check_log(
-        call_id: super::identity::DisplayId,
-        root: &Path,
-        run_id: &str,
-        ordinal: usize,
-        structured: bool,
-        original: &Path,
-    ) -> Self {
-        let mut output = Self::new(call_id, "");
-        output.check_log = true;
-        output.stored_check_log = Some(StoredCheckLog {
-            root: root.to_owned(),
-            run_id: run_id.to_owned(),
-            ordinal,
-            structured,
-            format: crate::checks::adapter::OutputFormat::for_path(original),
-        });
-        output
     }
 
     /// Identify check logs that use a fixed preview instead of paging.
@@ -282,153 +157,33 @@ impl ToolOutputView {
         self.check_log
     }
 
-    /// Get the retained file to open for a check log.
-    pub(super) fn check_log_path(&self) -> Result<Option<PathBuf>> {
-        if let Some((path, _, _)) = self.file.as_ref().filter(|_| self.check_log) {
-            return Ok(Some(path.clone()));
-        }
-        Ok(self.resolve_saved_check_log()?.map(|(path, _)| path))
-    }
-
-    fn resolve_saved_check_log(&self) -> Result<Option<(PathBuf, u64)>> {
-        let Some(log) = self.stored_check_log.as_ref() else {
-            return Ok(None);
-        };
-        crate::storage::HistoryReader::current(&log.root)?.saved_check_log(
-            &log.run_id,
-            log.ordinal,
-            log.structured,
-        )
-    }
-
     /// Get the number of preview rows eligible for JSON highlighting.
     pub(super) fn structured_rows(&self) -> usize {
         self.structured_rows
     }
 
-    pub(super) fn has_unloaded_output(&self) -> bool {
-        if self.check_log {
-            return false;
+    /// Build the inline preview from the retained live output.
+    pub(super) fn load_check_log(&mut self) {
+        if !self.check_log {
+            return;
         }
-        self.database
-            .as_ref()
-            .is_some_and(|source| source.total.is_none_or(|total| source.loaded < total))
-            || self
-                .file
-                .as_ref()
-                .is_some_and(|(_, total, loaded)| loaded < total)
-    }
-
-    pub(super) fn load_prefix(&mut self, limit: usize) -> Result<()> {
-        if self.check_log {
-            return self.load_check_log();
-        }
-        if let Some(source) = &self.database {
-            let wanted = (limit as u64).saturating_sub(source.loaded);
-            if wanted == 0 {
-                return Ok(());
-            }
-            let (bytes, total) = match &source.address {
-                StoredAddress::Legacy {
-                    exchange,
-                    turn,
-                    tool,
-                } => {
-                    let store = crate::storage::HistoryReader::current(&source.root)?;
-                    store.tool_output_bytes(exchange, turn, tool, source.loaded, wanted)?
-                }
-                StoredAddress::Pinned { stream_id } => {
-                    let total = source.total.context("pinned output has no extent")?;
-                    let wanted = wanted.min(total.saturating_sub(source.loaded));
-                    if wanted == 0 {
-                        return Ok(());
-                    }
-                    crate::storage::SqliteStore::indexed_tool_stream(
-                        &source.root,
-                        stream_id,
-                        source.loaded,
-                        wanted,
-                    )?
-                }
-            };
-            let total = source.total.unwrap_or(total);
-            let bytes = &bytes[..bytes
-                .len()
-                .min(total.saturating_sub(source.loaded) as usize)];
-            let length = match std::str::from_utf8(bytes) {
-                Ok(_) => bytes.len(),
-                Err(error)
-                    if error.error_len().is_none()
-                        && source.loaded + (bytes.len() as u64) < total =>
+        let Some((format, raw, complete)) = self.live_check_log.as_ref().and_then(|capture| {
+            capture.display(|format, bytes| {
+                let complete = bytes.len() <= INITIAL_INLINE_BYTES;
+                let mut bytes = &bytes[..bytes.len().min(INITIAL_INLINE_BYTES)];
+                if !complete
+                    && let Err(error) = std::str::from_utf8(bytes)
+                    && error.error_len().is_none()
                 {
-                    error.valid_up_to()
+                    bytes = &bytes[..error.valid_up_to()];
                 }
-                Err(error) => return Err(error).context("stored tool output is not UTF-8"),
-            };
-            let loaded = source.loaded + length as u64;
-            self.append(std::str::from_utf8(&bytes[..length])?)?;
-            // Appending leaves the storage address in place.
-            let source = self.database.as_mut().expect("retained database source");
-            source.total = Some(total);
-            source.loaded = loaded;
-            return Ok(());
-        }
-        let Some((path, total, loaded)) = self.file.clone() else {
-            return Ok(());
+                (format, String::from_utf8_lossy(bytes).into_owned(), complete)
+            })
+        }) else {
+            self.saved = crate::turn::ToolOutputText::from("Raw output is available only from the live run.");
+            self.parsed.take();
+            return;
         };
-        let end = total.min(limit as u64);
-        if end <= loaded {
-            return Ok(());
-        }
-        let mut file =
-            File::open(&path).with_context(|| format!("open check output {}", path.display()))?;
-        file.seek(SeekFrom::Start(loaded))?;
-        let mut bytes = Vec::new();
-        file.take(end - loaded).read_to_end(&mut bytes)?;
-        let length = match std::str::from_utf8(&bytes) {
-            Ok(_) => bytes.len(),
-            Err(error) if error.error_len().is_none() && end < total => error.valid_up_to(),
-            Err(_) => bytes.len(),
-        };
-        self.append(&String::from_utf8_lossy(&bytes[..length]))?;
-        self.file = Some((path, total, loaded + length as u64));
-        Ok(())
-    }
-
-    /// Load the first display lines from the same file that activation opens.
-    fn load_check_log(&mut self) -> Result<()> {
-        if self.file.is_none() {
-            self.file = self
-                .resolve_saved_check_log()?
-                .map(|(path, total)| (path, total, 0));
-        }
-        let Some((path, total, loaded)) = &self.file else {
-            return Ok(());
-        };
-        if total == loaded {
-            return Ok(());
-        }
-        let read = |file: File| -> Result<(String, bool)> {
-            let mut bytes = Vec::new();
-            file.take(INITIAL_INLINE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            let complete = bytes.len() <= INITIAL_INLINE_BYTES;
-            bytes.truncate(INITIAL_INLINE_BYTES);
-            if !complete
-                && let Err(error) = std::str::from_utf8(&bytes)
-                && error.error_len().is_none()
-            {
-                bytes.truncate(error.valid_up_to());
-            }
-            Ok((String::from_utf8_lossy(&bytes).into_owned(), complete))
-        };
-        let (raw, complete) = read(
-            File::open(path).with_context(|| format!("open check output {}", path.display()))?,
-        )?;
-        let format = self.stored_check_log.as_ref().map_or_else(
-            || crate::checks::adapter::OutputFormat::for_path(path),
-            |log| log.format,
-        );
         let (preview, structured) = Self::structured_preview(format, &raw, complete);
         self.structured_rows = if structured {
             preview.lines().count().min(CHECK_LOG_LINES)
@@ -442,8 +197,6 @@ impl ToolOutputView {
                 .take(CHECK_LOG_LINES)
                 .collect::<String>(),
         );
-        self.file = Some((path.clone(), *total, *total));
-        Ok(())
     }
 
     fn parsed(&self) -> Result<&ParsedOutput> {
@@ -453,30 +206,26 @@ impl ToolOutputView {
             .map_err(|error| anyhow::anyhow!(error.clone()))
     }
 
-    fn complete_rows(&self, parsed: &ParsedOutput) -> usize {
-        parsed.total_rows.saturating_sub(usize::from(
-            self.has_unloaded_output() && !parsed.display.ends_with('\n'),
-        ))
-    }
-
     pub fn snapshot(&self) -> ToolOutputSnapshot {
         ToolOutputSnapshot::new(Self::from_stream(self.call_id, self.saved.clone()))
     }
 
-    /// Captures a deferred source for an explicitly opened output document.
+    /// Capture the current resident output for an explicitly opened document.
     pub(crate) fn complete_snapshot(&self) -> ToolOutputSnapshot {
-        if let Some(source) = &self.database {
-            return ToolOutputSnapshot::new(Self::stored_address(
+        if let Some(full) = self.live_check_log.as_ref().and_then(|capture| {
+            capture.display(|_, bytes| String::from_utf8_lossy(bytes).into_owned())
+        }) {
+            return ToolOutputSnapshot::new(Self::new(self.call_id, &full));
+        }
+        if self.check_log {
+            return ToolOutputSnapshot::new(Self::new(
                 self.call_id,
-                &source.root,
-                source.address.clone(),
+                "Raw output is available only from the live run.",
             ));
         }
-        let Some((path, total, _)) = &self.file else {
-            return self.snapshot();
-        };
-        ToolOutputSnapshot::new(Self::file(self.call_id, path.clone(), *total))
+        self.snapshot()
     }
+
     /// Retains source heading fields without copying the saved output or change tree.
     pub(super) fn heading(&mut self, call: &crate::turn::ToolCall, now: crate::turn::ToolInstant) {
         self.heading = Some((call.heading(), now));
@@ -518,28 +267,15 @@ impl ToolOutputView {
     /// Keeps the parser and saved bytes while adopting newly projected heading ownership.
     pub(super) fn retain(&mut self, replacement: &Self) -> bool {
         if self.check_log != replacement.check_log
-            || self.stored_check_log != replacement.stored_check_log
+            || match (&self.live_check_log, &replacement.live_check_log) {
+                (Some(capture), Some(next)) => !capture.same_capture(next),
+                (None, None) => false,
+                _ => true,
+            }
         {
             return false;
         }
-        if let (Some(source), Some(next)) = (&self.database, &replacement.database) {
-            if source.root != next.root || source.address != next.address {
-                return false;
-            }
-        } else if self.database.is_some() != replacement.database.is_some() {
-            return false;
-        }
-        if let (Some((path, total, _)), Some((next_path, next_total, _))) =
-            (&mut self.file, &replacement.file)
-        {
-            if path != next_path || next_total < total {
-                return false;
-            }
-            *total = *next_total;
-        } else if self.stored_check_log.is_none()
-            && (self.saved != replacement.saved
-                || self.file.is_some() != replacement.file.is_some())
-        {
+        if self.live_check_log.is_none() && self.saved != replacement.saved {
             return false;
         }
         self.heading = replacement.heading.clone();
@@ -607,11 +343,9 @@ impl ToolOutputView {
     ) -> Self {
         Self {
             call_id,
-            file: None,
             check_log: false,
-            stored_check_log: None,
+            live_check_log: None,
             structured_rows: 0,
-            database: None,
             saved,
             parsed: OnceLock::new(),
             heading: None,
@@ -672,40 +406,18 @@ impl ToolOutputView {
 
     /// Extend the parsed prefix only if it reaches these saved bytes.
     pub(super) fn apply_append(&mut self, offset: usize, delta: &str) -> Result<bool> {
-        let mut suffix = delta;
-        if let Some(source) = self.database.as_mut() {
-            let offset = u64::try_from(offset)?;
-            let end = offset
-                .checked_add(u64::try_from(delta.len())?)
-                .context("output offset overflow")?;
-            source.total = Some(source.total.unwrap_or_default().max(end));
-            if source.loaded < offset || source.loaded >= end {
-                return Ok(false);
-            }
-            suffix = delta
-                .get(usize::try_from(source.loaded - offset)?..)
-                .context("saved output splits an appended character")?;
-            source.loaded = end;
-        } else {
-            ensure!(
-                offset == self.saved.len(),
-                "tool output patch has a discontinuous byte offset"
-            );
-        }
-        self.append(suffix)?;
-        Ok(!suffix.is_empty())
+        ensure!(
+            offset == self.saved.len(),
+            "tool output patch has a discontinuous byte offset"
+        );
+        self.append(delta)?;
+        Ok(!delta.is_empty())
     }
 
     /// Discard the parsed prefix of an authoritative tool output replacement.
     pub(super) fn replace_committed(&mut self, output: &crate::turn::ToolOutputText) {
         self.parsed.take();
-        if let Some(source) = self.database.as_mut() {
-            source.total = Some(output.len() as u64);
-            source.loaded = 0;
-            self.saved = Default::default();
-        } else {
-            self.saved.clone_from(output);
-        }
+        self.saved.clone_from(output);
     }
 
     pub fn append(&mut self, delta: &str) -> Result<()> {
@@ -749,22 +461,6 @@ impl ToolOutputSnapshot {
         }
     }
 
-    /// Loads only enough source to produce another complete-line delivery batch.
-    pub(super) fn prepare_batch(&mut self) -> Result<()> {
-        let source = &mut self.source;
-        while source.has_unloaded_output()
-            && source.complete_rows(source.parsed()?) <= self.loaded_rows
-        {
-            let previous = source.saved.len();
-            source.load_prefix(previous.saturating_add(65536))?;
-            ensure!(
-                source.saved.len() > previous || !source.has_unloaded_output(),
-                "saved output ended before its recorded length"
-            );
-        }
-        Ok(())
-    }
-
     pub fn expand(&mut self) {
         self.expanded = true;
     }
@@ -785,7 +481,7 @@ impl ToolOutputSnapshot {
             return Ok(None);
         }
         let parsed = self.source.parsed()?;
-        let total_rows = self.source.complete_rows(parsed);
+        let total_rows = parsed.total_rows;
         if self.loaded_rows == total_rows {
             return Ok(None);
         }
@@ -805,8 +501,7 @@ impl ToolOutputSnapshot {
         Ok(Some(ToolOutputBatch {
             call_id: self.source.call_id,
             start_row: self.loaded_rows,
-            complete: self.loaded_rows + row.len() == total_rows
-                && !self.source.has_unloaded_output(),
+            complete: self.loaded_rows + row.len() == total_rows,
             byte_limit,
             row,
         }))
@@ -824,13 +519,11 @@ impl ToolOutputSnapshot {
     }
 
     pub fn export_saved_output(
-        &mut self,
-        directory: &Path,
+        &self,
         trace: Arc<crate::trace::TraceStore>,
         session_id: &str,
     ) -> Result<OwnedToolExport> {
-        self.source.load_prefix(usize::MAX)?;
-        OwnedToolExport::create(directory, &self.source.saved, trace, session_id)
+        OwnedToolExport::create(&self.source.saved, trace, session_id)
     }
 }
 
@@ -893,64 +586,44 @@ pub(super) fn json_decorations(
 }
 
 pub struct OwnedToolExport {
-    file: Option<File>,
-    path: Option<PathBuf>,
+    file: Option<tempfile::NamedTempFile>,
     trace: Arc<crate::trace::TraceStore>,
     session_id: String,
 }
 
 impl OwnedToolExport {
     pub fn create(
-        directory: &Path,
-        saved: &str,
+        saved: &crate::turn::ToolOutputText,
         trace: Arc<crate::trace::TraceStore>,
         session_id: &str,
     ) -> Result<Self> {
-        std::fs::create_dir_all(directory).context("create tool export directory")?;
-        let directory = directory
-            .canonicalize()
-            .context("resolve tool export directory")?;
-        let path = directory.join(format!("{}.txt", uuid::Uuid::new_v4()));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let mut file = tempfile::Builder::new()
+            .prefix("forge-tool-output-")
+            .suffix(".txt")
+            .tempfile()
+            .context("create temporary tool output export")?;
+        for chunk in saved.chunks() {
+            file.write_all(chunk.as_bytes())?;
         }
-        let file = options
-            .open(&path)
-            .context("create owned tool output export")?;
-        let mut export = Self {
-            file: None,
-            path: Some(path),
+        Ok(Self {
+            file: Some(file),
             trace,
             session_id: session_id.into(),
-        };
-        let output = export.file.insert(file);
-        for chunk in saved.as_bytes().chunks(65536) {
-            output.write_all(chunk)?;
-        }
-        output
-            .sync_all()
-            .context("persist complete tool output export")?;
-        Ok(export)
+        })
     }
 
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.file.as_ref().map(tempfile::NamedTempFile::path)
     }
 
     pub fn close(&mut self) -> Result<()> {
-        drop(self.file.take());
-        if let Some(path) = self.path.as_ref() {
-            match std::fs::remove_file(path) {
+        if let Some(file) = self.file.take() {
+            match file.close() {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("remove owned tool output export"),
+                Err(error) => return Err(error).context("remove temporary tool output export"),
             }
         }
-        self.path = None;
         Ok(())
     }
 }

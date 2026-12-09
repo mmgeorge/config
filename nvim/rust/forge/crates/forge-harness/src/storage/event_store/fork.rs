@@ -371,7 +371,7 @@ mod tests {
         transaction.commit()?;
         connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
-                table_name: "session_event" | "artifact" | "content_chunk",
+                table_name: "session_event" | "artifact",
                 ..
             } => Authorization::Deny,
             _ => Authorization::Allow,

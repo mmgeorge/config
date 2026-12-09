@@ -147,7 +147,7 @@ impl AutomaticChecks {
                     state: format!("{:?}", command.state),
                     exit_code: command.exit_code,
                     error: command.error.clone().filter(|error| !error.is_empty()),
-                    log: (command.output_bytes > 0).then(|| command.output.display().to_string()),
+                    output_run_id: (command.output_bytes > 0).then(|| run.id.clone()),
                 })
                 .collect(),
         )
@@ -165,12 +165,11 @@ impl AutomaticChecks {
 /// debug-formatted optional code.
 fn blocked_finding(command: &super::CommandCheck) -> String {
     format!(
-        "{}: {:?}, {}. {}\nOutput: {}",
+        "{}: {:?}, {}. {}",
         command.command,
         command.state,
         super::model::exit_status(command.exit_code),
         command.error.as_deref().unwrap_or(""),
-        command.output.display()
     )
 }
 
@@ -194,7 +193,7 @@ mod tests {
     fn blocked_finding_states_the_exit_status_as_findings_do() {
         assert_eq!(
             blocked_finding(&configuration_failure(Some(2))),
-            "cargo check: ConfigurationError, exit status 2. adapter missing\nOutput: compiler.log"
+            "cargo check: ConfigurationError, exit status 2. adapter missing"
         );
         assert!(
             blocked_finding(&configuration_failure(None))

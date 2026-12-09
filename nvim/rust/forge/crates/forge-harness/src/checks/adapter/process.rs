@@ -27,35 +27,14 @@ pub enum OutputFormat {
     Jsonl,
 }
 
-impl OutputFormat {
-    /// Get the format recorded in a retained log's extension.
-    pub(crate) fn for_path(path: &Path) -> Self {
-        match path.extension().and_then(std::ffi::OsStr::to_str) {
-            Some("json") => Self::Json,
-            Some("jsonl") => Self::Jsonl,
-            _ => Self::Text,
-        }
-    }
-
-    /// Locate the retained stdout dedicated to a structured preview.
-    pub(crate) fn preview_path(self, log: &Path) -> Option<PathBuf> {
-        let extension = match self {
-            Self::Text => return None,
-            Self::Json => "preview.json",
-            Self::Jsonl => "preview.jsonl",
-        };
-        Some(log.with_extension(extension))
-    }
-}
-
-/// Launch child trees with one command's cancellation, absolute deadline, and log.
+/// Launch child trees with one command's cancellation, absolute deadline, and live output.
 pub struct AdapterProcesses {
     pub(in crate::checks) watchdog: crate::checks::watchdog::CheckWatchdog,
     category: crate::checks::CheckCategory,
     cancelled: watch::Receiver<bool>,
     deadline: Instant,
-    log: PathBuf,
-    structured_log: std::sync::OnceLock<PathBuf>,
+    scratch: PathBuf,
+    output: crate::checks::model::LiveCheckOutput,
     owner: Option<std::sync::Arc<dyn forge_shell::process::ProcessOwner>>,
 }
 
@@ -65,15 +44,15 @@ impl AdapterProcesses {
         category: crate::checks::CheckCategory,
         cancelled: watch::Receiver<bool>,
         deadline: Instant,
-        log: PathBuf,
+        scratch: PathBuf,
     ) -> Self {
         Self {
             watchdog: crate::checks::watchdog::CheckWatchdog::new(),
             category,
             cancelled,
             deadline,
-            log,
-            structured_log: Default::default(),
+            scratch,
+            output: crate::checks::model::LiveCheckOutput::new(),
             owner: None,
         }
     }
@@ -87,32 +66,18 @@ impl AdapterProcesses {
         self
     }
 
-    /// Append adapter event output to the command log owned by this launcher.
-    pub(in crate::checks) async fn log_append(&self, text: &str) -> Result<(), AdapterError> {
-        let mut log = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log)
-            .await
-            .map_err(AdapterError::Storage)?;
-        log.write_all(text.as_bytes())
-            .await
-            .map_err(AdapterError::Storage)?;
-        log.flush().await.map_err(AdapterError::Storage)
+    /// Use the command's live capture for all adapter processes.
+    pub(in crate::checks) fn bind_output(
+        mut self,
+        output: crate::checks::model::LiveCheckOutput,
+    ) -> Self {
+        self.output = output;
+        self
     }
 
-    /// Collect the path and length of structured stdout without rereading its contents.
-    pub(in crate::checks) async fn structured_log(
-        &self,
-    ) -> Result<Option<(PathBuf, u64)>, AdapterError> {
-        let Some(path) = self.structured_log.get() else {
-            return Ok(None);
-        };
-        let bytes = tokio::fs::metadata(path)
-            .await
-            .map_err(AdapterError::Storage)?
-            .len();
-        Ok((bytes > 0).then(|| (path.clone(), bytes)))
+    /// Append adapter event text to the live combined stream.
+    pub(in crate::checks) fn log_append(&self, text: &str) {
+        self.output.combined(text.as_bytes());
     }
 
     /// Start an owned process with concurrent stdin delivery and stdout/stderr drainage.
@@ -130,41 +95,12 @@ impl AdapterProcesses {
         format: OutputFormat,
     ) -> Result<AdapterProcess, AdapterError> {
         self.active()?;
-        let mut log = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log)
-            .await
-            .map_err(AdapterError::Storage)?;
-        let mut stdout_log = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log.with_extension("stdout"))
-            .await
-            .map_err(AdapterError::Storage)?;
-        let mut stderr_log = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log.with_extension("stderr"))
-            .await
-            .map_err(AdapterError::Storage)?;
-        let mut preview_log = match format.preview_path(&self.log) {
-            Some(path) => {
-                let file = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .await
-                    .map_err(AdapterError::Storage)?;
-                if self.structured_log.get_or_init(|| path.clone()) != &path {
-                    return Err(AdapterError::Protocol(
-                        "conflicting stdout formats for a check log".into(),
-                    ));
-                }
-                Some(tokio::io::BufWriter::new(file))
-            }
-            None => None,
-        };
+        if format != OutputFormat::Text && !self.output.set_format(format) {
+            return Err(AdapterError::Protocol(
+                "conflicting stdout formats for a check log".into(),
+            ));
+        }
+        let output = self.output.clone();
         let mut command = crate::process::command(spec.program, spec.args);
         command
             .current_dir(spec.directory)
@@ -176,7 +112,6 @@ impl AdapterProcesses {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Opening logs may consume the remaining budget; never launch after that boundary.
         self.active()?;
         let owner = self.owner.clone();
         let mut child = match &owner {
@@ -185,9 +120,9 @@ impl AdapterProcesses {
         }
         .map_err(AdapterError::Launch)?;
         let pid = child.id();
-        let check_log = self.log.clone();
+        let scratch = self.scratch.clone();
         tracing::info!(target: "forge::harness", event_name = "check.process.started",
-            ?pid, log = %check_log.display(), "Started check process");
+            ?pid, scratch = %scratch.display(), "Started check process");
         let stdin = child.stdin().take();
         let mut stdout = child
             .stdout()
@@ -241,7 +176,7 @@ impl AdapterProcesses {
                         result = &mut exit, if status.is_none() => {
                             let exit = result.map_err(AdapterError::Process)?;
                             tracing::info!(target: "forge::harness", event_name = "check.process.exit_collected",
-                                ?pid, log = %check_log.display(), exit_code = ?exit.code(),
+                                ?pid, scratch = %scratch.display(), exit_code = ?exit.code(),
                                 stdout_done, stderr_done, "Collected check process exit");
                             status = Some(exit);
                         }
@@ -257,15 +192,11 @@ impl AdapterProcesses {
                             stdout_done = count == 0;
                             if stdout_done {
                                 tracing::info!(target: "forge::harness", event_name = "check.process.stdout_eof",
-                                    ?pid, log = %check_log.display(), "Check process stdout reached EOF");
+                                    ?pid, scratch = %scratch.display(), "Check process stdout reached EOF");
                             }
                             if count > 0 {
                                 watchdog.update();
-                                stdout_log.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?;
-                                if log_stdout { log.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?; }
-                                if let Some(preview) = &mut preview_log {
-                                    preview.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?;
-                                }
+                                output.adapter_stdout(&stdout_buffer[..count], log_stdout, format);
                                 pending = Some(stdout_buffer[..count].to_vec());
                             }
                         }
@@ -274,22 +205,15 @@ impl AdapterProcesses {
                             stderr_done = count == 0;
                             if stderr_done {
                                 tracing::info!(target: "forge::harness", event_name = "check.process.stderr_eof",
-                                    ?pid, log = %check_log.display(), "Check process stderr reached EOF");
+                                    ?pid, scratch = %scratch.display(), "Check process stderr reached EOF");
                             }
                             if count > 0 {
                                 watchdog.update();
                                 stderr_tail.append(&stderr_buffer[..count]);
-                                stderr_log.write_all(&stderr_buffer[..count]).await.map_err(AdapterError::Storage)?;
-                                log.write_all(&stderr_buffer[..count]).await.map_err(AdapterError::Storage)?;
+                                output.stderr(&stderr_buffer[..count]);
                             }
                         }
                     }
-                }
-                log.flush().await.map_err(AdapterError::Storage)?;
-                stdout_log.flush().await.map_err(AdapterError::Storage)?;
-                stderr_log.flush().await.map_err(AdapterError::Storage)?;
-                if let Some(preview) = &mut preview_log {
-                    preview.flush().await.map_err(AdapterError::Storage)?;
                 }
                 let status = status.expect("process exit collected before loop finishes");
                 Ok(ProcessOutput {
@@ -302,16 +226,12 @@ impl AdapterProcesses {
             };
             let result = operation.await;
             tracing::info!(target: "forge::harness", event_name = "check.process.drain_finished",
-                ?pid, log = %check_log.display(), succeeded = result.is_ok(),
+                ?pid, scratch = %scratch.display(), succeeded = result.is_ok(),
                 "Check process collection and output drain finished");
             if result.is_err() {
                 // Collect the owned tree before exposing an interrupted or failed command.
                 child.start_kill().map_err(AdapterError::Process)?;
                 child.wait().await.map_err(AdapterError::Process)?;
-                let _ = log.flush().await;
-                if let Some(preview) = &mut preview_log {
-                    let _ = preview.flush().await;
-                }
             }
             drop(owner);
             result

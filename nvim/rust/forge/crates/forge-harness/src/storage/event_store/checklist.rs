@@ -3,11 +3,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     exchange::{
-        ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange, ExchangeState,
+        ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange,
     },
     provider::{ProviderChecklistUpdate, TurnAddress},
     storage::{CommittedChecklist, SqliteStore},
-    turn::TurnState,
 };
 
 use super::{
@@ -20,46 +19,6 @@ use super::{
 pub(super) mod record;
 
 impl SqliteStore {
-    /// Commit a resident checklist revision using its accepted in-memory predecessor.
-    pub(in crate::storage) fn save_event_checklist_update(
-        &mut self,
-        exchange: &Exchange,
-        address: &TurnAddress,
-        snapshot: &ChecklistSnapshot,
-    ) -> Result<()> {
-        ensure!(
-            address.scope.exchange_id.as_str() == exchange.id
-                && exchange
-                    .turn_by_address(address)
-                    .is_some_and(|turn| turn.state() == TurnState::Running),
-            "checklist has no original running turn"
-        );
-        let exchange_id = row_id(&exchange.id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        record::write(
-            &transaction,
-            exchange_id,
-            exchange.checklist.as_ref(),
-            snapshot,
-        )?;
-        let changed = transaction.execute(
-            "UPDATE exchange SET observed_elapsed_ms = max(observed_elapsed_ms, ?3)
-             WHERE id = ?1 AND session_id = ?2 AND state IN (?4, ?5)",
-            params![
-                exchange_id,
-                exchange.session_id,
-                exchange.metrics.observed_elapsed_ms,
-                StateCode(ExchangeState::Running),
-                StateCode(ExchangeState::Finalizing)
-            ],
-        )?;
-        ensure!(changed == 1, "checklist has no open exchange");
-        transaction.commit()?;
-        Ok(())
-    }
-
     /// Apply a late checklist to its authenticated running turn without reading transcript bodies.
     pub(in crate::storage) fn save_event_retained_checklist(
         &mut self,
@@ -107,7 +66,7 @@ impl SqliteStore {
             .map(ChecklistTracker::from_snapshot)
             .unwrap_or_default();
         let snapshot = tracker.replace(update).clone();
-        record::write(&transaction, exchange_id, previous.as_ref(), &snapshot)?;
+        record::save(&transaction, exchange_id, &snapshot)?;
         transaction.commit()?;
         Ok(Some(CommittedChecklist {
             exchange_id: turn.exchange_id.to_owned(),
@@ -142,10 +101,21 @@ pub(super) fn attribute(
             && attribution.call.turn.scope.turn_id.as_str() == turn.turn_id,
         "checklist attribution changed its original turn"
     );
-    let changed = transaction.execute(
-        "UPDATE checklist_item SET attributed = 1 WHERE checklist_id = ?1 AND item_id = ?2",
-        params![row_id(turn.exchange_id)?, attribution.target],
-    )?;
-    ensure!(changed == 1, "tool has no checklist item to attribute");
+    ensure!(
+        attribution.snapshot.current.iter().chain(&attribution.snapshot.superseded)
+            .any(|item| item.id == attribution.target && item.attributed),
+        "tool has no checklist item to attribute"
+    );
+    record::save(transaction, row_id(turn.exchange_id)?, &attribution.snapshot)
+}
+
+/// Retain the latest resident checklist with its exchange settlement.
+pub(in crate::storage) fn commit_checklist(
+    connection: &Connection,
+    exchange: &Exchange,
+) -> Result<()> {
+    if let Some(snapshot) = &exchange.checklist {
+        record::save(connection, row_id(&exchange.id)?, snapshot)?;
+    }
     Ok(())
 }

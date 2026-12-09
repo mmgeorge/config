@@ -561,7 +561,7 @@ pub(crate) struct ProviderObservation {
     pub consumed_input: Option<ExchangeInput>,
     /// Source and steering edits that commit with an accepted native user message.
     pub native_input: Option<NativeInputHistoryEdit>,
-    /// Committed bytes ready for persistence and projection.
+    /// Accepted bytes ready for live projection.
     pub tool_output: Option<ToolOutputAppend>,
     /// The prefix replaced by accepted authoritative output bytes.
     pub tool_output_replacement: Option<ToolOutputReplacement>,
@@ -699,13 +699,12 @@ pub(crate) struct MessageAddress {
     durable_predecessor: Option<MessagePredecessor>,
 }
 
-/// Identify the durable prefix before an accepted addressed message lifecycle update.
+/// Identify the resident predecessor before an accepted message lifecycle update.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MessagePredecessor {
     pub bytes: usize,
     pub sequence: u64,
     pub state: crate::turn::MessageState,
-    pub replace_text: bool,
 }
 
 impl MessageUpdate {
@@ -746,15 +745,12 @@ impl MessageUpdate {
     }
 }
 
-/// Extends one durable message using the original native and local identities.
+/// Extend a resident message using its original native identity.
 #[derive(Debug)]
 pub(crate) struct MessageAppend {
     pub turn: crate::provider::TurnAddress,
     pub item: forge_provider_api::ItemId,
-    pub message_id: String,
     pub offset: usize,
-    /// Unicode scalar end of the accepted prefix before this append.
-    pub character_offset: usize,
     pub sequence: u64,
     pub text: String,
     pub may_change_input_ownership: bool,
@@ -765,22 +761,12 @@ pub(crate) struct MessageAppend {
 pub(crate) struct ToolOutputAppend {
     /// Native address for the presentation.
     pub call: crate::turn::ToolAddress,
-    /// Local turn identity for durable storage.
+    /// Local turn identity for the original owner.
     pub turn_id: String,
     /// Byte length before the append.
     pub offset: usize,
-    /// Digest of the accepted prefix before the append.
-    pub preceding_digest: String,
     /// New output bytes in original UTF-8.
     pub delta: String,
-    /// Byte length after the append.
-    pub bytes: usize,
-    /// Unicode scalar count after the append.
-    pub characters: usize,
-    /// SHA-256 digest of the stream after the append.
-    pub digest: String,
-    /// Serializable digest state at the end of the committed bytes.
-    pub hash_state: Vec<u8>,
 }
 
 /// Identify the exact tool stream and prior bytes for an accepted replacement.
@@ -805,10 +791,6 @@ pub(crate) struct ToolLifecycleUpdate {
     /// Timestamp of the accepted provider observation.
     pub(crate) observed_at_ms: i64,
     pub elapsed_ms: u64,
-    /// Predecessor of the authoritative output supplied on completion.
-    pub(crate) completion_output: Option<ToolOutputReplacement>,
-    /// Whether completion accepted a new file-change snapshot.
-    pub(crate) completion_changes_updated: bool,
 }
 
 /// Address one accepted metadata edit and the exact fields it replaced.
@@ -841,23 +823,22 @@ fn message_durable_predecessor(
 ) -> Option<MessagePredecessor> {
     use forge_provider_api::{ItemCompletion, ItemEvent, MessageItemEvent};
 
-    let final_text = match event {
+    match event {
         ItemEvent::Message {
             event: MessageItemEvent::Classified(_),
-        } => None,
-        ItemEvent::Completed(
-            ItemCompletion::AgentMessage(completed)
-            | ItemCompletion::Reasoning(completed)
-            | ItemCompletion::UserMessage(completed),
-        ) => Some(completed.text.as_str()),
+        }
+        | ItemEvent::Completed(
+            ItemCompletion::AgentMessage(_)
+            | ItemCompletion::Reasoning(_)
+            | ItemCompletion::UserMessage(_),
+        ) => {}
         _ => return None,
-    };
+    }
     let message = turn.provider_message(item)?;
     Some(MessagePredecessor {
         bytes: message.text().len(),
         sequence: message.append_sequence,
         state: message.state(),
-        replace_text: final_text.is_some_and(|text| text != message.text()),
     })
 }
 
@@ -980,12 +961,6 @@ pub struct Exchange {
     pub opening: super::ExchangeOpening,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_message_id: Option<String>,
-    /// Runtime-only source for deferred tool output. Durable records keep output in their chunk table.
-    #[serde(skip)]
-    pub(crate) output_store: Option<std::path::PathBuf>,
-    /// Immutable output identities retained by fork snapshots independently of source sessions.
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub(crate) archived_output: std::collections::HashMap<String, String>,
     #[serde(default)]
     /// Current provider retry, cleared when execution settles.
     pub provider_retry: Option<crate::provider::retry::ProviderRetry>,
@@ -1108,8 +1083,6 @@ impl Exchange {
             cancellation_requested: false,
             stop_unrecorded_provider_work: false,
             check_owner: None,
-            output_store: None,
-            archived_output: Default::default(),
             input_message_id: None,
             provider_retry: None,
             checkpoint_before: None,
@@ -1160,12 +1133,6 @@ struct ExchangeRecord {
     pub opening: super::ExchangeOpening,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_message_id: Option<String>,
-    /// Runtime-only source for deferred tool output. Durable records keep output in their chunk table.
-    #[serde(skip)]
-    pub(crate) output_store: Option<std::path::PathBuf>,
-    /// Immutable output identities retained by fork snapshots independently of source sessions.
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub(crate) archived_output: std::collections::HashMap<String, String>,
     #[serde(default)]
     /// Current provider retry, cleared when execution settles.
     pub provider_retry: Option<crate::provider::retry::ProviderRetry>,
@@ -1742,8 +1709,6 @@ impl Exchange {
             cancellation_requested: false,
             stop_unrecorded_provider_work: false,
             check_owner: None,
-            output_store: None,
-            archived_output: Default::default(),
             input_message_id: None,
             provider_retry: None,
             checkpoint_before: None,
@@ -2156,31 +2121,12 @@ impl Exchange {
     }
 
     /// Reduce native evidence and report which acknowledged input it first showed as consumed.
-    #[cfg(test)]
     pub(crate) fn observe_provider_evidence(
         &mut self,
         scope: &crate::provider::EventScope,
         event: &forge_provider_api::ProviderEvent,
         now_ms: i64,
         pending_check_results: Vec<String>,
-    ) -> anyhow::Result<ProviderObservation> {
-        self.observe_provider_evidence_committing_usage(
-            scope,
-            event,
-            now_ms,
-            pending_check_results,
-            |_, _, _| Ok(()),
-        )
-    }
-
-    /// Commit prepared usage before updating its original turn and affected totals.
-    pub(crate) fn observe_provider_evidence_committing_usage(
-        &mut self,
-        scope: &crate::provider::EventScope,
-        event: &forge_provider_api::ProviderEvent,
-        now_ms: i64,
-        pending_check_results: Vec<String>,
-        commit_usage: impl FnOnce(&Self, &super::UsageMutation, u64) -> anyhow::Result<()>,
     ) -> anyhow::Result<ProviderObservation> {
         use forge_provider_api::{
             ItemEvent, MessageItemEvent, ProviderEvent, ToolItemEvent, TurnEvent,
@@ -2243,10 +2189,9 @@ impl Exchange {
                 return Ok(ProviderObservation::default());
             };
             let elapsed_ms = self.elapsed(now_ms);
-            commit_usage(self, &usage, elapsed_ms)?;
             anyhow::ensure!(
                 self.project_usage(usage.clone(), elapsed_ms),
-                "committed usage lost its resident predecessor"
+                "usage update lost its resident predecessor"
             );
             return Ok(ProviderObservation {
                 changed: true,
@@ -2303,13 +2248,10 @@ impl Exchange {
                 item_id,
                 event:
                     ItemEvent::Tool {
-                        event: forge_provider_api::ToolItemEvent::Output(_),
-                    }
-                    | ItemEvent::Completed(
-                        forge_provider_api::ItemCompletion::CommandExecution(_)
-                        | forge_provider_api::ItemCompletion::FileChange(_)
-                        | forge_provider_api::ItemCompletion::ToolCall(_),
-                    ),
+                        event: forge_provider_api::ToolItemEvent::Output(
+                            forge_provider_api::TextUpdate::Replace(_),
+                        ),
+                    },
                 ..
             } => self
                 .tool(self.turn[index].id(), item_id)
@@ -2322,24 +2264,6 @@ impl Exchange {
                     preceding_digest: tool.output.digest().to_owned(),
                 }),
             _ => None,
-        };
-        let completion_changes_updated = match event {
-            ProviderEvent::Item {
-                item_id,
-                event:
-                    ItemEvent::Completed(
-                        forge_provider_api::ItemCompletion::CommandExecution(completion)
-                        | forge_provider_api::ItemCompletion::FileChange(completion)
-                        | forge_provider_api::ItemCompletion::ToolCall(completion),
-                    ),
-                ..
-            } => {
-                !completion.changes.is_empty()
-                    && self
-                        .tool(self.turn[index].id(), item_id)
-                        .is_some_and(|tool| tool.change != completion.changes)
-            }
-            _ => false,
         };
         let item_count = self.turn[index].items().len();
         let mut reduction = ProviderObservation::default();
@@ -2376,16 +2300,7 @@ impl Exchange {
                 },
                 turn_id: turn_id.to_owned(),
                 offset: bytes - delta.len(),
-                preceding_digest: tool_output_predecessor
-                    .as_ref()
-                    .expect("accepted tool append has a predecessor")
-                    .preceding_digest
-                    .clone(),
                 delta: delta.clone(),
-                bytes,
-                characters: tool.output.characters(),
-                digest: tool.output.digest().to_owned(),
-                hash_state: tool.output.hash_state(),
             })
         } else {
             None
@@ -2431,15 +2346,6 @@ impl Exchange {
                 },
                 observed_at_ms: now_ms,
                 elapsed_ms: self.elapsed(now_ms),
-                completion_output: match event {
-                    ItemEvent::Completed(
-                        forge_provider_api::ItemCompletion::CommandExecution(completion)
-                        | forge_provider_api::ItemCompletion::FileChange(completion)
-                        | forge_provider_api::ItemCompletion::ToolCall(completion),
-                    ) if completion.output.is_some() => tool_output_predecessor,
-                    _ => None,
-                },
-                completion_changes_updated,
             })
         } else {
             None
@@ -2467,9 +2373,7 @@ impl Exchange {
                     } => MessageUpdate::Appended(std::sync::Arc::new(MessageAppend {
                         turn: address.turn,
                         item: address.item,
-                        message_id: message.id().into(),
                         offset: message.text().len() - text.len(),
-                        character_offset: message.text_character_count() - text.chars().count(),
                         sequence: message.append_sequence,
                         text: text.clone(),
                         may_change_input_ownership: message.kind()
@@ -3878,7 +3782,7 @@ impl Exchange {
         collection: Option<ExchangeCollection>,
         input: &'a [(SourcePosition, InputConsumption)],
     ) -> Option<CheckpointSettlement<'a>> {
-        if self.output_store.is_some() || self.turn.last()?.completed().is_none() {
+        if self.turn.last()?.completed().is_none() {
             return None;
         }
         let (active_tool_count, _) = previous.activity.counts();
@@ -5033,8 +4937,6 @@ mod test {
             cancellation_requested: false,
             stop_unrecorded_provider_work: false,
             check_owner: None,
-            output_store: None,
-            archived_output: Default::default(),
             input_message_id: None,
             provider_retry: None,
             agent_id: "primary".into(),

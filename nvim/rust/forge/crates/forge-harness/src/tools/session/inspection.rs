@@ -215,6 +215,12 @@ impl HarnessInspectionScope {
                     .is_some_and(|query| !query.trim().is_empty()),
                 "search query must not be empty"
             );
+            ensure!(
+                input.search_in.as_ref().is_none_or(|fields| fields.iter().all(
+                    |field| matches!(field.as_str(), "messages" | "tool_inputs")
+                )),
+                "search_in accepts messages and tool_inputs"
+            );
         }
         let query = arguments
             .as_object()
@@ -293,24 +299,6 @@ impl HarnessInspectionScope {
                                     page.push(hit)?;
                                 }
                             }
-                        }
-                        if search.iter().any(|field|field=="tool_outputs") {
-                            section.visit_tools_in_history_order(|turn, tool| {
-                                let mut tail=String::new();
-                                reader.output(&session.id,&section_id,turn.id(),&tool.id,|text| {
-                                    self.check(name)?;
-                                    let combined=format!("{tail}{text}");
-                                    if let Some(excerpt)=excerpt(&combined,query) {
-                                        let mut hit=json!({"session_id":session.id,"exchange_id":section_id,
-                                            "workspace":session.workspace,"turn_id":turn.id(),"tool_call_id":tool.id,
-                                            "matched_field":"tool_outputs","excerpt":excerpt});
-                                        mark_history(&mut hit, disposition);
-                                        page.push(hit)?;
-                                    }
-                                    tail=combined.chars().rev().take(query.chars().count()).collect::<String>().chars().rev().collect();
-                                    Ok(())
-                                })
-                            })?;
                         }
                         Ok(())
                     })?;
@@ -432,20 +420,11 @@ impl HarnessInspectionScope {
                     for field in input
                         .fields
                         .clone()
-                        .unwrap_or_else(|| vec!["output".into()])
+                        .unwrap_or_else(|| vec!["normalized_changes".into()])
                     {
                         match field.as_str() {
                             "input" => page.push(json!({"field":"input","unavailable":true,"reason":"Structured input was not retained"}))?,
                             "normalized_changes" => page.push(json!({"field":"normalized_changes","value":tool.change}))?,
-                            "output" => {
-                                let mut offset=0usize;
-                                reader.output(&session.id,&exchange.id,turn.id(),&tool.id,|text| {
-                                    self.check(name)?;
-                                    page.push(json!({"field":"output","offset":offset,"text":text}))?;
-                                    offset+=text.chars().count(); Ok(())
-                                })?;
-                                if offset==0 { page.push(json!({"field":"output","offset":0,"text":""}))?; }
-                            }
                             _ => anyhow::bail!("unknown tool field"),
                         }
                     }

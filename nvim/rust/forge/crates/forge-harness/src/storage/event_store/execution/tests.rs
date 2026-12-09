@@ -123,17 +123,14 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         )?
         .message
         .context("missing message append")?;
-    store.save_message_append(
-        &exchange,
-        appended.append().context("append missing body")?.clone(),
-    )?;
+    assert!(appended.append().is_some());
     assert!(store.history_write_failure("session").is_none());
     let byte_end: usize = store.connection().query_row(
         "SELECT text_end_byte FROM exchange_text WHERE turn_id = ?1 AND native_item_id = ?2",
         rusqlite::params![owner.turn_id, item_id.as_str()],
         |row| row.get(0),
     )?;
-    assert_eq!(byte_end, "first second".len());
+    assert_eq!(byte_end, 0);
 
     let completed = crate::provider::test_support::completed_turn(
         address.scope.clone(),
@@ -445,7 +442,7 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
     pending_messages::enqueue(&transaction, &pending)?;
     transaction.commit()?;
 
-    let append = exchange
+    exchange
         .observe_provider_evidence(
             &address.scope.clone().into(),
             &item_event(ItemEvent::Message {
@@ -480,6 +477,10 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
         .context("missing streaming message")?;
     let transaction = connection.transaction()?;
     pending_messages::remove(&transaction, owner.session_id, "owed-input")?;
+    transaction.execute(
+        "UPDATE exchange_text SET native_item_id = 'different-item' WHERE item_id = ?1",
+        [&edit.id],
+    )?;
     let error = commit_terminal(&transaction, owner.session_id, &terminal).unwrap_err();
     assert!(
         error
@@ -495,7 +496,6 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
     );
 
     let transaction = connection.transaction()?;
-    commit_message(&transaction, &exchange, 12, &append)?;
     pending_messages::remove(&transaction, owner.session_id, "owed-input")?;
     commit_terminal(&transaction, owner.session_id, &terminal)?;
     transaction.commit()?;
@@ -505,12 +505,12 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
     assert_eq!(retained.checkpoint_id, Some(checkpoint_id.clone()));
     assert_eq!(usage::reports(&connection, owner)?.len(), 1);
     assert!(pending_messages::load_for_recipient(&connection, owner.session_id)?.is_empty());
-    let state: i64 = connection.query_row(
-        "SELECT state FROM exchange_text WHERE turn_id = ?1 AND item_id = ?2",
+    let (state, body): (i64, String) = connection.query_row(
+        "SELECT state, body FROM exchange_text WHERE turn_id = ?1 AND item_id = ?2",
         rusqlite::params![owner.turn_id, edit.id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    assert_eq!(state, 2);
+    assert_eq!((state, body.as_str()), (1, "partial answer"));
     let transaction = connection.transaction()?;
     let child = fork::advance_waiting(&transaction, "child", 21, false)?;
     let fork = child.fork.context("child lost its durable pin")?;

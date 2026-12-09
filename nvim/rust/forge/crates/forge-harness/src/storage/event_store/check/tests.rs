@@ -61,7 +61,7 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
             "exchange_id":exchange.id, "node_count":0},
         "revision":0, "shell":"system", "workspace":".", "environment_digest":"fixture",
         "started_at_ms":30, "state":"pending", "workspace_digest":{},
-        "commands":[], "progress":crate::plan::execution::SemanticProgress::default()
+        "commands":[{"id":"lint", "command":"lint", "selected":true, "state":"pending", "output_bytes":0}], "progress":crate::plan::execution::SemanticProgress::default()
     }))?;
     store.connection.flush_prepared_statement_cache();
     store
@@ -76,9 +76,30 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
     store.admit_live_check(&run, Some(b"admitted tool"))?;
     run.state = CheckState::Running;
     store.start_live_check(&run)?;
-    run.state = CheckState::Passed;
-    run.completed_at_ms = Some(50);
-    let pending = store.finish_live_check(&run, true)?;
+    let mut finding = run.clone();
+    finding.state = CheckState::Failed;
+    finding.commands[0].state = CheckState::Failed;
+    finding.commands[0].completed_at_ms = Some(40);
+    finding.commands[0].exit_code = Some(1);
+    store.connection.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(context.action, AuthAction::Select | AuthAction::Insert { table_name: "pending_messages" }) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))?;
+    assert!(store.save_live_check_finding(0, &finding, true).is_err());
+    store.connection.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(context.action, AuthAction::Select) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))?;
+    let early = store.save_live_check_finding(0, &finding, true)?.context("missing early failure")?;
+    assert_eq!(early.id, format!("check-result:{}:failure:0", run.id));
+    finding.completed_at_ms = Some(50);
+    let pending = store.finish_live_check(&finding, true)?;
     assert_eq!(pending.len(), 1);
     store
         .connection
@@ -86,13 +107,13 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
     let history = store
         .event_check_history(&exchange.session_id)?
         .context("missing check history")?;
-    assert_eq!(history[0].state, CheckState::Passed);
+    assert_eq!(history[0].state, CheckState::Failed);
     assert_eq!(
         crate::storage::pending_messages::load_for_recipient(
             &store.connection,
             &exchange.session_id
         )?,
-        pending
+        std::iter::once(early).chain(pending).collect::<Vec<_>>()
     );
     Ok(())
 }
@@ -163,9 +184,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     store.save_session(&crate::storage::test::session("session", "."))?;
     let mut exchange = crate::storage::test::running_exchange("check-owner");
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-    let original_log = directory.path().join("check.log");
     let log = b"fixture check output\n";
-    std::fs::write(&original_log, log)?;
     let mut run: crate::checks::CheckRun = serde_json::from_value(serde_json::json!({
         "id":"retired-check", "owner":{"kind":"exchange", "session_id":exchange.session_id,
             "exchange_id":exchange.id, "node_count":0},
@@ -173,9 +192,11 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
         "started_at_ms":30, "state":"running", "workspace_digest":{},
         "commands":[{"id":"command", "command":"fixture check command", "state":"running",
             "selected":true, "started_at_ms":30, "stdout":"unused.stdout", "stderr":"unused.stderr",
-            "output":original_log, "output_bytes":log.len(), "preview":""}],
+            "output_bytes":log.len(), "preview":""}],
         "progress":crate::plan::execution::SemanticProgress::default()
     }))?;
+    run.commands[0].live_output = crate::checks::LiveCheckOutput::new();
+    run.commands[0].live_output.stdout(log, true);
     assert!(store.event_check_write(&run, None)?.is_some());
 
     exchange.cancellation_requested = true;
@@ -207,7 +228,6 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     run.commands[0].exit_code = Some(0);
     assert!(store.event_check_write(&run, None)?.is_some());
     assert!(store.event_check_write(&run, None)?.is_some());
-    std::fs::remove_file(&original_log)?;
     let after = store
         .indexed_transcript_summary(&exchange.session_id, &exchange.id, &width)?
         .context("missing refreshed check summary")?;
@@ -229,12 +249,13 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .rows()
             .all(|row| !row.contains("fixture check command"))
     }));
+    let folds = [FoldId(group)].into_iter().collect();
     let expanded = store
         .indexed_transcript_expansion(
             &exchange.session_id,
             &exchange.id,
             &width,
-            &[FoldId(group)].into_iter().collect(),
+            &folds,
         )?
         .context("missing expanded check summary")?;
     assert!(expanded.entry.block.iter().any(|block| {
@@ -243,11 +264,21 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .rows()
             .any(|row| row.contains("fixture check command"))
     }));
-    let (saved_log, bytes) = store
-        .saved_check_log(&run.id, 0, false)?
-        .context("saved check log is unavailable")?;
-    assert_eq!(bytes, u64::try_from(log.len())?);
-    assert_eq!(std::fs::read(saved_log)?, log);
+    let read_log = |entry: &crate::buffer::projection::ProjectedEntry| -> Result<Vec<String>> {
+        let mut log = entry.tool.values().next().context("saved check log row missing")?
+            .complete_snapshot();
+        log.expand();
+        Ok(log.next_batch(10, 100)?.context("check log contains no rows")?.row)
+    };
+    assert_eq!(read_log(&expanded)?, ["Raw output is available only from the live run."]);
+
+    let run = std::sync::Arc::new(run);
+    let live = crate::checks::ResidentCheckRuns::default();
+    live.remember(&run);
+    let expanded = store.indexed_transcript_expansion_with_checks(
+        &exchange.session_id, &exchange.id, &width, &folds, true, Some(&live),
+    )?.context("missing expanded resident check summary")?;
+    assert_eq!(read_log(&expanded)?, ["fixture check output"]);
     let history = store
         .event_check_history(&exchange.session_id)?
         .context("no indexed checks")?;
@@ -264,7 +295,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
 }
 
 #[test]
-fn committed_run_keeps_its_exchange_and_retains_output_after_scratch_cleanup() -> Result<()> {
+fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let objects = crate::storage::objects::ObjectStore::open(directory.path())?;
     let output = directory.path().join("output");
@@ -313,10 +344,9 @@ fn committed_run_keeps_its_exchange_and_retains_output_after_scratch_cleanup() -
     let retained = runtime::history(&connection, &objects, "root")?;
     assert_eq!(retained[0].owner.exchange_id(), Some(EXCHANGE.exchange_id));
     assert_eq!(retained[0].state, CheckState::Failed);
-    assert_eq!(
-        std::fs::read(&retained[0].commands[0].output)?,
-        b"lint failed\n"
-    );
+    assert_eq!(retained[0].commands[0].exit_code, Some(1));
+    assert_eq!(retained[0].commands[0].output_bytes, 12);
+    assert!(retained[0].commands[0].live_output.display(|_, _| ()).is_none());
     Ok(())
 }
 

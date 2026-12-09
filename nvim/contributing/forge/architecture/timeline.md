@@ -6,7 +6,7 @@ A transcript that Lua assembles from provider events can disagree with durable h
 
 ### Visual publication
 
-The interactive session applies each committed observation to the resident
+The interactive session applies each accepted observation to the resident
 timeline and source document in order. The presentation accumulates affected
 sections and refreshes the visible document once per batch. The first pending
 notification starts a 64 ms window. Further changes keep that deadline, and
@@ -15,28 +15,30 @@ publishes the latest revision through `document_changed` after the refresh.
 
 Neovim requests patches from its last applied document revision. A sync can
 refresh pending changes early, so the sync following a fold expansion can
-include both the expanded rows and provider output already committed to the
+include both the expanded rows and provider output already applied to the
 same document. Stop, a committed rewind, and the exchange hand-off can also
 request an early refresh. Command acknowledgements and actionable notifications
 follow their own delivery order.
 
 ### Saved timeline hydration
 
-The saved timeline reader opens local exchange summaries and display rows under one SQLite snapshot. It opens referenced byte ranges and artifacts on demand. Saved rows sort by display timestamp, then by row kind and stable row ID. Owning IDs place questions and approval notices under their tool and plan submissions before the response in their own turn.
+The saved timeline reader opens local exchange summaries and display rows under one SQLite snapshot. Text lives on the record that owns it. The reader batches opening and response prefixes by identity and loads expanded body pages and artifacts on demand. Saved rows sort by display timestamp, then by row kind and stable row ID. Owning IDs place questions and approval notices under their tool and plan submissions before the response in their own turn.
 
 A fork starts with an empty Forge timeline. The provider copies its native conversation through the selected turn, while the child's timeline reads only the display rows committed by that child.
 
 Writers commit the facts a historical row, fold, or target needs with the observation or workflow transition that changes them. The hydration regression exercises the transcript, preview, and historical detail readers against the entity schema.
 
 Live activity and the saved message writers share the rule for which provider
-messages can supply assistant prose. Streaming updates retain each message's
-row identity and current placement. Settlement assigns the final response
-and retains eligible earlier prose in Thought. Reasoning summaries supply the
-live status preview.
+messages can supply assistant prose. Each append or replacement updates the resident message at its existing
+position and reaches the presentation scheduler from memory. The message
+writer saves the complete body once on item completion. Successful turn
+settlement also saves any remaining completed text when the provider omits
+an item completion. Interrupted messages retain their identity without an
+unfinished body in history. Reasoning summaries supply the live status preview.
 
 The open Main transcript keeps the reader's explicit fold expansions when a resident exchange settles. Settled Thought shows commentary and Tools groups directly inside the exchange's activity fold. Task outcome notices appear beneath the activity fold and final response.
 
-Thought merges saved tool calls, skill and instruction reads, commentary and earlier answers, steers, and compactions in display order. A tool keeps its original place as its heading and output change. The finish observation pins the output stream and byte end at completion. The saved tool row keeps the latest output range alongside its completion-pinned range. The inline fold and the output viewer resolve the applicable range through that tool row. A provider file change keeps its own operation stream and heading measurements alongside the tool.
+Thought merges saved tool calls, skill and instruction reads, commentary and earlier answers, steers, and compactions in display order. A saved tool shows its identity, outcome, and structured file changes in its original position. Raw output is available from the live session owner.
 
 Saved question headings resolve their set through the exchange shown in the transcript. An answered opening addresses its original set through the saved opening relationship. Activation presents the saved wording, choices, and discussion in a read-only picker. Live question actions continue through the session's question workflow.
 
@@ -304,9 +306,10 @@ Instruction reads and confirmed skill reads append their committed source rows
 to the retained root or managed child. The replacement notification keeps its
 wire shape and carries an internal owner for transcript projection. An open
 child transcript updates only when it contains the addressed exchange.
-Usage reports carry committed accounting edits to the owning exchange. A change to
-the displayed totals refreshes its heading. Closure records those totals in the saved
-summary, and an addressed late correction updates it in place. A tool
+Usage reports update the resident accounting of their owning exchange. A
+change to the displayed totals refreshes its heading. Closure records those
+totals in the saved summary, and an addressed late correction updates it in
+place. A tool
 keeps its original turn and item address even when commentary anchors it in
 the display. Answer selection finds the latest eligible answer in exchange
 source order, applying the question-branch filter where needed. A response
@@ -380,15 +383,11 @@ The host records the selected access when it admits an exchange opening so the p
 
 Indexed history retains policy changes with the native start of a replacement turn. Replacement activity appears under the original exchange opening.
 
-For an existing tool, output operations extend its projected stream at the byte
-offset accepted by the exchange. The ordered tool admission write creates the
-durable output owner. The writer commits the first append and later appends
-under that same key before the owner advances the transcript revision. The
-resident stream maintains its digest and character count as it appends. The
-previous revision shares the sealed UTF-8 chunks and retains its own tail, so
-the owner can restore the prior output after a rejected write without scanning
-the stream. If a projection misses a committed delta, the owner replaces it
-from the resident exchange.
+The resident owner applies each output append or replacement to the addressed
+tool. The timeline uses the accepted offset to update the visible prefix and
+rebuilds a missed update from resident state. The history writer receives
+tool lifecycle facts at their admission and settlement boundaries.
+
 
 The active root projects accepted tool admissions, execution starts, background
 transitions, and completions under the tool's original turn and commentary
@@ -426,29 +425,12 @@ The index measures overlapping calls once, includes detached calls, and uses
 wall time for the whole exchange when an executing call lacks active-clock
 evidence. Retained projections share the index's untouched subtrees.
 
-Late output uses the original tool's timeline address after its writer
-admission. A tool view that has loaded the append's starting offset extends
-its parsed prefix. A view that has loaded an earlier prefix records the newer
-length and reads the remaining bytes when they are needed. The open view
-skips any bytes it already loaded from storage.
+Late output uses the original tool address while that tool remains resident.
+The inline fold reads the current in-memory bytes and parses new output on
+demand. A standalone output document pins an in-memory revision so a
+replacement cannot mix bytes between pages. Closing the resident session
+releases these bytes. Saved tool folds can still show structured changes.
 
-A late completion projects the committed tool into the original timeline
-owner. It preserves the foreground status and publishes a tool lifecycle
-operation. A reopened transcript reads the tool's output from storage.
-
-A standalone output document owns its parser. It starts parsing when it asks
-for rows, using either the captured raw chunks or a paged storage reader.
-The inline transcript keeps its own parsed text and row index writable across
-appends while the standalone document stays open.
-
-An indexed transcript keeps each local tool's opening identity. Expanding the
-tool or first reading a standalone output document selects the current stream
-and its committed byte extent in one database snapshot. Output byte paging
-keeps that selection so a replacement cannot mix bytes from different streams.
-Reopening an inline tool selects the current stream again.
-Each byte page seeks the chunk that covers its start and selects subsequent
-chunk identities up to its end. The range reader asks SQLite to copy only
-the intersecting bytes from those blobs into the page.
 
 For indexed history, the initialize and resume responses return current
 session state before the editor requests its transcript document. The owner
@@ -468,19 +450,16 @@ offset and renders the accumulated Markdown with its earlier context.
 
 Task notices keep their timestamp and session-local identity. A terminal disposition updates the notice by that key or retires it. Rollback retires notices at the opening timestamp of the first removed exchange. Live updates and reopened history share notice identities. If a loaded notice is retired, the owner removes that identity in a document revision.
 
-Message appends share the accepted offset and sequence with the history
-writer. Authoritative completion text updates the existing item and can
-change which response the transcript shows. If a classification or replacement
-cannot commit, the owner restores the item's previous text, lifecycle, and
-display position before accepting later observations. Reasoning summaries update the
-root or owning child's status row without projecting a prose block.
+Assistant prose streams from the resident message. A completed item saves its
+full body once. A successful turn completion can supply the boundary for a
+message that is still streaming. If the final write fails, the owner restores
+the resident item and leaves the previous transcript revision available.
+Reasoning summaries update the owning status row.
 
-The indexed document reads the first byte window of a visible authored body.
-Long prompts and messages keep their block identities and fetch more bytes from
-the selected stream. A later replacement uses a different stream and leaves an
-already opened body consistent. A long opening prompt owns its own fold. The
-activity heading owns the exchange fold and can load details independently of
-the prompt expansion.
+The indexed document reads a byte window from the saved body on its owning
+row. Long prompts and messages keep their block identities across pages. A
+long opening prompt owns its own fold and can load independently of activity.
+
 
 A steering interrupt appends a turn to the original exchange. After collecting
 the native interrupt, the owner applies pending submissions in command order
@@ -666,7 +645,15 @@ through transport. Forge renders the delegating invocation's own work in
 its transcript. An independent child transcript and an Agents result come
 from a Harness-managed assignment, which has its own saved exchange.
 
-Harness retains each provider's checklist on its exchange, but nothing displayed it, so the progress it records stayed hidden. `ProjectionBuilder::provider_checklist` renders the canonical `Exchange.checklist` snapshot as **Provider-reported checklist** after activity and before host file changes. The label separates it from Plan/Execute/Goal lifecycle and from verified check results, and checking off every entry completes no Harness task or gate. The heading reports completed entries out of current entries, the provider's checklist name, and the superseded count. Each current entry shows `[ ]` pending, `[>]` in progress, `[x]` completed, or `[-]` superseded, without inferring state from tool success or message text. Block identities derive from the exchange ID and the tracker's stable entry IDs, so refreshes and reopened sessions rebuild the same blocks from persisted state without querying the provider. Superseded history stays in the snapshot and appears only as a count. The fold closes when the exchange finishes, an absent or empty checklist adds no section, and an interrupted turn leaves remaining entries in their reported state.
+The **Provider-reported checklist** renders the resident exchange's current
+items after activity and before host file changes. The heading counts
+completed and current entries and shows the provider's checklist name and
+superseded count. Current entries display their provider-reported state.
+Superseded items stay in the snapshot for attribution and appear as a count.
+Block identities use the exchange ID and stable item IDs, so the saved fold
+can reconstruct the same row identities. The fold closes at exchange
+settlement. An interrupted turn leaves remaining entries in their last
+reported state.
 
 Each committed host callback's file diff appears as **Host file changes** after activity and before results. Its identity includes the original scope's exchange and a digest of that scope and exact host call ID. The view remains independent from native file-change snapshots, including when the host effect arrives before the matching native transcript item.
 
@@ -675,10 +662,12 @@ session's editable plan workspace relative to `<session>`. Live tool rows and
 saved diff expansion use the same label rule. Fold identities, file actions,
 and raw patches use the original paths.
 
-Each exchange has one current checklist row keyed by its exchange ID. The
-revision and ordered items commit with the exchange's observed elapsed time.
-Late revisions seek the original turn and checklist by key. Reopened
-transcripts read the same ordered item rows for the saved checklist fold.
+Provider checklist revisions update the owner in memory. Settlement and tool
+admission with a durable checklist attribution save one snapshot containing
+the revision, ordered items, and attribution. A late revision for an older
+saved running turn resolves its original owner before it updates that
+snapshot. Reopened transcripts read the snapshot for the saved checklist
+fold.
 
 ## Check results
 
@@ -696,7 +685,7 @@ An active check is status, not history. `TimelineStream::update_checks` replaces
 
 Each build run owns its log, parsed diagnostics, quickfix action, and artifacts. Each test run owns its log, runner failure, and case groups. Case groups compress single-child ancestry from adapter metadata without merging different case IDs. The renderer puts failed and incomplete cases first and folds passed and skipped cases by default.
 
-Check logs load on expansion and display at most 100 lines without a paging action. The renderer uses the saved file extension to format and highlight JSON or JSONL within the read budget. Activating the heading or a preview line opens that same file. Check details still expose the separate stderr and combined captures.
+Check logs load from the session owner's live capture on expansion and display at most 100 lines. The renderer formats and highlights JSON or JSONL using the format declared by the adapter. Activating the heading or a preview line opens the full live log in an output document. Check details also expose the separate stdout, stderr, and combined captures. Historical runs show their structured results.
 
 The root and category summaries count distinct definition IDs using each definition's latest executed command state, independently of selection paths and case rows. Case totals use the latest reported outcome for each definition-and-case identity. Missing and unfinished cases remain visible in their run but do not replace earlier outcomes in the summary. Runs count every executed command, including prerequisites and failed executions, while pending and skipped commands count as no execution. The supervisor reads an optional generic JSON report from callbacks and never parses runner output itself.
 
@@ -728,7 +717,7 @@ heading counts the selected checks in both groups, and each running row uses
 its own elapsed clock. Existing session shortcuts still target the oldest
 active run.
 
-Check status and `check_status` share the latest-message selector. It removes terminal escapes and skips diagnostic borders, source gutters, and annotation rows, so a closing error frame cannot replace the preceding message. Complete output remains unchanged in the retained log.
+Check status and `check_status` share the latest-message selector. It removes terminal escapes and skips diagnostic borders, source gutters, and annotation rows, so a closing error frame cannot replace the preceding message. The live capture keeps the complete output.
 
 `WorkflowActivity` builds lifecycle text from `LifecycleAction`. Started enters a task or phase, Continued starts another automatic exchange, and Resumed restarts paused or interrupted work. The status row's `BlockMetadata.status` carries its row, animation flag, hint context, and a `handoff` flag, and Lua reads these from committed metadata, never from label text. `handoff` is set while the phase is the predicted hand-off (`WorkflowActivity::HandingOff`, rendered as `Working`), and `Reveal:publish` adopts a settlement that arrives with it as seen instead of revealing it, because the queued successor replaces that exchange at the tail a few owner steps later. Rust marks each running check's icon with a `ForgeTimelineStatusSpinner` decoration after wrapping. Lua maps those byte positions through its indentation and question branches, then uses one timer per transcript to update every spinner extmark at 67 ms intervals. Check-tree markers use the shared `◐`, `◓`, `◑`, `◒` sequence at 120 ms per frame, also used by the `/mcp` loading indicator; the main phase retains its Braille spinner. The timer leaves buffer text unchanged, clears retired markers on publication, and stops when the status window closes or is suspended. Rust renders elapsed labels and refreshes them only inside a sync, and a silent tool or held provider response emits no host events. Each clock that a running label formats starts at its own instant, so `SessionPresentation::sync` measures `LabelDue`, the earliest instant at which any label shows its next whole second, refreshes the labels once that instant has passed, and returns the remaining delay as `activity_due_in_ms` (also on open). `StatusView:schedule_refresh` keeps one timer for that delay and requests a sync when it fires. Two independent one-second gates, the host's and a poll on the spinner tick, once sampled the clock every 1.04 to 1.08 seconds and skipped a displayed second whenever the drift crossed a boundary; the measured deadline changes each label within a timer tick of its boundary and never skips one. A sync with nothing due returns an empty patch. Neovim draws no window while Command-line mode reads a line, so a status, transcript, or picker countdown changed by a timer or a host event stayed frozen while the user sat at a `:` prompt. `forge.infra.command_line_redraw.request` flushes the pending screen updates once per main-loop turn while the editor is in Command-line mode; `forge.buffer.apply_async` calls it after each applied publication, `StatusView` after each render and spinner frame, and the picker after each countdown tick.
 
@@ -757,16 +746,15 @@ saving its result reads `Stopped` and `Cancelled` as well. Only a collection
 past its deadline, `ExchangeCollection::TimedOut`, has a label of its own.
 `Exchange::resume` and final settlement clear the collection.
 
-Each turn retains identified usage reports with independently available input,
-cache reads, reasoning, and output counts. The report ID deduplicates replay.
-A model call ID can correlate token and timing reports from the same call.
-Complementary evidence merges atomically. The active exchange computes the
-canonical counters, including corrections to earlier turns when an intervening
-cumulative snapshot arrives. The writer commits the exact report version and
-the changed turn totals together. The owner applies the report and updates the
-timeline only after the commit succeeds. Saved usage views read the counts and
-completeness stored on individual turns. An addressed late correction can read
-the original exchange's raw reports to rebuild its accounting.
+Usage reports carry independently available input, cache read, reasoning, and
+output counts. The report ID deduplicates replay, and a model call ID
+correlates token and timing reports from the same call. The active exchange
+updates its accounting in memory, including corrections to earlier turns
+when an intervening cumulative snapshot arrives. At settlement, the writer
+saves the accepted report versions and the affected turn totals. Saved
+usage views read the counts and completeness stored on individual turns.
+An addressed late correction may read the saved reports to rebuild its
+accounting.
 
 The next root exchange inherits each provider thread's latest cumulative total
 from its owner. A provider can repeat the previous call's breakdown under an

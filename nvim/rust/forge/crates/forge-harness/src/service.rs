@@ -525,12 +525,11 @@ impl HarnessService {
             _ => {}
         }
         if let crate::buffer::session::PresentationRequest::ToolExport { document } = request {
-            let directory = PathBuf::from(&registry.initialize.data_root).join("tool-output");
             let path = controller
                 .presentation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                .export_tool(&document, &directory, controller.trace.clone(), &session_id)?;
+                .export_tool(&document, controller.trace.clone(), &session_id)?;
             return Ok(json!({"path":path}));
         }
         use crate::buffer::session::PresentationRequest;
@@ -1636,12 +1635,6 @@ impl SessionController {
         let session_id = observer.session_id().to_owned();
         // The inherited model settings are checked against the catalog after the open, in
         // `resolve_inherited_model_settings`, because a slow model list must not hold the open.
-        // Complete staged detached closes before admitting work or publishing the first snapshot.
-        let started = Instant::now();
-        Box::pin(broker.settle_recovered_finalization()).await?;
-        tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
-            session_id, phase = "recovered_finalization",
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
         let started = Instant::now();
         observer.publish_client_snapshot(&broker)?;
         tracing::info!(target: "forge::harness", event_name = "session.startup.phase",

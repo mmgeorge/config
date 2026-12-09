@@ -1290,21 +1290,23 @@ mod tests {
             "commands": [
                 {"id":"format", "command":"format", "state":"passed", "selected":true,
                  "started_at_ms":0, "completed_at_ms":1000, "exit_code":0, "error":null,
-                 "stdout":"unused", "stderr":"unused", "output":"unused", "output_bytes":0, "preview":"formatted"},
+                 "output_bytes":0},
                 {"id":"lint", "command":"lint", "state":"failed", "selected":true,
                  "started_at_ms":1000, "completed_at_ms":3000, "exit_code":1, "error":"unknown field",
-                 "stdout":"unused", "stderr":"unused", "output":"unused", "output_bytes":0, "preview":""},
+                 "output_bytes":0},
                 {"id":"tests", "command":"tests", "state":"running", "selected":true,
                  "started_at_ms":3000, "completed_at_ms":null, "exit_code":null, "error":null,
-                 "stdout":"unused", "stderr":"unused", "output":"unused", "output_bytes":0, "preview":"Running session tests"},
+                 "output_bytes":0},
                 {"id":"build", "command":"build", "state":"pending", "selected":true,
                  "started_at_ms":null, "completed_at_ms":null, "exit_code":null, "error":null,
-                 "stdout":"unused", "stderr":"unused", "output":"unused", "output_bytes":0, "preview":""},
+                 "output_bytes":0},
                 {"id":"excluded", "command":"excluded", "state":"skipped", "selected":false,
                  "started_at_ms":null, "completed_at_ms":null, "exit_code":null, "error":null,
-                 "stdout":"unused", "stderr":"unused", "output":"unused", "output_bytes":0, "preview":""}
+                 "output_bytes":0}
             ]
         }))?;
+        run.commands[0].preview = "formatted".into();
+        run.commands[2].preview = "Running session tests".into();
         let mut events = TestEventSink::new(TestSelection::default(), Path::new("unused-output"))?;
         events.accept(TestEvent::Phase {
             name: TestPhase::Build,

@@ -16,7 +16,7 @@ mod delegation;
 mod execution;
 mod file_paths;
 pub(super) use execution::{
-    commit_message, commit_message_append, commit_native_start, commit_resident_retained_terminal,
+    commit_message, commit_native_start, commit_resident_retained_terminal,
     commit_terminal,
 };
 mod exchange;
@@ -55,4 +55,4 @@ pub use tool::changes::IndexedFileChanges;
 mod admitted_input;
 mod transcript;
 mod turn;
-mod usage;
+pub(super) mod usage;

@@ -11,8 +11,7 @@ use crate::{
 };
 
 use super::{
-    admitted_input::{self, AdmittedTurnInput},
-    content,
+    admitted_input::AdmittedTurnInput,
     exchange::{Opening, OpeningInput},
     state_code::{OpeningKind, StateCode},
     turn::record::Lifecycle,
@@ -125,12 +124,9 @@ pub(super) fn allocate_exchange(
     )?;
     if let Some(text) = text {
         let stream_id = format!("exchange-prompt:{exchange_id}");
-        if !text.is_empty() {
-            content::append_prepared(transaction, &stream_id, 0, 0, text)?;
-        }
         transaction.execute(
-            "UPDATE exchange SET opening_stream_id = ?2, opening_text_end_byte = ?3 WHERE id = ?1",
-            params![exchange_id, stream_id, i64::try_from(text.len())?],
+            "UPDATE exchange SET opening_stream_id = ?2, opening_text_end_byte = ?3, opening_text = ?4 WHERE id = ?1",
+            params![exchange_id, stream_id, i64::try_from(text.len())?, text],
         )?;
     }
     Ok(ExchangeId::from(exchange_id.to_string()))
@@ -155,8 +151,8 @@ pub(super) fn allocate_turn(
     let turn_row_id: i64 = transaction.query_row(
         "INSERT INTO turn (
              exchange_id, provider, reasoning_effort, state, requested_at_ms,
-             authored_prompt_id, admitted_input_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             authored_prompt_id, admitted_input_id, admitted_input_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          RETURNING id",
         params![
             exchange_id,
@@ -166,17 +162,11 @@ pub(super) fn allocate_turn(
             requested_at_ms,
             input.authored_prompt_id(),
             input.input_id(),
+            input.serialize()?,
         ],
         |row| row.get(0),
     )?;
-    let turn_id =
-        TurnId::new(turn_row_id.to_string()).expect("SQLite allocated a nonempty turn identity");
-    let stream_id = admitted_input::write(transaction, turn_id.as_str(), input)?;
-    transaction.execute(
-        "UPDATE turn SET admitted_input_stream_id = ?2 WHERE id = ?1",
-        params![turn_row_id, stream_id],
-    )?;
-    Ok(turn_id)
+    Ok(TurnId::new(turn_row_id.to_string()).expect("SQLite allocated a nonempty turn identity"))
 }
 
 impl SqliteStore {
@@ -372,7 +362,7 @@ mod tests {
             .context("allocated exchange must have retained opening facts")?;
         assert_eq!(opening.prompt, "hello");
         let mut statement = connection.prepare(
-            "SELECT id, requested_at_ms, admitted_input_stream_id
+            "SELECT id, requested_at_ms, admitted_input_json
              FROM turn WHERE exchange_id = ?1 ORDER BY id",
         )?;
         let requests = statement
@@ -387,8 +377,8 @@ mod tests {
         assert_eq!(
             requests,
             vec![
-                (row_id(first.as_str())?, 12, format!("turn-input:{first}")),
-                (row_id(second.as_str())?, 13, format!("turn-input:{second}"))
+                (row_id(first.as_str())?, 12, input.serialize()?),
+                (row_id(second.as_str())?, 13, input.serialize()?)
             ]
         );
         drop(statement);
@@ -427,7 +417,7 @@ mod tests {
 
         let counts: (i64, i64, i64) = connection.query_row(
             "SELECT (SELECT count(*) FROM exchange), (SELECT count(*) FROM turn),
-                    (SELECT count(*) FROM content_chunk)",
+                    (SELECT count(*) FROM saved_body)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -496,7 +486,7 @@ mod tests {
     fn store() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v110.sql"))?;
+        connection.execute_batch(include_str!("schema_v111.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                 id, workspace_path, name, session_type, provider, settings,

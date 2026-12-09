@@ -42,6 +42,7 @@ pub struct SessionPresentation {
     timeline: TimelineStream,
     retracted_exchange: Option<Box<Exchange>>,
     open: Option<OpenPresentation>,
+    check_runs: crate::checks::ResidentCheckRuns,
     batch_section_refresh: bool,
     pending_input: Option<staging::PendingInputRows>,
     steering_availability: Option<SteeringAvailability>,
@@ -85,6 +86,7 @@ struct OpenPresentation {
     output: HashMap<DocumentId, OutputDocument>,
     pending: VecDeque<(BufferPatch, usize)>,
     pending_bytes: usize,
+    check_runs: crate::checks::ResidentCheckRuns,
     batch_section_refresh: bool,
     section_refresh_pending: bool,
     status_refresh_pending: bool,
@@ -356,12 +358,13 @@ impl OpenPresentation {
         }
         let store = crate::storage::HistoryReader::current(&history.root)?;
         let width = self.transcript.views.profile().unwrap_or(&self.last_width);
-        let Some(mut projected) = store.indexed_transcript_expansion_with_usage(
+        let Some(mut projected) = store.indexed_transcript_expansion_with_checks(
             &indexed_session,
             &owner,
             width,
             &choices,
             show_token_usage,
+            Some(&self.check_runs),
         )?
         else {
             return Ok(false);
@@ -563,12 +566,13 @@ impl OpenPresentation {
         let indexed = if expanded.is_empty() {
             store.indexed_transcript_summary_with_usage(session_id, id, width, show_token_usage)?
         } else {
-            store.indexed_transcript_expansion_with_usage(
+            store.indexed_transcript_expansion_with_checks(
                 session_id,
                 id,
                 width,
                 &expanded,
                 show_token_usage,
+                Some(&self.check_runs),
             )?
         };
         let Some(mut indexed) = indexed else {
@@ -732,12 +736,13 @@ impl OpenPresentation {
         for projected in &mut page.entries {
             let id = &projected.entry.id;
             if let Some(folds) = expanded.get(id)
-                && let Some(detail) = store.indexed_transcript_expansion_with_usage(
+                && let Some(detail) = store.indexed_transcript_expansion_with_checks(
                     session_id,
                     id,
                     width,
                     folds,
                     show_token_usage,
+                    Some(&self.check_runs),
                 )?
             {
                 *projected = detail;
@@ -773,12 +778,13 @@ impl OpenPresentation {
             exclude_live_exchanges(timeline, &mut page);
             for entry in &mut page.entries {
                 if let Some(folds) = history.expanded.get(&entry.entry.id)
-                    && let Some(expanded) = store.indexed_transcript_expansion_with_usage(
+                    && let Some(expanded) = store.indexed_transcript_expansion_with_checks(
                         session_id,
                         &entry.entry.id,
                         width,
                         folds,
                         show_token_usage,
+                        Some(&self.check_runs),
                     )?
                 {
                     *entry = expanded;
@@ -920,15 +926,13 @@ impl SessionPresentation {
         Ok(patch)
     }
 
-    /// Publish a background append by durable owner after write-behind admission.
-    pub(crate) fn append_settled_tool_output(
+    /// Apply late output while the presentation still retains its original tool.
+    pub(crate) fn update_resident_tool_output(
         &mut self,
-        exchange_id: &str,
-        output: crate::exchange::ToolOutputAppend,
+        call: crate::turn::ToolAddress,
+        update: &forge_provider_api::TextUpdate,
     ) -> Result<Option<TimelinePatch>> {
-        let patch = self
-            .timeline
-            .append_owned_tool_output(exchange_id, output, None)?;
+        let patch = self.timeline.update_resident_tool_output(call, update)?;
         if let Some(patch) = &patch {
             self.project_patch(patch);
         }
@@ -941,22 +945,6 @@ impl SessionPresentation {
         record: crate::exchange::CommittedBackgroundTool,
     ) -> Result<Option<TimelinePatch>> {
         let patch = self.timeline.update_background_tool(exchange_id, record)?;
-        if let Some(patch) = &patch {
-            self.project_patch(patch);
-        }
-        Ok(patch)
-    }
-
-    /// Refresh the retained output after the original background tool's replacement commits.
-    pub(crate) fn replace_background_tool_output(
-        &mut self,
-        exchange_id: &str,
-        call: crate::turn::ToolAddress,
-        output: crate::turn::ToolOutputText,
-    ) -> Result<Option<TimelinePatch>> {
-        let patch = self
-            .timeline
-            .replace_background_tool_output(exchange_id, call, output)?;
         if let Some(patch) = &patch {
             self.project_patch(patch);
         }
@@ -1242,7 +1230,7 @@ impl SessionPresentation {
                 Ok(to_value(output.demand(revision)?)?)
             }
             PresentationRequest::ToolExport { .. } => {
-                anyhow::bail!("tool export requires the initialized storage owner")
+                anyhow::bail!("tool export requires the initialized session service")
             }
             PresentationRequest::BackgroundTerminals
             | PresentationRequest::TerminateTerminal { .. }
@@ -1324,6 +1312,7 @@ impl SessionPresentation {
             retracted_exchange: None,
             session_id,
             open: None,
+            check_runs: Default::default(),
             batch_section_refresh: false,
             pending_input: None,
             steering_availability: None,
@@ -1409,6 +1398,11 @@ impl SessionPresentation {
             && availability.is_some_and(|available| {
                 available.pending || open.staging.has_awaiting_steer(available.exchange.as_str())
             })
+    }
+
+    /// Keep terminal raw output available through indexed folds for the live owner.
+    pub(crate) fn remember_check_output(&self, run: &Arc<crate::checks::CheckRun>) {
+        self.check_runs.remember(run);
     }
 
     pub(crate) fn update_checks(
@@ -2676,6 +2670,7 @@ impl SessionPresentation {
             output: HashMap::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
+            check_runs: self.check_runs.clone(),
             batch_section_refresh: self.batch_section_refresh,
             section_refresh_pending: false,
             status_refresh_pending: false,
@@ -3055,16 +3050,6 @@ impl SessionPresentation {
                 questions,
             });
         }
-        if let TranscriptAction::Tool { call_id } = &action
-            && let Some(output) = open.sections.nodes.tool.get(call_id)
-            && let Some(path) = output.check_log_path()?
-        {
-            return Ok(TranscriptAction::File {
-                path: path.to_string_lossy().into_owned(),
-                line: 1,
-                column: None,
-            });
-        }
         if let TranscriptAction::SourceLine { url, prefix } = action {
             let block = open
                 .sections
@@ -3290,7 +3275,6 @@ impl SessionPresentation {
     pub fn export_tool(
         &mut self,
         document: &DocumentId,
-        directory: &std::path::Path,
         trace: std::sync::Arc<crate::trace::TraceStore>,
         session_id: &str,
     ) -> Result<std::path::PathBuf> {
@@ -3300,7 +3284,7 @@ impl SessionPresentation {
             .output
             .get_mut(document)
             .context("unknown tool output document")?
-            .export(directory, trace, session_id)
+            .export(trace, session_id)
     }
 
     fn document(&self, document: &DocumentId) -> Result<&OpenPresentation> {
@@ -3727,9 +3711,7 @@ fn render_inline_output(
         .as_ref()
         .is_some_and(|node| node.expansion == Some(true));
     if expanded {
-        source.load_prefix(limit)?;
-    } else {
-        source.release_pinned_prefix();
+        source.load_check_log();
     }
     let owner = source.owner().to_owned();
     let (call, captured) = source
@@ -3771,7 +3753,7 @@ fn render_inline_output(
         1
     };
     if let Some(node) = &mut heading.metadata.node {
-        node.more = expanded && (chunks < source.inline_chunks()? || source.has_unloaded_output());
+        node.more = expanded && (chunks < source.inline_chunks()?);
         node.resolve(Some(expanded));
     }
     let identity = |chunk| {
@@ -7457,14 +7439,10 @@ mod tests {
              VALUES ('parent', '.', 'Parent', 0, NULL, 'mock', '{}', 0, 1, 3),
                     ('child', '.', 'Child', 4, 'parent', 'mock', '{}', 0, 1, 3);
              INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms,
-                 opening_kind, opening_stream_id, opening_text_end_byte)
-             VALUES (1, 'parent', 3, 1, 3, 0, 'parent-text', 4),
-                    (2, 'child', 3, 1, 2, 0, 'first-text', 4),
-                    (3, 'child', 3, 2, 3, 0, 'later-text', 4);
-             INSERT INTO content_chunk (stream_id, byte_offset, character_offset, bytes)
-             VALUES ('parent-text', 0, 0, CAST('Main' AS BLOB)),
-                    ('first-text', 0, 0, CAST('Task' AS BLOB)),
-                    ('later-text', 0, 0, CAST('Next' AS BLOB));
+                 opening_kind, opening_stream_id, opening_text, opening_text_end_byte)
+             VALUES (1, 'parent', 3, 1, 3, 0, 'parent-text', 'Main', 4),
+                    (2, 'child', 3, 1, 2, 0, 'first-text', 'Task', 4),
+                    (3, 'child', 3, 2, 3, 0, 'later-text', 'Next', 4);
              INSERT INTO exchange_summary (
                  exchange_id, opening_text_end_byte, thinking_has_detail,
                  tool_count, tool_success_count, tool_failure_count, tool_denial_count,
@@ -9981,10 +9959,9 @@ mod tests {
             assert!(replay.operation.is_empty());
             patch
         } else {
-            presentation.replace_background_tool_output(
-                &exchange.id,
+            presentation.update_resident_tool_output(
                 call,
-                crate::turn::ToolOutputText::from("ν replacement\n"),
+                &TextUpdate::Replace("ν replacement\n".into()),
             )?
         }
         .context("replacement timeline patch")?;
@@ -11349,8 +11326,6 @@ mod tests {
             cancellation_requested: false,
             stop_unrecorded_provider_work: false,
             check_owner: None,
-            output_store: None,
-            archived_output: Default::default(),
             input_message_id: None,
             provider_retry: None,
             agent_id: "primary".into(),

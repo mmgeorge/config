@@ -47,6 +47,7 @@ CREATE TABLE exchange (
     opening_prompt_id INTEGER,
     opening_input_id TEXT,
     opening_stream_id TEXT,
+    opening_text TEXT,
     opening_text_end_byte INTEGER CHECK(opening_text_end_byte IS NULL OR opening_text_end_byte >= 0),
     opening_access_label TEXT,
     opening_approval_mode TEXT,
@@ -87,7 +88,7 @@ CREATE TABLE turn (
     provider TEXT NOT NULL,
     authored_prompt_id INTEGER REFERENCES prompt(id),
     admitted_input_id TEXT,
-    admitted_input_stream_id TEXT,
+    admitted_input_json TEXT,
     model_id TEXT,
     reasoning_effort TEXT,
     state INTEGER NOT NULL CHECK(typeof(state) = 'integer' AND state >= 0),
@@ -178,14 +179,6 @@ CREATE TABLE exchange_summary (
           (response_stream_id IS NULL) = (response_at_ms IS NULL))
 );
 
-CREATE TABLE content_chunk (
-    stream_id TEXT NOT NULL,
-    byte_offset INTEGER NOT NULL CHECK(byte_offset >= 0),
-    character_offset INTEGER NOT NULL CHECK(character_offset >= 0),
-    bytes BLOB NOT NULL CHECK(typeof(bytes) = 'blob' AND length(bytes) > 0),
-    PRIMARY KEY(stream_id, byte_offset)
-);
-
 CREATE TABLE "check" (
     id TEXT NOT NULL PRIMARY KEY,
     exchange_id INTEGER NOT NULL REFERENCES exchange(id),
@@ -217,6 +210,7 @@ CREATE TABLE prompt (
     recall_eligible INTEGER NOT NULL CHECK(recall_eligible IN (0, 1)),
     session_id TEXT NOT NULL REFERENCES session(id),
     authored_stream_id TEXT,
+    authored_text TEXT,
     authored_text_end_byte INTEGER CHECK(authored_text_end_byte IS NULL OR authored_text_end_byte >= 0),
     UNIQUE(session_id, id),
     CHECK((authored_stream_id IS NULL) = (authored_text_end_byte IS NULL))
@@ -273,21 +267,11 @@ CREATE TABLE tool_call (
     background INTEGER NOT NULL DEFAULT 0 CHECK(background IN (0, 1)),
     execution_json TEXT,
     native_outcome_json TEXT,
-    input_stream_id TEXT,
-    input_end_byte INTEGER CHECK(input_end_byte IS NULL OR input_end_byte >= 0),
-    input_character_end INTEGER CHECK(input_character_end IS NULL OR input_character_end >= 0),
-    input_digest TEXT,
+    input_text TEXT,
     outcome INTEGER CHECK(outcome IS NULL OR (typeof(outcome) = 'integer' AND outcome >= 0)),
     outcome_diagnostic TEXT,
     duration_ms INTEGER CHECK(duration_ms IS NULL OR (typeof(duration_ms) = 'integer' AND duration_ms >= 0)),
-    output_stream_id TEXT,
-    output_end_byte INTEGER CHECK(output_end_byte IS NULL OR (typeof(output_end_byte) = 'integer' AND output_end_byte >= 0)),
-    output_character_end INTEGER CHECK(output_character_end IS NULL OR output_character_end >= 0),
-    output_digest TEXT,
-    output_hash_state BLOB,
-    completion_output_stream_id TEXT,
-    completion_output_end_byte INTEGER CHECK(completion_output_end_byte IS NULL OR completion_output_end_byte >= 0),
-    file_changes_stream_id TEXT,
+    file_changes_json TEXT,
     file_paths_json TEXT,
     file_changed_count INTEGER CHECK(file_changed_count IS NULL OR (typeof(file_changed_count) = 'integer' AND file_changed_count >= 0)),
     file_added_line_count INTEGER CHECK(file_added_line_count IS NULL OR (typeof(file_added_line_count) = 'integer' AND file_added_line_count >= 0)),
@@ -296,15 +280,9 @@ CREATE TABLE tool_call (
     FOREIGN KEY(exchange_id, turn_id) REFERENCES turn(exchange_id, id),
     UNIQUE(turn_id, item_id),
     UNIQUE(exchange_id, id),
-    CHECK((output_stream_id IS NULL) = (output_end_byte IS NULL)),
-    CHECK((input_stream_id IS NULL) = (input_end_byte IS NULL) AND
-          (input_stream_id IS NULL) = (input_character_end IS NULL) AND
-          (input_stream_id IS NULL) = (input_digest IS NULL)),
-    CHECK((completion_output_stream_id IS NULL) = (completion_output_end_byte IS NULL)),
-    CHECK(completion_output_stream_id IS NOT output_stream_id OR completion_output_end_byte <= output_end_byte),
     CHECK((file_changed_count IS NULL) = (file_added_line_count IS NULL) AND
           (file_changed_count IS NULL) = (file_deleted_line_count IS NULL) AND
-          (file_changed_count IS NULL OR file_changes_stream_id IS NOT NULL))
+          (file_changed_count IS NULL OR file_changes_json IS NOT NULL))
 );
 
 CREATE TABLE skill_read (
@@ -342,9 +320,8 @@ CREATE TABLE exchange_text (
     state INTEGER NOT NULL CHECK(state IN (0, 1, 2)),
     finished_at_ms INTEGER,
     stream_id TEXT NOT NULL,
+    body TEXT,
     text_end_byte INTEGER NOT NULL CHECK(typeof(text_end_byte) = 'integer' AND text_end_byte >= 0),
-    text_end_character INTEGER NOT NULL CHECK(text_end_character >= 0),
-    append_sequence INTEGER NOT NULL CHECK(append_sequence >= 0),
     FOREIGN KEY(exchange_id, turn_id) REFERENCES turn(exchange_id, id),
     UNIQUE(turn_id, item_id),
     UNIQUE(turn_id, native_item_id),
@@ -388,8 +365,10 @@ CREATE TABLE compaction (
     context_tokens_after INTEGER CHECK(context_tokens_after IS NULL OR (typeof(context_tokens_after) = 'integer' AND context_tokens_after >= 0)),
     provider_explanation TEXT,
     detail_stream_id TEXT,
+    detail_text TEXT,
     detail_end_byte INTEGER CHECK(detail_end_byte IS NULL OR (typeof(detail_end_byte) = 'integer' AND detail_end_byte >= 0)),
     summary_stream_id TEXT,
+    summary_text TEXT,
     summary_end_byte INTEGER CHECK(summary_end_byte IS NULL OR (typeof(summary_end_byte) = 'integer' AND summary_end_byte >= 0)),
     FOREIGN KEY(session_id, exchange_id) REFERENCES exchange(session_id, id),
     FOREIGN KEY(exchange_id, turn_id) REFERENCES turn(exchange_id, id),
@@ -410,6 +389,7 @@ CREATE TABLE notice (
     kind INTEGER NOT NULL CHECK(typeof(kind) = 'integer' AND kind >= 0),
     heading TEXT NOT NULL,
     body_stream_id TEXT,
+    body_text TEXT,
     body_end_byte INTEGER CHECK(body_end_byte IS NULL OR (typeof(body_end_byte) = 'integer' AND body_end_byte >= 0)),
     path TEXT,
     plan_id TEXT REFERENCES plan(id),
@@ -448,6 +428,7 @@ CREATE TABLE question (
     revision INTEGER NOT NULL CHECK(typeof(revision) = 'integer' AND revision >= 0),
     header TEXT NOT NULL,
     stream_id TEXT NOT NULL,
+    body TEXT,
     text_end_byte INTEGER NOT NULL CHECK(typeof(text_end_byte) = 'integer' AND text_end_byte >= 0),
     requirement INTEGER NOT NULL CHECK(typeof(requirement) = 'integer' AND requirement >= 0),
     allow_freeform INTEGER NOT NULL CHECK(allow_freeform IN (0, 1)),
@@ -484,6 +465,7 @@ CREATE TABLE question_message (
     tool_observed INTEGER NOT NULL DEFAULT 0 CHECK(tool_observed IN (0, 1)),
     kind INTEGER NOT NULL CHECK(typeof(kind) = 'integer' AND kind >= 0),
     stream_id TEXT NOT NULL,
+    body TEXT,
     text_end_byte INTEGER NOT NULL CHECK(typeof(text_end_byte) = 'integer' AND text_end_byte >= 0),
     reply_to_id TEXT,
     PRIMARY KEY(question_id, id),
@@ -497,23 +479,9 @@ CREATE TABLE checklist (
     name TEXT,
     revision INTEGER NOT NULL CHECK(revision >= 0),
     complete INTEGER NOT NULL CHECK(complete IN (0, 1)),
+    items_json TEXT NOT NULL,
     UNIQUE(exchange_id, id),
     CHECK(id = exchange_id)
-);
-
-CREATE TABLE checklist_item (
-    checklist_id INTEGER NOT NULL REFERENCES checklist(id),
-    item_id TEXT NOT NULL,
-    ordinal INTEGER NOT NULL CHECK(typeof(ordinal) = 'integer' AND ordinal >= 0),
-    title TEXT NOT NULL,
-    provider_id TEXT,
-    priority TEXT,
-    provider_ordinal INTEGER NOT NULL CHECK(provider_ordinal >= 0),
-    attributed INTEGER NOT NULL CHECK(attributed IN (0, 1)),
-    superseded INTEGER NOT NULL CHECK(superseded IN (0, 1)),
-    state INTEGER NOT NULL CHECK(typeof(state) = 'integer' AND state >= 0),
-    PRIMARY KEY(checklist_id, item_id),
-    UNIQUE(checklist_id, ordinal)
 );
 
 CREATE TABLE subagent (
@@ -575,7 +543,7 @@ CREATE INDEX session_workspace_activity ON session(workspace_path, updated_at_ms
 CREATE INDEX session_parent ON session(parent_id) WHERE parent_id IS NOT NULL;
 CREATE INDEX session_deleted ON session(id) WHERE deleted = 1;
 CREATE INDEX exchange_session_state ON exchange(session_id, state);
-CREATE INDEX content_chunk_character ON content_chunk(stream_id, character_offset);
+
 CREATE INDEX check_exchange_state ON "check"(exchange_id, state);
 CREATE INDEX plan_session ON plan(session_id);
 CREATE INDEX artifact_reference_artifact ON artifact_reference(artifact_id);
@@ -632,3 +600,23 @@ CREATE UNIQUE INDEX command_receipt_committed_acceptance ON command_receipt(sess
     WHERE state = 'committed' AND acceptance_key IS NOT NULL;
 CREATE INDEX command_receipt_pending ON command_receipt(session_id, command_id) WHERE state = 'pending';
 CREATE INDEX plan_execution_plan_created ON plan_execution(plan_id, created_at_ms, id);
+
+
+-- Resolve stable transcript body identities to their owning rows.
+CREATE VIEW saved_body AS
+    SELECT opening_stream_id AS body_id, opening_text AS body FROM exchange WHERE opening_text IS NOT NULL
+    UNION ALL SELECT authored_stream_id, authored_text FROM prompt WHERE authored_text IS NOT NULL
+    UNION ALL SELECT stream_id, body FROM exchange_text WHERE body IS NOT NULL
+    UNION ALL SELECT detail_stream_id, detail_text FROM compaction WHERE detail_text IS NOT NULL
+    UNION ALL SELECT summary_stream_id, summary_text FROM compaction WHERE summary_text IS NOT NULL
+    UNION ALL SELECT body_stream_id, body_text FROM notice WHERE body_text IS NOT NULL
+    UNION ALL SELECT stream_id, body FROM question WHERE body IS NOT NULL
+    UNION ALL SELECT stream_id, body FROM question_message WHERE body IS NOT NULL;
+CREATE INDEX exchange_opening_body ON exchange(opening_stream_id) WHERE opening_text IS NOT NULL;
+CREATE INDEX prompt_authored_body ON prompt(authored_stream_id) WHERE authored_text IS NOT NULL;
+CREATE INDEX message_body ON exchange_text(stream_id) WHERE body IS NOT NULL;
+CREATE INDEX compaction_detail_body ON compaction(detail_stream_id) WHERE detail_text IS NOT NULL;
+CREATE INDEX compaction_summary_body ON compaction(summary_stream_id) WHERE summary_text IS NOT NULL;
+CREATE INDEX notice_body ON notice(body_stream_id) WHERE body_text IS NOT NULL;
+CREATE INDEX question_body ON question(stream_id) WHERE body IS NOT NULL;
+CREATE INDEX question_message_body ON question_message(stream_id) WHERE body IS NOT NULL;

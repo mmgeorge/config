@@ -2459,14 +2459,41 @@ impl TimelineStream {
         }))
     }
 
-    /// Publish committed replacement bytes to their historical tool owner.
-    pub(crate) fn replace_background_tool_output(
+    /// Apply late output to its original certified background command while resident.
+    pub(crate) fn update_resident_tool_output(
         &mut self,
-        exchange_id: &str,
         call: crate::turn::ToolAddress,
-        output: crate::turn::ToolOutputText,
+        update: &forge_provider_api::TextUpdate,
     ) -> Result<Option<TimelinePatch>> {
-        self.replace_owned_tool_output(exchange_id, call, output, None)
+        use forge_provider_api::TextUpdate;
+
+        let exchange_id = call.turn.scope.exchange_id.to_string();
+        let Some((_, tool, execution)) = self
+            .retained_exchange(&exchange_id)
+            .and_then(|exchange| exchange.tool_history_record(&call))
+        else {
+            return Ok(None);
+        };
+        if !execution.is_running_background(tool) {
+            return Ok(None);
+        }
+        match update {
+            TextUpdate::Append(delta) if !delta.is_empty() => self.append_owned_tool_output(
+                &exchange_id,
+                call,
+                tool.output.len(),
+                delta.clone(),
+                None,
+            ),
+            TextUpdate::Replace(text) => {
+                if tool.output == text.as_str() {
+                    return Ok(None);
+                }
+                let output = crate::turn::ToolOutputText::from(text.as_str());
+                self.replace_owned_tool_output(&exchange_id, call, output, None)
+            }
+            TextUpdate::Append(_) => Ok(None),
+        }
     }
 
     /// Replace one live tool's committed output at the prefix accepted by its exchange.
@@ -2526,14 +2553,10 @@ impl TimelineStream {
             let Some((_, tool, _)) = exchange.tool_history_record(&call) else {
                 return Ok(None);
             };
-            if exchange.output_store.is_none() {
-                if tool.output.len() == output.len() && tool.output.digest() == output.digest() {
-                    changed = false;
-                } else if !replacement.matches_prefix(&tool.output) {
-                    return Ok(None);
-                }
-            } else {
-                changed = !replacement.matches_prefix(&output);
+            if tool.output.len() == output.len() && tool.output.digest() == output.digest() {
+                changed = false;
+            } else if !replacement.matches_prefix(&tool.output) {
+                return Ok(None);
             }
         }
         if changed {
@@ -2744,22 +2767,17 @@ impl TimelineStream {
         exchange: &crate::exchange::Exchange,
         output: crate::exchange::ToolOutputAppend,
     ) -> Result<Option<TimelinePatch>> {
-        let Some((turn_id, tool, _)) = exchange.tool_history_record(&output.call) else {
+        let Some((turn_id, _, _)) = exchange.tool_history_record(&output.call) else {
             return Ok(None);
         };
         if turn_id != output.turn_id {
             return Ok(None);
         }
-        // Running edits show a placeholder. Persisted terminal diagnostics use the tool output view.
-        if tool.kind == "file_change"
-            && tool.state() != crate::turn::ToolState::Running
-            && exchange.output_store.is_none()
-        {
-            return Ok(None);
-        }
         self.append_owned_tool_output(
             &exchange.id,
-            output,
+            output.call,
+            output.offset,
+            output.delta,
             Some(exchange.metrics.observed_elapsed_ms),
         )
     }
@@ -2879,10 +2897,12 @@ impl TimelineStream {
     }
 
     /// Extend only the addressed tool in the original timeline owner.
-    pub(crate) fn append_owned_tool_output(
+    fn append_owned_tool_output(
         &mut self,
         exchange_id: &str,
-        output: crate::exchange::ToolOutputAppend,
+        call: crate::turn::ToolAddress,
+        offset: usize,
+        delta: String,
         elapsed_ms: Option<u64>,
     ) -> Result<Option<TimelinePatch>> {
         let Some(owner) = self.exchange_owner.get(exchange_id) else {
@@ -2893,7 +2913,7 @@ impl TimelineStream {
         let Some(target) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
             return Ok(None);
         };
-        let Some(turn) = target.turn_by_address(&output.call.turn) else {
+        let Some(turn) = target.turn_by_address(&call.turn) else {
             return Ok(None);
         };
         let turn_id = turn.id().to_owned();
@@ -2902,17 +2922,7 @@ impl TimelineStream {
             self.revision < forge_buffer::MAX_COUNTER,
             "timeline revision exhausted"
         );
-        let exists = if target.output_store.is_some() {
-            target.tool(&turn_id, &output.call.item_id).is_some()
-        } else {
-            target.append_projected_tool_output(
-                &turn_id,
-                &output.call.item_id,
-                output.offset,
-                &output.delta,
-            )
-        };
-        if !exists {
+        if !target.append_projected_tool_output(&turn_id, &call.item_id, offset, &delta) {
             return Ok(None);
         }
         if let Some(elapsed_ms) = elapsed_ms {
@@ -2928,9 +2938,9 @@ impl TimelineStream {
                 index,
                 entry_id,
                 exchange_id: exchange_id.to_owned(),
-                call: output.call,
-                offset: output.offset,
-                delta: output.delta,
+                call,
+                offset,
+                delta,
             }],
         }))
     }
@@ -4681,7 +4691,6 @@ mod test {
         let mut equal_record = crate::storage::test::running_exchange("history-replacement");
         equal_record.prompt = "recovered committed prompt".into();
         equal_record.metrics.user_wait_resume = true;
-        equal_record.output_store = Some("retained-output".into());
         let patch = stream
             .replace_owned_exchange(equal_record, SessionPhase::Idle, false, None)?
             .expect("retained runtime overlay");
@@ -4691,10 +4700,6 @@ mod test {
             .expect("exchange slot");
         assert_eq!(retained.id.as_ptr(), identity);
         assert!(retained.metrics.user_wait_resume);
-        assert_eq!(
-            retained.output_store.as_deref(),
-            Some(std::path::Path::new("retained-output"))
-        );
 
         let unknown = crate::storage::test::running_exchange("unresolved-owner");
         assert!(
@@ -6760,12 +6765,7 @@ mod test {
                     call: output.call.clone(),
                     turn_id: output.turn_id.clone(),
                     offset: 0,
-                    preceding_digest: output.preceding_digest.clone(),
                     delta: "stale".into(),
-                    bytes: 0,
-                    characters: 0,
-                    digest: String::new(),
-                    hash_state: Vec::new(),
                 };
                 let patch = stream.append_tool_output_with_checklist(&source, output)?;
                 if index == 2 {
@@ -7202,9 +7202,9 @@ mod test {
 
     #[test]
     fn equal_reconciliation_installs_recovered_runtime_state() -> anyhow::Result<()> {
-        let make_entry = |output_store: &str| {
+        let make_entry = |user_wait_resume: bool| {
             let mut exchange = crate::storage::test::running_exchange("retained-reconcile");
-            exchange.output_store = Some(output_store.into());
+            exchange.metrics.user_wait_resume = user_wait_resume;
             TimelineEntry::Exchange {
                 id: exchange.id.clone(),
                 created_at_ms: exchange.created_at_ms,
@@ -7213,15 +7213,12 @@ mod test {
             }
         };
         let mut stream = TimelineStream::new("session".into());
-        stream.initialize(vec![make_entry("first")])?;
-        let patch = stream.reconcile(vec![make_entry("recovered")])?;
+        stream.initialize(vec![make_entry(false)])?;
+        let patch = stream.reconcile(vec![make_entry(true)])?;
         assert!(patch.is_empty());
         assert_eq!(patch.revision, patch.base_revision);
         let exchange = stream.projected_exchange(0, "retained-reconcile").unwrap();
-        assert_eq!(
-            exchange.output_store.as_deref(),
-            Some(std::path::Path::new("recovered"))
-        );
+        assert!(exchange.metrics.user_wait_resume);
         Ok(())
     }
 

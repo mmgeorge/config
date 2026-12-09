@@ -373,10 +373,12 @@ fn read_text_prefixes<'source>(
             None
         };
         let response = exchange.response_body()?.map(|(range, _)| range);
-        for range in [opening, response].into_iter().flatten() {
-            let key = (range.stream_id, range.byte_end);
-            if seen.insert(key) {
-                ranges.push(key);
+        for (is_opening, range) in [(true, opening), (false, response)] {
+            if let Some(range) = range {
+                let key = (range.stream_id, range.byte_end);
+                if seen.insert(key) {
+                    ranges.push((range.stream_id, range.byte_end, is_opening));
+                }
             }
         }
     }
@@ -388,39 +390,30 @@ fn read_text_prefixes<'source>(
     let mut statement = connection.prepare_cached(
         "WITH requested AS (
              SELECT CAST(key AS INTEGER) AS request_id,
-                    json_extract(value, '$[0]') AS stream_id,
-                    json_extract(value, '$[1]') AS byte_end
+                    json_extract(value, '$[0]') AS body_id,
+                    json_extract(value, '$[1]') AS byte_end,
+                    json_extract(value, '$[2]') AS is_opening
              FROM json_each(?1)
          )
-         SELECT request_id, chunk.byte_offset,
-                substr(chunk.bytes, 1, min(requested.byte_end, ?2) - chunk.byte_offset),
-                coalesce((SELECT tail.byte_offset + length(tail.bytes)
-                          FROM content_chunk AS tail WHERE tail.stream_id = requested.stream_id
-                          ORDER BY tail.byte_offset DESC LIMIT 1), 0) AS committed_end
-         FROM requested LEFT JOIN content_chunk AS chunk
-           ON chunk.stream_id = requested.stream_id
-           AND chunk.byte_offset < min(requested.byte_end, ?2)
-         ORDER BY request_id, chunk.byte_offset",
+         SELECT request_id,
+                substr(CAST(coalesce(opening.opening_text, response.body) AS BLOB),
+                    1, min(byte_end, ?2)),
+                length(CAST(coalesce(opening.opening_text, response.body) AS BLOB))
+         FROM requested
+         LEFT JOIN exchange AS opening ON requested.is_opening
+             AND opening.opening_stream_id = requested.body_id AND opening.opening_text IS NOT NULL
+         LEFT JOIN exchange_text AS response ON NOT requested.is_opening
+             AND response.stream_id = requested.body_id AND response.body IS NOT NULL",
     )?;
     let mut rows = statement.query(params![serde_json::to_string(&ranges)?, page_bytes])?;
     while let Some(row) = rows.next()? {
         let request: usize = row.get(0)?;
-        let extent: u64 = row.get(3)?;
-        let (stream, end) = ranges[request];
-        ensure!(
-            end <= extent,
-            "saved text extent exceeds committed stream {stream}"
-        );
-        if let Some(offset) = row.get::<_, Option<usize>>(1)? {
-            let bytes: Vec<u8> = row.get(2)?;
-            ensure!(
-                offset == prefixes[request].len(),
-                "saved text stream {stream} has a gap"
-            );
-            prefixes[request].extend(bytes);
-        }
+        let extent = row.get::<_, Option<u64>>(2)?.unwrap_or_default();
+        let (body_id, end, _) = ranges[request];
+        ensure!(end <= extent, "saved body {body_id} is incomplete");
+        prefixes[request] = row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default();
     }
-    for ((stream, end), prefix) in ranges.iter().zip(&prefixes) {
+    for ((stream, end, _), prefix) in ranges.iter().zip(&prefixes) {
         ensure!(
             prefix.len() == usize::try_from(*end)?.min(page_bytes),
             "saved text prefix for {stream} is incomplete"
@@ -428,6 +421,7 @@ fn read_text_prefixes<'source>(
     }
     Ok(ranges
         .into_iter()
+        .map(|(body_id, end, _)| (body_id, end))
         .zip(prefixes.into_iter().map(Arc::from))
         .collect())
 }
@@ -561,6 +555,7 @@ pub(super) fn expanded_exchange(
     view: DisplayView<'_>,
     exchange_id: i64,
     folds: &HashSet<FoldId>,
+    live_checks: Option<&crate::checks::ResidentCheckRuns>,
 ) -> Result<Option<ProjectedEntry>> {
     let connection = reader.connection;
     let DisplayView {
@@ -571,7 +566,7 @@ pub(super) fn expanded_exchange(
     let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
         return Ok(None);
     };
-    let sections = render_expanded_sections(&reader, &view, &exchange, folds)?;
+    let sections = render_expanded_sections(&reader, &view, &exchange, folds, live_checks)?;
     let mut entry = render_exchange_with_sections(
         connection,
         width,
@@ -592,6 +587,7 @@ fn render_expanded_sections(
     view: &DisplayView<'_>,
     exchange: &SavedExchange,
     folds: &HashSet<FoldId>,
+    live_checks: Option<&crate::checks::ResidentCheckRuns>,
 ) -> Result<ExpandedSections> {
     let DisplayReader {
         connection,
@@ -722,7 +718,10 @@ fn render_expanded_sections(
         let checks = saved_check::runs_in_order(connection, owner)?;
         let mut runs = Vec::new();
         for check in checks {
-            if let Some(run) = check.load_result(connection, objects, owner)? {
+            if let Some(mut run) = check.load_result(connection, objects, owner)? {
+                if let Some(live_checks) = live_checks {
+                    live_checks.attach_output(&mut run);
+                }
                 runs.push(run);
             }
         }
@@ -733,7 +732,6 @@ fn render_expanded_sections(
                     exchange_id: &key,
                     identity: &identity,
                     runs: &runs,
-                    history_root: root,
                 },
                 width,
                 0,
@@ -1399,27 +1397,15 @@ fn open_checklist_heading(
     exchange_id: i64,
     checklist_id: i64,
 ) -> Result<Option<String>> {
-    let (name, item_count, completed, superseded): (Option<String>, usize, usize, usize) =
-        connection
-            .query_row(
-                "SELECT checklist.name,
-                    count(CASE WHEN item.state IN (0, 1, 2) THEN 1 END),
-                    count(CASE WHEN item.state = 2 THEN 1 END),
-                    count(CASE WHEN item.state = 3 THEN 1 END)
-             FROM checklist LEFT JOIN checklist_item AS item ON item.checklist_id = checklist.id
-             WHERE checklist.exchange_id = ?1 AND checklist.id = ?2
-             GROUP BY checklist.id",
-                params![exchange_id, checklist_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .context("open exchange has no saved Checklist version")?;
+    let checklist = saved_checklist::read(connection, exchange_id, checklist_id)?
+        .context("open exchange has no saved Checklist version")?;
+    let completed = checklist.items.iter().filter(|item| item.state == crate::provider::ChecklistStatus::Completed).count();
+    let superseded = checklist.items.iter().filter(|item| item.state == crate::provider::ChecklistStatus::Superseded).count();
     Ok(retained_checklist_label(
-        item_count,
+        checklist.items.len() - superseded,
         completed,
         superseded,
-        name.as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty()),
+        checklist.name.as_deref(),
     ))
 }
 

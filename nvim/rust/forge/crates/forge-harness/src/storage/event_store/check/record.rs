@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::{CheckOwner, CheckRunState, CheckState, ExchangeOwner, INVOCATION, PROGRESS};
+use super::{CheckOwner, CheckRunState, CheckState, ExchangeOwner, INVOCATION, FINDING};
 use crate::{
     checks::CheckRun,
     storage::{
@@ -362,7 +362,7 @@ pub(in crate::storage::event_store) fn interrupt_detached_for_exchange(
     Ok(())
 }
 
-/// Preserve saved progress when an admitted check loses its collection worker.
+/// Preserve committed findings when an admitted check loses its collection worker.
 pub(in crate::storage::event_store) fn interrupt_detached(
     connection: &Connection,
     objects: &ObjectStore,
@@ -386,7 +386,7 @@ pub(in crate::storage::event_store) fn interrupt_detached(
     );
     ensure!(
         run.completed_at_ms.is_none(),
-        "unfinished check has a completed invocation or progress artifact"
+        "unfinished check has a completed invocation"
     );
     run.interrupt();
     run.completed_at_ms = Some(finished_at_ms);
@@ -408,35 +408,32 @@ pub(in crate::storage::event_store) fn interrupt_detached(
         Some(&crate::buffer::projection::CheckRunFacts::capture(&run)),
         artifact.id,
     )?;
+    connection.execute(
+        "DELETE FROM artifact_reference WHERE owner_kind = 'check' AND owner_id = ?1 AND role = ?2",
+        params![owner.check_id, FINDING],
+    )?;
     Ok(())
 }
 
-/// Read saved progress or its originating check invocation.
+/// Reconstruct an admitted check and its collected command findings.
 pub(super) fn stored_run(
     connection: &Connection,
     objects: &ObjectStore,
     id: &str,
 ) -> Result<CheckRun> {
-    for role in [PROGRESS, INVOCATION] {
-        let references = reference_list(
-            connection,
-            ReferenceScope {
-                owner_kind: "check",
-                owner_id: id,
-                role,
-            },
-        )?;
-        match references.as_slice() {
-            [] => continue,
-            [reference] => {
-                return Ok(crate::codec::from_slice(
-                    &reference.artifact.read(objects, None)?,
-                )?);
-            }
-            _ => anyhow::bail!("check {id} has multiple {role} artifacts"),
-        }
+    let references = reference_list(connection, ReferenceScope { owner_kind: "check", owner_id: id, role: INVOCATION })?;
+    let [invocation] = references.as_slice() else {
+        anyhow::bail!("check {id} requires one saved invocation");
+    };
+    let mut run: CheckRun = crate::codec::from_slice(&invocation.artifact.read(objects, None)?)?;
+    for finding in reference_list(connection, ReferenceScope { owner_kind: "check", owner_id: id, role: FINDING })? {
+        let command = run.commands.get_mut(usize::try_from(finding.ordinal)?)
+            .context("check finding has no admitted command")?;
+        let evidence: crate::checks::CommandCheck = crate::codec::from_slice(&finding.artifact.read(objects, None)?)?;
+        ensure!(command.id == evidence.id && evidence.completed_at_ms.is_some(), "check finding has the wrong command identity");
+        *command = evidence;
     }
-    anyhow::bail!("check {id} has no saved invocation")
+    Ok(run)
 }
 
 fn decode(row: &Row<'_>) -> rusqlite::Result<SavedCheck> {
@@ -555,10 +552,6 @@ mod tests {
 
     #[test]
     fn interrupted_collection_saves_a_display_result_without_delivery_authority() -> Result<()> {
-        use crate::checks::adapter::{
-            AdapterResult, TestItemId,
-            events::{CaseStatus, TestEvent, TestEventSink},
-        };
 
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
@@ -568,7 +561,13 @@ mod tests {
         admit(&transaction, owner, 10, "lint")?;
         start(&transaction, owner, 10)?;
         collect(&transaction, owner, 11, Some(1))?;
-        let pending = check_run(owner.check_id, CheckState::Running, None)?;
+        let mut admitted = check_run(owner.check_id, CheckState::Running, None)?;
+        let command: crate::checks::CommandCheck = serde_json::from_value(serde_json::json!({
+            "id":"lint", "command":"lint", "selected":true, "state":"pending", "output_bytes":0
+        }))?;
+        let mut next = command.clone();
+        next.id = "tests".into();
+        admitted.commands.extend([command.clone(), next]);
         reference_put(
             &transaction,
             &objects,
@@ -579,39 +578,15 @@ mod tests {
             },
             0,
             None,
-            &crate::codec::to_vec(&pending)?,
+            &crate::codec::to_vec(&admitted)?,
         )?;
         record_tool_receipt(&transaction, &objects, owner)?;
 
-        let mut observed = pending;
-        let command: crate::checks::CommandCheck = serde_json::from_value(serde_json::json!({
-            "id": "cases", "command": "test", "state": "running", "selected": true,
-            "started_at_ms": 10, "stdout": "unused.stdout", "stderr": "unused.stderr",
-            "output": "unused.log", "output_bytes": 0, "preview": "",
-        }))?;
-        let mut collected = command.clone();
-        collected.id = "lint".into();
-        collected.state = CheckState::Passed;
-        collected.completed_at_ms = Some(11);
-        let mut executing = command;
-        let passed = TestItemId::try_from("passed-case".to_owned())?;
-        let pending = "pending-case".to_owned().try_into()?;
-        let mut events = TestEventSink::new(Default::default(), directory.path())?;
-        events.accept(TestEvent::Plan {
-            cases: vec![passed.clone(), pending],
-            widened: None,
-            items: Vec::new(),
-        })?;
-        events.accept(TestEvent::Started { id: passed.clone() })?;
-        events.accept(TestEvent::Finished {
-            id: passed,
-            status: CaseStatus::Passed,
-            duration_ms: Some(1),
-            failures: Vec::new(),
-        })?;
-        executing.result = Some(AdapterResult::Tests(events.finish(None, true)));
-        observed.commands.extend([collected, executing]);
-        assert!(super::super::runtime::write(&transaction, &objects, &observed)?.is_empty());
+        let mut failed = command;
+        failed.state = CheckState::Failed;
+        failed.completed_at_ms = Some(11);
+        failed.exit_code = Some(1);
+        super::super::runtime::write_finding(&transaction, &objects, owner.check_id, 0, &failed)?;
 
         interrupt_detached(&transaction, &objects, owner, 20)?;
         interrupt_detached(&transaction, &objects, owner, 21)?;
@@ -623,18 +598,11 @@ mod tests {
             .context("missing interrupted result")?;
         assert_eq!(result.state, CheckState::Interrupted);
         assert_eq!(result.completed_at_ms, Some(20));
-        assert_eq!(result.commands[0].state, CheckState::Passed);
+        assert_eq!(result.commands[0].state, CheckState::Failed);
         assert_eq!(result.commands[0].completed_at_ms, Some(11));
+        assert_eq!(result.commands[0].exit_code, Some(1));
         assert_eq!(result.commands[1].state, CheckState::Interrupted);
         assert_eq!(result.commands[1].completed_at_ms, Some(20));
-        let cases = &result.commands[1]
-            .result
-            .as_ref()
-            .and_then(AdapterResult::tests)
-            .context("saved cases")?
-            .cases;
-        assert_eq!(cases[0].status, Some(CaseStatus::Passed));
-        assert_eq!(cases[1].status, None);
         assert_eq!(saved.exit_code, Some(1));
         assert_eq!(saved.collected_at_ms, Some(11));
         assert!(
@@ -715,7 +683,7 @@ mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v110.sql"))?;
+        connection.execute_batch(include_str!("../schema_v111.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                  id, workspace_path, name, session_type, provider, settings, deleted,

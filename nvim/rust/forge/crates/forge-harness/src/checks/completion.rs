@@ -6,7 +6,7 @@ use forge_provider_api::forge::{
 };
 
 /// Identify a selected command whose collected failure can be reported before the run ends.
-pub(crate) fn has_reportable_failure(command: &super::CommandCheck) -> bool {
+pub(crate) fn has_reportable_failure<Context>(command: &super::CommandCheck<Context>) -> bool {
     command.selected
         && command.completed_at_ms.is_some()
         && matches!(
@@ -17,14 +17,6 @@ pub(crate) fn has_reportable_failure(command: &super::CommandCheck) -> bool {
                 | CheckState::ExecutionError
                 | CheckState::Stale
         )
-}
-
-/// Get the check definition named by the collected command.
-pub(crate) fn definition_id(command: &super::CommandCheck) -> &str {
-    command
-        .context
-        .as_ref()
-        .map_or(&command.id, |context| &context.definition_id)
 }
 
 /// Address the complete result message associated with the run.

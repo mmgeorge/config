@@ -259,7 +259,6 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
         version_directory(root.path(), crate::storage::state::VERSION).join("session/checks");
     let baseline = store.objects.put(b"check applicability capture")?;
     let capture = store.objects.put(b"session check input snapshot")?;
-    let log = store.objects.put(b"reused check output")?;
     let orphan = store
         .objects
         .path(&store.objects.put(b"unreferenced content")?)?;
@@ -271,7 +270,7 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
 
     let mut run = check_run("session-run", TimelineOwner::session(&session.id), &capture);
     run.commands
-        .push(command(&capture, store.objects.path(&log)?)?);
+        .push(command(&capture, PathBuf::from("unused"))?);
     let run_directory = check_root.join(&run.id);
     fs::create_dir_all(&run_directory)?;
     fs::write(
@@ -292,7 +291,6 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
         store.objects.get(&capture)?,
         b"session check input snapshot"
     );
-    assert_eq!(store.objects.get(&log)?, b"reused check output");
     assert!(!orphan.try_exists()?);
     Ok(())
 }

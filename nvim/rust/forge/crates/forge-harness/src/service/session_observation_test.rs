@@ -875,7 +875,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     let saved = store.load_exchange(&exchange_id)?.unwrap();
     let tool = saved.tools().next().unwrap().1;
     assert_eq!(tool.state(), crate::turn::ToolState::Interrupted);
-    assert_eq!(tool.output, "BEGIN\nSTOPPED\n");
+    assert!(tool.output.is_empty());
     assert_eq!(saved.state(), crate::exchange::ExchangeState::Cancelled);
     reader.abort();
     assert!(!store.session_owner_live(&session_id)?);
@@ -1357,17 +1357,22 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
         .find(|(_, tool)| tool.title == "terminal-b")
         .context("surviving terminal")?
         .1;
-    assert_eq!(survivor.output, "BEGIN\nLATE\n");
-    let database = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
-    let pinned: i64 = database.query_row(
-        "SELECT completion_output_end_byte FROM tool_call WHERE exchange_id = ?1 AND item_id = 'terminal-a'",
-        [first.exchange_id.as_str()], |row| row.get(0),
-    )?;
-    assert_eq!(pinned, 6);
-    let survivor_pinned: i64 = database.query_row(
-        "SELECT completion_output_end_byte FROM tool_call WHERE exchange_id = ?1 AND item_id = 'terminal-b'",
-        [first.exchange_id.as_str()], |row| row.get(0),
-    )?;
-    assert_eq!(survivor_pinned, 11);
+    assert!(survivor.output.is_empty());
+    let live_output = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            {
+                let presentation = fixture.controller.presentation.lock().unwrap();
+                if let Some(exchange) = presentation.resident_exchange(first.exchange_id.as_str())
+                    && let Some((_, tool)) = exchange.tools().find(|(_, tool)| {
+                        tool.title == "terminal-b" && tool.state() == crate::turn::ToolState::Completed
+                    })
+                {
+                    break tool.output.clone();
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.context("late terminal completion did not reach its resident owner")?;
+    assert_eq!(live_output, "BEGIN\nLATE\n");
     fixture.finish().await
 }

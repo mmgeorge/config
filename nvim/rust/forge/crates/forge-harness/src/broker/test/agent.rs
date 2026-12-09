@@ -2080,9 +2080,9 @@ async fn root_failure_settles_unfinished_children_before_finalizing() -> Result<
     Ok(())
 }
 
-/// Recover child results before the parent checkpoint, then deliver them on fresh work.
+/// Recover child results before closing the interrupted parent, then deliver them on fresh work.
 #[tokio::test]
-async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
+async fn recovery_settles_children_before_closing_parent() -> Result<()> {
     let repository = super::git_repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
@@ -2114,7 +2114,6 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
 
     let mut restarted = planning_question_broker(repository.path(), data.path(), false);
     assert_eq!(restarted.session.id, session_id);
-    restarted.settle_recovered_finalization().await?;
     let tasks = restarted.store.list_agent_task(&session_id)?;
     assert_eq!(tasks.len(), 2);
     for task in &tasks {
@@ -2126,7 +2125,8 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
         .load_exchange(&parent.id)?
         .context("detached parent missing")?;
     assert_eq!(recovered.state(), ExchangeState::Interrupted);
-    assert!(recovered.checkpoint_after.is_some());
+    assert!(recovered.checkpoint_before.is_some());
+    assert!(recovered.checkpoint_after.is_none());
     assert!(restarted.pending_child_result_input(&parent.id)?.is_none());
     let queued_reports = restarted
         .pending_child_reports(&parent.id)?
@@ -3482,17 +3482,45 @@ async fn managed_child_content_publishes_item_patches() -> Result<()> {
     let turn = retained
         .turn_by_address(&address)
         .context("child turn missing")?;
-    assert_eq!(turn.usage().and_then(|usage| usage.output), Some(37));
+    assert_eq!(turn.usage().and_then(|usage| usage.output), None);
     assert_eq!(
         turn.provider_message(&ItemId::new("prose")?)
             .context("child message missing")?
             .text(),
-        "prefix suffix after backlog"
+        ""
     );
     assert_eq!(
         retained
             .tool(turn.id(), &ItemId::new("tool")?)
-            .context("child tool missing")?
+            .context("saved child tool missing")?
+            .output
+            .as_ref(),
+        ""
+    );
+    let presentation = broker
+        .presentation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+    let resident = presentation
+        .resident_exchange(task_id)
+        .context("resident child exchange missing")?;
+    let resident_turn = resident
+        .turn_by_address(&address)
+        .context("resident child turn missing")?;
+    assert_eq!(
+        resident_turn.usage().and_then(|usage| usage.output),
+        Some(37)
+    );
+    assert_eq!(
+        resident_turn.provider_message(&ItemId::new("prose")?)
+            .context("resident child message missing")?
+            .text(),
+        "prefix suffix after backlog"
+    );
+    assert_eq!(
+        resident
+            .tool(resident_turn.id(), &ItemId::new("tool")?)
+            .context("resident child tool missing")?
             .output
             .as_ref(),
         "bytes λ"

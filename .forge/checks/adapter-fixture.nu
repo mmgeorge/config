@@ -112,7 +112,7 @@ def main [mode: string = 'passed'] {
     return
   }
   if $request.op in ['typecheck' 'lint' 'build'] {
-    $request | to json | save ($request.events | path dirname | path join 'request.json')
+    print $"request: ($request | to json --raw)"
     emit $request.events {event: 'plan', targets: ['fixture']}
     emit $request.events {event: 'output', text: 'diagnostic protocol output'}
     let severity = if $mode == 'diagnostic_warning' { 'warning' } else { 'error' }
@@ -123,7 +123,7 @@ def main [mode: string = 'passed'] {
     return
   }
   if $request.op == 'format_check' {
-    $request | to json | save ($request.events | path dirname | path join 'request.json')
+    print $"request: ($request | to json --raw)"
     emit $request.events {event: 'plan', widened: 'fixture checks all owned files'}
     emit $request.events {event: 'output', text: 'format protocol output'}
     if $mode not-in ['format_clean' 'format_unsupported' 'format_policy'] {
@@ -165,11 +165,11 @@ def main [mode: string = 'passed'] {
   }
   if $mode == 'hold' {
     emit $request.events {event: 'started', id: 'waiting'}
-    let directory = $request.events | path dirname
-    let child_ready = $directory | path join 'child.json'
+    let directory = $request.workspace | str replace '\\?\' '' | path dirname
+    let child_ready = $directory | path join 'adapter-child.json'
     let child = job spawn { ^$nu.current-exe --no-config-file $fixture_script child $child_ready | ignore }
     while not ($child_ready | path exists) { sleep 5ms }
-    let ready = $directory | path join 'ready.json'
+    let ready = $directory | path join 'adapter-ready.json'
     {parent_pid: $nu.pid, child_pid: (open $child_ready | get pid)} | to json --raw | save ($ready + '.tmp')
     mv ($ready + '.tmp') $ready
     loop { sleep 100ms }

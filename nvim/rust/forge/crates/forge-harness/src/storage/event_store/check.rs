@@ -10,7 +10,7 @@ mod runtime;
 pub(super) use runtime::visit_record_artifacts;
 
 const INVOCATION: &str = "invocation";
-const PROGRESS: &str = "progress";
+const FINDING: &str = "finding";
 
 /// Address one execution of a saved check under its owning exchange.
 ///

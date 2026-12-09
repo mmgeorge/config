@@ -160,8 +160,8 @@ pub(super) struct NoticeRowWrite<'notice> {
     pub(super) display_at_ms: i64,
     /// User-visible heading.
     pub(super) heading: &'notice str,
-    /// Optional body range with chunks committed by the owning transaction.
-    pub(super) body: Option<&'notice NoticeBody>,
+    /// Optional saved body and its stable display address.
+    pub(super) body: Option<(&'notice NoticeBody, &'notice str)>,
     /// Display kind and historical action data.
     pub(super) kind: NoticeKind,
 }
@@ -192,7 +192,7 @@ pub(super) fn record_approval_timeout(
         stream_id: key.clone(),
         end_byte: u64::try_from(detail.len())?,
     };
-    let (_, inserted) = write_row(
+    write_row(
         connection,
         NoticeRowWrite {
             owner,
@@ -200,13 +200,10 @@ pub(super) fn record_approval_timeout(
             detail_json: None,
             display_at_ms,
             heading,
-            body: (!detail.is_empty()).then_some(&body),
+            body: (!detail.is_empty()).then_some((&body, detail)),
             kind: NoticeKind::Status(StatusNotice::ApprovalTimeout),
         },
     )?;
-    if inserted && !detail.is_empty() {
-        super::content::append_prepared(connection, &body.stream_id, 0, 0, detail)?;
-    }
     Ok(())
 }
 
@@ -235,21 +232,22 @@ fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<(i64
         ),
     };
     let kind = notice.kind.columns();
-    let stream = notice.body.map(|body| body.stream_id.as_str());
+    let stream = notice.body.map(|(body, _)| body.stream_id.as_str());
     let end_byte = notice
         .body
-        .map(|body| i64::try_from(body.end_byte))
+        .map(|(body, _)| i64::try_from(body.end_byte))
         .transpose()?;
+    let body = notice.body.map(|(_, text)| text);
     let inserted = connection.query_row(
         "INSERT INTO notice (
             session_id, exchange_id, turn_id, display_at_ms, kind, heading, body_stream_id,
-            body_end_byte, path, plan_id, plan_revision, artifact_id, item_id, detail_json, tool_item_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            body_end_byte, path, plan_id, plan_revision, artifact_id, item_id, detail_json, tool_item_id, body_text
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(session_id, item_id) WHERE item_id IS NOT NULL DO NOTHING
          RETURNING id",
         params![session_id, exchange_id, turn_id, notice.display_at_ms, kind.code, notice.heading,
             stream, end_byte, kind.path, kind.plan_id, kind.plan_revision, kind.artifact_id,
-            notice.item_id, notice.detail_json, tool_item_id],
+            notice.item_id, notice.detail_json, tool_item_id, body],
         |row| row.get(0),
     ).optional()?;
     if let Some(id) = inserted {
@@ -272,7 +270,8 @@ fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<(i64
            AND turn_id IS ?3 AND (display_at_ms = ?4 OR (?5 = 0 AND ?3 IS NOT NULL)) AND kind = ?5
            AND (detail_json IS NOT NULL OR heading = ?6) AND body_stream_id IS ?7
            AND body_end_byte IS ?8 AND path IS ?9 AND plan_id IS ?10 AND plan_revision IS ?11
-           AND artifact_id IS ?12 AND detail_json IS ?14 AND tool_item_id IS ?15 RETURNING id",
+           AND artifact_id IS ?12 AND detail_json IS ?14 AND tool_item_id IS ?15
+           AND body_text IS ?16 RETURNING id",
             params![
                 session_id,
                 exchange_id,
@@ -288,7 +287,8 @@ fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<(i64
                 kind.artifact_id,
                 notice.item_id,
                 notice.detail_json,
-                tool_item_id
+                tool_item_id,
+                body,
             ],
             |row| row.get(0),
         )
@@ -601,13 +601,10 @@ fn write_task_row(
             detail_json: Some(&detail),
             display_at_ms: event.created_at_ms,
             heading: &heading,
-            body: body.as_ref(),
+            body: body.as_ref().zip(body_text),
             kind: NoticeKind::Status(kind),
         },
     )?;
-    if inserted && let Some((body, body_text)) = body.as_ref().zip(body_text) {
-        super::content::append_prepared(connection, &body.stream_id, 0, 0, body_text)?;
-    }
     Ok(inserted)
 }
 
@@ -974,7 +971,7 @@ mod tests {
         )]
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("schema_v110.sql"))?;
+        connection.execute_batch(include_str!("schema_v111.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)

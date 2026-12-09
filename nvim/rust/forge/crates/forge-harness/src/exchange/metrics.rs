@@ -1022,6 +1022,16 @@ impl ExchangeMetrics {
         self.accounting.usage()
     }
 
+    /// Iterate the accepted reports in stable admission order for a durability boundary.
+    pub(crate) fn usage_records(&self) -> impl Iterator<Item = (usize, &TurnAddress, &TurnUsageReport)> {
+        self.reports.iter().enumerate().map(|(position, sample)| (position, &sample.address, &sample.report))
+    }
+
+    /// Get the settled accounting breakdown for one addressed turn.
+    pub(crate) fn turn_usage_breakdown(&self, address: &TurnAddress) -> UsageBreakdown {
+        self.accounting.turn_breakdown(address).map(ledger::MeasurementTotal::reported)
+    }
+
     /// Read the canonical total for the turn whose evidence just changed.
     pub(crate) fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
         self.accounting.turn_usage(address)

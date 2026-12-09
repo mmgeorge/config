@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use crate::exchange::{Exchange, ThreadUsageBaseline, UsageMutation};
+use crate::exchange::{ThreadUsageBaseline, UsageMutation};
 use crate::provider::ScopeOwner;
 use forge_provider_api::{TurnAddress, TurnUsageReport};
 
@@ -105,26 +105,14 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        { self.save_event_settled_usage(session_id, address, report) }
-    }
-
-    /// Commit an accepted report at its original slot after the ordered writer prefix.
-    pub(crate) fn save_usage_report(
-        &mut self,
-        exchange: &Exchange,
-        mutation: &UsageMutation,
-        elapsed_ms: u64,
-    ) -> Result<()> {
-        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
-            return Err(failure.into());
-        }
-        { self.save_event_usage_report(exchange, mutation, elapsed_ms) }
+        self.save_event_settled_usage(session_id, address, report)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange::Exchange;
     use crate::session::SessionStore;
     use anyhow::Context;
     use forge_provider_api::usage::TokenUsage;
@@ -198,10 +186,17 @@ mod tests {
                 .metrics
                 .prepare_usage_report(&address, &report)?
                 .context("token report must add new accounting")?;
-            store.save_usage_report(&exchange, &mutation, exchange.metrics.observed_elapsed_ms)?;
+            assert!(exchange.project_usage(mutation, 5));
+            finish_indexed_usage_turn(
+                &mut store,
+                &mut exchange,
+                &address,
+                crate::turn::TurnOutcome::Interrupted,
+                36,
+            )?;
 
             let queued = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
-            super::super::test::seed_event_turn_request(&store, &queued.scope, 32)?;
+            super::super::test::seed_event_turn_request(&store, &queued.scope, 40)?;
         }
 
         let result = serde_json::to_value(store.session_token_spend("session")?.report())?;
@@ -271,12 +266,12 @@ mod tests {
         connection
             .authorizer(Some(|request: AuthContext<'_>| match request.action {
                 AuthAction::Read {
-                    table_name: "content_chunk" | "exchange_text" | "tool_call",
+                    table_name: "exchange_text" | "tool_call",
                     ..
                 }
                 | AuthAction::Read {
                     table_name: "exchange",
-                    column_name: "opening_stream_id",
+                    column_name: "opening_text",
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
             }))
@@ -432,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_commits_by_address_and_reopens_without_rewriting_history() -> Result<()> {
+    fn usage_stays_resident_until_settlement_and_reopens() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         let mut exchange = usage_exchange(&mut store, "usage")?;
@@ -462,7 +457,7 @@ mod tests {
                 .context("usage accepted")
         };
         let id = UsageReportId::new("first")?;
-        let first = observe(
+        observe(
             &mut exchange,
             TurnUsageReport::tokens(
                 id.clone(),
@@ -479,22 +474,20 @@ mod tests {
                 Some(37),
             )?,
         )?;
-        let amendment = observe(&mut exchange, TurnUsageReport::timing(id, 42, 7))?;
-        let error = store
-            .save_usage_report(&exchange, &amendment, exchange.metrics.observed_elapsed_ms)
-            .unwrap_err();
-        let missing_predecessor = { "durable predecessor" };
-        assert!(error.to_string().contains(missing_predecessor), "{error:#}");
-        store.save_usage_report(&exchange, &first, exchange.metrics.observed_elapsed_ms)?;
-        store.save_usage_report(&exchange, &amendment, exchange.metrics.observed_elapsed_ms)?;
-        let error = store
-            .save_usage_report(&exchange, &first, exchange.metrics.observed_elapsed_ms)
-            .unwrap_err();
-        let conflicting_predecessor = { "durable predecessor" };
-        assert!(
-            error.to_string().contains(conflicting_predecessor),
-            "{error:#}"
-        );
+        observe(&mut exchange, TurnUsageReport::timing(id, 42, 7))?;
+        let saved_before: String = store.connection().query_row(
+            "SELECT usage_reports_json FROM turn WHERE id = ?1",
+            [address.scope.turn_id.as_str()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(saved_before, "{}");
+        finish_indexed_usage_turn(
+            &mut store,
+            &mut exchange,
+            &address,
+            crate::turn::TurnOutcome::Interrupted,
+            65,
+        )?;
         drop(store);
 
         let reopened = SqliteStore::read_only(root.path())?;

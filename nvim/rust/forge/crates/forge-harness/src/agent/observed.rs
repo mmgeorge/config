@@ -219,7 +219,6 @@ impl ObservedAgent {
             .projected_json_eq(&replacement)
             .map_err(ObservedAgentError::Encoding)?
         {
-            current.output_store = replacement.output_store;
             current.metrics.user_wait_resume = replacement.metrics.user_wait_resume;
             return Ok(Some(false));
         }

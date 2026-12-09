@@ -1,8 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2_stream::{
-    Digest, Sha256,
-    digest::common::hazmat::{SerializableState, SerializedState},
-};
+use sha2_stream::{Digest, Sha256};
 use std::{
     fmt,
     ops::Deref,
@@ -48,24 +45,6 @@ impl ToolOutputText {
     pub(crate) fn digest(&self) -> &str {
         self.digest
             .get_or_init(|| hex::encode(self.hash.clone().finalize()))
-    }
-
-    /// Capture the bounded digest state needed to continue an archived stream.
-    pub(crate) fn hash_state(&self) -> Vec<u8> {
-        SerializableState::serialize(&self.hash).to_vec()
-    }
-
-    /// Extend the stored digest without hydrating the preceding chunks.
-    pub(crate) fn extend_digest(state: &[u8], text: &str) -> anyhow::Result<(Vec<u8>, String)> {
-        let encoded = SerializedState::<Sha256>::try_from(state)
-            .map_err(|_| anyhow::anyhow!("tool output has an invalid hash checkpoint length"))?;
-        let mut hash = <Sha256 as SerializableState>::deserialize(&encoded)
-            .map_err(|_| anyhow::anyhow!("tool output has an invalid hash checkpoint"))?;
-        hash.update(text.as_bytes());
-        Ok((
-            SerializableState::serialize(&hash).to_vec(),
-            hex::encode(hash.finalize()),
-        ))
     }
 
     pub(crate) fn characters(&self) -> usize {

@@ -82,9 +82,7 @@ impl SqliteStore {
                                                            interruption_cause, input_tokens, output_tokens)
                                                  ORDER BY id)
                          FROM turn WHERE exchange_id = work.id),
-                        (SELECT json_group_array(json_array(id, outcome, output_stream_id, output_end_byte,
-                                                           output_digest, completion_output_stream_id,
-                                                           completion_output_end_byte, file_changes_stream_id)
+                        (SELECT json_group_array(json_array(id, outcome, input_text, file_changes_json)
                                                  ORDER BY id)
                          FROM tool_call WHERE exchange_id = work.id),
                         (SELECT json_group_array(json_array(id, kind, stream_id, text_end_byte) ORDER BY id)
@@ -336,8 +334,8 @@ mod tests {
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
                VALUES (1, 2, 'codex', 2, 5, 14);
              INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title,
-                                    outcome, output_stream_id, output_end_byte)
-               VALUES ('session', 2, 1, 'tool', 6, 0, 'Command', 0, 'output', 3);",
+                                    outcome)
+               VALUES ('session', 2, 1, 'tool', 6, 0, 'Command', 0);",
         )?;
         for (id, owner) in [("kept-report", "1"), ("removed-report", "2")] {
             let input = pending_messages::PendingMessage::prepare_child_report(
@@ -354,7 +352,7 @@ mod tests {
         replacement.provider_checkpoint_id = Some("rewound".into());
         let prepared = store.prepare_rollback(&replacement, &roots)?;
         store.connection.execute(
-            "UPDATE tool_call SET output_end_byte = 5 WHERE exchange_id = 2 AND item_id = 'tool'",
+            "UPDATE tool_call SET input_text = 'changed arguments' WHERE exchange_id = 2 AND item_id = 'tool'",
             [],
         )?;
         let transaction = store.connection.transaction()?;

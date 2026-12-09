@@ -440,13 +440,6 @@ async fn usage_exchange(
             if let Some(start) = &observation.turn_start {
                 assert!(broker.store.save_native_turn_start(&exchange, start, &[])?);
             }
-            if let Some(usage) = &observation.usage {
-                broker.store.save_usage_report(
-                    &exchange,
-                    usage,
-                    exchange.metrics.observed_elapsed_ms,
-                )?;
-            }
         }
     }
     {

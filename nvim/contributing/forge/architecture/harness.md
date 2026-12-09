@@ -417,7 +417,7 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 ## Durable storage
 
-Version 110 stores history in `state/v110/state.sqlite3`. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
+Version 111 stores history in `state/v111/state.sqlite3`. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
 
 The resident session and exchange supply the previous state, addresses, and stream offsets for normal streaming, live projection, turn settlement, Stop, and ordinary close. The writer commits prepared keyed changes before the owner publishes them. Cold attach and detached settlement read owning rows. Saved display readers address local rows and their content ranges directly. A historical action that changes execution or history validates its authority through the owning workflow.
 
@@ -464,15 +464,12 @@ replacement can offer it again because the host had not committed the deletion.
 Live check results can still continue the resident exchange that requested them.
 [Check collection and delivery](project-checks.md#exchange-completion)
 
-The resident exchange computes usage from reports addressed to the owning turn
-and accounting position. The writer persists the reports on their turn rows
-and updates only the totals affected by each report. Historical usage views
-read the committed totals. An addressed report for an evicted owner reads the
-saved accounting inputs for its original exchange before updating the affected
-turns and summary.
-Native completion checks the ordered writer prefix and the durable owner
-before continuing. Provider observations commit their own changes before
-that point.
+The resident exchange applies usage reports under their original turn and
+accounting position. Turn settlement, Stop, and exchange close write the
+accepted reports and per-turn totals together. Historical usage views read
+those totals. An addressed correction for a settled exchange reconstructs the
+accounting from the saved reports and updates the affected turns and summary
+in one transaction.
 
 The history schema stores ordered turn rows with native addresses and timing
 under the exchange. Native start updates its admitted row and commits any
@@ -634,36 +631,21 @@ The publication preserves the current session status. First admissions and
 incompatible projections use timeline reconciliation to establish their
 source position or status.
 
-The history header holds the order of commentary tools. The tool table owns
-their projections, native execution evidence, and background lifetime
-certificates. The history encoder borrows the header and these references.
-After admission, a tool lifecycle transition can commit its tool row and the
-exchange's occupancy clock in one transaction without encoding the header.
-Tool rows record their occupancy membership. The clock row holds the exchange
-clock, interval totals, and active counts. Readers join these records with
-non-tool blockers and keep the newest elapsed coordinate from the tool clock
-and message streams.
-For a late append on the primary session, the indexed owner supplies the
-committed byte count, character count, and SHA-256 checkpoint. The writer
-revalidates the certificate and offset before committing new chunks and the
-summary. A late completion uses the same address and the native completion
-reducer. It waits for queued output before committing the final tool record
-and closing its occupancy interval. An identical completion replay leaves
-the original result in place. A contradictory completion returns an error.
-Late descriptor, title, input, and change observations use the same addressed
-tool record. They preserve its output and update its occupancy only while the
-original background execution is still running.
-An authoritative output replacement waits for queued appends, replaces only
-the addressed tool's chunks and digest, and resets that tool's append cursor.
-For a live root or managed child, the writer checks the accepted byte count and
-digest of the previous output and commits the exchange's elapsed time with the
-replacement. The original turn and tool still determine whether output is accepted.
-The retained transcript clears the parsed output prefix and redraws the tool's
-expanded body. File changes retain their structural projection so replacement can
-refresh the rendered diff.
-These records belong to disposable state version 95.
+The resident exchange and timeline own tool output and unfinished assistant
+text. They apply updates by the original turn and item address. Session
+release discards raw output, including bytes received from a background tool
+after its turn settles. Durable tool records hold identity, lifecycle and
+outcome, final arguments, and structured changes. Message completion saves
+the full body.
 
-`HistoryWriter` (`storage/writer.rs`) owns one write thread per state root. It runs queued commands in separate savepoints inside one transaction and commits the batch with one disk sync. A command receives the commit result before the owner publishes the next transcript revision. Message appends name the original turn and item and carry the prior byte offset, Unicode extent, and append sequence. Tool output carries the original tool key and accepted output frontier. The command updates the owning row and inserts the chunk together. A confirmed rollback restores the resident frontier and leaves the scope available for a retry. If the writer cannot establish the commit result, it fences that session scope until recovery. Other session scopes keep committing. WAL readers keep their own snapshots.
+`HistoryWriter` (`storage/writer.rs`) owns one write thread per state root. It
+runs queued commands in separate savepoints inside one transaction and commits
+the batch with one disk sync. Owners wait for a commit before publishing the
+durable transition. A confirmed rollback leaves that scope available for
+retry. If the commit result is uncertain, the writer fences the affected
+session until recovery and keeps serving other scopes. WAL readers keep their
+own snapshots.
+
 
 History owners can borrow the writer's store through `HistoryWriter::lease`. The writer hands the store to the calling thread in queue order and waits until the lease returns. The question controller takes a lease per operation. `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`. A thread holds at most one, so session deletion keeps its own connection when it runs another owner inside its transaction. `HistoryWriter::commit` joins the next batch and returns after that batch commits. `CommandJournal::append_core` sends diagnostic records to tracing. `HistoryReader::current` (`storage/reader.rs`) lends a standing read-only handle from the root's pool, which closes with the last writer handle. Other direct opens include the broker's session-long store, Background preparation, session deletion, and history clearing.
 
@@ -671,7 +653,7 @@ The reducer step runs off the runtime workers. `ForegroundRuntime::apply_update`
 
 Each live session owner holds an operating-system file lock for the controller's lifetime. The operating system releases the lock when the process exits, so recovery needs no heartbeat. Owner-checked saves stop a stale broker from overwriting its replacement. A lock collision returns structured lease metadata, and Neovim then offers Retry and Start New Session, plus Fork Session when the backend supports it. Deleting a session takes the lock and commits an intent before filesystem cleanup, and interrupted cleanup resumes at startup.
 
-Sessions and preferences decode at their current format versions. The version directory excludes incompatible history before domain decoding. Message and tool rows reference their text ranges in `content_chunk`, where `(stream_id, byte_offset)` addresses each immutable chunk. The owner waits for the range and the new chunk to commit before projecting streamed text. Observer connections are read-only, so explicit history inspection and rollback previews can run during a provider turn.
+Sessions and preferences decode at their current format versions. The version directory excludes incompatible history before domain decoding. Completed bodies live on their owning rows. Observer connections are read-only, so explicit history inspection and rollback previews can run during a provider turn.
 
 ## Input delivery
 
@@ -1056,9 +1038,9 @@ Typed provider cancellation enters the same collection path for root and managed
 
 Changing workflow mode interrupts the provider and pauses the exchange, which keeps its request, plan, goal, and initial checkpoint. Task controls collect running work through the same parking. The next admission closes a parked exchange, so a control that leaves no current task, such as Clear, closes it before releasing control. Collection whose provider turn already completed instead leaves the exchange finalizing, with its final checkpoint deferred to that next admission. When the control leaves no current task, the task command therefore runs a follow-up cancellation settlement (`TaskStage::SettlingFinalization`) that captures the checkpoint and finishes the exchange before the control reports completion; otherwise the transcript showed **Saving exchange** until unrelated input arrived. A configuration change or task control that fails after its collection parked the exchange schedules no continuation, so the exchange once kept its collection, and the label the collection then had, with nothing running until the next Ctrl-C. Its failure path records the command in `ExchangeDriver::failed_parking_command`, and once no turn, queued turn, command, or retained stop remains, `ExchangeDriver::failed_parking_release` has `HarnessBroker::owner_fail_parked_exchange` close the exchange as failed, stating that the change that stopped the turn failed. A closed exchange that never started a provider turn is cancelled rather than reported as completed work. A parked continuation in which the model produced nothing, such as one `/goal pause` stopped before its provider answered, is deleted rather than closed: `Exchange::is_output_free_continuation` admits only an `ExchangeOpening::TaskContinuation` with no nodes, tool calls, check runs, checklist, or host edits, and `HarnessBroker::close_parked_exchange` removes it, so the next prompt draws no continuation notice above an empty `Thought 0s` heading. An exchange that a user prompt or a task start (`/goal …`, `/plan …`) opened always stays, with its start row. A cleanup or checkpoint failure leaves the exchange finalizing and blocks new admission, and Ctrl-C, new prompts, and goal resume retry finalization first. Stop cancels queued child assignments before their execution slots are released. A later exchange can assign new work to those child conversations. Normal completion waits while children run, cancellation collects them through its control transition, and failure settlement interrupts the failed exchange's children and services their completions.
 
-On attach, the replacement host acquires the session and child leases and loads unfinished exchanges by their owners. It settles children before their parents and preserves finished turn outcomes and native boundaries. A recorded Stop keeps the exchange's cancellation cause. An existing close intent retains its outcome, and an unfinished exchange without a Stop or close intent closes as interrupted. Retained timing excludes the interval when no host owned the exchange.
+On attach, the replacement host acquires session and child leases and settles unfinished work under its original exchange IDs, children first. Finished turns keep their outcomes and native boundaries. A recorded Stop keeps the cancellation cause. An existing close intent keeps its outcome. Remaining work closes as interrupted, and the owner pauses the task. Recovery uses recorded timing and excludes the interval when no host owned the exchange.
 
-A detached exchange with a workspace baseline keeps its close intent across the filesystem operation. Before publishing the reopened session, the broker captures the closing checkpoint and commits it with the saved exchange's summary and outcome under the original exchange ID. A capture or commit failure returns its cause and leaves the intent available to the next owner. The next prompt or task resume opens a fresh exchange. When the host exits, Lua shows a reconnect error over the retained transcript, and reopening Harness reconnects.
+The replacement host keeps committed checkpoints. An exchange whose owner exited before it committed a closing checkpoint has no workspace comparison. A workspace rollback reports the missing checkpoint if its range includes that exchange. The next prompt or task resume opens a fresh exchange. When the host exits, Lua shows a reconnect error over the retained transcript, and reopening Harness reconnects.
 
 ## Tasks and recovery
 

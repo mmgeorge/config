@@ -78,7 +78,9 @@ editor commands. `/config` → **Tools** → **Session history** toggles all sev
 history tools. Configuration inspection and the `forge-sessions` skill remain
 available when history is off. Session-specific reads default to the current
 session. Unfiltered listing/search considers all accessible sessions.
-`harness_session_tool` includes the recorded failure diagnostic when one is available, even if the tool produced no output.
+`harness_session_tool` includes the recorded failure diagnostic when one is available.
+Raw tool output remains available from the live session. Reopened history
+shows the tool outcome and structured file changes.
 `harness_session_exchange_list` lists only the current conversation: exchanges an
 `/undo` removed are left out, and a direct read or a search result marks such an
 exchange `history: rolled_back`. A task's opening, such as `Goal started: …`, has
@@ -95,8 +97,8 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-The v110 host opens only `state/v110/`. v109 sessions, transcripts, and plans remain
-in `state/v109/`, which editors still running the v109 host can continue to use.
+The v111 host opens only `state/v111/`. v110 sessions, transcripts, and plans remain
+in `state/v110/`, which editors still running the v110 host can continue to use.
 `:ForgeHistoryClear` is optional and deletes history in unlocked versions.
 Persistent preferences and permissions stay outside the versioned store.
 
@@ -874,6 +876,8 @@ File Undo restores the recorded working-tree versions. It does not roll back sta
 and staging or unstaging unchanged bytes does not count as an edit. A staged-only
 file restored from its Git blob can use Git's line endings instead of its previous
 working-tree line endings.
+If the host exits before saving a closing checkpoint, Edits and File Undo report
+the missing checkpoint. You can resume the session with a new exchange.
 The raw diff opens in a separate read-only tab when the transcript window is
 protected. Press `q` in that diff to return to the transcript.
 
@@ -1161,7 +1165,9 @@ schema estimates appear on the server row with a blank Share. Antigravity
 lists the selections Forge applied to the conversation.
 
 Live tool groups show a folded count heading until you expand them. Individual
-tool output stays behind each tool's own expansion control.
+tool output stays behind each tool's own expansion control while its exchange
+is resident. In a standalone output window, press `E` to export its snapshot to
+a temporary file. Closing the output window removes the file.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
 The latest active commentary stays unfolded to expose that count. The
 "Considering initial steps" group can appear once before the first commentary.

@@ -1195,7 +1195,7 @@ impl CopilotEventDecoder {
                     diagnostic: ToolDiagnostic {
                         kind: super::error::tool_failure_kind(&event.data),
                         message: SanitizedMessage::new(if failure_message.is_some() {
-                            "See the error in the tool output"
+                            "Copilot reported a tool failure"
                         } else {
                             "Copilot reported failure without an error message"
                         })

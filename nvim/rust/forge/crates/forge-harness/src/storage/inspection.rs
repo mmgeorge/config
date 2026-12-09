@@ -64,21 +64,4 @@ impl SessionReader {
         )
     }
 
-    pub(crate) fn output(
-        &self,
-        session: &str,
-        exchange: &str,
-        turn: &str,
-        tool: &str,
-        visit: impl FnMut(&str) -> Result<()>,
-    ) -> Result<()> {
-        super::event_store::inspection::output(
-            &self.connection,
-            session,
-            exchange,
-            turn,
-            tool,
-            visit,
-        )
-    }
 }

@@ -408,6 +408,8 @@ impl SqliteStore {
                 exchange.finalization_error,
             ],
         )?;
+        super::super::checklist::commit_checklist(connection, exchange)?;
+        super::super::usage::commit_resident_usage(connection, exchange)?;
         super::super::exchange_summary::write_resident(connection, exchange)
     }
 }

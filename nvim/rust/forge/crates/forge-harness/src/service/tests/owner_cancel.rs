@@ -468,18 +468,12 @@ impl SlowCollectionFixture {
     /// Stop after the provider echoes the prompt and preserve that exact exchange.
     async fn stop_echoed_prompt(&self) -> Result<String> {
         // Turn accounting follows the completed user echo through the same invocation.
-        let store = SqliteStore::read_only(&self.controller.data_root)?;
         let exchange_id = loop {
-            let echoed = store
-                .list_exchange(self.controller.observer.session_id())?
-                .into_iter()
-                .find(|exchange| {
-                    exchange.turn.iter().any(|turn| {
-                        turn.usage()
-                            .is_some_and(|usage| usage.input == Some(ECHO_INPUT_TOKENS))
-                    })
-                })
-                .map(|exchange| exchange.id);
+            let echoed = self.controller.presentation.lock().unwrap().unfinished_exchange()
+                .filter(|exchange| exchange.turn.iter().any(|turn| {
+                    turn.usage().is_some_and(|usage| usage.input == Some(ECHO_INPUT_TOKENS))
+                }))
+                .map(|exchange| exchange.id.clone());
             if let Some(exchange_id) = echoed {
                 break exchange_id;
             }
@@ -748,7 +742,10 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
     let fixture = MockOwnerFixture::start("stop-opening").await?;
     let reasoning_only = activity != OpeningActivity::Commentary;
     fixture.submit("Keep this exchange")?;
-    super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1),
+    ).await.context("the first exchange did not settle")??;
     let control = fixture.control()?;
     let boundary = if activity == OpeningActivity::HeldWithSteer {
         let held = control
@@ -815,13 +812,18 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             &fixture.sink,
         )
         .await?;
-    control
-        .dispatch(&fixture.session, MockResponseCommand::Wait { id: boundary })
-        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        control.dispatch(&fixture.session, MockResponseCommand::Wait { id: boundary }),
+    ).await.context("the provider did not reach the opening barrier")??;
     if activity == OpeningActivity::HeldWithSteer {
-        while !fixture.controller.parent_input.is_active() {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !fixture.controller.parent_input.is_active() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("the held prompt did not activate its steering receiver")?;
         let file = fixture.root.path().join("opening-steer.txt");
         std::fs::write(&file, "Remember this file")?;
         let text = "Open [File #0]";
@@ -867,23 +869,21 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
     let target =
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(exchange) = fixture.exchanges()?.into_iter().find(|exchange| {
-                    exchange.input_message_id.as_deref() == Some("stopped-opening")
-                }) && (activity == OpeningActivity::HeldWithSteer
-                    || exchange
-                        .turn
-                        .iter()
-                        .flat_map(|turn| turn.messages())
-                        .any(|message| {
-                            message.kind()
-                                == if reasoning_only {
+                {
+                    let presentation = fixture.controller.presentation.lock().unwrap();
+                    if let Some(exchange) = presentation.unfinished_exchange()
+                        && exchange.input_message_id.as_deref() == Some("stopped-opening")
+                        && (activity == OpeningActivity::HeldWithSteer
+                            || exchange.turn.iter().flat_map(|turn| turn.messages()).any(|message| {
+                                message.kind() == if reasoning_only {
                                     crate::turn::MessageKind::ReasoningSummary
                                 } else {
                                     crate::turn::MessageKind::Assistant
                                 }
-                        }))
-                {
-                    return Ok::<_, anyhow::Error>(exchange.id);
+                            }))
+                    {
+                        return Ok::<_, anyhow::Error>(exchange.id.clone());
+                    }
                 }
                 tokio::task::yield_now().await;
             }
@@ -2781,8 +2781,8 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
     };
     use forge_buffer::identity::{DocumentId, ViewId};
     use forge_provider_api::{
-        AdapterActivity, AgentMessageRole, AgentMessageStart, ItemEvent, ItemId, ItemStart,
-        MessageClassification, MessageItemEvent,
+        AdapterActivity, AgentMessageRole, AgentMessageStart, ItemCompletion, ItemEvent, ItemId,
+        ItemStart, MessageClassification, MessageCompletion, MessageItemEvent, MessageOutcome,
     };
 
     let fixture = tempfile::tempdir()?;
@@ -2821,6 +2821,13 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
                         "Commentary before the reply",
                         MessageClassification::Known(AgentMessageRole::Commentary),
                     ),
+                ),
+                item(
+                    "streamed-commentary",
+                    ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
+                        text: "Commentary before the reply".to_owned().into(),
+                        outcome: MessageOutcome::Completed,
+                    })),
                 ),
                 item(
                     "streamed-reply",
@@ -2923,11 +2930,6 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
                 .flat_map(|turn| turn.messages())
                 .find(|message| message.text() == text)
                 .with_context(|| format!("history lost the message {text:?}"))?;
-            ensure!(
-                message.state() == crate::turn::MessageState::Interrupted,
-                "the stop left {text:?} {:?}",
-                message.state()
-            );
             let node = saved
                 .node_list
                 .iter()
@@ -2944,12 +2946,13 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
             Ok(saved.displays_node(node))
         };
         ensure!(
-            !shown("The reply starts and stops mid-wo")?,
-            "the stopped exchange still shows its interrupted reply"
+            saved.turn.iter().flat_map(|turn| turn.messages())
+                .all(|message| !message.text().contains("stops mid-wo")),
+            "the stopped exchange saved its interrupted reply"
         );
         ensure!(
             shown("Commentary before the reply")?,
-            "the stop hid interrupted commentary"
+            "the stop hid completed commentary"
         );
         let live = text()?;
         ensure!(

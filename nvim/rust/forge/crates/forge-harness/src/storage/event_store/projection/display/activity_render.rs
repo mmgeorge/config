@@ -10,7 +10,6 @@ use rusqlite::Connection;
 use crate::buffer::{
     identity::DisplayId,
     projection::{ProjectedEntry, TranscriptAction, compaction_heading_label, retained_row_action},
-    tool::ToolOutputView,
     transcript::TranscriptRenderer,
 };
 use crate::storage::event_store::activity::{
@@ -179,7 +178,7 @@ fn render_compaction_heading(
 }
 
 fn render_tool(
-    root: &Path,
+    _root: &Path,
     session_id: &str,
     exchange_id: &str,
     width: &WidthProfile,
@@ -211,21 +210,12 @@ fn render_tool(
         finished_at_ms,
     );
     call.command_shell.clone_from(&tool.command_shell);
-    let range = tool
-        .output
-        .as_ref()
-        .map(|range| {
-            Ok::<_, anyhow::Error>((range.stream_id.as_str(), u64::try_from(range.end_byte)?))
-        })
-        .transpose()?;
-    let output = ToolOutputView::pinned(root, row.id, range);
     let call_id = DisplayId::indexed(row.id);
     let mut rows = vec![ProjectedEntry::retained_tool(
         width,
         exchange_id,
         call_id,
         &call,
-        output,
         tool.outcome_diagnostic.clone(),
     )?];
     if let Some(changes) = &tool.file_changes
@@ -241,7 +231,7 @@ fn render_tool(
             exchange_id,
             call_id,
             summary,
-            crate::storage::IndexedFileChanges::saved_tool(session_id, &changes.stream_id),
+            crate::storage::IndexedFileChanges::saved_tool(session_id, row.id),
         )?);
     }
     Ok(rows)

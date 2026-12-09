@@ -91,16 +91,16 @@ pub(super) fn open(
     turn_restarted: bool,
 ) -> Result<i64> {
     validate(connection, compaction)?;
-    let facts = Facts::prepare(connection, scope, item_id, None, compaction)?;
+    let facts = Facts::prepare(scope, item_id, None, compaction)?;
     let (tokens_before, tokens_after) = facts.context_tokens.unzip();
     let changed = connection.execute(
         "INSERT INTO compaction (session_id, exchange_id, turn_id, item_id,
             provider_thread_id, provider_operation_id, display_at_ms, observed_at_ms,
             started_at_ms, completed_at_ms, state, manual, turn_restarted, result_json, visible,
             context_tokens_before, context_tokens_after, provider_explanation,
-            detail_stream_id, detail_end_byte, summary_stream_id, summary_end_byte)
+            detail_stream_id, detail_end_byte, summary_stream_id, summary_end_byte, detail_text, summary_text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT(session_id, provider_thread_id, provider_operation_id) DO NOTHING",
         params![
             scope.session_id,
@@ -120,10 +120,12 @@ pub(super) fn open(
             tokens_before,
             tokens_after,
             facts.provider_explanation,
-            facts.detail.as_ref().map(|range| &range.stream_id),
-            facts.detail.as_ref().map(|range| range.end_byte),
-            facts.summary.as_ref().map(|range| &range.stream_id),
-            facts.summary.as_ref().map(|range| range.end_byte),
+            facts.detail.as_ref().map(|body| &body.0.stream_id),
+            facts.detail.as_ref().map(|body| body.0.end_byte),
+            facts.summary.as_ref().map(|body| &body.0.stream_id),
+            facts.summary.as_ref().map(|body| body.0.end_byte),
+            facts.detail.as_ref().map(|body| &body.1),
+            facts.summary.as_ref().map(|body| &body.1),
         ],
     )?;
     ensure!(changed == 1, ExistingCompactionOwner);
@@ -148,7 +150,7 @@ pub(super) fn update(
         return Ok(());
     }
     let stream_key = format!("{}:{}", compaction.thread_id, compaction.id);
-    let facts = Facts::prepare(connection, scope, &stream_key, Some(previous), compaction)?;
+    let facts = Facts::prepare(scope, &stream_key, Some(previous), compaction)?;
     let (tokens_before, tokens_after) = facts.context_tokens.unzip();
     let changed = connection.execute(
         "UPDATE compaction SET observed_at_ms = MAX(observed_at_ms, ?5), started_at_ms = ?6,
@@ -156,7 +158,8 @@ pub(super) fn update(
             result_json = ?11, visible = ?12, context_tokens_before = ?13, context_tokens_after = ?14,
             provider_explanation = ?15, detail_stream_id = ?16, detail_end_byte = ?17,
             summary_stream_id = COALESCE(summary_stream_id, ?18),
-            summary_end_byte = COALESCE(summary_end_byte, ?19)
+            summary_end_byte = COALESCE(summary_end_byte, ?19), detail_text = ?23,
+            summary_text = COALESCE(summary_text, ?24)
          WHERE session_id = ?1 AND exchange_id IS ?2 AND provider_thread_id = ?3
            AND provider_operation_id = ?4 AND state = ?20
            AND started_at_ms IS ?21 AND completed_at_ms IS ?22",
@@ -165,11 +168,13 @@ pub(super) fn update(
             compaction.id, observed_at_ms, compaction.started_at_ms, compaction.completed_at_ms,
             StateCode(compaction.state), compaction.manual, turn_restarted, facts.result_json,
             facts.visible, tokens_before, tokens_after, facts.provider_explanation,
-            facts.detail.as_ref().map(|range| &range.stream_id),
-            facts.detail.as_ref().map(|range| range.end_byte),
-            facts.summary.as_ref().map(|range| &range.stream_id),
-            facts.summary.as_ref().map(|range| range.end_byte),
+            facts.detail.as_ref().map(|body| &body.0.stream_id),
+            facts.detail.as_ref().map(|body| body.0.end_byte),
+            facts.summary.as_ref().map(|body| &body.0.stream_id),
+            facts.summary.as_ref().map(|body| body.0.end_byte),
             StateCode(previous.state), previous.started_at_ms, previous.completed_at_ms,
+            facts.detail.as_ref().map(|body| &body.1),
+            facts.summary.as_ref().map(|body| &body.1),
         ],
     )?;
     ensure!(
@@ -184,13 +189,12 @@ struct Facts {
     visible: bool,
     context_tokens: Option<(u64, u64)>,
     provider_explanation: Option<String>,
-    detail: Option<StreamRange>,
-    summary: Option<StreamRange>,
+    detail: Option<(StreamRange, String)>,
+    summary: Option<(StreamRange, String)>,
 }
 
 impl Facts {
     fn prepare(
-        connection: &Connection,
         scope: Scope<'_>,
         stream_key: &str,
         previous: Option<&Compaction>,
@@ -202,7 +206,7 @@ impl Facts {
             .and_then(|previous| previous.result.summary_content.as_ref())
             .is_none()
         {
-            retain_text(connection, scope.session_id, stream_key, "summary", summary)?
+            retain_text(scope.session_id, stream_key, "summary", summary)
         } else {
             None
         };
@@ -220,42 +224,34 @@ impl Facts {
                 .as_ref()
                 .map(ToString::to_string),
             detail: retain_text(
-                connection,
                 scope.session_id,
                 stream_key,
                 "detail",
                 compaction_detail(compaction),
-            )?,
+            ),
             summary,
         })
     }
 }
 
 fn retain_text(
-    connection: &Connection,
     session_id: &str,
     item_id: &str,
     role: &str,
     text: Option<String>,
-) -> Result<Option<StreamRange>> {
-    let Some(text) = text else {
-        return Ok(None);
-    };
+) -> Option<(StreamRange, String)> {
+    let text = text?;
     let stream_id = format!(
         "compaction-{role}:{session_id}:{item_id}:{}",
         crate::plan::digest(text.as_bytes()),
     );
-    if !text.is_empty() {
-        connection.execute(
-            "INSERT INTO content_chunk (stream_id, byte_offset, character_offset, bytes)
-             VALUES (?1, 0, 0, ?2) ON CONFLICT(stream_id, byte_offset) DO NOTHING",
-            params![stream_id, text.as_bytes()],
-        )?;
-    }
-    Ok(Some(StreamRange {
-        stream_id,
-        end_byte: text.len(),
-    }))
+    Some((
+        StreamRange {
+            stream_id,
+            end_byte: text.len(),
+        },
+        text,
+    ))
 }
 
 fn validate(connection: &Connection, compaction: &Compaction) -> Result<()> {

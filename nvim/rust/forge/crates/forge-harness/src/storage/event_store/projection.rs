@@ -256,6 +256,7 @@ impl SqliteStore {
     }
 
     /// Materialize a selected saved scope with the current token display preference.
+    #[cfg(test)]
     pub(crate) fn indexed_transcript_expansion_with_usage(
         &self,
         session_id: &str,
@@ -263,6 +264,21 @@ impl SqliteStore {
         width: &WidthProfile,
         expanded: &HashSet<FoldId>,
         show_token_usage: bool,
+    ) -> Result<Option<ProjectedEntry>> {
+        self.indexed_transcript_expansion_with_checks(
+            session_id, exchange_id, width, expanded, show_token_usage, None,
+        )
+    }
+
+    /// Materialize saved facts with optional raw output from the live check owner.
+    pub(crate) fn indexed_transcript_expansion_with_checks(
+        &self,
+        session_id: &str,
+        exchange_id: &str,
+        width: &WidthProfile,
+        expanded: &HashSet<FoldId>,
+        show_token_usage: bool,
+        checks: Option<&crate::checks::ResidentCheckRuns>,
     ) -> Result<Option<ProjectedEntry>> {
         let exchange_id = exchange_id
             .parse::<i64>()
@@ -281,6 +297,7 @@ impl SqliteStore {
                 },
                 exchange_id,
                 expanded,
+                checks,
             )
         })
     }
@@ -321,26 +338,6 @@ impl SqliteStore {
             params![session_id, exchange_id, turn_id, address.item_id.as_str()],
             |row| row.get(0),
         ).optional()?)
-    }
-
-    /// Read a byte window from the stream pinned by an indexed tool output view.
-    pub(crate) fn indexed_tool_stream(
-        root: &Path,
-        stream_id: &str,
-        offset: u64,
-        limit: u64,
-    ) -> Result<(Vec<u8>, u64)> {
-        let connection = crate::storage::database::HistoryConnection::read_only(root)
-            .with_context(|| format!("read indexed tool output stream {stream_id}"))?;
-        let transaction = connection.unchecked_transaction()?;
-        let page = content::read_bytes(
-            &transaction,
-            stream_id,
-            usize::try_from(offset)?,
-            usize::try_from(limit)?,
-        )?;
-        transaction.commit()?;
-        Ok((page.content, u64::try_from(page.total)?))
     }
 
     /// Read saved entries through the same renderer used by the transcript.

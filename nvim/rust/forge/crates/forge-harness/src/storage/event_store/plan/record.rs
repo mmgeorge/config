@@ -136,7 +136,7 @@ mod tests {
     fn plan_metadata_round_trips_review_state_and_revisions() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v110.sql"))?;
+        connection.execute_batch(include_str!("../schema_v111.sql"))?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (

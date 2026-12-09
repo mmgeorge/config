@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use forge_buffer::{
@@ -51,7 +51,6 @@ impl OutputDocument {
                 more: false,
             });
         }
-        self.output.prepare_batch()?;
         let Some(batch) = self.output.next_batch(256, 65536)? else {
             self.complete = true;
             return Ok(OutputDelivery {
@@ -77,20 +76,12 @@ impl OutputDocument {
 
     pub fn export(
         &mut self,
-        directory: &Path,
         trace: std::sync::Arc<crate::trace::TraceStore>,
         session_id: &str,
     ) -> Result<PathBuf> {
-        ensure!(
-            directory.is_absolute(),
-            "tool export directory must be absolute"
-        );
         let export = match &mut self.export {
             Some(export) => export,
-            missing @ None => missing.insert(
-                self.output
-                    .export_saved_output(directory, trace, session_id)?,
-            ),
+            missing @ None => missing.insert(self.output.export_saved_output(trace, session_id)?),
         };
         Ok(export
             .path()
@@ -142,10 +133,10 @@ mod tests {
         );
         let directory = tempfile::tempdir()?;
         let path = document.export(
-            directory.path(),
             std::sync::Arc::new(crate::trace::TraceStore::open(directory.path())?),
             "output-test",
         )?;
+        assert!(!path.starts_with(directory.path()));
         assert_eq!(std::fs::read_to_string(&path)?, source);
         document.close()?;
         assert!(!path.exists());
@@ -153,22 +144,15 @@ mod tests {
     }
 
     #[test]
-    fn deferred_output_keeps_partial_utf8_rows_and_the_captured_end() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("tool.log");
-        let long_row = "a".repeat(65535 - "first\n\u{1b}[31m".len());
+    fn resident_output_snapshot_keeps_utf8_rows_and_the_captured_end() -> Result<()> {
+        let long_row = "a".repeat(65535);
         let saved = format!("first\n{long_row}\u{1b}[31mé\u{1b}[0m\nlast\n");
-        std::fs::write(&path, &saved)?;
-        let output = ToolOutputView::file(
-            crate::buffer::identity::DisplayId::test(),
-            path.clone(),
-            saved.len() as u64,
-        );
+        let mut output =
+            ToolOutputView::new(crate::buffer::identity::DisplayId::test(), &saved);
         let mut snapshot = output.complete_snapshot();
         snapshot.expand();
-        std::fs::write(&path, saved + "later output\n")?;
+        output.append("later output\n")?;
 
-        snapshot.prepare_batch()?;
         let first = snapshot
             .next_batch(256, 65536)?
             .context("first complete row")?;
@@ -176,7 +160,6 @@ mod tests {
         assert!(!first.complete);
         snapshot.accept_batch(&first)?;
 
-        snapshot.prepare_batch()?;
         let middle = snapshot
             .next_batch(1, 65536)?
             .context("completed long row")?;

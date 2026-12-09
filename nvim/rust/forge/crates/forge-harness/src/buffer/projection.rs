@@ -341,11 +341,9 @@ impl ProjectedEntry {
         heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
         let mut group = Self::retained_block(heading, width, false)?;
         group.retain_rows(rows);
-        for output in group.tool.values_mut() {
-            output.group.clone_from(&id);
-        }
         Self::retained_fold(&mut group.entry.block, 0, NodeKind::ToolGroup)?;
         refresh_retained_tool_labels(&mut group.entry.block, width, |id| group.tool.get(&id))?;
+        group.tool.clear();
         Ok(group)
     }
 
@@ -421,34 +419,17 @@ impl ProjectedEntry {
         exchange_id: &str,
         call_id: super::identity::DisplayId,
         call: &crate::turn::ToolCall,
-        mut output: ToolOutputView,
         outcome: Option<String>,
     ) -> Result<Self> {
         let id = format!("{call_id}:tool");
-        let target = TargetId(id.clone());
         let instant = crate::turn::ToolInstant::wall(0);
         let renderer = TranscriptRenderer::new(width)?;
         let mut heading = renderer.tool_header(
             BlockId(id.clone()),
-            target.clone(),
+            TargetId(id.clone()),
             super::transcript::ToolHeading::of(call, instant, false),
         )?;
-        let preview = BlockId(format!("{call_id}:preview"));
-        let hidden = BlockId(format!("{call_id}:hidden"));
-        heading.metadata.fold.push(FoldRange {
-            id: FoldId(id.clone()),
-            start: TextPosition { row: 0, column: 0 },
-            end: BlockAnchor {
-                block: hidden.clone(),
-                position: TextPosition { row: 0, column: 0 },
-            },
-            closed: true,
-            heading_start: None,
-            collapsed_suffix: None,
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-        });
+        heading.metadata.target.clear();
         let mut node = NodeState::new(FoldId(id), NodeKind::Tool, NodeDisplay::Heading);
         node.lifecycle = if call.state() == crate::turn::ToolState::Running {
             NodeLifecycle::Live
@@ -457,29 +438,16 @@ impl ProjectedEntry {
         };
         heading.metadata.node = Some(node);
         heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
-        TranscriptRenderer::fold_marker(&mut heading);
         let mut entry = Self::retained_block(heading, width, false)?;
-        for id in [preview, hidden] {
-            entry.entry.block.push(BufferBlock {
-                id,
-                text: Default::default(),
-                metadata: Default::default(),
-            });
+        if let Some(outcome) = outcome.as_deref().or_else(|| {
+            (call.state() == crate::turn::ToolState::Denied).then_some("Permission denied")
+        }) {
+            let outcome = renderer.literal(BlockId(format!("{call_id}:outcome")), outcome, 3)?;
+            entry.retain_rows([Self::retained_block(outcome, width, false)?]);
         }
-        super::nodes::link(&mut entry.entry.block);
-        let outcome = if call.state() == crate::turn::ToolState::Denied {
-            output =
-                ToolOutputView::new(call_id, outcome.as_deref().unwrap_or("Permission denied"));
-            None
-        } else {
-            outcome
-        };
-        output.heading(call, instant);
-        output.conclude(outcome, None);
-        entry
-            .action
-            .insert(target, TranscriptAction::Tool { call_id });
-        entry.tool.insert(call_id, output);
+        let mut heading_source = ToolOutputView::new(call_id, "");
+        heading_source.heading(call, instant);
+        entry.tool.insert(call_id, heading_source);
         Ok(entry)
     }
 
@@ -623,7 +591,6 @@ pub(super) enum FirstToolGroup<'section, 'tool> {
 
 struct TimelineRenderer<'profile> {
     excerpts: &'profile super::source_excerpt::ExcerptCache,
-    retained_check_root: Option<&'profile std::path::Path>,
     workspace_error: Option<String>,
     display: super::identity::DisplayProjection<'profile>,
     width: LayoutWidth<'profile>,
@@ -766,7 +733,6 @@ pub enum ProjectionSource<'source> {
         exchange_id: &'source str,
         identity: &'source str,
         runs: &'source [crate::checks::CheckRun],
-        history_root: &'source std::path::Path,
     },
 }
 
@@ -1623,7 +1589,6 @@ pub(super) fn tool_append_blocks(
     let excerpts = super::source_excerpt::ExcerptCache::default();
     let profile = heading_width(width, previous);
     let mut renderer = TimelineRenderer {
-        retained_check_root: None,
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),
@@ -1724,7 +1689,6 @@ pub(super) fn first_tool_group(
     }
     let excerpts = super::source_excerpt::ExcerptCache::default();
     let mut renderer = TimelineRenderer {
-        retained_check_root: None,
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),
@@ -1869,7 +1833,6 @@ pub(crate) fn retained_checklist_blocks(
     let excerpts = super::source_excerpt::ExcerptCache::default();
     let mut display = super::identity::DisplayRegistry::default();
     let mut renderer = TimelineRenderer {
-        retained_check_root: None,
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(section.to_owned()),
@@ -1970,7 +1933,6 @@ fn render_message(
     let content_width = LayoutWidth::from(width).inset(indent.saturating_sub(2));
     let mut display = crate::buffer::identity::DisplayRegistry::default();
     let mut renderer = TimelineRenderer {
-        retained_check_root: None,
         excerpts,
         workspace_error: None,
         display: display.project(id.0.clone()),
@@ -2036,7 +1998,6 @@ pub(super) fn project_with_options(
     display: &mut crate::buffer::identity::DisplayRegistry,
 ) -> Result<ProjectedEntry> {
     let mut projection = TimelineRenderer {
-        retained_check_root: None,
         excerpts: options.excerpts,
         workspace_error: None,
         display: display.project(entry.id()),
@@ -2115,10 +2076,8 @@ pub(super) fn project_with_options(
         ProjectionSource::RetainedCheckGroup {
             identity,
             runs,
-            history_root,
             ..
         } => {
-            projection.retained_check_root = Some(history_root);
             projection.check_group(identity, runs.iter())?;
         }
     }
@@ -4281,8 +4240,7 @@ impl<'profile> TimelineRenderer<'profile> {
         for call in calls {
             let start = self.block.len();
             let operation = BlockId(format!("{}:operation:changes", call.id));
-            if section.exchange.output_store.is_some()
-                && call.tool.state() != ToolState::Running
+            if call.tool.state() != ToolState::Running
                 && (call.tool.failed
                     || call.tool.state() != ToolState::Completed
                     || call.tool.change.is_empty())
@@ -4420,7 +4378,6 @@ impl<'profile> TimelineRenderer<'profile> {
         exchange: &Exchange,
         instant: crate::turn::ToolInstant,
     ) -> Result<(super::identity::DisplayId, bool)> {
-        let interaction = call.turn.id();
         let tool = call.tool;
         let display = self.display.tool(
             crate::turn::ToolAddress {
@@ -4435,17 +4392,6 @@ impl<'profile> TimelineRenderer<'profile> {
         let timed_out = super::tool_outcome::timed_out(exchange, call).is_some();
         let mut output = if tool.state() == crate::turn::ToolState::Denied {
             ToolOutputView::new(call_id, outcome.as_deref().unwrap_or("Permission denied"))
-        } else if let Some((root, object)) = exchange.output_store.as_ref().zip(
-            exchange
-                .archived_output
-                .get(&format!("{interaction}:{}", tool.id)),
-        ) {
-            let objects = crate::storage::objects::ObjectStore::open(root)?;
-            let path = objects.path(object)?;
-            let bytes = std::fs::metadata(&path)?.len();
-            ToolOutputView::file(call_id, path, bytes)
-        } else if let Some(root) = &exchange.output_store {
-            ToolOutputView::stored(call_id, root, &exchange.id, interaction, &tool.id)
         } else {
             ToolOutputView::from_stream(call_id, tool.output.clone())
         };
@@ -4478,7 +4424,6 @@ impl<'profile> TimelineRenderer<'profile> {
                 .get(&format!("{call_id}:tool"))
                 .copied()
                 .unwrap_or(super::tool::INITIAL_INLINE_BYTES);
-            output.load_prefix(limit)?;
             for chunk in 0..output.inline_prefix_chunks(limit)? {
                 let block = renderer.tool_body(&call_id, &output, expanded, chunk)?;
                 for target in &block.metadata.target {

@@ -13,7 +13,7 @@ use super::{
 pub(super) fn count(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<Option<usize>> {
     let mut statement = connection.prepare_cached(
         "SELECT file_paths_json FROM tool_call WHERE session_id = ?1 AND exchange_id = ?2
-         AND kind = ?3 AND outcome = ?4 AND file_changes_stream_id IS NOT NULL
+         AND kind = ?3 AND outcome = ?4 AND file_changes_json IS NOT NULL
          UNION ALL
          SELECT json_extract(details, '$.paths') FROM artifact_reference
          WHERE owner_kind = 'exchange' AND owner_id = ?5 AND role = 'host_file_change'",

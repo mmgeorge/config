@@ -5,8 +5,6 @@ use crate::provider::SessionId;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::content;
-
 /// Give an immutable prompt its SQLite identity and global recall order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PromptId(i64);
@@ -46,12 +44,9 @@ pub(crate) fn insert(
         |row| row.get(0),
     )?);
     let stream = stream_id(id);
-    if !draft.text.is_empty() {
-        content::append_prepared(transaction, &stream, 0, 0, &draft.text)?;
-    }
     transaction.execute(
-        "UPDATE prompt SET authored_stream_id = ?2, authored_text_end_byte = ?3 WHERE id = ?1",
-        params![id.get(), stream, i64::try_from(draft.text.len())?],
+        "UPDATE prompt SET authored_stream_id = ?2, authored_text_end_byte = ?3, authored_text = ?4 WHERE id = ?1",
+        params![id.get(), stream, i64::try_from(draft.text.len())?, draft.text],
     )?;
     let mut statement = transaction
         .prepare_cached("INSERT INTO attachment (prompt_id, ordinal, path) VALUES (?1, ?2, ?3)")?;
@@ -95,30 +90,11 @@ pub(super) fn recall(
 }
 
 fn read_draft(snapshot: &Connection, id: PromptId) -> Result<PromptDraft> {
-    let extent = snapshot.query_row(
-        "SELECT authored_stream_id, authored_text_end_byte FROM prompt WHERE id = ?1",
+    let text = snapshot.query_row(
+        "SELECT authored_text FROM prompt WHERE id = ?1",
         [id.get()],
-        read_extent,
+        |row| row.get(0),
     )?;
-    read_extent_draft(snapshot, id, extent)
-}
-
-fn read_extent(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, usize)> {
-    Ok((row.get(0)?, row.get(1)?))
-}
-
-fn read_extent_draft(
-    snapshot: &Connection,
-    id: PromptId,
-    (stream, end): (String, usize),
-) -> Result<PromptDraft> {
-    let text = if end == 0 {
-        String::new()
-    } else {
-        let bytes = content::read_bytes(snapshot, &stream, 0, end)?.content;
-        ensure!(bytes.len() == end, "authored prompt text is incomplete");
-        String::from_utf8(bytes)?
-    };
     let mut statement = snapshot
         .prepare_cached("SELECT path FROM attachment WHERE prompt_id = ?1 ORDER BY ordinal")?;
     let attachments = statement
@@ -141,7 +117,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v110.sql"))?;
+        connection.execute_batch(include_str!("schema_v111.sql"))?;
         let session_id = SessionId::from("session");
         let transaction = connection.transaction()?;
         transaction.execute(
@@ -194,7 +170,7 @@ mod tests {
     fn recall_walks_past_one_hundred_submissions_across_sessions() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v110.sql"))?;
+        connection.execute_batch(include_str!("schema_v111.sql"))?;
         let transaction = connection.transaction()?;
         let first = SessionId::from("first");
         let other = SessionId::from("other");

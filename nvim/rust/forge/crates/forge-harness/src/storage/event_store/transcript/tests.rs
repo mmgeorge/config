@@ -9,7 +9,6 @@ use crate::{
     exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition},
     storage::event_store::{
         activity::TextKind,
-        content,
         exchange_summary::record::CompletedExchangeSummary,
         schema,
         state_code::{OpeningKind, StateCode},
@@ -119,7 +118,7 @@ fn recap_uses_only_main_prompts_and_responses() -> Result<()> {
 
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
-            table_name: "session_event" | "notice" | "steer" | "tool_call",
+            table_name: "session_event",
             ..
         } => Authorization::Deny,
         _ => Authorization::Allow,
@@ -149,14 +148,15 @@ fn session_name_uses_only_saved_exchange_summaries() -> Result<()> {
         "Main prompt plus extra text",
         ExchangeState::Complete,
     )?;
-    content::append_prepared(&transaction, "answer", 0, 0, "Final answer plus extra text")?;
+    let turn_id = turn(&transaction, completed)?;
+    text(&transaction, completed, turn_id, "answer", "Final answer plus extra text", 3,
+         TextKind::EarlierAnswer)?;
     summary(
         &transaction,
         completed,
         "Main prompt".len(),
         Some(("answer", "Final answer".len())),
     )?;
-    let turn_id = turn(&transaction, completed)?;
     text(
         &transaction,
         completed,
@@ -205,7 +205,7 @@ fn session_name_uses_only_saved_exchange_summaries() -> Result<()> {
 
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
-            table_name: "session_event" | "exchange_text",
+            table_name: "session_event",
             ..
         } => Authorization::Deny,
         _ => Authorization::Allow,
@@ -241,14 +241,13 @@ fn exchange(
     prompt: &str,
     state: ExchangeState,
 ) -> Result<i64> {
-    content::append_prepared(connection, stream, 0, 0, prompt)?;
     let closed = (state == ExchangeState::Complete).then_some(4);
     Ok(connection.query_row(
         "INSERT INTO exchange (
              session_id, state, opening_kind, opened_at_ms, opening_stream_id, opening_text_end_byte,
-             closed_at_ms
-         ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6) RETURNING id",
-        params![session, StateCode(state), StateCode(OpeningKind::User), stream, prompt.len(), closed],
+             closed_at_ms, opening_text
+         ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7) RETURNING id",
+        params![session, StateCode(state), StateCode(OpeningKind::User), stream, prompt.len(), closed, prompt],
         |row| row.get(0),
     )?)
 }
@@ -271,12 +270,11 @@ fn text(
     timestamp: i64,
     kind: TextKind,
 ) -> Result<()> {
-    content::append_prepared(connection, stream, 0, 0, body)?;
     connection.execute(
         "INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id, display_at_ms,
              kind, content_json, pending_check_ids_json, state, finished_at_ms, stream_id,
-             text_end_byte, text_end_character, append_sequence)
-         VALUES (?1, ?2, ?3, ?3, ?4, ?5, 'null', '[]', 1, ?4, ?3, ?6, ?7, 0)",
+             text_end_byte, body)
+         VALUES (?1, ?2, ?3, ?3, ?4, ?5, 'null', '[]', 1, ?4, ?3, ?6, ?7)",
         params![
             exchange_id,
             turn_id,
@@ -284,7 +282,7 @@ fn text(
             timestamp,
             StateCode(kind),
             body.len(),
-            body.chars().count()
+            body,
         ],
     )?;
     Ok(())

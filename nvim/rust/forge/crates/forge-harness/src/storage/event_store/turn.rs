@@ -11,7 +11,7 @@ use crate::{
 };
 
 use super::{
-    admission::{read_id, row_id},
+    admission::row_id,
     notice::{self, NoticeOwner, StatusNotice},
 };
 
@@ -196,31 +196,6 @@ pub(super) fn presentation_id(connection: &Connection, owner: TurnOwner<'_>) -> 
         .optional()?;
     let ordinal = ordinal.context("tool turn has no acknowledged start")?;
     Ok(format!("{}:turn:{ordinal}", owner.exchange_id))
-}
-
-/// Resolve an ordinal renderer key to the local ID of its acknowledged turn.
-pub(super) fn request_id(
-    connection: &Connection,
-    exchange: &str,
-    turn: &str,
-) -> Result<Option<String>> {
-    let Some(ordinal) = turn
-        .strip_prefix(exchange)
-        .and_then(|key| key.strip_prefix(":turn:"))
-        .and_then(|ordinal| ordinal.parse::<i64>().ok())
-        .filter(|ordinal| *ordinal > 0)
-    else {
-        return Ok(Some(turn.to_owned()));
-    };
-    Ok(connection
-        .query_row(
-            "SELECT id FROM turn
-         WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL
-         ORDER BY id LIMIT 1 OFFSET ?2",
-            params![row_id(exchange)?, ordinal - 1],
-            |row| read_id(row, 0),
-        )
-        .optional()?)
 }
 
 impl TurnOwner<'_> {

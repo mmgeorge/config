@@ -488,11 +488,12 @@ pub struct ToolExecution {
     saved_tool_id: OnceLock<i64>,
 }
 
-/// Preserve exact native completion identity without duplicating its saved output bytes.
+/// Preserve native completion identity for duplicate observation checks.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct ToolCompletionEvidence {
     outcome: ToolOutcome,
     descriptor: Option<ToolDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output_digest: Option<String>,
     changes: ProviderChangeSet,
 }
@@ -534,7 +535,7 @@ enum ChecklistToolEventFields {
     Lifetime(ToolExecutionLifetime),
 }
 
-/// Settle only the execution and timing of a tool interrupted by its native turn.
+/// Settle a tool that has no item completion of its own.
 #[derive(Debug)]
 pub(crate) struct ToolTurnFinish {
     pub call: super::ToolAddress,
@@ -547,6 +548,10 @@ pub(crate) struct ToolTurnFinish {
     pub completed_at_ms: Option<i64>,
     pub completed_active_ms: Option<u64>,
     pub outcome: ToolOutcome,
+    pub input: ToolOutputText,
+    pub changes: ProviderChangeSet,
+    pub descriptor: Arc<ToolDescriptor>,
+    pub checklist_item_id: Option<String>,
 }
 
 impl ToolTurnFinish {
@@ -585,6 +590,10 @@ impl ToolTurnFinish {
             completed_at_ms,
             completed_active_ms,
             outcome,
+            input: execution.input.clone(),
+            changes: tool.change.clone(),
+            descriptor: Arc::clone(&execution.descriptor),
+            checklist_item_id: tool.checklist_item_id.clone(),
         })
     }
 
@@ -815,16 +824,8 @@ impl ToolStore {
     }
 
     /// Capture only the newly admitted item for installation in its projected turn.
-    pub(crate) fn project_admission(&self, item: &ItemId, defer_output: bool) -> Self {
-        let source = &self.item[item];
-        let tool = if defer_output {
-            let mut tool = source.heading();
-            tool.checklist_item_id.clone_from(&source.checklist_item_id);
-            tool.change.clone_from(&source.change);
-            tool
-        } else {
-            source.clone()
-        };
+    pub(crate) fn project_admission(&self, item: &ItemId) -> Self {
+        let tool = self.item[item].clone();
         Self {
             order: vec![item.clone()],
             item: HashMap::from([(item.clone(), tool)]),
@@ -838,7 +839,6 @@ impl ToolStore {
         item: &ItemId,
         lifecycle: ToolLifecycle,
         source: &Self,
-        defer_output: bool,
     ) {
         let tool = self.item.get_mut(item).expect("projected tool");
         let execution = self.execution.get_mut(item).expect("projected execution");
@@ -867,7 +867,7 @@ impl ToolStore {
                     tool.title.clone_from(&next.title);
                     tool.command_shell.clone_from(&next.command_shell);
                 }
-                if completion.output_digest.is_some() && !defer_output {
+                if completion.output_digest.is_some() {
                     tool.output.clone_from(&next.output);
                 }
                 if !completion.changes.is_empty() {
@@ -1064,10 +1064,9 @@ impl ToolStore {
         item: &ItemId,
         mut tool: ToolCall,
         execution: ToolExecution,
-        defer_output: bool,
     ) {
         let previous = self.item.get_mut(item).expect("projected tool");
-        if defer_output || !execution.has_output_snapshot() {
+        if !execution.has_output_snapshot() {
             tool.output = std::mem::take(&mut previous.output);
         }
         *previous = tool;
@@ -1139,6 +1138,13 @@ impl ToolExecution {
             && self.is_running_background(tool)
     }
 
+    /// Clear live-only stream details before encoding execution history.
+    pub(crate) fn remove_history_output(&mut self) {
+        if let Some(snapshot) = &mut self.final_snapshot {
+            Arc::make_mut(snapshot).output_digest = None;
+        }
+    }
+
     /// Apply evidence to the original certified background command after its turn settled.
     pub(crate) fn record_settled(
         &mut self,
@@ -1164,6 +1170,18 @@ impl ToolExecution {
                 && (metadata || completing),
             "completed turn rejects tool events"
         );
+        if let (Some(previous), ItemEvent::Completed(completion)) = (&self.final_snapshot, event) {
+            let (kind, completion) = finish_tool(completion).ok_or_else(protocol)?;
+            let mut evidence = ToolCompletionEvidence::from(completion);
+            if previous.output_digest.is_none() {
+                evidence.output_digest = None;
+            }
+            anyhow::ensure!(
+                kind == self.kind && previous.as_ref() == &evidence,
+                "completed tool received conflicting completion metadata"
+            );
+            return Ok(false);
+        }
         Ok(self.record(tool, event, now)?)
     }
 

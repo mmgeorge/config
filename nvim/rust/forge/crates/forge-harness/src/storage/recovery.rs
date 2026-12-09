@@ -27,16 +27,6 @@ impl ExchangeCloseIntent {
     }
 }
 
-/// Pin the baseline and terminal decision of a detached exchange awaiting capture.
-pub(crate) struct DetachedExchangeClose {
-    /// Saved exchange identity to close after capturing the workspace.
-    pub(crate) exchange_id: i64,
-    /// Canonical starting checkpoint used to compare workspace changes.
-    pub(crate) baseline_checkpoint_id: String,
-    /// Outcome and observation time recovered from the saved exchange.
-    pub(crate) intent: ExchangeCloseIntent,
-}
-
 impl SqliteStore {
     /// Settle execution that has no runtime owner before publishing a restored session.
     pub(crate) fn interrupt_detached_execution(&mut self, session_id: &str) -> Result<()> {

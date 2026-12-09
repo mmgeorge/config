@@ -2,11 +2,9 @@ use super::super::contract::{ITEM_LIMIT, validate_path, validate_tree};
 use super::super::{AdapterError, RunExit, TestItem, TestItemId, TestSelection};
 use crate::checks::CheckState;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -121,7 +119,8 @@ pub struct CaseResult {
     pub duration_ms: Option<u64>,
     pub failures: Vec<TestFailure>,
     pub item: Option<TestItem>,
-    pub output: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) output: Option<crate::turn::ToolOutputText>,
     pub output_truncated_bytes: u64,
 }
 
@@ -174,7 +173,6 @@ impl TestRunResult {
 /// Validate the event lifecycle and retain bounded output for one test run.
 pub struct TestEventSink {
     selection: TestSelection,
-    output_directory: PathBuf,
     cases: BTreeMap<TestItemId, CaseResult>,
     items: BTreeMap<TestItemId, TestItem>,
     running: BTreeSet<TestItemId>,
@@ -221,12 +219,11 @@ impl TestEventSink {
     /// Create a sink for an admitted selection and private command output directory.
     pub fn new(
         mut selection: TestSelection,
-        output_directory: &Path,
+        _output_directory: &Path,
     ) -> Result<Self, AdapterError> {
         selection.normalize()?;
         Ok(Self {
             selection,
-            output_directory: output_directory.to_owned(),
             cases: BTreeMap::new(),
             items: BTreeMap::new(),
             running: BTreeSet::new(),
@@ -553,30 +550,16 @@ impl TestEventSink {
         Ok(())
     }
 
-    /// Retain bounded case output under generated filenames, never adapter IDs.
+    /// Retain case output for the live viewer.
     fn output_accept(&mut self, id: Option<TestItemId>, text: String) -> Result<(), AdapterError> {
-        if let Some(id) = &id {
-            self.case_get(id)?;
-        }
-        let retained = self.text_retain(&text, id.as_ref());
-        if retained == 0 {
+        let Some(id) = id else {
             return Ok(());
-        }
-        let filename = match &id {
-            Some(id) => format!("case-{:x}.log", Sha256::digest(id.as_str().as_bytes())),
-            None => "run.log".into(),
         };
-        let path = self.output_directory.join(filename);
-        std::fs::create_dir_all(&self.output_directory).map_err(AdapterError::Storage)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(AdapterError::Storage)?;
-        file.write_all(&text.as_bytes()[..retained])
-            .map_err(AdapterError::Storage)?;
-        if let Some(id) = id {
-            self.cases.get_mut(&id).expect("case is in the plan").output = Some(path);
+        self.case_get(&id)?;
+        let retained = self.text_retain(&text, Some(&id));
+        if retained != 0 {
+            let case = self.cases.get_mut(&id).expect("case is in the plan");
+            case.output.get_or_insert_with(Default::default).push_str(&text[..retained]);
         }
         Ok(())
     }
@@ -964,11 +947,8 @@ mod tests {
             case.output_truncated_bytes,
             u64::try_from(CASE_OUTPUT_LIMIT).unwrap()
         );
-        let path = case.output.as_ref().unwrap();
-        assert_eq!(path.parent(), Some(directory.path()));
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap().len(),
-            CASE_OUTPUT_LIMIT
-        );
+        assert_eq!(case.output.as_ref().unwrap().len(), CASE_OUTPUT_LIMIT);
+        assert!(serde_json::to_value(case).unwrap().get("output").is_none());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }

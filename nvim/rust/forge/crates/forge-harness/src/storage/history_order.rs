@@ -181,7 +181,7 @@ mod tests {
     };
 
     #[test]
-    fn addressed_admission_restores_interleaved_order_and_rolls_back_failed_stream_creation()
+    fn addressed_admission_restores_interleaved_order_and_rolls_back_failed_tool_admission()
     -> Result<()> {
         use super::super::{SqliteStore, test};
         use forge_provider_api::{TurnEvent, turn::TurnStarted};
@@ -259,7 +259,7 @@ mod tests {
             })),
         )?;
         {
-            // Persist the opening and already-observed first output together.
+            // Admit the tool independently of output that already reached the owner.
             let initial = apply(
                 &mut exchange,
                 &tool,
@@ -269,16 +269,15 @@ mod tests {
             )?;
             assert!(initial.tool_output.is_some());
             store.connection().execute_batch(
-                "CREATE TRIGGER refuse_tool_owner BEFORE INSERT ON content_chunk
-                 WHEN CAST(NEW.bytes AS TEXT) = 'initial '
-                 BEGIN SELECT RAISE(ABORT,'tool stream unavailable'); END;",
+                "CREATE TRIGGER refuse_tool_owner BEFORE INSERT ON tool_call
+                 BEGIN SELECT RAISE(ABORT,'tool admission unavailable'); END;",
             )?;
         }
         let error = store
             .save_addressed_item_admission(&exchange, None, tool_open.tool_lifecycle.as_ref())
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("tool stream unavailable"),
+            format!("{error:#}").contains("tool admission unavailable"),
             "{error:#}"
         );
         let loaded = store
@@ -286,6 +285,13 @@ mod tests {
             .context("committed comment")?;
         assert_eq!(loaded.source_node_count(), 1);
         assert_eq!(loaded.turn[0].items().len(), 1);
+        assert!(
+            loaded.turn[0]
+                .provider_message(&comment)
+                .context("admitted commentary")?
+                .text()
+                .is_empty()
+        );
         store
             .connection()
             .execute_batch("DROP TRIGGER refuse_tool_owner")?;
@@ -312,10 +318,9 @@ mod tests {
                 event: MessageItemEvent::Delta(" λ".into()),
             },
         )?;
-        let Some(crate::exchange::MessageUpdate::Appended(append)) = append.message else {
+        let Some(crate::exchange::MessageUpdate::Appended(_)) = append.message else {
             anyhow::bail!("expected an accepted append");
         };
-        store.save_message_append(&exchange, append)?;
         let output = apply(
             &mut exchange,
             &tool,
@@ -323,11 +328,20 @@ mod tests {
                 event: ToolItemEvent::Output(TextUpdate::Append("bytes".into())),
             },
         )?;
-        store.save_tool_output_delta(
-            &exchange,
-            &output.tool_output.context("tool output append")?,
-        )?;
+        assert!(output.tool_output.is_some());
         assert!(store.history_write_failure("session").is_none());
+
+        let completed = apply(
+            &mut exchange,
+            &comment,
+            ItemEvent::Completed(forge_provider_api::ItemCompletion::AgentMessage(
+                forge_provider_api::MessageCompletion {
+                    text: "thinking λ".to_owned().into(),
+                    outcome: forge_provider_api::MessageOutcome::Completed,
+                },
+            )),
+        )?;
+        assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
 
         let addressed = store
             .load_exchange_metadata(&exchange.id)?
@@ -361,14 +375,13 @@ mod tests {
                 .text(),
             "thinking λ"
         );
-        let expected_output = { "initial bytes" };
         assert_eq!(
             loaded
                 .tool(restored.id(), &tool)
                 .context("durable tool")?
                 .output
                 .as_ref(),
-            expected_output
+            ""
         );
         assert_eq!(
             loaded.tool_history_location(restored.id(), &tool),

@@ -1,26 +1,10 @@
 use anyhow::{Context, Result};
 
-use crate::exchange::{Exchange, MessageAppend, MessageUpdate};
+use crate::exchange::{Exchange, MessageUpdate};
 
 use super::{SqliteStore, writer::WriteScope};
 
 impl SqliteStore {
-    /// Commit a streamed message range before it reaches the live timeline.
-    pub(crate) fn save_message_append(
-        &self,
-        exchange: &Exchange,
-        append: std::sync::Arc<MessageAppend>,
-    ) -> Result<()> {
-        let session_id = exchange.session_id.clone();
-
-        self.connection.writer(&self.data_root)?.commit_scoped(
-            WriteScope::Session(exchange.session_id.clone()),
-            move |transaction| {
-                super::event_store::commit_message_append(transaction, &session_id, &append)
-            },
-        )
-    }
-
     /// Commit lifecycle evidence for an admitted item whose turn header stays intact.
     pub(crate) fn save_addressed_message_lifecycle(
         &mut self,
@@ -42,6 +26,9 @@ impl SqliteStore {
             .context("accepted message lifecycle has no item")?;
         if message.kind() == crate::turn::MessageKind::User {
             return Ok(false);
+        }
+        if message.state() == crate::turn::MessageState::Streaming {
+            return Ok(true);
         }
 
         let writer = self.connection.writer(&self.data_root)?;
@@ -100,7 +87,7 @@ mod tests {
     }
 
     #[test]
-    fn message_appends_validate_offsets_and_keep_the_durable_prefix() -> Result<()> {
+    fn message_appends_leave_the_saved_body_empty_until_completion() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
 
@@ -143,55 +130,14 @@ mod tests {
         let Some(crate::exchange::MessageUpdate::Appended(append)) = observation.message else {
             anyhow::bail!("expected an accepted append");
         };
-        let mut append =
-            std::sync::Arc::into_inner(append).context("test owns the accepted append")?;
         assert_eq!(append.offset, 2);
-        assert_eq!(append.character_offset, 1);
         assert_eq!(append.sequence, 1);
-
-        let connection = store.connection();
-        let commit = |append: &MessageAppend| -> Result<()> {
-            let transaction = connection.unchecked_transaction()?;
-            {
-                super::super::event_store::commit_message_append(&transaction, "session", append)?;
-            }
-            transaction.commit()?;
-            Ok(())
-        };
-        append.offset += 1;
-        assert!(commit(&append).is_err());
-        append.offset -= 1;
-        append.character_offset += 1;
-        assert!(commit(&append).is_err());
-        append.character_offset -= 1;
-        commit(&append)?;
-        assert!(commit(&append).is_err());
-        append.text.push('!');
-        assert!(commit(&append).is_err());
-        append.text.pop();
-        append.offset += append.text.len();
-        {
-            append.offset += 1;
-        }
-        assert!(commit(&append).is_err());
-
-        let (state, bytes, characters): (i64, i64, i64) = connection.query_row(
-            "SELECT state, text_end_byte, text_end_character FROM exchange_text WHERE item_id = ?1",
-            [&append.message_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        let saved_body: Option<String> = store.connection().query_row(
+            "SELECT body FROM exchange_text WHERE native_item_id = ?1",
+            [append.item.as_str()],
+            |row| row.get(0),
         )?;
-        assert_eq!((state, bytes, characters), (0, 5, 3));
-        {
-            let mut chunks = connection.prepare(
-                "SELECT byte_offset FROM content_chunk WHERE stream_id = ?1 ORDER BY byte_offset",
-            )?;
-            let offsets = chunks
-                .query_map([format!("message:{}", append.message_id)], |row| {
-                    row.get::<_, i64>(0)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(offsets, [0, 2]);
-        }
+        assert_eq!(saved_body, None);
 
         let completed = exchange.observe_provider_evidence(
             &scope,
@@ -210,17 +156,17 @@ mod tests {
             assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
         }
         let completion: (i64, i64) = store.connection().query_row(
-            "SELECT state, text_end_byte FROM exchange_text WHERE item_id = ?1",
-            [&append.message_id],
+            "SELECT state, text_end_byte FROM exchange_text WHERE native_item_id = ?1",
+            [append.item.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!(completion, (1, 0));
-        let chunk_count: i64 = store.connection().query_row(
-            "SELECT count(*) FROM content_chunk WHERE stream_id = ?1",
-            [format!("message:{}", append.message_id)],
+        let body: String = store.connection().query_row(
+            "SELECT body FROM exchange_text WHERE native_item_id = ?1",
+            [append.item.as_str()],
             |row| row.get(0),
         )?;
-        assert_eq!(chunk_count, 0);
+        assert!(body.is_empty());
         Ok(())
     }
 
@@ -277,10 +223,9 @@ mod tests {
             },
             12,
         )?;
-        let Some(MessageUpdate::Appended(append)) = appended.message else {
+        let Some(MessageUpdate::Appended(_)) = appended.message else {
             anyhow::bail!("expected an accepted append");
         };
-        store.save_message_append(&exchange, append)?;
         let classified = apply(
             &mut exchange,
             &item,
@@ -296,8 +241,8 @@ mod tests {
         {
             assert!(replay?);
         }
-        let retained: (i64, i64, i64, i64, String) = store.connection().query_row(
-            "SELECT state, text_end_byte, text_end_character, display_at_ms, content_json
+        let retained: (i64, i64, i64, String) = store.connection().query_row(
+            "SELECT state, text_end_byte, display_at_ms, content_json
              FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
             params![exchange.id, item.as_str()],
             |row| {
@@ -306,18 +251,17 @@ mod tests {
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
-                    row.get(4)?,
                 ))
             },
         )?;
         assert_eq!(
-            (retained.0, retained.1, retained.2, retained.3),
-            (0, 4, 2, 10)
+            (retained.0, retained.1, retained.2),
+            (0, 0, 10)
         );
         assert_eq!(
-            serde_json::from_str::<crate::turn::MessageContent>(&retained.4)?,
+            serde_json::from_str::<crate::turn::MessageContent>(&retained.3)?,
             crate::turn::MessageContent::Agent {
-                classification: MessageClassification::Known(AgentMessageRole::Response),
+                classification: MessageClassification::Unclassified,
             }
         );
 
@@ -332,18 +276,13 @@ mod tests {
         )?;
         assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
         let retained: (i64, i64, String) = store.connection().query_row(
-            "SELECT state, display_at_ms, stream_id
+            "SELECT state, display_at_ms, body
              FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
             params![exchange.id, item.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!((retained.0, retained.1), (1, 10));
-        let body: Vec<u8> = store.connection().query_row(
-            "SELECT bytes FROM content_chunk WHERE stream_id = ?1 AND byte_offset = 0",
-            [&retained.2],
-            |row| row.get(0),
-        )?;
-        assert_eq!(body, "éω".as_bytes());
+        assert_eq!(retained.2, "éω");
         let started_at: i64 = store.connection().query_row(
             "SELECT started_at_ms FROM turn WHERE id = ?1",
             [address.scope.turn_id.as_str()],

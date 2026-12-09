@@ -391,7 +391,7 @@ function Checks.open(state, host)
       for _, event in ipairs(record.lifecycle or {}) do
         if event.kind ~= "started" then lines[#lines + 1] = event.text end
       end
-      for _, command in ipairs(record.commands or {}) do lines[#lines + 1] = command.command .. " · " .. command.state .. " · " .. command.output end
+      for _, command in ipairs(record.commands or {}) do lines[#lines + 1] = command.command .. " · " .. command.state end
       history[#history + 1] = { id = record.id, label = "Checks",
         detail = record.state, child_line_list = expanded[record.id] and lines or nil, value = record }
     end

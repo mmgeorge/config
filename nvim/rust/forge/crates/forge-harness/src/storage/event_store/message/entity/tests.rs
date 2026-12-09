@@ -1,4 +1,5 @@
-use crate::{storage, turn};
+use anyhow::Context;
+use crate::storage::event_store::content;
 use forge_provider_api::{
     AgentMessageStart, ItemCompletion, ItemEvent, ItemId, ItemStart, MessageCompletion,
     MessageOutcome,
@@ -8,7 +9,7 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use super::*;
 
 #[test]
-fn message_writes_keep_the_committed_prefix_without_selects() -> Result<()> {
+fn message_writes_only_the_completed_body_without_selects() -> Result<()> {
     let mut connection = database()?;
     let provider_item = ItemId::new("native-message")?;
     let mut message = Message::from_provider_start(
@@ -31,18 +32,6 @@ fn message_writes_keep_the_committed_prefix_without_selects() -> Result<()> {
         },
         item_id: &item_id,
     };
-    let exchange = storage::test::running_exchange("1");
-    let append = MessageAppend {
-        turn: turn::test_support::address(&exchange, "native"),
-        item: provider_item,
-        message_id: item_id.clone(),
-        offset: 3,
-        character_offset: 2,
-        sequence: 1,
-        text: "🙂".into(),
-        may_change_input_ownership: false,
-    };
-
     let deny_select = |request: AuthContext<'_>| match request.action {
         AuthAction::Select => Authorization::Deny,
         _ => Authorization::Allow,
@@ -53,21 +42,12 @@ fn message_writes_keep_the_committed_prefix_without_selects() -> Result<()> {
     transaction.commit()?;
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
-    // A rejected chunk aborts the paired range update and leaves the same append retryable.
-    connection.execute_batch(
-        "CREATE TEMP TRIGGER reject_chunk BEFORE INSERT ON content_chunk
-         WHEN NEW.byte_offset = 3 BEGIN SELECT RAISE(ABORT, 'reject chunk'); END;",
+    let partial: Option<String> = connection.query_row(
+        "SELECT body FROM exchange_text", [], |row| row.get(0),
     )?;
-    let transaction = connection.transaction()?;
-    assert!(owner.append_entity(&transaction, &append).is_err());
-    transaction.rollback()?;
-    connection.execute_batch("DROP TRIGGER reject_chunk;")?;
+    assert_eq!(partial, None);
 
     connection.authorizer(Some(deny_select))?;
-    let transaction = connection.transaction()?;
-    owner.append_entity(&transaction, &append)?;
-    assert!(owner.append_entity(&transaction, &append).is_err());
-    transaction.commit()?;
     let transaction = connection.transaction()?;
     message.record_provider_lifecycle(
         &ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
@@ -83,7 +63,6 @@ fn message_writes_keep_the_committed_prefix_without_selects() -> Result<()> {
             bytes: 7,
             sequence: 1,
             state: MessageState::Streaming,
-            replace_text: true,
         },
         &message,
         false,
@@ -91,8 +70,8 @@ fn message_writes_keep_the_committed_prefix_without_selects() -> Result<()> {
     transaction.commit()?;
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
-    let saved: (i64, i64, i64, i64, i64, i64, String) = connection.query_row(
-        "SELECT display_at_ms, kind, state, text_end_byte, text_end_character, finished_at_ms,
+    let saved: (i64, i64, i64, i64, i64, String) = connection.query_row(
+        "SELECT display_at_ms, kind, state, text_end_byte, finished_at_ms,
                 stream_id
          FROM exchange_text",
         [],
@@ -104,13 +83,12 @@ fn message_writes_keep_the_committed_prefix_without_selects() -> Result<()> {
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
-                row.get(6)?,
             ))
         },
     )?;
-    assert_eq!(saved, (17, 1, 1, 3, 1, 21, format!("message:{item_id}")));
+    assert_eq!(saved, (17, 1, 1, 3, 21, format!("message:{item_id}")));
     assert_eq!(
-        content::read_bytes(&connection, &saved.6, 0, usize::MAX)?.content,
+        content::read_bytes(&connection, &saved.5, 0, usize::MAX)?.content,
         "終".as_bytes()
     );
     let mut retained = read_exchange(&connection, 1)?;
@@ -208,7 +186,7 @@ fn resident_response_uses_the_last_nonempty_uninterrupted_answer() -> Result<()>
 
 fn database() -> Result<Connection> {
     let connection = Connection::open_in_memory()?;
-    connection.execute_batch(include_str!("../../schema_v110.sql"))?;
+    connection.execute_batch(include_str!("../../schema_v111.sql"))?;
     connection.execute_batch(
         "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted,
                               created_at_ms, updated_at_ms)

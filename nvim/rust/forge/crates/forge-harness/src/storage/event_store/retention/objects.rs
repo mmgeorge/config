@@ -74,17 +74,6 @@ impl Marks<'_> {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         run.visit_retained_checkpoints(|checkpoint| self.add_checkpoint(checkpoint, check))?;
-        for command in &run.commands {
-            check()?;
-            let paths = [&command.output, &command.stdout, &command.stderr]
-                .into_iter()
-                .chain(command.structured_log.as_ref().map(|(path, _)| path));
-            for path in paths {
-                if let Some(key) = retained_log_key(path) {
-                    self.add(&key)?;
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -219,11 +208,18 @@ fn mark_history(
         |object_id, _| marks.add(&object_id),
     )?;
     check()?;
-    check::visit_record_artifacts(&connection, |id, artifact_id| {
+    check::visit_record_artifacts(&connection, |id, artifact_id, finding| {
         check()?;
         let artifact = artifact::record::artifact_get(&connection, artifact_id)?
             .with_context(|| format!("indexed check {id} is missing artifact {artifact_id}"))?;
-        let run: CheckRun = crate::codec::from_slice(&read_artifact(sha, &artifact, check)?)?;
+        let bytes = read_artifact(sha, &artifact, check)?;
+        if finding {
+            let command: crate::checks::CommandCheck = crate::codec::from_slice(&bytes)?;
+            return command.visit_retained_checkpoints(|checkpoint| {
+                marks.add_checkpoint(checkpoint, check)
+            });
+        }
+        let run: CheckRun = crate::codec::from_slice(&bytes)?;
         ensure!(
             run.id == id,
             "indexed check evidence has a different identity"
@@ -311,22 +307,6 @@ fn read_artifact(
         artifact.id,
     );
     Ok(bytes)
-}
-
-fn retained_log_key(path: &Path) -> Option<String> {
-    let mut components = path.components().rev();
-    let suffix = components.next()?.as_os_str().to_str()?;
-    let prefix = components.next()?.as_os_str().to_str()?;
-    let sha = components.next()?.as_os_str();
-    let objects = components.next()?.as_os_str();
-    let version = components.next()?.as_os_str();
-    // A reused check can still name its original log under an equivalent root spelling.
-    (hex(suffix, 62)
-        && hex(prefix, 2)
-        && sha == "sha256"
-        && objects == "objects"
-        && version == format!("v{}", crate::storage::state::VERSION).as_str())
-    .then(|| format!("{prefix}{suffix}"))
 }
 
 fn mark_restore(

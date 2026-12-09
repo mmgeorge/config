@@ -2383,17 +2383,17 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
             }),
         "Ctrl-S stayed queued while its exchange waited for the check"
     );
-    // The provider barrier can arrive before the owner applies its start.
+    // Wait for the owner's native start, then synchronize the pending visual batch.
     let live = loop {
         let broker = controller.broker.lock().await;
-        if history
-            .load_exchange(&original.id)?
-            .is_some_and(|exchange| exchange.turn.len() == 2)
-        {
-            break presentation
-                .lock()
-                .expect("transcript lock")
-                .snapshot(&document)?;
+        let started = history.load_exchange(&original.id)?.is_some_and(|exchange| {
+            exchange.turn.len() == 2
+                && exchange.turn[1].state() == crate::turn::TurnState::Running
+        });
+        if started {
+            let mut presentation = presentation.lock().expect("transcript lock");
+            presentation.flush_document()?;
+            break presentation.snapshot(&document)?;
         }
         drop(broker);
         tokio::task::yield_now().await;

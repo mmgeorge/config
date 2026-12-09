@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::exchange::ProviderDiffBuilder;
 
 use super::super::{
-    admission::row_id, artifact::record::ArtifactId, checkpoint::EditsSummary, content,
+    admission::row_id, artifact::record::ArtifactId, checkpoint::EditsSummary,
     exchange::host_effect, notice::NoticeKind, projection::display,
 };
 use super::ToolOwner;
@@ -28,7 +28,7 @@ enum ChangeAddress {
         notice_id: i64,
         artifact_id: ArtifactId,
     },
-    SavedTool(String),
+    SavedTool(i64),
 }
 
 impl IndexedFileChanges {
@@ -47,11 +47,11 @@ impl IndexedFileChanges {
         }
     }
 
-    /// Pin the operations stream from a visible tool call or its fork snapshot.
-    pub(in crate::storage::event_store) fn saved_tool(session_id: &str, stream_id: &str) -> Self {
+    /// Pin the original visible tool call.
+    pub(in crate::storage::event_store) fn saved_tool(session_id: &str, id: i64) -> Self {
         Self {
             session_id: session_id.to_owned(),
-            address: ChangeAddress::SavedTool(stream_id.to_owned()),
+            address: ChangeAddress::SavedTool(id),
         }
     }
 
@@ -60,7 +60,14 @@ impl IndexedFileChanges {
         let history = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = history.unchecked_transaction()?;
         let changes = match &self.address {
-            ChangeAddress::SavedTool(stream_id) => read_changes(&snapshot, Some(stream_id))?,
+            ChangeAddress::SavedTool(id) => {
+                let body: Option<String> = snapshot.query_row(
+                    "SELECT file_changes_json FROM tool_call WHERE session_id = ?1 AND id = ?2",
+                    params![self.session_id, id],
+                    |row| row.get(0),
+                )?;
+                read_changes(body.as_deref())?
+            }
             ChangeAddress::SavedHost {
                 notice_id,
                 artifact_id,
@@ -83,21 +90,14 @@ impl IndexedFileChanges {
     }
 }
 
-/// Record a display summary and a single retained stream of the reported operations.
+/// Record a display summary and the final reported operations.
 pub(super) fn record(
     connection: &Connection,
     owner: ToolOwner<'_>,
     _occurred_at_ms: i64,
     changes: &ProviderChangeSet,
 ) -> Result<i64> {
-    let stream_id = if changes.is_empty() {
-        None
-    } else {
-        let body = serde_json::to_string(changes)?;
-        let stream_id = uuid::Uuid::new_v4().to_string();
-        content::append_prepared(connection, &stream_id, 0, 0, &body)?;
-        Some(stream_id)
-    };
+    let body = (!changes.is_empty()).then(|| serde_json::to_string(changes)).transpose()?;
     let summary = ProviderDiffBuilder::build_changes(changes)
         .as_deref()
         .map(EditsSummary::from_patch);
@@ -122,14 +122,14 @@ pub(super) fn record(
         .then(|| crate::codec::to_string(&paths))
         .transpose()?;
     Ok(connection.query_row(
-        "UPDATE tool_call SET file_changes_stream_id = ?4, file_changed_count = ?5,
+        "UPDATE tool_call SET file_changes_json = ?4, file_changed_count = ?5,
            file_added_line_count = ?6, file_deleted_line_count = ?7, file_paths_json = ?8
          WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3 RETURNING id",
         params![
             row_id(owner.turn.exchange_id)?,
             row_id(owner.turn.turn_id)?,
             owner.item_id,
-            stream_id,
+            body,
             files,
             additions,
             deletions,
@@ -146,9 +146,9 @@ pub(in crate::storage::event_store) fn current(
 ) -> Result<Option<(i64, ProviderChangeSet)>> {
     let changed: Option<(i64, String)> = connection
         .prepare_cached(
-            "SELECT display_at_ms, file_changes_stream_id FROM tool_call
+            "SELECT display_at_ms, file_changes_json FROM tool_call
              WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3 AND item_id = ?4
-               AND file_changes_stream_id IS NOT NULL",
+               AND file_changes_json IS NOT NULL",
         )?
         .query_row(
             params![
@@ -161,21 +161,14 @@ pub(in crate::storage::event_store) fn current(
         )
         .optional()?;
     changed
-        .map(|(occurred_at_ms, stream_id)| {
-            Ok((occurred_at_ms, read_changes(connection, Some(&stream_id))?))
-        })
+        .map(|(occurred_at_ms, body)| Ok((occurred_at_ms, read_changes(Some(&body))?)))
         .transpose()
 }
 
 /// Read the retained changes selected by one saved tool row.
-pub(super) fn read_changes(
-    connection: &Connection,
-    stream_id: Option<&str>,
-) -> Result<ProviderChangeSet> {
-    let Some(stream_id) = stream_id else {
+pub(super) fn read_changes(body: Option<&str>) -> Result<ProviderChangeSet> {
+    let Some(body) = body else {
         return Ok(ProviderChangeSet::default());
     };
-    Ok(serde_json::from_slice(
-        &content::read_bytes(connection, stream_id, 0, usize::MAX)?.content,
-    )?)
+    Ok(serde_json::from_str(body)?)
 }

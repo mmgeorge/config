@@ -13,13 +13,14 @@ Configure `.forge/checks.json` at the workspace root with a `checks` list. Each 
 operation and selector. Forge captures stdout, stderr, and exit status. A
 repository command does not need to implement a Forge event protocol.
 
-Expand `Log` to see up to 100 lines, with no option to load more in the
-timeline. Forge formats and highlights previews from `.json` and `.jsonl`
-files and shows other logs as text. Press `Enter` on `Log` or its preview to
-open the full file. For a structured log, `check_detail` still provides the
-separate stderr and combined captures.
-Older runs with only a combined log remain readable as text. New `rust-test`
-runs save Nextest's stdout as `.jsonl`.
+Expand `Log` to see up to 100 lines. Press `Enter` on the heading or preview
+to open the full live log. Forge formats and highlights JSON and JSONL previews,
+including Nextest's execution output. `check_detail` can read stdout, stderr,
+the combined stream, and per-test output from the live capture.
+
+The session owner keeps raw logs in memory for as long as it retains the run,
+including after the check finishes. Reopened history shows the check verdict,
+exit status, diagnostics, and test outcomes.
 
 Use `check_definition_list` for supported operations and selectors and
 `check_definition_details({check})` for the working directory and argv template.

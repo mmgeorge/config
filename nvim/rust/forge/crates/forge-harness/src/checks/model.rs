@@ -62,13 +62,10 @@ pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
     pub completed_at_ms: Option<i64>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
-    pub stdout: PathBuf,
-    pub stderr: PathBuf,
-    pub output: PathBuf,
     pub output_bytes: u64,
-    /// Full structured stdout file and byte length, when the adapter produced one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structured_log: Option<(PathBuf, u64)>,
+    #[serde(skip)]
+    pub(crate) live_output: LiveCheckOutput,
+    #[serde(skip)]
     pub preview: String,
     /// Validated structured outcome of the adapter's category contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +73,179 @@ pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
     /// Accepted live progress from the adapter's category contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_progress: Option<super::adapter::AdapterProgress>,
+}
+
+/// Look up captured output while the check supervisor still owns its record.
+#[derive(Clone, Default)]
+pub(crate) struct ResidentCheckRuns(std::sync::Arc<std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Weak<CheckRun>>,
+>>);
+
+impl ResidentCheckRuns {
+    pub(crate) fn remember(&self, run: &std::sync::Arc<CheckRun>) {
+        self.0.lock().expect("resident check lock poisoned").insert(
+            run.id.clone(),
+            std::sync::Arc::downgrade(run),
+        );
+    }
+
+    pub(crate) fn attach_output(&self, run: &mut CheckRun) {
+        let live = self.0.lock().expect("resident check lock poisoned")
+            .get(&run.id).and_then(std::sync::Weak::upgrade);
+        let Some(live) = live.filter(|live| live.owner == run.owner) else {
+            return;
+        };
+        for (command, captured) in run.commands.iter_mut().zip(&live.commands) {
+            if command.id != captured.id {
+                continue;
+            }
+            command.live_output = captured.live_output.clone();
+            if let (
+                Some(super::adapter::AdapterResult::Tests(result)),
+                Some(super::adapter::AdapterResult::Tests(captured)),
+            ) = (&mut command.result, &captured.result) {
+                for (case, captured) in result.cases.iter_mut().zip(&captured.cases) {
+                    if case.id == captured.id {
+                        case.output.clone_from(&captured.output);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Share live command bytes between the check process and demand readers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveCheckOutput(Option<std::sync::Arc<std::sync::Mutex<CheckOutput>>>);
+
+#[derive(Default)]
+struct CheckOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    combined: Vec<u8>,
+    structured: Vec<u8>,
+    format: super::adapter::OutputFormat,
+}
+
+impl std::fmt::Debug for CheckOutput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("CheckOutput")
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
+            .field("combined_bytes", &self.combined.len())
+            .field("structured_bytes", &self.structured.len())
+            .finish()
+    }
+}
+
+impl LiveCheckOutput {
+    /// Open an empty capture that remains readable for the owning session.
+    pub(crate) fn new() -> Self {
+        Self(Some(Default::default()))
+    }
+
+    /// Capture stdout and include it in the display stream when requested.
+    pub(crate) fn stdout(&self, bytes: &[u8], combined: bool) {
+        self.adapter_stdout(bytes, combined, super::adapter::OutputFormat::Text);
+    }
+
+    /// Also retain structured stdout independently of text from other adapter processes.
+    pub(crate) fn adapter_stdout(
+        &self,
+        bytes: &[u8],
+        combined: bool,
+        format: super::adapter::OutputFormat,
+    ) {
+        self.append(|output| {
+            output.stdout.extend_from_slice(bytes);
+            if format != super::adapter::OutputFormat::Text {
+                output.structured.extend_from_slice(bytes);
+            }
+            if combined {
+                output.combined.extend_from_slice(bytes);
+            }
+        });
+    }
+
+    /// Capture stderr in its stream and in the combined display stream.
+    pub(crate) fn stderr(&self, bytes: &[u8]) {
+        self.append(|output| {
+            output.stderr.extend_from_slice(bytes);
+            output.combined.extend_from_slice(bytes);
+        });
+    }
+
+    /// Capture adapter-provided display text.
+    pub(super) fn combined(&self, bytes: &[u8]) {
+        self.append(|output| output.combined.extend_from_slice(bytes));
+    }
+
+    fn append(&self, collect: impl FnOnce(&mut CheckOutput)) {
+        if let Some(output) = &self.0 {
+            collect(&mut output.lock().expect("check output lock poisoned"));
+        }
+    }
+
+    /// Set the adapter's stdout format for this command.
+    pub(crate) fn set_format(&self, format: super::adapter::OutputFormat) -> bool {
+        let Some(output) = &self.0 else { return false };
+        let mut output = output.lock().expect("check output lock poisoned");
+        if output.format != super::adapter::OutputFormat::Text && output.format != format {
+            return false;
+        }
+        output.format = format;
+        true
+    }
+
+    /// Get the captured byte count without copying a log.
+    pub(super) fn len(&self) -> u64 {
+        self.0.as_ref().map_or(0, |output| {
+            let output = output.lock().expect("check output lock poisoned");
+            output.stdout.len().saturating_add(output.stderr.len()).max(output.combined.len()) as u64
+        })
+    }
+
+    /// Read one stream for the active session's detail API.
+    pub(super) fn read<T>(
+        &self,
+        stream: super::response::OutputStream,
+        view: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
+        let output = self.0.as_ref()?.lock().expect("check output lock poisoned");
+        Some(view(match stream {
+            super::response::OutputStream::Stdout => &output.stdout,
+            super::response::OutputStream::Stderr => &output.stderr,
+            super::response::OutputStream::Combined => &output.combined,
+        }))
+    }
+
+    /// Read the display stream and the structured stdout format, when available.
+    pub(crate) fn display<T>(
+        &self,
+        view: impl FnOnce(super::adapter::OutputFormat, &[u8]) -> T,
+    ) -> Option<T> {
+        let output = self.0.as_ref()?.lock().expect("check output lock poisoned");
+        let bytes = if output.structured.is_empty() {
+            return Some(view(super::adapter::OutputFormat::Text, &output.combined));
+        } else {
+            &output.structured
+        };
+        Some(view(output.format, bytes))
+    }
+
+    /// Whether this command still belongs to the session owner's live capture.
+    pub(crate) fn available(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn same_capture(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(output), Some(other)) => std::sync::Arc::ptr_eq(output, other),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
 }
 
 /// Say that a check command wrote nothing to `streams`, such as `standard error`.
@@ -113,7 +283,7 @@ impl<CommandContext> CommandCheck<CommandContext> {
         let output = if self.output_bytes == 0 {
             printed_nothing("standard output or standard error")
         } else {
-            format!("Saved output: {}", self.output.display())
+            "Use check_detail to see the command output while the run is live.".into()
         };
         let mut summary = format!(
             "{}: {:?}, {exit}. {}\n{output}",
@@ -581,6 +751,33 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
         CheckRun::summarize_states(self.commands.iter().map(|check| check.state), None)
     }
 }
+impl CommandCheck {
+    /// Visit source snapshots referenced by this command's structured evidence.
+    pub(crate) fn visit_retained_checkpoints(
+        &self,
+        mut visit: impl FnMut(&crate::checkpoint::CheckpointRecord) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if let Some(evidence) = &self.evidence {
+            visit(&evidence.checkpoint)?;
+        }
+        if let Some(preparation) = self
+            .context
+            .as_ref()
+            .and_then(|context| context.preparation.as_ref())
+        {
+            match preparation {
+                PreparationSnapshot::Started { before }
+                | PreparationSnapshot::Unknown { before, error: _ } => visit(before)?,
+                PreparationSnapshot::Captured { before, after } => {
+                    visit(before)?;
+                    visit(after)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CheckRun {
     /// Get the recorded execution start, which can follow queue acceptance.
     pub(crate) fn execution_started_at_ms(&self) -> i64 {
@@ -599,23 +796,7 @@ impl CheckRun {
             visit(checkpoint)?;
         }
         for command in &self.commands {
-            if let Some(evidence) = &command.evidence {
-                visit(&evidence.checkpoint)?;
-            }
-            if let Some(preparation) = command
-                .context
-                .as_ref()
-                .and_then(|context| context.preparation.as_ref())
-            {
-                match preparation {
-                    PreparationSnapshot::Started { before }
-                    | PreparationSnapshot::Unknown { before, error: _ } => visit(before)?,
-                    PreparationSnapshot::Captured { before, after } => {
-                        visit(before)?;
-                        visit(after)?;
-                    }
-                }
-            }
+            command.visit_retained_checkpoints(&mut visit)?;
         }
         Ok(())
     }
@@ -684,11 +865,8 @@ impl<CommandContext> CommandCheck<CommandContext> {
             completed_at_ms: self.completed_at_ms,
             exit_code: self.exit_code,
             error: self.error,
-            stdout: self.stdout,
-            stderr: self.stderr,
-            output: self.output,
             output_bytes: self.output_bytes,
-            structured_log: self.structured_log,
+            live_output: self.live_output,
             preview: self.preview,
             result: self.result,
             adapter_progress: self.adapter_progress,
@@ -927,7 +1105,7 @@ mod finding_tests {
         assert_eq!(
             check.findings(),
             vec![
-                "cargo check: Failed, no exit status. compiler failed\nSaved output: compiler.log"
+                "cargo check: Failed, no exit status. compiler failed\nUse check_detail to see the command output while the run is live."
                     .to_owned()
             ]
         );

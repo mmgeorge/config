@@ -8,9 +8,9 @@ Undoing an agent's work is only safe if Forge knows exactly what the files conta
 
 A session with Git checkpoint capture enabled records a baseline before the exchange's first provider turn and a terminal checkpoint when the exchange completes, fails, or cancels. On normal completion the finalizer waits for checks and their repair turns before capturing the closing state. Goal and Implement use that exchange comparison to assess progress for automatic continuation. Managed children and read-only Plan Review answer sessions skip both workspace snapshots. The parent session keeps its own Git checkpoint policy, and providers still record native conversation positions for forks.
 
-If a host stops mid-exchange in a session with capture enabled, no owner remains to take the terminal checkpoint. Recovery leaves that exchange finalizing, and the next session start captures the terminal checkpoint before publishing the session. That comparison includes changes made while no host ran. The first baseline includes pre-existing staged and unstaged content. `CheckpointRecord` stores a Git tree ID, complete content overrides, deletions, modes, sampled checkout conversion rules, and Git LFS exclusions. Status refreshes a private index copy through `GIT_INDEX_FILE`. LFS paths are never opened, filtered, or restored.
+If a host exits mid-exchange, recovery closes the exchange using its saved outcome or marks it interrupted. The next owner keeps committed checkpoints and excludes offline time from the exchange clock. File rollback requires a closing checkpoint for each baselined exchange in its range, since the current workspace may include edits made while Forge was offline.
 
-When the host loses ownership, recovery freezes the exchange clock at its last observed elapsed time before entering finalization. The closing checkpoint still captures the workspace as it exists when the next owner resumes it.
+The first baseline includes pre-existing staged and unstaged content. `CheckpointRecord` stores a Git tree ID, complete content overrides, deletions, modes, sampled checkout conversion rules, and Git LFS exclusions. Status refreshes a private index copy through `GIT_INDEX_FILE`. LFS paths are never opened, filtered, or restored.
 
 The initial status inventory defines the candidate set, so a clean file edited afterward belongs to the next checkpoint. This is per-file capture, not an atomic filesystem snapshot. Each checkpoint references a Git tree and records deletions and overrides relative to that tree. For a staged-only regular file, Forge uses the stage-zero blob ID from Git status and checks that the file's metadata still matches the observation. Forge does not read the working file or decode the blob to compare their contents. The saved source uses Git's line endings, which can differ from the working file. Forge still captures the actual bytes for unstaged edits, untracked files, conflict markers, and paths with non-EOL conversions such as external filters, working-tree encodings, or `ident` expansion.
 
@@ -76,7 +76,7 @@ Check source identities hash each selected path's working-content digest and fil
 
 Gitlinks identify submodules by their recorded commit pointer and mode. Identity comparison never loads the referenced commit from the parent repository, where that object need not exist. A changed submodule pointer invalidates verification, and checkpoint diffs render it as `Subproject commit <id>`. This does not inspect uncommitted content inside the submodule; restoration still rejects changed gitlinks before writing. Missing ordinary file blobs remain errors.
 
-Finalization commits the terminal checkpoint and exchange together. The broker stages checkpoint evidence and settles outstanding execution in place. If the write fails, the broker restores the prior checkpoint fields and the exchange restores the changed turn, tool, and input lifecycle records and their indexes. An empty patch shows no Edits row, and missing evidence shows **Edits unavailable**. `Exchange::change_result` names the cause. A child exchange that holds no checkpoints reports `Delegated` and shows no Edits row, because the exchange that delegated to it captures the checkpoints that cover the shared workspace; managed children never capture their own. A finished record that holds a baseline and no terminal checkpoint, and no recorded capture failure, is pending rather than lost: recovery leaves a killed owner's exchange finalizing, the session's next owner captures its closing checkpoint, and the session preview, which shows that exchange already settled as interrupted before any owner has, therefore shows no Edits row for it. A capture that fails records its error, which the row then reports.
+Finalization commits the terminal checkpoint and exchange together. The broker stages checkpoint evidence and settles outstanding execution in place. If the write fails, the broker restores the prior checkpoint fields and the exchange restores the changed turn, tool, and input lifecycle records and their indexes. An empty patch shows no Edits row. **Edits unavailable** explains a capture failure or a missing closing checkpoint. A managed child delegates workspace evidence to its parent exchange.
 
 When the last invocation has a durable native terminal result, entry into
 finalization stores the new phase and frozen clock in the existing exchange.
@@ -99,8 +99,8 @@ owner, role, and ordinal to reuse an identical recorded artifact. Distinct
 artifacts can address the same bytes.
 
 The deletion sweep follows checkpoint IDs from the owning exchange, retained plan
-execution, and current task. It follows admitted inputs, authored prompts, and
-live and completion-pinned tool output through their saved stream references.
+execution, and current task. It keeps admitted inputs and authored prompts
+through the rows that own them.
 A pending native fork pins its selected turn until the provider copy commits.
 Once the copy commits, the fork keeps its own history and refers to its source
 by session ID. The sweep can remove the deleted source's display rows and pending

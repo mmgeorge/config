@@ -3,7 +3,6 @@ use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{Read, Seek};
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -259,7 +258,7 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
         request.results || request.cursor.result.is_none(),
         "result cursor requires results:true"
     );
-    if matches!(run.state, CheckState::Pending | CheckState::Running) {
+    if request.results && matches!(run.state, CheckState::Pending | CheckState::Running) {
         return Ok(json!({
             "run_id":run.id,"state":run.state,
             "message":"Still running. Use check_status to wait."
@@ -297,62 +296,26 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
                 .context("unknown test case")
         })
         .transpose()?;
-    let path = match case_output {
-        Some(case) => case.output.as_ref(),
-        None => Some(match request.stream {
-            OutputStream::Stdout => &command.stdout,
-            OutputStream::Stderr => &command.stderr,
-            OutputStream::Combined => &command.output,
-        }),
+    let read_page = |bytes: &[u8]| -> Result<(String, u64, bool)> {
+        let start = usize::try_from(request.cursor.offset)?;
+        ensure!(start <= bytes.len(), "detail cursor exceeds log length");
+        let mut end = start.saturating_add(16_384).min(bytes.len());
+        while end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 && end - start < 16_387 {
+            end += 1;
+        }
+        let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+        Ok((text, end as u64, end < bytes.len()))
     };
-    let (text, offset, more) = match path.map(std::fs::File::open).transpose() {
-        Ok(None) => {
-            ensure!(request.cursor.offset == 0, "case has no output");
+    let page = match case_output {
+        Some(case) => case.output.as_deref().map(|output| read_page(output.as_bytes())),
+        None => command.live_output.read(request.stream, read_page),
+    };
+    let unavailable = page.is_none();
+    let (text, offset, more) = match page {
+        Some(page) => page?,
+        None => {
+            ensure!(request.cursor.offset == 0, "log output is unavailable");
             (String::new(), 0, false)
-        }
-        Ok(Some(mut file)) => {
-            let length = file.metadata()?.len();
-            ensure!(
-                request.cursor.offset <= length,
-                "detail cursor exceeds log length"
-            );
-            file.seek(std::io::SeekFrom::Start(request.cursor.offset))?;
-            let mut bytes = Vec::new();
-            (&mut file).take(16_384).read_to_end(&mut bytes)?;
-            while let Err(error) = std::str::from_utf8(&bytes) {
-                ensure!(error.error_len().is_none(), "check log is not UTF-8");
-                let mut next = [0];
-                ensure!(
-                    file.read(&mut next)? == 1,
-                    "check log ends in incomplete UTF-8"
-                );
-                bytes.push(next[0]);
-            }
-            let offset = request.cursor.offset + bytes.len() as u64;
-            (
-                String::from_utf8(bytes).context("decode check log")?,
-                offset,
-                offset < length,
-            )
-        }
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && command.started_at_ms.is_none()
-                && command.reused_from.is_none() =>
-        {
-            ensure!(
-                request.cursor.offset == 0,
-                "invalid detail cursor for unstarted command"
-            );
-            (String::new(), 0, false)
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "read check log {}",
-                    path.expect("file error has a path").display()
-                )
-            });
         }
     };
     let next = if more {
@@ -373,18 +336,23 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
     let context = command.context.as_ref();
     // Bare empty text reads as output Harness lost, so a command whose requested log is empty
     // says it printed nothing, beside the exit status in `command`.
-    let silent = request.case.is_none()
+    let silent = !unavailable
+        && request.case.is_none()
         && request.cursor.offset == 0
         && text.is_empty()
         && !more
         && (command.started_at_ms.is_some() || command.reused_from.is_some());
-    let note = silent.then(|| {
+    let note = if unavailable && !command.live_output.available() && (command.started_at_ms.is_some() || command.reused_from.is_some()) {
+        Some("Raw output is available only from the live run.".to_owned())
+    } else {
+        silent.then(|| {
         super::model::printed_nothing(match request.stream {
             OutputStream::Stdout => "standard output",
             OutputStream::Stderr => "standard error",
             OutputStream::Combined => "standard output or standard error",
         })
-    });
+        })
+    };
     let mut page = json!({
         "run_id":run.id,"state":run.state,
         "command":{
@@ -742,15 +710,8 @@ mod result_tests {
     /// of returning bare empty text, and says nothing more once the command printed something.
     #[test]
     fn output_detail_of_a_command_that_printed_nothing_says_so() -> Result<()> {
-        let directory = tempfile::tempdir()?;
         let mut run = run(vec![Value::Null])?;
-        let command = &mut run.commands[0];
-        command.output = directory.path().join("0.output");
-        command.stdout = directory.path().join("0.stdout");
-        command.stderr = directory.path().join("0.stderr");
-        for path in [&command.output, &command.stdout, &command.stderr] {
-            std::fs::write(path, "")?;
-        }
+        run.commands[0].live_output = crate::checks::LiveCheckOutput::new();
         for (stream, streams) in [
             ("combined", "standard output or standard error"),
             ("stdout", "standard output"),
@@ -768,7 +729,7 @@ mod result_tests {
                 "{page:#}"
             );
         }
-        std::fs::write(&run.commands[0].output, "src/refund.ts\n")?;
+        run.commands[0].live_output.stdout(b"src/refund.ts\n", true);
         let page = detail(&run, &serde_json::from_value(json!({"run_id":"run"}))?)?;
         assert_eq!(page["text"], "src/refund.ts\n");
         assert!(page.get("note").is_none(), "{page:#}");

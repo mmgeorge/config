@@ -18,8 +18,8 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
     let store = crate::storage::SqliteStore::open(&root.path().join("data"))?;
     let database = crate::storage::test::raw_connection(&root.path().join("data"))?;
     let missing = {
-        database.execute_batch("DROP TABLE content_chunk")?;
-        "Required table content_chunk is missing"
+        database.execute_batch("DROP TABLE pending_messages")?;
+        "Required table pending_messages is missing"
     };
     let service = super::bootstrap::service();
     let response = service.open_session(60, settings).await?;

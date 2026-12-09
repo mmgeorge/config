@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::path::PathBuf;
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
     checks::{CheckRun, CheckState, completion::result_message_id},
@@ -24,71 +23,28 @@ use super::super::{
     exchange::ExchangeOwner,
     state_code::StateCode,
 };
-use super::{CheckOwner, CheckRunState, INVOCATION, PROGRESS, record};
+use super::{CheckOwner, CheckRunState, INVOCATION, FINDING, record};
 
 const TOOL_RECEIPT: &str = "tool_receipt";
-const OUTPUT: &str = "output";
-const STDOUT: &str = "stdout";
-const STDERR: &str = "stderr";
-const STRUCTURED_LOG: &str = "structured_log";
 
-/// Visit artifact identities whose payloads contain complete indexed check evidence.
+/// Visit artifacts containing indexed check evidence and indicate command findings.
 pub(in crate::storage::event_store) fn visit_record_artifacts(
     connection: &Connection,
-    mut visit: impl FnMut(String, ArtifactId) -> Result<()>,
+    mut visit: impl FnMut(String, ArtifactId, bool) -> Result<()>,
 ) -> Result<()> {
     let mut query = connection.prepare(
-        "SELECT owner_id, artifact_id FROM artifact_reference
+        "SELECT owner_id, artifact_id, role = ?2 FROM artifact_reference
          WHERE owner_kind = 'check' AND role IN (?1, ?2)
-         UNION ALL SELECT id, result_artifact_id FROM \"check\" WHERE result_artifact_id IS NOT NULL",
+         UNION ALL SELECT id, result_artifact_id, 0 FROM \"check\" WHERE result_artifact_id IS NOT NULL",
     )?;
-    let mut rows = query.query([INVOCATION, PROGRESS])?;
+    let mut rows = query.query([INVOCATION, FINDING])?;
     while let Some(row) = rows.next()? {
-        visit(row.get(0)?, row.get(1)?)?;
+        visit(row.get(0)?, row.get(1)?, row.get(2)?)?;
     }
     Ok(())
 }
 
 impl SqliteStore {
-    /// Resolve the retained log selected by an activated historical check row.
-    pub(crate) fn saved_check_log(
-        &self,
-        run_id: &str,
-        ordinal: usize,
-        structured: bool,
-    ) -> Result<Option<(PathBuf, u64)>> {
-        let ordinal = u64::try_from(ordinal)?;
-        self.read_snapshot(|| {
-            let id = self
-                .connection
-                .query_row(
-                    "SELECT artifact_id FROM artifact_reference
-                 WHERE owner_kind = 'check' AND owner_id = ?1 AND ordinal = ?2
-                   AND role IN (?3, ?4)
-                 ORDER BY role = ?4 DESC LIMIT 1",
-                    params![
-                        run_id,
-                        ordinal,
-                        OUTPUT,
-                        structured.then_some(STRUCTURED_LOG)
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(id) = id else { return Ok(None) };
-            let artifact = artifact_get(&self.connection, id)?
-                .context("check log reference points to a missing artifact")?;
-            ensure!(
-                artifact.content.storage_kind == StorageKind::Object,
-                "check log is not in the object store"
-            );
-            Ok(Some((
-                self.objects.path(&artifact.content.object_key)?,
-                artifact.content.byte_length,
-            )))
-        })
-    }
-
     /// Read tool checks belonging to a stopped exchange.
     pub(crate) fn retired_event_check_results(&self, session_id: &str) -> Result<Vec<String>> {
         let mut statement = self.connection.prepare_cached(
@@ -235,28 +191,32 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Retain collected command evidence and enqueue any newly reportable failures atomically.
-    pub(crate) fn report_live_check_progress(
+    /// Commit one finished command's structured finding with its provider notification.
+    pub(crate) fn save_live_check_finding(
         &mut self,
-        run: &CheckRun,
-        partial: Option<&CheckRun>,
+        ordinal: usize,
+        partial: &CheckRun,
+        owes_result: bool,
     ) -> Result<Option<PendingMessage>> {
-        let exchange_id = run
+        let exchange_id = partial
             .owner
             .exchange_id()
-            .context("live check requires an exchange owner")?;
+            .context("check finding requires an exchange owner")?;
+        let [command] = partial.commands.as_slice() else {
+            anyhow::bail!("check finding must contain one finished command");
+        };
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        persist_check_progress(&transaction, &self.objects, run, None)?;
-        let message = partial
-            .map(|partial| prepare_partial_result(partial, exchange_id))
+        write_finding(&transaction, &self.objects, &partial.id, ordinal, command)?;
+        let pending = owes_result
+            .then(|| prepare_partial_result(partial, exchange_id, ordinal))
             .transpose()?;
-        if let Some(message) = &message {
+        if let Some(message) = &pending {
             pending_messages::enqueue(&transaction, message)?;
         }
         transaction.commit()?;
-        Ok(message)
+        Ok(pending)
     }
 
     /// Load exchange check results from their committed metadata and artifacts.
@@ -368,21 +328,6 @@ pub(super) fn write(
         }
         persist_finished_run(connection, objects, owner, run, completed_at)?;
         return enqueue_result(connection, run, exchange_id, result_message_id(&run.id));
-    } else if existing.is_some_and(|record| {
-        matches!(
-            record.state,
-            CheckRunState::Command(CheckState::Pending | CheckState::Running)
-                | CheckRunState::Collecting
-        )
-    }) {
-        let references = reference_list(connection, scope(&run.id, PROGRESS))?;
-        let partial = partial_failure(objects, run, references.first())?;
-        let previous = references.first().map(|reference| reference.artifact.id);
-        persist_check_progress(connection, objects, run, previous)?;
-        if let Some(partial) = partial {
-            let message = prepare_partial_result(&partial, exchange_id)?;
-            return enqueue_result(connection, &partial, exchange_id, message.id);
-        }
     }
     Ok(Vec::new())
 }
@@ -408,6 +353,33 @@ fn run_definition_name(run: &CheckRun) -> &str {
         .map_or("checks", |command| command.name.as_str())
 }
 
+/// Write one command's terminal evidence within the caller's transaction.
+pub(super) fn write_finding(
+    connection: &Connection,
+    objects: &ObjectStore,
+    run_id: &str,
+    ordinal: usize,
+    command: &crate::checks::CommandCheck,
+) -> Result<()> {
+    ensure!(
+        crate::checks::completion::has_reportable_failure(command),
+        "a check finding requires a finished failure"
+    );
+    let evidence = crate::codec::to_vec(command)?;
+    reference_insert(
+        connection,
+        scope(run_id, FINDING),
+        i64::try_from(ordinal)?,
+        None,
+        ArtifactContent {
+            storage_kind: StorageKind::Object,
+            byte_length: u64::try_from(evidence.len())?,
+            object_key: objects.put(&evidence)?,
+        },
+    )?;
+    Ok(())
+}
+
 fn write_new_reference(
     connection: &Connection,
     objects: &ObjectStore,
@@ -430,24 +402,6 @@ fn write_new_reference(
     Ok(())
 }
 
-fn persist_check_progress(
-    connection: &Connection,
-    objects: &ObjectStore,
-    run: &CheckRun,
-    previous: Option<ArtifactId>,
-) -> Result<()> {
-    let artifact = artifact_replace(connection, objects, previous, &crate::codec::to_vec(run)?)?;
-    let details = crate::codec::to_string(&crate::buffer::projection::CheckRunFacts::capture(run))?;
-    connection.execute(
-        "INSERT INTO artifact_reference (owner_kind, owner_id, role, ordinal, artifact_id, details)
-         VALUES ('check', ?1, ?2, 0, ?3, ?4)
-         ON CONFLICT(owner_kind, owner_id, role, ordinal)
-         DO UPDATE SET artifact_id = excluded.artifact_id, details = excluded.details",
-        params![run.id, PROGRESS, artifact.id, details],
-    )?;
-    Ok(())
-}
-
 fn persist_finished_run(
     connection: &Connection,
     objects: &ObjectStore,
@@ -460,7 +414,6 @@ fn persist_finished_run(
         _ => None,
     };
     let artifact = artifact_replace(connection, objects, None, &crate::codec::to_vec(run)?)?;
-    write_logs(connection, objects, run)?;
     owner.finish(
         connection,
         completed_at_ms,
@@ -471,7 +424,7 @@ fn persist_finished_run(
     )?;
     connection.execute(
         "DELETE FROM artifact_reference WHERE owner_kind = 'check' AND owner_id = ?1 AND role = ?2",
-        params![run.id, PROGRESS],
+        params![run.id, FINDING],
     )?;
     Ok(())
 }
@@ -511,47 +464,17 @@ fn prepare_result(run: &CheckRun, exchange_id: &str, message_id: String) -> Resu
     )
 }
 
-fn prepare_partial_result(run: &CheckRun, exchange_id: &str) -> Result<PendingMessage> {
+fn prepare_partial_result(run: &CheckRun, exchange_id: &str, ordinal: usize) -> Result<PendingMessage> {
     let result = crate::checks::completion::result(run, exchange_id);
     let message_id = format!(
-        "{}:failure:{}",
+        "{}:failure:{ordinal}",
         result_message_id(&run.id),
-        crate::plan::digest(&crate::codec::to_vec(&result)?),
     );
     PendingMessage::prepare(
         message_id,
         run.owner.session_id().to_owned(),
         &ProviderInput::kind(TurnKind::CheckResult { result }),
     )
-}
-
-fn partial_failure(
-    objects: &ObjectStore,
-    run: &CheckRun,
-    previous: Option<&super::super::artifact::record::ArtifactReference>,
-) -> Result<Option<CheckRun>> {
-    use crate::checks::completion::{definition_id, has_reportable_failure};
-    if !run.commands.iter().any(has_reportable_failure) {
-        return Ok(None);
-    }
-    let previous: Option<CheckRun> = previous
-        .map(|reference| -> Result<CheckRun> {
-            Ok(crate::codec::from_slice(
-                &reference.artifact.read(objects, None)?,
-            )?)
-        })
-        .transpose()?;
-    let mut partial = run.clone();
-    partial.commands.retain(|command| {
-        has_reportable_failure(command)
-            && previous.as_ref().is_none_or(|previous| {
-                !previous.commands.iter().any(|saved| {
-                    has_reportable_failure(saved) && definition_id(saved) == definition_id(command)
-                })
-            })
-    });
-    partial.state = CheckState::Failed;
-    Ok((!partial.commands.is_empty()).then_some(partial))
 }
 
 /// Rebuild results from the committed artifacts and lifecycle of this session's runs.
@@ -583,7 +506,7 @@ pub(super) fn history(
     Ok(history)
 }
 
-/// Load one authenticated retained attempt and resolve its original log addresses.
+/// Load one retained attempt through its authenticated exchange owner.
 fn retained_run(
     connection: &Connection,
     objects: &ObjectStore,
@@ -593,7 +516,7 @@ fn retained_run(
     let saved = owner
         .current(connection)?
         .context("check does not belong to the selected exchange")?;
-    let mut run = if let Some(run) = saved.load_result(connection, objects, owner.exchange)? {
+    let run = if let Some(run) = saved.load_result(connection, objects, owner.exchange)? {
         run
     } else {
         record::stored_run(connection, objects, id)?
@@ -604,7 +527,6 @@ fn retained_run(
             && run.owner.exchange_id() == Some(owner.exchange.exchange_id),
         "retained check belongs to another exchange"
     );
-    restore_log_paths(connection, objects, &mut run)?;
     Ok(run)
 }
 
@@ -657,72 +579,4 @@ fn read_bytes(
         [reference] => Ok(Some(reference.artifact.read(objects, None)?)),
         _ => anyhow::bail!("check {id} has multiple {role} artifacts"),
     }
-}
-
-fn write_logs(connection: &Connection, objects: &ObjectStore, run: &CheckRun) -> Result<()> {
-    for (ordinal, command) in run.commands.iter().enumerate() {
-        let paths = [
-            (OUTPUT, Some(command.output.as_path())),
-            (STDOUT, Some(command.stdout.as_path())),
-            (STDERR, Some(command.stderr.as_path())),
-            (
-                STRUCTURED_LOG,
-                command
-                    .structured_log
-                    .as_ref()
-                    .map(|(path, _)| path.as_path()),
-            ),
-        ];
-        for (role, path) in paths {
-            let Some(path) = path else { continue };
-            let metadata = match std::fs::metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let object_key = objects.put_file(path)?;
-            reference_insert(
-                connection,
-                scope(&run.id, role),
-                i64::try_from(ordinal)?,
-                None,
-                ArtifactContent {
-                    storage_kind: StorageKind::Object,
-                    byte_length: metadata.len(),
-                    object_key,
-                },
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn restore_log_paths(
-    connection: &Connection,
-    objects: &ObjectStore,
-    run: &mut CheckRun,
-) -> Result<()> {
-    for role in [OUTPUT, STDOUT, STDERR, STRUCTURED_LOG] {
-        for reference in reference_list(connection, scope(&run.id, role))? {
-            let command = run
-                .commands
-                .get_mut(usize::try_from(reference.ordinal)?)
-                .context("retained check log has no command")?;
-            ensure!(
-                reference.artifact.content.storage_kind == StorageKind::Object,
-                "check log is not in the object store"
-            );
-            let path = objects.path(&reference.artifact.content.object_key)?;
-            match role {
-                OUTPUT => command.output = path,
-                STDOUT => command.stdout = path,
-                STDERR => command.stderr = path,
-                STRUCTURED_LOG => {
-                    command.structured_log = Some((path, reference.artifact.content.byte_length))
-                }
-                _ => unreachable!("check log roles are exhaustive"),
-            }
-        }
-    }
-    Ok(())
 }

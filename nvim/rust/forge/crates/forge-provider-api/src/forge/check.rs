@@ -5,7 +5,7 @@ use super::writer::Writer;
 /// Report a collected check run against its original exchange and captured source.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CheckResult {
-    /// Check run whose complete logs remain available through check_detail.
+    /// Check run with structured evidence available through check_detail.
     pub run_id: String,
     /// Exchange that requested this run.
     pub exchange_id: String,
@@ -243,7 +243,7 @@ impl CheckResult {
             writer.close();
         }
         writer.text(&format!(
-            "Full diagnostics and logs: check_detail(run_id=\"{}\")",
+            "Structured evidence and live logs: check_detail(run_id=\"{}\")",
             self.run_id
         ));
         writer.close();

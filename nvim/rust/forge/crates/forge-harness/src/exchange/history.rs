@@ -86,22 +86,6 @@ impl<'source> ConversationSection<'source> {
         self.exchange.turn.iter().collect()
     }
 
-    /// Visit tools in turn and commentary order as shown by history inspection.
-    pub(crate) fn visit_tools_in_history_order(
-        &self,
-        mut visit: impl FnMut(
-            &'source crate::turn::Turn,
-            &'source crate::turn::ToolCall,
-        ) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        for turn in &self.exchange.turn {
-            for tool in self.exchange.tools_for_turn(turn.id()) {
-                visit(turn, tool)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Visit committed host file effects owned by the exchange.
     pub(crate) fn host_file_changes(
         &self,

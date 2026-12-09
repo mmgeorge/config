@@ -132,17 +132,38 @@ export def host_stopped [] {
   }
 }
 
-def --env held_processes [run_id: string] {
+def --env held_processes [scratch: path, run_id: string] {
+  let ready = $scratch | path join 'adapter-ready.json'
   let deadline = (date now) + 30sec
   loop {
-    let run = host_request 'session.check.status' {run_id: $run_id}
-    let command = $run.commands | where selected == true | first
-    let directory = $command.output | path parse | update extension 'adapter' | path join
-    let ready = $directory | path join 'ready.json'
     if ($ready | path exists) { return (open $ready) }
-    if $run.completed_at_ms != null { error make {msg: $"Held fixture stopped before readiness: ($command.error)"} }
+    let run = host_request 'session.check.status' {run_id: $run_id}
+    if $run.completed_at_ms != null {
+      let command = $run.commands | where selected == true | first
+      error make {msg: $"Held fixture stopped before readiness: ($command.error)"}
+    }
     if (date now) >= $deadline { error make {msg: 'Held fixture did not publish readiness'} }
   }
+}
+
+def --env check_output [run_id: string, stream: string = 'combined', case?: string] {
+  let input = {run_id: $run_id, stream: $stream}
+  let input = if $case == null { $input } else { $input | insert case $case }
+  mut text = ''
+  mut request = $input
+  loop {
+    let snapshot = tool_snapshot (host_tool 'check_detail' $request)
+    assert equal $snapshot.outcome.kind 'succeeded' $snapshot.output
+    let page = $snapshot.output | from json
+    $text = $text + $page.text
+    if $page.next_cursor == null { return $text }
+    $request = $input | insert cursor $page.next_cursor
+  }
+}
+
+def fixture_request [output: string] {
+  $output | lines | where {|line| $line | str starts-with 'request: ' } | first
+    | str replace 'request: ' '' | from json
 }
 
 export def --env host_start [executable: path, scratch: path] {
@@ -247,8 +268,8 @@ def --env measure_nextest [workspace: path, ids: list<string>] {
       assert equal $command.state 'passed' $command.error
       assert equal $command.reused_from null
       assert equal ($command.result.cases | length) $scenario.count
-      let stdout = open --raw $command.stdout
-      let stderr = open --raw $command.stderr
+      let stdout = check_output $run.id 'stdout'
+      let stderr = check_output $run.id 'stderr'
       # Native list documents have no trailing newline in the shared stdout log.
       let list_count = ($stdout | split row '"rust-build-meta":' | length) - 1
       let version_count = $stdout | lines | where {|line| $line | str starts-with 'cargo-nextest ' } | length
@@ -332,7 +353,7 @@ def --env verify_nextest [workspace: path, measurements?: path] {
   assert equal $command.state 'configuration_error'
   assert ($command.error | str contains '8 KiB')
   assert equal ($command.result?.cases? | default [] | length) 0
-  assert (not ((open --raw $command.stdout) =~ '"type"\s*:\s*"test"'))
+  assert (not ((check_output $run.id 'stdout') =~ '"type"\s*:\s*"test"'))
   print 'Verified native nextest discovery, filters, generated tests, duplicate target names, failure locations, native timeout, and bounded all-case compression'
   let measured = measure_nextest $workspace $ids
   if $measurements != null {
@@ -663,7 +684,7 @@ test = false
     let custom_run = check_wait {check: 'custom-fixture', inputs: {values: $custom_values}}
     let custom_command = $custom_run.commands | where selected == true | first
     assert equal $custom_command.state 'passed' ($custom_command | to json)
-    assert equal (open --raw $custom_command.stdout | from json) $custom_values
+    assert equal (check_output $custom_run.id 'stdout' | from json) $custom_values
     assert equal $custom_command.result? null
     assert equal $custom_command.context.purpose 'verify'
     assert equal $custom_command.context.operation.prepare false
@@ -856,8 +877,9 @@ test = false
       assert equal $command.state $case.state
       assert equal $command.adapter_progress.category 'format'
       assert equal $command.adapter_progress.total null
-      assert (open --raw $command.output | str contains 'format protocol output')
-      let request = open ($command.output | path parse | update extension 'adapter' | path join | path join 'request.json')
+      let output = check_output $recorded.id
+      assert ($output | str contains 'format protocol output')
+      let request = fixture_request $output
       assert equal $request.op 'format_check'
       assert equal $request.select.paths ['fixture.txt']
       let detail = tool_snapshot (host_tool 'check_detail' {run_id: $recorded.id, results: true}) | get output | from json
@@ -875,8 +897,9 @@ test = false
       assert equal $command.exit_code 0
       assert equal $command.state (if $case.mode == 'diagnostic_error' { 'failed' } else { 'passed' })
       assert equal $command.result.diagnostics.0.range.start.column 2
-      assert (open --raw $command.output | str contains 'diagnostic protocol output')
-      assert (open --raw $command.output | str contains 'rendered diagnostic output')
+      let output = check_output $recorded.id
+      assert ($output | str contains 'diagnostic protocol output')
+      assert ($output | str contains 'rendered diagnostic output')
       assert equal $command.adapter_progress.category 'diagnostics'
       let detail = tool_snapshot (host_tool 'check_detail' {run_id: $recorded.id, results: true}) | get output | from json
       assert equal $detail.category 'diagnostics'
@@ -894,17 +917,23 @@ test = false
       }
       assert equal ($targets | length) 1
       if $case.category == 'build' { assert equal $artifacts.0.0 'fixture.bin' }
-      let request = open ($command.output | path parse | update extension 'adapter' | path join | path join 'request.json')
+      let request = fixture_request $output
       assert equal $request.op $case.category
       assert equal $request.select.paths ['fixture.txt']
       print $"Verified structured ($case.name) through Harness"
     }
     for scenario in $scenarios {
       if $scenario.name == 'timeout' { host_request 'session.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore }
+      if $scenario.mode? == 'hold' {
+        for marker in ['adapter-ready.json' 'adapter-child.json'] {
+          let path = $scratch | path join $marker
+          if ($path | path exists) { rm $path }
+        }
+      }
       let run_id = check_start {check: $scenario.name, all: true}
       mut owned: any = null
       if $scenario.mode? == 'hold' {
-        $owned = held_processes $run_id
+        $owned = held_processes $scratch $run_id
         assert ($owned.parent_pid in (ps | get pid)) 'Adapter parent was never alive'
         assert ($owned.child_pid in (ps | get pid)) 'Adapter child was never alive'
         if $scenario.name == 'cancelled' { host_tool 'check_cancel' {run_id: $run_id} | ignore }
@@ -915,11 +944,10 @@ test = false
       assert equal $command.state $scenario.state $"Wrong state for ($scenario.name): ($command.error)"
       if $scenario.state == 'passed' { assert equal $command.result.cases.0.status 'passed' }
       if $scenario.name == 'failed' { assert equal $command.result.cases.0.failures.0.path 'fixture.txt' }
-      if $scenario.name == 'partial' { assert equal (open --raw $command.result.cases.0.output) 'partial π' }
+      if $scenario.name == 'partial' { assert equal (check_output $recorded.id 'combined' $command.result.cases.0.id) 'partial π' }
       if $scenario.name == 'logs' {
-        assert (($command.stdout | path exists) and ($command.stderr | path exists))
-        assert ((open --raw $command.stdout | str length) >= 131072)
-        assert ((open --raw $command.stderr | str length) >= 131072)
+        assert ((check_output $recorded.id 'stdout' | str length) >= 131072)
+        assert ((check_output $recorded.id 'stderr' | str length) >= 131072)
       }
       if $owned != null {
         assert equal $command.result.cases.0.status 'passed'

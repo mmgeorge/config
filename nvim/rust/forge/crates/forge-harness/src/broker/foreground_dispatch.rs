@@ -2857,17 +2857,14 @@ mod tests {
         };
         assert_eq!(turn_count()?, 0);
         assert_eq!(submission.record()?.delivery, SendAttemptState::Prepared);
-        let authored_text: Vec<u8> = connection.query_row(
-            "SELECT bytes FROM exchange JOIN prompt ON prompt.id = exchange.opening_prompt_id
-             JOIN content_chunk ON stream_id = prompt.authored_stream_id
+        let authored_text: String = connection.query_row(
+            "SELECT prompt.authored_text FROM exchange JOIN prompt ON prompt.id = exchange.opening_prompt_id
              WHERE exchange.session_id = ?1 AND exchange.opening_input_id = ?2 AND exchange.id = ?3
-               AND prompt.session_id = exchange.session_id AND exchange.closed_at_ms IS NULL
-               AND content_chunk.byte_offset = 0
-               AND length(bytes) = prompt.authored_text_end_byte",
+               AND prompt.session_id = exchange.session_id AND exchange.closed_at_ms IS NULL",
             (&session, input.as_str(), &exchange),
             |row| row.get(0),
         )?;
-        assert_eq!(authored_text, text.as_bytes());
+        assert_eq!(authored_text, text);
         drop(dispatch);
         drop(queue);
         drop(broker);

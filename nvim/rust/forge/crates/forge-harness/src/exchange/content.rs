@@ -1511,7 +1511,7 @@ impl Exchange {
             .append_projected_output(item, offset, text)
     }
 
-    /// Update the recorded item's projected output, preserving deferred history reads.
+    /// Update the recorded item's resident output.
     pub(crate) fn replace_projected_tool_output(
         &mut self,
         call: &crate::turn::ToolAddress,
@@ -1520,11 +1520,9 @@ impl Exchange {
         let Some((turn, _, _)) = self.tool_history_record(call) else {
             return Ok(false);
         };
-        if self.output_store.is_none() {
-            let turn = turn.to_owned();
-            self.tool_store_mut(&turn, call.item_id.as_str())?
-                .replace_projected_output(&call.item_id, output);
-        }
+        let turn = turn.to_owned();
+        self.tool_store_mut(&turn, call.item_id.as_str())?
+            .replace_projected_output(&call.item_id, output);
         Ok(true)
     }
 
@@ -2199,7 +2197,6 @@ impl Exchange {
         use crate::turn::{ToolLifecycle, TurnState};
         let item = &update.call.item_id;
         let address = &update.call.turn;
-        let defer_output = self.output_store.is_some();
         let Some(turn) = self.turn_by_address(address) else {
             return Ok(false);
         };
@@ -2227,7 +2224,7 @@ impl Exchange {
             if !owner_matches {
                 return Ok(false);
             }
-            let prepared = store.project_admission(item, defer_output);
+            let prepared = store.project_admission(item);
             self.install_projected_tool(&update.call, &turn_id, anchor, prepared)?;
         } else {
             let Some(position) = self.tool_position(&turn_id, item.as_str()) else {
@@ -2242,7 +2239,7 @@ impl Exchange {
             let previous_interval = ToolInterval::of(previous);
             let previous_asks = is_question_call(previous);
             let previous = ToolCounter::contribution(previous);
-            target.project_lifecycle(item, update.lifecycle, store, defer_output);
+            target.project_lifecycle(item, update.lifecycle, store);
             let next = target.get_item(item).expect("projected tool");
             let next_position = RunningToolPosition::for_tool(&position, next);
             let next_interval = ToolInterval::of(next);
@@ -2354,9 +2351,8 @@ impl Exchange {
         let Some(position) = self.tool_position(&turn_id, call.item_id.as_str()) else {
             return Ok(false);
         };
-        let defer_output = self.output_store.is_some();
         self.update_settling_tool(&position, |store, item| {
-            store.project_record(item, tool, execution, defer_output);
+            store.project_record(item, tool, execution);
         });
         self.refresh_tool_timing(&turn_id, &call.item_id, elapsed_ms);
         Ok(true)

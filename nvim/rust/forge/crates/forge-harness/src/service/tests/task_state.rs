@@ -1888,8 +1888,8 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
     let hold_id = held["id"].as_str().unwrap().to_owned();
     let (sink, mut output) = forge_protocol::outbound::channel();
     let transcript = forge_buffer::identity::DocumentId("active-task-clear".into());
-    if action == "clear" {
-        service
+    let opened_revision = if action == "clear" {
+        let opened = service
             .document(
                 Some(session_id.clone()),
                 PresentationRequest::Open {
@@ -1900,7 +1900,10 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
                 &sink,
             )
             .await?;
-    }
+        Some(serde_json::from_value(opened["transcript"]["revision"].clone())?)
+    } else {
+        None
+    };
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
         Ok::<(), anyhow::Error>(())
@@ -1972,7 +1975,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
             .unwrap()
             .is_ok()
     );
-    if action == "clear" {
+    if let Some(revision) = opened_revision {
         let collected = store
             .load_exchange(&original)?
             .context("the cleared task lost its exchange")?;
@@ -1981,6 +1984,16 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
             crate::exchange::ExchangeState::Cancelled,
             "the cleared task's exchange did not settle before the command answered"
         );
+        service
+            .document(
+                Some(session_id.clone()),
+                PresentationRequest::Sync {
+                    document: transcript.clone(),
+                    revision,
+                },
+                &sink,
+            )
+            .await?;
         let snapshot = controller
             .presentation
             .lock()
@@ -2001,7 +2014,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
         assert_eq!(
             owners,
             [expected_owner],
-            "the open transcript was missing its clear notice when the command answered: {:?}",
+            "the synchronized transcript was missing the clear notice from its original exchange: {:?}",
             store.list_session_event(&session_id)?
         );
     }

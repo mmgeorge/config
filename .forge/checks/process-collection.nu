@@ -118,14 +118,12 @@ def main [--probe: path] {
         host_request 'session.check.status' {run_id: $run_id} | ignore
       }
       let owned = open $ready
-      # Observe root exit and completed adapter output, not a timing assumption.
+      # The adapter writes its readiness marker after it emits its completion event.
       loop {
         let state = host_request 'session.check.status' {run_id: $run_id}
         let command = $state.commands | where selected == true | first
-        let events = ($command.output | path parse | update extension 'adapter' | path join) | path join 'events.jsonl'
-        let complete = ($events | path exists) and (open --raw $events | str contains 'complete')
         let adapter_exited = ($adapter_ready | path exists) and (not ((open --raw $adapter_ready | into int) in (ps | get pid)))
-        if not ($owned.parent_pid in (ps | get pid)) and $adapter_exited and $complete {
+        if not ($owned.parent_pid in (ps | get pid)) and $adapter_exited {
           assert ($owned.child_pid in (ps | get pid)) 'Child exited before the collection boundary'
           assert equal $command.state 'running' 'Root exit was published as completed tree collection'
           # Poll the real owner across a bounded observation interval; do not let

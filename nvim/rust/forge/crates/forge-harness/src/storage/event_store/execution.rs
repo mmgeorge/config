@@ -3,7 +3,7 @@ use forge_provider_api::InvocationScope;
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
-    exchange::{Exchange, MessageAppend, MessageUpdate, NativeTurnStart, TerminalTurn},
+    exchange::{Exchange, MessageUpdate, NativeTurnStart, TerminalTurn},
     provider::ScopeOwner,
     storage::{SqliteStore, writer::HistoryWriter},
     turn::TurnState,
@@ -38,8 +38,8 @@ pub(in crate::storage) fn commit_message(
             && address.scope.owner().session_id().as_str() == exchange.session_id,
         "message belongs to a different exchange owner"
     );
-    if let MessageUpdate::Appended(append) = update {
-        return commit_message_append(connection, &exchange.session_id, append);
+    if matches!(update, MessageUpdate::Appended(_)) {
+        return Ok(());
     }
     let accepted_turn = exchange
         .turn_by_address(address)
@@ -340,29 +340,6 @@ pub(in crate::storage) fn commit_resident_retained_terminal(
         super::exchange_summary::update_resident_terminal(connection, exchange, terminal)?;
     }
     Ok(true)
-}
-
-/// Append the live message's exact accepted range under the original local turn.
-pub(in crate::storage) fn commit_message_append(
-    connection: &Connection,
-    session_id: &str,
-    append: &MessageAppend,
-) -> Result<()> {
-    let scope = &append.turn.scope;
-    ensure!(
-        scope.owner().session_id().as_str() == session_id,
-        "message append belongs to a different session owner"
-    );
-    let turn = TurnOwner {
-        session_id,
-        exchange_id: scope.exchange_id.as_str(),
-        turn_id: scope.turn_id.as_str(),
-    };
-    MessageOwner {
-        turn,
-        item_id: &append.message_id,
-    }
-    .append_entity(connection, append)
 }
 
 #[cfg(test)]

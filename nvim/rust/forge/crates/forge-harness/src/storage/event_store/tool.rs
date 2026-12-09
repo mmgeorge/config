@@ -109,7 +109,7 @@ impl ToolOwner<'_> {
         Ok(())
     }
 
-    /// Freeze the execution outcome while leaving the output stream readable and appendable.
+    /// Freeze the execution outcome under the original tool.
     pub(super) fn finish(
         self,
         connection: &Connection,
@@ -133,11 +133,7 @@ impl ToolOwner<'_> {
             "UPDATE tool_call SET outcome = coalesce(outcome, ?4),
                outcome_diagnostic = coalesce(outcome_diagnostic, ?5),
                duration_ms = coalesce(?6, duration_ms), native_outcome_json = ?9,
-               completed_at_ms = coalesce(completed_at_ms, ?7), interruption_cause = ?8,
-               completion_output_stream_id = CASE WHEN outcome IS NULL THEN coalesce(completion_output_stream_id, output_stream_id)
-                                                  ELSE completion_output_stream_id END,
-               completion_output_end_byte = CASE WHEN outcome IS NULL THEN coalesce(completion_output_end_byte, output_end_byte)
-                                                 ELSE completion_output_end_byte END
+               completed_at_ms = coalesce(completed_at_ms, ?7), interruption_cause = ?8
              WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3
                AND (outcome IS NULL OR (native_outcome_json = ?9
                                         AND duration_ms IS coalesce(?6, duration_ms)
@@ -174,6 +170,29 @@ impl ToolOwner<'_> {
                 cause: None,
             },
         )?;
+        let owner = self.display_owner()?;
+        connection.execute(
+            "UPDATE tool_call SET input_text = ?4, title = ?5, command_shell = ?6,
+               execution_json = CASE WHEN execution_json IS NOT NULL
+                   THEN json_set(execution_json, '$.execution.descriptor', json(?7),
+                                  '$.tool.title', ?5, '$.tool.command_shell', ?6,
+                                  '$.tool.checklist_item_id', ?8)
+                   ELSE NULL END
+             WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
+            params![
+                owner.exchange_id,
+                owner.turn_id,
+                self.item_id,
+                (!edit.input.is_empty()).then_some(&*edit.input),
+                edit.descriptor.title,
+                descriptor_shell(&edit.descriptor),
+                crate::codec::to_string(edit.descriptor.as_ref())?,
+                edit.checklist_item_id,
+            ],
+        )?;
+        if !edit.changes.is_empty() {
+            self.changes(connection, completed_at_ms, &edit.changes)?;
+        }
         self.retain_late_finish(connection, edit)
     }
 
@@ -244,7 +263,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn late_and_replaced_output_keep_the_original_tool_placement() -> Result<()> {
+    fn repeated_finish_keeps_the_original_tool_placement() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
         super::super::schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
@@ -277,10 +296,6 @@ mod tests {
             runtime: None,
         };
         let opening_id = tool.open(&transaction, 2, &opening)?;
-        let empty = crate::turn::ToolOutputText::default();
-        let original = crate::turn::ToolOutputText::from("old");
-        let replacement = crate::turn::ToolOutputText::from("late output");
-        entity::replace_output(&transaction, tool, 0, empty.digest(), &original)?;
         let finish = ToolFinish {
             outcome: ToolOutcome::Succeeded,
             observed_duration_ms: Some(3),
@@ -288,56 +303,13 @@ mod tests {
         };
         assert_eq!(tool.finish(&transaction, 6, &finish)?, opening_id);
         assert_eq!(tool.finish(&transaction, 7, &finish)?, opening_id);
-        entity::replace_output(
-            &transaction,
-            tool,
-            original.len(),
-            original.digest(),
-            &replacement,
+        let (display_at_ms, completed_at_ms) = transaction.query_row(
+            "SELECT display_at_ms, completed_at_ms FROM tool_call WHERE id = ?1",
+            [opening_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )?;
-        entity::replace_output(
-            &transaction,
-            tool,
-            replacement.len(),
-            replacement.digest(),
-            &empty,
-        )?;
-        assert!(
-            entity::replace_output(
-                &transaction,
-                tool,
-                original.len(),
-                original.digest(),
-                &replacement
-            )
-            .is_err()
-        );
-
-        let (active_stream, active_bytes, pinned_stream, pinned_bytes, display_at_ms) = transaction
-            .query_row(
-                "SELECT output_stream_id, output_end_byte, completion_output_stream_id,
-                        completion_output_end_byte, display_at_ms
-                 FROM tool_call WHERE id = ?1",
-                [opening_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, usize>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, usize>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                },
-            )?;
-        assert_ne!(active_stream, pinned_stream);
-        assert_eq!(active_bytes, 0);
-        assert_eq!(pinned_bytes, 3);
         assert_eq!(display_at_ms, 2);
-        assert_eq!(
-            super::super::content::read_bytes(&transaction, &pinned_stream, 0, pinned_bytes)?
-                .content,
-            b"old"
-        );
+        assert_eq!(completed_at_ms, 6);
         Ok(())
     }
 }

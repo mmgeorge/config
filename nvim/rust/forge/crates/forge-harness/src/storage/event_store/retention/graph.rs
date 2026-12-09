@@ -23,7 +23,6 @@ pub(super) struct RetainedHistory {
     pub(super) compactions: BTreeSet<i64>,
     pub(super) checkpoints: BTreeSet<String>,
     pub(super) artifacts: BTreeSet<ArtifactId>,
-    pub(super) streams: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -101,20 +100,19 @@ pub(super) fn retained_history(
             }
         } else if let Some(id) = pending.prompts.pop_front() {
             if history.prompts.insert(id) {
-                let (session, stream): (String, Option<String>) = connection.query_row(
-                    "SELECT session_id, authored_stream_id FROM prompt WHERE id = ?1",
+                let session: String = connection.query_row(
+                    "SELECT session_id FROM prompt WHERE id = ?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )?;
                 pending.sessions.push_back(session);
-                history.streams.extend(stream);
             }
         } else if let Some(id) = pending.notices.pop_front() {
             if history.notices.insert(id) {
-                let (session, plan, revision, artifact, stream): (String, Option<String>, Option<u32>, Option<ArtifactId>, Option<String>) =
+                let (session, plan, revision, artifact): (String, Option<String>, Option<u32>, Option<ArtifactId>) =
                     connection.query_row(
-                        "SELECT session_id, plan_id, plan_revision, artifact_id, body_stream_id FROM notice WHERE id = ?1",
-                        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        "SELECT session_id, plan_id, plan_revision, artifact_id FROM notice WHERE id = ?1",
+                        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )?;
                 pending.sessions.push_back(session);
                 if let Some((plan, revision)) = plan.as_ref().zip(revision) {
@@ -122,18 +120,15 @@ pub(super) fn retained_history(
                 }
                 pending.plans.extend(plan);
                 history.artifacts.extend(artifact);
-                history.streams.extend(stream);
             }
         } else if let Some(id) = pending.compactions.pop_front() {
             if history.compactions.insert(id) {
-                let (session, detail, summary): (String, Option<String>, Option<String>) =
-                    connection.query_row(
-                        "SELECT session_id, detail_stream_id, summary_stream_id FROM compaction WHERE id = ?1",
-                        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )?;
+                let session: String = connection.query_row(
+                    "SELECT session_id FROM compaction WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
                 pending.sessions.push_back(session);
-                history.streams.extend(detail);
-                history.streams.extend(summary);
             }
         } else {
             break;
@@ -224,19 +219,18 @@ fn retain_exchange(
     pending: &mut PendingHistory,
     id: i64,
 ) -> Result<()> {
-    let (session, parent, prompt, opening): (String, Option<i64>, Option<i64>, Option<String>) =
+    let (session, parent, prompt): (String, Option<i64>, Option<i64>) =
         connection
             .query_row(
-                "SELECT session_id, assigning_exchange_id, opening_prompt_id, opening_stream_id
+                "SELECT session_id, assigning_exchange_id, opening_prompt_id
              FROM exchange WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .with_context(|| format!("retained exchange {id} is missing"))?;
     pending.sessions.push_back(session);
     pending.exchanges.extend(parent);
     pending.prompts.extend(prompt);
-    history.streams.extend(opening);
 
     pending.exchanges.extend(values::<i64>(
         connection,
@@ -273,20 +267,6 @@ fn retain_exchange(
         connection,
         "SELECT baseline_checkpoint_id FROM exchange WHERE id = ?1 AND baseline_checkpoint_id IS NOT NULL
          UNION SELECT closing_checkpoint_id FROM exchange WHERE id = ?1 AND closing_checkpoint_id IS NOT NULL",
-        [id],
-    )?);
-    history.streams.extend(values::<String>(
-        connection,
-        "SELECT response_stream_id FROM exchange_summary WHERE exchange_id = ?1 AND response_stream_id IS NOT NULL
-         UNION SELECT stream_id FROM exchange_text WHERE exchange_id = ?1
-         UNION SELECT input_stream_id FROM tool_call WHERE exchange_id = ?1 AND input_stream_id IS NOT NULL
-         UNION SELECT output_stream_id FROM tool_call WHERE exchange_id = ?1 AND output_stream_id IS NOT NULL
-         UNION SELECT completion_output_stream_id FROM tool_call WHERE exchange_id = ?1 AND completion_output_stream_id IS NOT NULL
-         UNION SELECT file_changes_stream_id FROM tool_call WHERE exchange_id = ?1 AND file_changes_stream_id IS NOT NULL
-         UNION SELECT admitted_input_stream_id FROM turn WHERE exchange_id = ?1 AND admitted_input_stream_id IS NOT NULL
-         UNION SELECT stream_id FROM question WHERE exchange_id = ?1
-         UNION SELECT message.stream_id FROM question_message AS message
-          JOIN question ON question.id = message.question_id WHERE question.exchange_id = ?1",
         [id],
     )?);
     pending.notices.extend(values::<i64>(
@@ -329,7 +309,7 @@ mod tests {
     use crate::storage::objects::ObjectStore;
 
     #[test]
-    fn deleted_owner_releases_only_its_artifact_row_and_stream() -> Result<()> {
+    fn deleted_owner_releases_only_its_artifact_row_and_text() -> Result<()> {
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
         let objects = ObjectStore::open(directory.path())?;
@@ -339,10 +319,9 @@ mod tests {
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('dead', '.', 'Dead', 0, 'mock', '{}', 1, 1, 1),
                     ('live', '.', 'Live', 0, 'mock', '{}', 0, 1, 1);
-             INSERT INTO prompt (id, recall_eligible, session_id, authored_stream_id, authored_text_end_byte)
-             VALUES (1, 1, 'dead', 'prompt-dead', 2), (2, 1, 'live', 'prompt-live', 2);
-             INSERT INTO attachment (prompt_id, ordinal, path) VALUES (1, 0, '/source');
-             INSERT INTO content_chunk VALUES ('prompt-dead', 0, 0, x'6161'), ('prompt-live', 0, 0, x'6262');",
+             INSERT INTO prompt (id, recall_eligible, session_id, authored_stream_id, authored_text_end_byte, authored_text)
+             VALUES (1, 1, 'dead', 'prompt-dead', 2, 'aa'), (2, 1, 'live', 'prompt-live', 2, 'bb');
+             INSERT INTO attachment (prompt_id, ordinal, path) VALUES (1, 0, '/source');",
         )?;
         let first = artifact_put(&transaction, &objects, b"shared body")?;
         let second = artifact_put(&transaction, &objects, b"shared body")?;
@@ -370,8 +349,8 @@ mod tests {
                 .read(&objects, None)?,
             b"shared body"
         );
-        let streams = values::<String>(&connection, "SELECT stream_id FROM content_chunk", [])?;
-        assert_eq!(streams, ["prompt-live"]);
+        let texts = values::<String>(&connection, "SELECT authored_text FROM prompt", [])?;
+        assert_eq!(texts, ["bb"]);
         assert!(values::<i64>(&connection, "SELECT prompt_id FROM attachment", [])?.is_empty());
         Ok(())
     }
@@ -417,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn retains_admitted_input_tool_streams_and_exchange_checkpoint() -> Result<()> {
+    fn retains_admitted_input_and_exchange_checkpoint() -> Result<()> {
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
         let objects = ObjectStore::open(directory.path())?;
@@ -434,29 +413,16 @@ mod tests {
              INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closing_checkpoint_id)
              VALUES (1, 'live', 3, 1, 0, 'checkpoint');
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
-                               admitted_input_stream_id)
-             VALUES (1, 1, 'mock', 2, 1, 2, 'input');
-             INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind,
-                                    title, input_stream_id, input_end_byte, input_character_end, input_digest,
-                                    output_stream_id, output_end_byte,
-                                    completion_output_stream_id, completion_output_end_byte)
-             VALUES ('live', 1, 1, 'tool', 1, 0, 'Run tool', 'tool-input', 1, 1,
-                     'digest', 'output-new', 1, 'output-pinned', 2);
-             INSERT INTO content_chunk VALUES ('input', 0, 0, x'69'),
-                     ('output-new', 0, 0, x'6e'), ('output-pinned', 0, 0, x'6f6c'),
-                     ('tool-input', 0, 0, x'69'), ('orphan', 0, 0, x'6f');",
+                               admitted_input_json)
+             VALUES (1, 1, 'mock', 2, 1, 2, 'i');",
         )?;
         let retained = retained_history(&transaction, &BTreeSet::new())?;
         prune_reachable(&transaction, &retained)?;
         transaction.commit()?;
 
         assert_eq!(
-            values::<String>(
-                &connection,
-                "SELECT stream_id FROM content_chunk ORDER BY stream_id",
-                []
-            )?,
-            ["input", "output-new", "output-pinned", "tool-input"]
+            values::<String>(&connection, "SELECT admitted_input_json FROM turn", [])?,
+            ["i"]
         );
         assert!(artifact_get(&connection, manifest.id)?.is_some());
         Ok(())
@@ -476,9 +442,8 @@ mod tests {
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Source', 0, 'mock', '{}', 1, 1, 1),
                     ('recipient', '.', 'Recipient', 0, 'mock', '{}', 0, 1, 1);
-             INSERT INTO prompt (id, recall_eligible, session_id, authored_stream_id, authored_text_end_byte)
-             VALUES (1, 0, 'source', 'authored', 1);
-             INSERT INTO content_chunk VALUES ('authored', 0, 0, x'61');",
+             INSERT INTO prompt (id, recall_eligible, session_id, authored_stream_id, authored_text_end_byte, authored_text)
+             VALUES (1, 0, 'source', 'authored', 1, 'a');",
         )?;
         let input =
             ProviderInput::from_user_text("a").with_authored_prompt_id(Some(PromptId::new(1)?));
@@ -489,7 +454,6 @@ mod tests {
         let retained = retained_history(&transaction, &deleting)?;
         assert!(retained.sessions.contains("source"));
         assert!(retained.prompts.contains(&1));
-        assert!(retained.streams.contains("authored"));
         prune_reachable(&transaction, &retained)?;
 
         pending_messages::remove(&transaction, "recipient", "pending")?;
@@ -497,9 +461,6 @@ mod tests {
         prune_reachable(&transaction, &retained)?;
         transaction.commit()?;
         assert!(values::<i64>(&connection, "SELECT id FROM prompt", [])?.is_empty());
-        assert!(
-            values::<String>(&connection, "SELECT stream_id FROM content_chunk", [])?.is_empty()
-        );
         Ok(())
     }
 
@@ -510,7 +471,7 @@ mod tests {
         )]
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v110.sql"))?;
+        connection.execute_batch(include_str!("../schema_v111.sql"))?;
         Ok(connection)
     }
 }

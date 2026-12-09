@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use super::{Definition, Invocation, ScopeBinding, Selector};
 use crate::checks::{
@@ -26,7 +23,6 @@ impl ProgressSink for tokio::sync::watch::Sender<Option<Arc<TestProgress>>> {
 /// Bind check execution to Forge-owned processes and progress delivery.
 pub(in crate::checks) struct ExecutionContext<'a> {
     pub adapter: AdapterContext<'a>,
-    pub log: &'a Path,
     pub progress: &'a dyn ProgressSink,
     pub setup: &'a tokio::sync::watch::Sender<Option<String>>,
 }
@@ -34,7 +30,6 @@ pub(in crate::checks) struct ExecutionContext<'a> {
 /// Retain the process result independently of observed test results.
 pub(in crate::checks) struct ExecutionResult {
     pub outcome: Outcome,
-    pub log: PathBuf,
     pub test_report: Option<TestRunResult>,
 }
 
@@ -82,7 +77,7 @@ pub(in crate::checks) async fn execute_with_before(
             false,
         )
         .map_err(|error| AdapterError::Selection(format!("{label}: {error:#}")))?;
-        processes.log_append(&format!("{label}\n")).await?;
+        processes.log_append(&format!("{label}\n"));
         context.setup.send_replace(Some(label.clone()));
         let result = match processes
             .spawn(ProcessSpec {
@@ -111,7 +106,6 @@ pub(in crate::checks) async fn execute_with_before(
         };
         return Ok(ExecutionResult {
             outcome,
-            log: context.log.to_owned(),
             test_report: None,
         });
     }
@@ -153,7 +147,6 @@ impl CheckAdapter for CommandAdapter<'_> {
         };
         Ok(ExecutionResult {
             outcome: outcome(result)?,
-            log: context.log.to_owned(),
             test_report: None,
         })
     }
@@ -245,7 +238,6 @@ impl CheckAdapter for BuiltinAdapter<'_> {
         let outcome = outcome(result)?;
         Ok(ExecutionResult {
             outcome,
-            log: context.log.to_owned(),
             test_report: Some(report),
         })
     }

@@ -153,6 +153,7 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
     controller.attach_agents(&sink).await?;
     controller.attach_input(&sink).await?;
     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
+    let presentation = controller.broker.lock().await.presentation();
 
     for (number, fails) in [(1, true), (2, false)] {
         script
@@ -200,12 +201,25 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
             anyhow::bail!("expected one spawn tool call in exchange {number}");
         };
         assert_eq!(spawn.title, "agent_spawn");
+        assert!(spawn.output.is_empty());
         let expected = if fails {
             "agent_spawn fork requires a provider checkpoint from a finished parent exchange"
         } else {
             "\"status\":\"admitted\""
         };
-        assert!(spawn.output.contains(expected), "{}", &*spawn.output);
+        {
+            let presentation = presentation.lock().expect("session presentation lock");
+            let resident = presentation
+                .resident_exchange(&exchange.id)
+                .context("missing resident exchange")?;
+            let spawn = resident
+                .turn
+                .iter()
+                .flat_map(|turn| resident.tools_for_turn(turn.id()))
+                .find(|tool| tool.title == "agent_spawn")
+                .context("missing resident spawn tool")?;
+            assert!(spawn.output.contains(expected), "{}", &*spawn.output);
+        }
         assert_eq!(
             store.list_agent_task(&session_id)?.len(),
             usize::from(!fails)

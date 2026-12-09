@@ -474,7 +474,7 @@ where
             Ok(())
         });
         if !output.is_empty() {
-            processes.log_append(&output).await?;
+            processes.log_append(&output);
         }
         accepted?;
     }

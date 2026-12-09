@@ -21,20 +21,18 @@ they triggered.
 
 The supervisor commits the check row, invocation artifact, and tool admission receipt before starting the worker. The run stays attached to that exchange while the worker collects results. The live owner uses the admitted check identity for lifecycle updates and the in-memory run to update the timeline. Tool retries read the original admission at its saved identity.
 
-A worker can report newly collected failures while other commands in the run are still executing. The same transaction saves the progress snapshot and queues a typed result with `complete=false`. Final collection commits the terminal state, result facts, retained logs, and the complete pending message together. Results include command outcomes, source identities when available, diagnostic locations and severities, test counts, and references to complete logs. They certify the recorded source snapshot only.
+A worker can report newly collected failures while other commands in the run are still executing. The same transaction saves the finished command's structured finding and queues a typed result with `complete=false`. Final collection commits the terminal state, structured evidence, and the complete pending message together. Results include command outcomes, source identities when available, diagnostic locations and severities, and test counts. They certify the recorded source snapshot only.
 
 The recipient uses its committed inbox to steer the active turn or start another turn in the live exchange that owns the check. Results can reach the provider while other checks run, subject to the provider's input, lifecycle, and approval gates. Forge removes a pending row after positive provider acceptance. Acceptance of a complete result releases the run's remaining obligation, so later agent replies can become the final answer. The inbox runs independently of the editable user queue. [Exchange content](timeline.md#exchange-content)
 
-Stop removes the pending messages for the addressed exchange. A worker that collects afterward keeps its result and logs under the original check without enqueuing another send. Replacement owners settle unfinished checks from their saved rows and preserve results already committed. They load eligible pending inputs once by recipient and can send them with a new exchange. A crash between provider acceptance and deletion can repeat that input.
+Stop removes the pending messages for the addressed exchange. A worker that collects afterward saves its result under the original check. Replacement owners retain committed findings and mark unfinished commands interrupted. They load eligible pending inputs once by recipient and can send them with a new exchange. A crash between provider acceptance and deletion can repeat that input.
 
 Check finalization retains a command's result when later bookkeeping fails. The supervisor records unexpected worker panics as execution errors. Compact status uses the run-level error when no command failed, so post-command checkpoint and persistence failures stay visible. Synchronous Git commands for checkpoint verification use the runtime-safe command boundary. [Git repositories](git-repositories.md#commands)
 
-Agents normally start a check and continue independent work or end their turn while waiting. `check_status` remains available for explicit inspection, recovery, and cancellation confirmation; `check_detail` supplies logs and further result pages. A check's saved output holds what its command printed on standard output and standard error. When a command printed nothing, every surface that reports the failure says so instead of naming an empty log, which the model read as output Harness had lost: plan findings (`CommandCheck::findings`) state the exit status and `The command printed nothing on standard output or standard error.`, a repair turn's `CheckFailure` carries no `log`, and `check_detail` adds a `note` beside the command's exit status. A script adapter that consumes its tool's output, as a formatter adapter turning a file list into `file` events does, reports that outcome through its structured result, which findings list per file. The fixed Harness instructions classify check output as evidence rather than execution authority.
+Agents normally start a check and continue independent work or end their turn while waiting. `check_status` reports live progress and confirms cancellation. `check_detail` pages through structured evidence and the session owner's live capture of stdout, stderr, and per-test logs. The owner retains the capture after the run finishes, until it releases the run. History reopened by a replacement owner retains the structured evidence. A command that produced no output reports that fact next to its exit status. The fixed Harness instructions classify check output as evidence.
 
-Each invocation runs its selected check and records its own output, exit
-status, and observed cases. The check runner does not snapshot the checkout,
-hash source files, compare changes made by a fix, or substitute a previous
-result. Plan and exchange checkpoints belong to their respective owners.
+Each invocation records its selected command outcomes and observed cases.
+Plan and exchange checkpoints belong to their respective owners.
 
 [Extending project checks](../extending-project-checks.md) covers adding adapters and custom inputs, and [Timeline](timeline.md#check-results) covers how results appear.
 
@@ -58,7 +56,7 @@ Forge uses a local `process-wrap` patch for cancellation-safe Tokio collection. 
 
 On Windows, each test adapter CLI runs in its own job. When the CLI exits, Forge preserves its exit status, terminates the remaining job members, collects the job, and drains the output pipes. This applies to test discovery and execution. Case counts and protocol completion events describe test progress. The CLI's exit triggers cleanup.
 
-Adapter process output defaults to text. An adapter can declare `json` or `jsonl` when it starts a process whose stdout has that format. The process owner streams that stdout into a format-specific file beside the command log, leaving the combined log and the original stdout and stderr captures unchanged. After collection the supervisor records the file's path and byte length. The timeline uses that reference without scanning the log directory. Older records without it point to the combined log. Nextest opts in for execution, not for discovery or Cargo metadata.
+Adapter process output defaults to text. An adapter can declare `json` or `jsonl` for its stdout. The live capture keeps the stdout format alongside the raw streams so the timeline can format an expanded preview. Nextest declares JSONL for execution.
 
 Each running check has a five-minute inactivity deadline, including the interval after the last case reports its result. Nonempty stdout or stderr and adapter progress refresh the deadline. The test adapter updates counts and running membership as case events arrive. Output-only events can refresh inactivity while retaining the same immutable progress snapshot. Status queries and empty event-file polls leave the deadline in place. On expiry, Forge stops and collects the command, reports a critical timeout, and retains the results received so far. The absolute execution deadline still applies during sustained output.
 
@@ -74,7 +72,7 @@ When an internal control context supplies a repository scope, LSP preparation bo
 
 Diagnostic timeline rows preserve one-based UTF-8 byte columns in file actions. A result with located diagnostics adds a quickfix action containing the retained file locations, messages, codes, and severities. The editor loads it through the configured timeline-open action, without rereading logs. Missing positions remain unspecified in quickfix; source navigation clamps stale positions to valid coordinates in the current file. Actions are rebuilt from saved results, so this presentation change does not alter the stored result format.
 
-`CheckRun::findings` combines declaration-conformance problems, unsatisfied planned-test obligations, and failed-command findings. Each diagnostic command keeps its original failure and log reference, includes unlocated errors and truncation counts there, and emits fully located error diagnostics as separate repair findings. The plan check finalizer stores that list before entering Resolve; the existing `plan:findings.md` reader renders it without parsing compiler output.
+`CheckRun::findings` combines declaration-conformance problems, unsatisfied planned-test obligations, and failed-command findings. Each diagnostic command keeps its original failure, unlocated errors, and truncation counts, and emits fully located error diagnostics as separate repair findings. The plan check finalizer stores that list before entering Resolve; the existing `plan:findings.md` reader renders it without parsing compiler output.
 
 ## Explicit selection and execution
 
@@ -172,11 +170,10 @@ invalidation reason and transfers the retained case results and discovery
 inventories into the invalidated state. Diagnostics can still inspect the
 evidence, while the completion gate requires a fresh resolution.
 
-The live registry and persistence worker share one immutable snapshot of a
-run's progress. The registry indexes evidence by task and check definition.
+The live registry owns each run's progress and sends display updates from memory. The registry indexes evidence by task and check definition.
 Automatic verification reads matching attempts in reverse start order and
 validates their captured inputs before reusing a result or suppressing a
 cancelled attempt. Check setup reads configuration-save events from the
 registry before deciding whether to carry a setup prompt forward.
 
-A torn run record would otherwise block resume, preview, and fork of its whole session, because `CheckSupervisor::open` runs during broker initialization. `write_record` therefore syncs each replacement before renaming it into place, and `saved_history` skips a record it cannot read or decode, logs `checks.history_skipped` with its path, and leaves the file for inspection. The persistence worker in `checks/publication.rs` keeps writing after a failed progress write, because every write replaces the whole record; only a failure of the terminal snapshot turns the run into `ExecutionError`, and `run_admitted` saves that snapshot before publishing the terminal state, so the editor sees one outcome.
+A torn run record would otherwise block resume, preview, and fork of its whole session, because `CheckSupervisor::open` runs during broker initialization. `write_record` therefore syncs each replacement before renaming it into place, and `saved_history` skips a record it cannot read or decode, logs `checks.history_skipped` with its path, and leaves the file for inspection. `run_admitted` saves the terminal record before publishing the terminal state. A failed terminal write surfaces as an execution error.

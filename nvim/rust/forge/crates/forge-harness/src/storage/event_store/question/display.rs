@@ -20,26 +20,28 @@ use super::super::{
 pub(in crate::storage::event_store) struct QuestionText {
     pub(in crate::storage::event_store) stream_id: String,
     pub(in crate::storage::event_store) byte_end: usize,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 impl QuestionText {
     /// Write immutable text under the unique stream address prepared by the owner.
     pub(in crate::storage::event_store) fn write(
-        transaction: &Connection,
         stream_id: String,
         text: &str,
     ) -> Result<Self> {
-        if !text.is_empty() {
-            content::append_prepared(transaction, &stream_id, 0, 0, text)?;
-        }
         Ok(Self {
             stream_id,
             byte_end: text.len(),
+            content: Some(text.to_owned()),
         })
     }
 
     /// Read the saved prefix without consuming later appended bytes.
     pub(in crate::storage::event_store) fn read(&self, connection: &Connection) -> Result<String> {
+        if let Some(text) = &self.content {
+            return Ok(text.clone());
+        }
         if self.byte_end == 0 {
             return Ok(String::new());
         }
@@ -283,16 +285,15 @@ pub(in crate::storage::event_store) fn open(
     let key = stored_id(opening.session_id, opening.id);
     let content = opening.content;
     let wording = QuestionText::write(
-        transaction,
         format!("question:{key}:wording:{}", content.revision),
         &content.question,
     )?;
     let inserted = transaction.execute(
         "INSERT INTO question
             (id, exchange_id, question_set_id, ordinal, display_at_ms, revision, header,
-             stream_id, text_end_byte, requirement, allow_freeform, state)
+             stream_id, text_end_byte, requirement, allow_freeform, state, body)
          VALUES (:id, :exchange_id, :question_set_id, :ordinal, :display_at_ms, :revision, :header,
-                 :stream_id, :text_end_byte, :requirement, :allow_freeform, 0)",
+                 :stream_id, :text_end_byte, :requirement, :allow_freeform, 0, :body)",
         named_params! {
             ":id": key,
             ":exchange_id": opening.exchange_id,
@@ -302,6 +303,7 @@ pub(in crate::storage::event_store) fn open(
             ":revision": i64::try_from(content.revision)?,
             ":header": content.header,
             ":stream_id": wording.stream_id,
+            ":body": wording.content,
             ":text_end_byte": i64::try_from(wording.byte_end)?,
             ":requirement": StateCode(opening.requirement),
             ":allow_freeform": opening.allow_freeform,
@@ -315,7 +317,7 @@ pub(in crate::storage::event_store) fn open(
     Ok(())
 }
 
-/// Publish a newer revision while retaining earlier wording streams for sealed forks.
+/// Save the new wording and choices together with the question revision.
 pub(in crate::storage::event_store) fn revise(
     transaction: &Connection,
     session_id: &str,
@@ -325,19 +327,19 @@ pub(in crate::storage::event_store) fn revise(
     super::require_transaction(transaction)?;
     let key = stored_id(session_id, id);
     let wording = QuestionText::write(
-        transaction,
         format!("question:{key}:wording:{}", content.revision),
         &content.question,
     )?;
     let updated = transaction.execute(
-        "UPDATE question SET revision = ?2, header = ?3, stream_id = ?4, text_end_byte = ?5
+        "UPDATE question SET revision = ?2, header = ?3, stream_id = ?4, text_end_byte = ?5, body = ?6
          WHERE id = ?1 AND state = 0 AND revision = ?2 - 1",
         params![
             key,
             i64::try_from(content.revision)?,
             content.header,
             wording.stream_id,
-            i64::try_from(wording.byte_end)?
+            i64::try_from(wording.byte_end)?,
+            wording.content,
         ],
     )?;
     ensure!(updated == 1, "question revision has no pending predecessor");
@@ -369,11 +371,11 @@ pub(in crate::storage::event_store) fn discuss(
     let key = stored_id(session_id, question_id);
     transaction.execute(
         "INSERT INTO question_message
-            (question_id, id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id, question_revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (question_id, id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id, question_revision, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             key, message.id, message.exchange_id, message.display_at_ms, StateCode(message.kind),
-            message.text.stream_id, i64::try_from(message.text.byte_end)?, message.reply_to_id, revision
+            message.text.stream_id, i64::try_from(message.text.byte_end)?, message.reply_to_id, revision, message.text.content
         ],
     )?;
     Ok(())
@@ -608,7 +610,7 @@ pub(in crate::storage::event_store) fn details(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut messages = connection.prepare_cached(
-        "SELECT id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id
+        "SELECT id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id, body
          FROM question_message WHERE question_id = ?1 ORDER BY display_at_ms, id",
     )?;
     let messages = messages
@@ -622,6 +624,7 @@ pub(in crate::storage::event_store) fn details(
                 text: QuestionText {
                     stream_id: row.get(4)?,
                     byte_end: row.get(5)?,
+                    content: row.get(7)?,
                 },
                 reply_to_id: row.get(6)?,
             })
@@ -794,6 +797,7 @@ fn decode_question(row: &Row<'_>) -> Result<SavedQuestion> {
         wording: QuestionText {
             stream_id: row.get("stream_id")?,
             byte_end: row.get("text_end_byte")?,
+            content: row.get("body")?,
         },
         requirement,
         allow_freeform: row.get("allow_freeform")?,
@@ -871,7 +875,7 @@ mod tests {
         )]
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v110.sql"))?;
+        connection.execute_batch(include_str!("../schema_v111.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider,
                                   settings, deleted, created_at_ms, updated_at_ms)
@@ -937,7 +941,7 @@ mod tests {
         wording.question = "Which changed files?".into();
         revise(&transaction, "source", &primary, &wording)?;
         let clarification =
-            QuestionText::write(&transaction, "clarification".into(), "Only touched files?")?;
+            QuestionText::write("clarification".into(), "Only touched files?")?;
         discuss(
             &transaction,
             "source",
@@ -952,7 +956,7 @@ mod tests {
             },
             2,
         )?;
-        let answer = QuestionText::write(&transaction, "opening:2".into(), "All changed files")?;
+        let answer = QuestionText::write("opening:2".into(), "All changed files")?;
         discuss(
             &transaction,
             "source",
@@ -980,7 +984,7 @@ mod tests {
             },
         )?;
         let other_answer =
-            QuestionText::write(&transaction, "opening:2:other".into(), "Focus on tests")?;
+            QuestionText::write("opening:2:other".into(), "Focus on tests")?;
         discuss(
             &transaction,
             "source",

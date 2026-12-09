@@ -178,6 +178,7 @@ impl HarnessBroker {
                 {
                     return Err(RollbackFailure::StaleAuthority);
                 }
+                crate::exchange::rollback::require_workspace_checkpoints(&history[position..])?;
                 let exchanges: Vec<_> = history[position..]
                     .iter()
                     .map(|exchange| exchange.id.clone())
@@ -225,6 +226,11 @@ impl HarnessBroker {
                         (&history[position], ExchangeCheckpointRole::Initial),
                         |exchange| (exchange, ExchangeCheckpointRole::Closing),
                     );
+                if matches!(target_role, ExchangeCheckpointRole::Closing) {
+                    crate::exchange::rollback::require_workspace_checkpoints(std::slice::from_ref(
+                        target_exchange,
+                    ))?;
+                }
                 let target = self
                     .store
                     .load_exchange_checkpoint(target_exchange, target_role)

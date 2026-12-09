@@ -56,6 +56,8 @@ async fn resident_exchange() -> Result<()> {
     let initial_checkpoint_count: i64 =
         database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
     let tool = ItemId::new("live-tool")?;
+    let before_output = TestHoldId::new("before-tool-output")?;
+    let after_output = TestHoldId::new("after-tool-output")?;
     let hold = TestHoldId::new("stream-rendered")?;
     let steps = vec![
         TestPromptStep::UnclassifiedMessageStart {
@@ -75,12 +77,14 @@ async fn resident_exchange() -> Result<()> {
             id: tool.clone(),
             event: TestToolEvent::ExecutionStarted,
         },
+        TestPromptStep::Barrier { id: before_output.clone() },
         TestPromptStep::ToolEvent {
             id: tool.clone(),
             event: TestToolEvent::OutputDelta {
-                text: "stored λ output".into(),
+                text: "live only λ output".into(),
             },
         },
+        TestPromptStep::Barrier { id: after_output.clone() },
         TestPromptStep::ToolEvent {
             id: tool.clone(),
             event: TestToolEvent::Completed {
@@ -128,25 +132,56 @@ async fn resident_exchange() -> Result<()> {
     let outcome = audit.observe(&fixture.errors, Box::pin(async {
         audit.phase("opening the native exchange");
         fixture.submit("live-input", "Keep this exchange resident").await?;
-        fixture.wait(&hold).await?;
-        audit.phase("applying native observations");
-        fixture.wait_for_text("Applying resident work").await?;
-        audit.phase("redrawing the active exchange");
+        fixture.wait(&before_output).await?;
         let exchange_id = fixture.wait_for_started_exchange(&database).await?;
-        let baseline: String = database.query_row(
-            "SELECT baseline_checkpoint_id FROM exchange WHERE id = ?1 AND closing_checkpoint_id IS NULL",
-            [exchange_id], |row| row.get(0),
-        )?;
         loop {
-            let checklist_ready: bool = database.query_row(
-                "SELECT EXISTS (SELECT 1 FROM checklist WHERE exchange_id = ?1 AND complete = 1)",
+            let started: bool = database.query_row(
+                "SELECT EXISTS (SELECT 1 FROM tool_call WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL)",
                 [exchange_id], |row| row.get(0),
             )?;
-            if checklist_ready {
+            let presented = {
+                let presentation = fixture.controller.presentation.lock().unwrap();
+                presentation.live_exchange(&exchange_id.to_string()).is_some_and(|exchange| {
+                    exchange.turn.last().is_some_and(|turn| exchange.tool(turn.id(), &tool).is_some())
+                })
+            };
+            if started && presented {
                 break;
             }
             tokio::task::yield_now().await;
         }
+        let before_append = *fixture.writer.commits().borrow();
+        audit.phase("streaming and expanding live tool output");
+        fixture.release(&before_output).await?;
+        fixture.wait(&after_output).await?;
+        fixture.expand_tools().await?;
+        fixture.wait_for_text("live only λ output").await?;
+        assert_eq!(*fixture.writer.commits().borrow(), before_append, "tool output committed a history write");
+        fixture.release(&after_output).await?;
+        fixture.wait(&hold).await?;
+        audit.phase("applying native observations");
+        fixture.wait_for_text("Applying resident work").await?;
+        audit.phase("redrawing the active exchange");
+        let baseline: String = database.query_row(
+            "SELECT baseline_checkpoint_id FROM exchange WHERE id = ?1 AND closing_checkpoint_id IS NULL",
+            [exchange_id], |row| row.get(0),
+        )?;
+        let resident = loop {
+            {
+                let presentation = fixture.controller.presentation.lock().unwrap();
+                if let Some(resident) = presentation.live_exchange(&exchange_id.to_string())
+                    && resident.checklist.as_ref().is_some_and(|snapshot| snapshot.complete)
+                {
+                    break resident.clone();
+                }
+            }
+            tokio::task::yield_now().await;
+        };
+        let checklist_saved: bool = database.query_row(
+            "SELECT EXISTS (SELECT 1 FROM checklist WHERE exchange_id = ?1)",
+            [exchange_id], |row| row.get(0),
+        )?;
+        assert!(!checklist_saved, "live checklist progress reached history");
         let active_checkpoint_count: i64 = database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
         assert_eq!(active_checkpoint_count, initial_checkpoint_count + 1);
         drop(fixture.controller.broker.lock().await);
@@ -163,8 +198,6 @@ async fn resident_exchange() -> Result<()> {
         )).await?;
         assert!(synchronized["snapshot"].is_null());
         assert_eq!(*fixture.writer.commits().borrow(), before_snapshot, "redraw committed a history write");
-        let resident = fixture.controller.presentation.lock().unwrap()
-            .live_exchange(&exchange_id.to_string()).context("missing resident exchange")?.clone();
         let finish_check = crate::checks::hold_tool_check(
             fixture.controller.checks.clone(), &resident, &resident.turn[0].provider().scope,
             "resident-continuation-check",
@@ -195,22 +228,23 @@ async fn resident_exchange() -> Result<()> {
                     (SELECT count(*) FROM turn WHERE exchange_id = e.id AND provider_boundary_id IS NOT NULL),
                     (SELECT sum(input_tokens) FROM turn WHERE exchange_id = e.id),
                     (SELECT sum(output_tokens) FROM turn WHERE exchange_id = e.id),
-                    (SELECT count(*) FROM checklist_item AS i JOIN checklist AS c ON c.id = i.checklist_id
-                     WHERE c.exchange_id = e.id AND i.title = 'Commit live work')
+                    (SELECT json_array_length(c.items_json, '$[0]') FROM checklist AS c
+                     WHERE c.exchange_id = e.id)
              FROM exchange AS e JOIN exchange_summary AS s ON s.exchange_id = e.id
              WHERE e.id = ?1 AND e.state = 3",
             [exchange_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )?;
         assert_ne!(baseline, closing, "the closing checkpoint did not capture the workspace change");
         assert_eq!((turn_count, with_boundary, input, output, checklist), (2, 2, 16, 7, 1));
-        let chunk: Vec<u8> = database.query_row(
-            "SELECT c.bytes FROM tool_call AS t JOIN content_chunk AS c ON c.stream_id = t.output_stream_id
-             WHERE t.exchange_id = ?1 AND t.item_id = ?2 AND c.byte_offset = 0",
+        let saved_tool: bool = database.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tool_call AS t
+              WHERE t.exchange_id = ?1 AND t.item_id = ?2 AND t.outcome IS NOT NULL)",
             params![exchange_id, tool.as_str()], |row| row.get(0),
         )?;
-        assert_eq!(chunk, "stored λ output".as_bytes());
+        assert!(saved_tool);
         let legacy: bool = database.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'session_event')
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name IN ('session_event', 'content_chunk', 'checklist_item'))
+                 OR EXISTS (SELECT 1 FROM pragma_table_info('tool_call') WHERE name LIKE 'output_%')
                  OR EXISTS (SELECT 1 FROM pragma_table_info('turn') WHERE name = 'timeline_snapshot_artifact_id')",
             [], |row| row.get(0),
         )?;
@@ -616,6 +650,36 @@ impl LiveHistoryFixture {
     async fn wait_for_text(&self, text: &str) -> Result<()> {
         while !contains(&self.snapshot().await?, text) {
             tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn expand_tools(&self) -> Result<()> {
+        use forge_buffer::node::{NodeDisplay, NodeKind};
+        let mut expanded = std::collections::HashSet::new();
+        while let Some(node) = self
+            .snapshot()
+            .await?
+            .block
+            .into_iter()
+            .filter_map(|block| block.metadata.node)
+            .find(|node| {
+                matches!(node.kind, NodeKind::Thought | NodeKind::ToolGroup | NodeKind::Tool)
+                    && node.display != NodeDisplay::Full
+                    && expanded.insert(node.id.clone())
+            })
+        {
+            Box::pin(self.service.document(
+                Some(self.session.clone()),
+                serde_json::from_value(json!({
+                    "operation": "node", "document": self.document, "view": "transcript",
+                    "sequence": expanded.len(), "node": node.id, "generation": node.generation,
+                    "action": "set_expansion", "expanded": true, "rows": 64,
+                    "width": WidthProfile::default(),
+                }))?,
+                &self.sink,
+            ))
+            .await?;
         }
         Ok(())
     }

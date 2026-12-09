@@ -10,8 +10,8 @@ pub(super) const NAME: &str = "agent_tool_output";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Read existing output for a call_ref from agent_activity. Works during execution and after child \
-                follow-ups. Offsets and limits count Unicode characters. Default limit 8000, maximum 32000. \
+        description: "Read live output for a call_ref from agent_activity while the original exchange remains resident. \
+                Offsets and limits count Unicode characters. Default limit 8000, maximum 32000. \
                 Follow next_offset for more currently available output. A running call may produce more later. \
                 Never executes the tool again.",
         input_schema: strict_object_input_schema(

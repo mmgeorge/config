@@ -70,6 +70,7 @@ pub(crate) struct StreamingMessageFinish {
     pub kind: MessageKind,
     pub classification: MessageClassification,
     pub bytes: usize,
+    pub body: Option<String>,
     pub append_sequence: u64,
     pub settled_role: Option<AgentMessageRole>,
     visible: bool,
@@ -81,6 +82,9 @@ impl StreamingMessageFinish {
     pub(crate) fn apply_to(&self, message: &mut Message) {
         debug_assert!(self.matches_metadata(message));
         finish_streaming_message(message, self.settled_role);
+        if self.body.is_some() {
+            message.state = MessageState::Completed;
+        }
     }
 
     fn matches_metadata(&self, message: &Message) -> bool {
@@ -439,6 +443,9 @@ impl Turn {
                 kind: message.kind(),
                 classification: message.classification(),
                 bytes,
+                body: (matches!(result.outcome(), forge_provider_api::turn::TurnOutcome::Completed { .. })
+                    && message.kind() != MessageKind::User)
+                    .then(|| message.text().to_owned()),
                 append_sequence: message.append_sequence,
                 settled_role,
                 visible: message.has_visible_text,
@@ -845,7 +852,6 @@ impl Turn {
                 .insert(message.provider_id.clone(), index);
             self.message_by_id.insert(message.id.clone(), index);
             message.has_visible_text = !message.text.trim().is_empty();
-            message.refresh_text_character_count();
             if message.has_visible_text && message.kind() == MessageKind::ReasoningSummary {
                 self.reasoning_summary.insert(index);
             }
@@ -1308,7 +1314,7 @@ mod tests {
             edit.apply_to(message);
         }
         assert!(metadata.iter().all(|message| {
-            message.state() == MessageState::Interrupted && message.text().is_empty()
+            message.state() == MessageState::Completed && message.text().is_empty()
         }));
         assert_eq!(metadata[1].role(), Some(AgentMessageRole::Response));
         assert_eq!(
@@ -1323,7 +1329,7 @@ mod tests {
         assert!(
             turn.messages()
                 .iter()
-                .all(|message| message.state() == MessageState::Interrupted)
+                .all(|message| message.state() == MessageState::Completed)
         );
         assert_eq!(turn.duration_ms(), Some(8));
         assert_eq!(turn.usage_reports.len(), 1);

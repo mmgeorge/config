@@ -21,25 +21,19 @@ impl crate::storage::SqliteStore {
 
 fn session_name_lines(connection: &Connection, session_id: &str) -> Result<Vec<String>> {
     let mut statement = connection.prepare_cached(
-        "SELECT owner.opening_stream_id, saved.opening_text_end_byte,
-                saved.response_stream_id, saved.response_text_end_byte
+        "SELECT substr(CAST(owner.opening_text AS BLOB), 1, saved.opening_text_end_byte),
+                substr(CAST(response.body AS BLOB), 1, saved.response_text_end_byte)
          FROM exchange AS owner JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
+         LEFT JOIN exchange_text AS response ON response.exchange_id = owner.id
+             AND response.stream_id = saved.response_stream_id AND response.body IS NOT NULL
          WHERE owner.session_id = ?1 AND owner.history_disposition = ?2 AND owner.retracted_at_ms IS NULL
          ORDER BY owner.opened_at_ms, owner.id",
     )?;
     let mut rows = statement.query(params![session_id, StateCode(HistoryDisposition::Current)])?;
     let mut lines = Vec::new();
     while let Some(row) = rows.next()? {
-        let opening_stream: Option<String> = row.get(0)?;
-        let opening_end: Option<usize> = row.get(1)?;
-        let response_stream: Option<String> = row.get(2)?;
-        let response_end: Option<usize> = row.get(3)?;
-        if let Some((stream, end)) = opening_stream.zip(opening_end) {
-            append_text(connection, &mut lines, "User", &stream, end)?;
-        }
-        if let Some((stream, end)) = response_stream.zip(response_end) {
-            append_text(connection, &mut lines, "Assistant", &stream, end)?;
-        }
+        append_text(&mut lines, "User", row.get(0)?)?;
+        append_text(&mut lines, "Assistant", row.get(1)?)?;
     }
     Ok(lines)
 }
@@ -47,20 +41,22 @@ fn session_name_lines(connection: &Connection, session_id: &str) -> Result<Vec<S
 fn recap_lines(connection: &Connection, session_id: &str) -> Result<Vec<String>> {
     let mut exchanges = connection.prepare_cached(
         "SELECT owner.id,
-                CASE WHEN owner.opening_kind IN (?3, ?4) THEN owner.opening_stream_id END,
-                saved.opening_text_end_byte, saved.response_stream_id,
-                saved.response_at_ms, saved.response_text_end_byte
+                CASE WHEN owner.opening_kind IN (?3, ?4) THEN substr(
+                    CAST(owner.opening_text AS BLOB), 1, coalesce(saved.opening_text_end_byte,
+                        length(CAST(owner.opening_text AS BLOB)))) END,
+                saved.response_stream_id, saved.response_at_ms, saved.response_text_end_byte
          FROM exchange AS owner LEFT JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
          WHERE owner.session_id = ?1 AND owner.history_disposition = ?2 AND owner.retracted_at_ms IS NULL
          ORDER BY owner.opened_at_ms, owner.id",
     )?;
     let mut responses = connection.prepare_cached(
-        "SELECT stream_id, text_end_byte, display_at_ms, id
+        "SELECT CAST(body AS BLOB), display_at_ms, id
          FROM exchange_text
-         WHERE exchange_id = ?1 AND kind = ?2 AND stream_id IS NOT ?3
+         WHERE exchange_id = ?1 AND kind = ?2 AND stream_id IS NOT ?3 AND body IS NOT NULL
          UNION ALL
-         SELECT ?3, ?5, ?4, NULL WHERE ?3 IS NOT NULL
-         ORDER BY display_at_ms, id NULLS LAST",
+         SELECT substr(CAST(body AS BLOB), 1, ?5), ?4, NULL
+         FROM exchange_text WHERE exchange_id = ?1 AND stream_id = ?3 AND body IS NOT NULL
+         ORDER BY 2, 3 NULLS LAST",
     )?;
 
     let mut exchanges = exchanges.query(params![
@@ -71,52 +67,23 @@ fn recap_lines(connection: &Connection, session_id: &str) -> Result<Vec<String>>
     ])?;
     let mut lines = Vec::new();
     while let Some(exchange) = exchanges.next()? {
-        let exchange_id: i64 = exchange.get(0)?;
-        let opening_stream: Option<String> = exchange.get(1)?;
-        let opening_end: Option<usize> = exchange.get(2)?;
-        if let Some(stream) = opening_stream {
-            // An unfinished exchange does not have a summary, but its opening stream is immutable.
-            append_text(
-                connection,
-                &mut lines,
-                "User",
-                &stream,
-                opening_end.unwrap_or(usize::MAX),
-            )?;
-        }
-        let response_stream: Option<String> = exchange.get(3)?;
-        let response_at: Option<i64> = exchange.get(4)?;
-        let response_end: Option<usize> = exchange.get(5)?;
+        append_text(&mut lines, "User", exchange.get(1)?)?;
         let mut responses = responses.query(params![
-            exchange_id,
+            exchange.get::<_, i64>(0)?,
             StateCode(TextKind::EarlierAnswer),
-            response_stream,
-            response_at,
-            response_end,
+            exchange.get::<_, Option<String>>(2)?,
+            exchange.get::<_, Option<i64>>(3)?,
+            exchange.get::<_, Option<usize>>(4)?,
         ])?;
         while let Some(response) = responses.next()? {
-            let stream: String = response.get(0)?;
-            append_text(
-                connection,
-                &mut lines,
-                "Assistant",
-                &stream,
-                response.get(1)?,
-            )?;
+            append_text(&mut lines, "Assistant", response.get(0)?)?;
         }
     }
     Ok(lines)
 }
 
-fn append_text(
-    connection: &Connection,
-    lines: &mut Vec<String>,
-    role: &str,
-    stream: &str,
-    byte_end: usize,
-) -> Result<()> {
-    if byte_end != 0 {
-        let bytes = super::content::read_bytes(connection, stream, 0, byte_end)?.content;
+fn append_text(lines: &mut Vec<String>, role: &str, bytes: Option<Vec<u8>>) -> Result<()> {
+    if let Some(bytes) = bytes {
         let text = String::from_utf8(bytes)?;
         if !text.trim().is_empty() {
             lines.push(format!("{role}: {text}"));

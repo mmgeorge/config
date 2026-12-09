@@ -91,9 +91,9 @@ On reopen, the root acquires its managed children's runtime locks before
 settling their saved history. Recovery interrupts unfinished assignments in
 descendant order, preserving recorded terminal evidence. It commits the
 resulting reports to the assigning sessions' pending queues. Messages whose
-input was never confirmed stay queued. After settling the child records,
-recovery captures the shared workspace checkpoint for the parent close. A
-later prompt opens a new exchange and can carry the queued reports.
+input was never confirmed stay queued. Recovery closes the parent exchange
+after settling its children and keeps any committed workspace checkpoints.
+A later prompt opens a new exchange and can carry the queued reports.
 
 Two drains read that channel: the active root turn and the idle controller task. The idle task takes the broker lock for one command at a time through `drain_next_agent_command`, so a slow command, such as a child cleanup retry, does not also hold back the session requests and root events waiting behind the rest of the queue. The idle drain still applies child events and completions while a root turn runs, but it has no parent exchange to authenticate a model request against. It therefore hands any model request whose authority is still live to the turn through `AgentCoordinator::defer_to_foreground`, which the turn reads first. `AgentForegroundClaim`, held by each `ForegroundTransaction`, marks that a turn owns those requests. When the claim drops, the idle drain receives the leftovers and rejects them as unauthenticated. Before this hand-off, the idle drain could win the race and reject every `agent_spawn` with "agent request has no active authenticated root authority".
 
@@ -103,8 +103,9 @@ The transcript records each delegation as one spawn row and summarizes finished 
 
 For indexed history, the catalog and workspace attribution resolve each
 assignment through the child exchange's assigning exchange ID and the child session's typed ancestry.
-They keep the child's own session and invocation identities and leave tool
-output in storage. The catalog still combines assignment tallies across runs.
+They keep the child's own session and invocation identities. Saved tool rows
+carry headings, outcomes, and file changes. The catalog combines assignment
+tallies across runs.
 
 A managed child's native outcome controls automatic continuation of its current assignment.
 When a child stops, the broker records that outcome and cancels its queued follow-ups. The
@@ -151,7 +152,7 @@ delegating turn.
 
 The portable `subagent_tools` setting is off by default, and `/agents on` and `/agents off` change it. The change commits at once, and every agent tool call reads the committed flag, so `agent_spawn` is refused as soon as the toggle turns the tools off. A provider receives the root's tool set when a turn starts, so a toggle during a turn ordinarily restarts that turn to replace it. While child work is running or queued, `ConfigurationCandidate::effect` classifies a toolset toggle (`/agents`, the LSP tools, or the session tools) as local instead: the running turn keeps its tool set, the children finish and report as usual, and the next turn start, which follows their settlement, receives the new set. The restart once finalized the parent that was waiting for its children over the unsettled delegation tree, which failed the exchange on the descendant guard and left the editor showing `Stopping`. A model, reasoning, context-window, service-tier, or resource change must restart the root turn, so while child work is admitted `ConfigurationCandidate::effect` classifies it as a tree replacement rather than a root-only one: the configuration's `ExchangeStop` interrupts the children and waits for them to settle under quiescence before it collects the root, as a user stop does. When that restart collection wakes a result the parent had parked for its children, `HarnessBroker::complete_foreground_native` settles it as a cancelled turn, because the reports it waited for never arrive, and finalization pauses the exchange for the restart instead of capturing a final checkpoint; the configuration command then runs the parent again on the new setting, and the model may delegate again. Finalizing that result as complete once captured the checkpoint while the children still ran, failed the exchange, restarted the provider, and lost the change. Enabling it exposes `agent_spawn`, `agent_send`, `agent_followup`, `agent_interrupt`, `agent_list`, `agent_activity`, and `agent_tool_output`. There is no wait tool. When a root turn ends with unfinished children, the exchange stays open, and Harness starts another turn in that exchange when eligible reports are ready, even if other children are still running. New user input resumes the exchange immediately. The waiting root parks its deferred native result, as it does while child quiescence holds launches; only a coordinator revision (child activity or quiescence release), user input, or collection re-examines it. Before parking, the reducer re-read that result on every loop iteration, which spun the host while children or quiescence persisted. A stopped child no longer marks the parent exchange interrupted; only the parent's own stopped turn does. A failed or interrupted child can suppress automatic continuation while the parent still waits for running siblings: the exchange still stays open until its running siblings settle, because finalization captures a checkpoint that requires a settled descendant tree. The unreported sibling reports then travel with the next user input.
 
-`agent_activity` returns at most 20 recent entries, five by default, without tool output. `agent_tool_output` reads at most 32,000 characters per call through references that validate ownership.
+`agent_activity` returns at most 20 recent entries, five by default, without tool output. `agent_tool_output` validates the call reference against the original child run and reads at most 32,000 characters per call while the exchange is resident.
 
 ## Profiles
 
@@ -203,7 +204,7 @@ The root interaction exposes `harness_config` and seven `harness_session_*` tool
 
 Inspection uses a read-only SQLite snapshot under the state version lease. It does not acquire a session owner lock. Reading another session requires authorization against its workspace, and that session's saved permissions never authorize the caller. Results go to a private temporary snapshot with opaque continuations, and page budgets bound each delivery, not the total size. Log inspection exposes only allowlisted diagnostic metadata, never prompts, credentials, or private reasoning.
 
-History inspection selects the addressed exchange in its owning session. A child with copied native context has its own local exchanges. Tool inspection resolves a saved tool's latest output by its original turn and item address and visits it in character ranges.
+History inspection selects the addressed exchange in its owning session. A child with copied native context has its own local exchanges. Saved tool inspection reports the tool's descriptor, outcome, and file changes.
 
 The log reader captures each retained segment's byte length and keeps its open file
 handle. It reads backwards from the current file into older rotations. Each request

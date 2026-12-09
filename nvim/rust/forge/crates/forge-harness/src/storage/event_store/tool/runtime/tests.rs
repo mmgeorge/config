@@ -3,7 +3,6 @@ use forge_provider_api::{
     ToolCompletion, ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent,
     turn::{TurnCompletionReason, TurnStarted},
 };
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use crate::{
     provider::ProviderInput,
@@ -18,7 +17,7 @@ use crate::{
 use super::*;
 
 #[test]
-fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement() -> Result<()> {
+fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&fixture_session("session", "/workspace"))?;
@@ -86,11 +85,6 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         turn: owner,
         item_id: id,
     };
-    let original_turn = exchange
-        .turn_by_address(&address)
-        .context("missing live tool turn")?
-        .id()
-        .to_owned();
     let original: i64 = store.connection().query_row(
         "SELECT id FROM tool_call WHERE item_id = ?1",
         [id],
@@ -111,44 +105,14 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
             .context("missing tool activity")?;
         store.save_tool_lifecycle(&exchange, &update)?;
     }
-    let update = exchange
-        .observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Tool {
-                event: ToolItemEvent::TitleChanged("renamed".into()),
-            }),
-            14,
-            Vec::new(),
-        )?
-        .tool_metadata
-        .context("missing metadata change")?;
-    store.save_tool_metadata(&exchange, &update, None)?;
-    assert!(store.save_tool_metadata(&exchange, &update, None).is_err());
-    let append = exchange
-        .observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Tool {
-                event: ToolItemEvent::Output(TextUpdate::Append("λ".into())),
-            }),
-            15,
-            Vec::new(),
-        )?
-        .tool_output
-        .context("missing output append")?;
-    let connection = store.connection_mut();
-    connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Select => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
-    let transaction = connection.transaction()?;
-    SqliteStore::event_append_tool(&transaction, &exchange.session_id, &append)?;
-    SqliteStore::event_append_tool(&transaction, &exchange.session_id, &append)?;
-    transaction.commit()?;
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-    let page = store.tool_output_page(&exchange.id, &original_turn, "command", 0, 1)?;
-    assert_eq!(page.output, "λ");
-    assert_eq!(page.total_chars, 1);
+    exchange.observe_provider_evidence(
+        &scope,
+        &event(ItemEvent::Tool {
+            event: ToolItemEvent::Output(TextUpdate::Append("λ".into())),
+        }),
+        15,
+        Vec::new(),
+    )?;
     let transaction = store.connection_mut().transaction()?;
     let finish = super::super::super::turn::TurnFinish {
         outcome: TurnOutcome::Completed {
@@ -201,24 +165,11 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         )?,
         SettledToolUpdate::Updated { .. }
     ));
-    let SettledToolAppend::Appended {
-        exchange_id,
-        output,
-    } = store.append_settled_tool_output("session", call.clone(), "🙂")?
-    else {
-        bail!("late background append was not accepted");
-    };
-    assert_eq!(exchange_id, exchange.id);
-    assert_eq!(output.offset, "λ".len());
-    assert_eq!(output.turn_id, original_turn);
     assert_eq!(saved_summary(&store)?, first_summary);
-    let (bytes, length) = store.tool_output_bytes(&exchange.id, &original_turn, "command", 1, 2)?;
-    assert_eq!(bytes, "λ🙂".as_bytes()[1..3]);
-    assert_eq!(length, u64::try_from("λ🙂".len())?);
     let completion = ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
         outcome: ToolOutcome::Succeeded,
         descriptor: None,
-        output: None,
+        output: Some("late raw tool output".into()),
         changes: Default::default(),
     }));
     assert!(matches!(
@@ -232,11 +183,6 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         SettledToolUpdate::Ignored
     ));
     assert_eq!(saved_summary(&store)?, refreshed);
-    assert!(
-        store
-            .append_settled_tool_output("session", call.clone(), "obsolete")
-            .is_err()
-    );
     let opening_id: i64 = store.connection().query_row(
         "SELECT id FROM tool_call WHERE item_id = ?1",
         [id],
@@ -244,12 +190,15 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
     )?;
     assert_eq!(opening_id, original);
     assert_eq!(
-        snapshot(store.connection(), tool, &call)?.tool.title,
+        find_snapshot(store.connection(), tool, &call, true)?.context("saved tool")?.tool.title,
         "late heading"
     );
     assert_eq!(
-        snapshot(store.connection(), tool, &call)?.tool.state(),
+        find_snapshot(store.connection(), tool, &call, true)?.context("saved tool")?.tool.state(),
         ToolState::Completed
     );
+    assert!(find_snapshot(store.connection(), tool, &call, true)?
+        .context("saved tool")?
+        .tool.output.is_empty());
     Ok(())
 }

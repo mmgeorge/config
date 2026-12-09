@@ -172,6 +172,8 @@ fn settle_resident_stop(
     stopped_at: i64,
     edits: StopSettlement<'_>,
 ) -> Result<()> {
+    super::super::checklist::commit_checklist(connection, exchange)?;
+    super::super::usage::commit_resident_usage(connection, exchange)?;
     let cause = Some(InterruptionCause::Stopped);
     for (turn, message_ids) in edits.interrupted_turns() {
         let owner = settlement_owner(exchange, turn)?;

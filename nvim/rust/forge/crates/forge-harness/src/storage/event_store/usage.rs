@@ -8,11 +8,10 @@ use crate::{
     exchange::{
         Exchange, ExchangeMetrics, TerminalTurn, ThreadUsageBaseline, UsageBreakdown, UsageMutation,
     },
-    provider::ThreadOwner,
+    provider::{ScopeOwner, ThreadOwner},
     storage::{
         SqliteStore,
         history_usage::{SessionTokenSpend, SettledUsage},
-        writer::WriteScope,
     },
 };
 
@@ -92,25 +91,6 @@ impl SqliteStore {
             }
             Ok(())
         })
-    }
-
-    /// Preserve a report under the same attempt that accepted it in memory.
-    pub(in crate::storage) fn save_event_usage_report(
-        &mut self,
-        exchange: &Exchange,
-        mutation: &UsageMutation,
-        elapsed_ms: u64,
-    ) -> Result<()> {
-        let owner = addressed_owner(&exchange.session_id, mutation.address())?;
-        ensure!(
-            owner.exchange_id == exchange.id,
-            "usage changed its owning exchange"
-        );
-        let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            WriteScope::Session(exchange.session_id.clone()),
-            |transaction| commit_report(transaction, owner, mutation, elapsed_ms),
-        )
     }
 
     /// Load the latest visible cumulative baseline once when an owner attaches or rewinds.
@@ -273,6 +253,48 @@ pub(super) fn ledger(
     Ok(metrics)
 }
 
+/// Retain accepted live usage under its original turn at a settlement boundary.
+pub(in crate::storage) fn commit_resident_usage(
+    connection: &Connection,
+    exchange: &Exchange,
+) -> Result<()> {
+    ensure!(!connection.is_autocommit(), "resident usage requires a transaction");
+    let mut reports = BTreeMap::new();
+    for (position, address, report) in exchange.metrics.usage_records() {
+        ensure!(
+            address.scope.exchange_id.as_str() == exchange.id
+                && address.scope.owner().session_id().as_str() == exchange.session_id,
+            "resident usage changed its owning exchange"
+        );
+        let (_, turn_reports) = reports
+            .entry(row_id(address.scope.turn_id.as_str())?)
+            .or_insert_with(|| (address, BTreeMap::new()));
+        turn_reports.insert(position, report);
+    }
+    let exchange_id = row_id(&exchange.id)?;
+    let mut update = connection.prepare_cached(
+        "UPDATE turn SET usage_reports_json = ?3, usage_breakdown_json = ?4,
+             input_tokens = ?5, output_tokens = ?6, cached_input_tokens = ?7, reasoning_tokens = ?8
+         WHERE id = ?1 AND exchange_id = ?2
+           AND (usage_reports_json <> ?3 OR usage_breakdown_json IS NOT ?4)",
+    )?;
+    for (turn_id, (address, reports)) in reports {
+        let breakdown = exchange.metrics.turn_usage_breakdown(address);
+        let [input, output, cached, reasoning, _, _] = breakdown;
+        update.execute(params![
+            turn_id,
+            exchange_id,
+            encode_reports(&reports)?,
+            serde_json::to_string(&breakdown)?,
+            complete_total(input)?,
+            complete_total(output)?,
+            complete_total(cached)?,
+            complete_total(reasoning)?,
+        ])?;
+    }
+    Ok(())
+}
+
 /// Persist a prepared completion and all affected turn totals in the caller's transaction.
 pub(super) fn commit_completion(
     connection: &Connection,
@@ -338,10 +360,6 @@ fn write_prepared_usage(
     );
     let exchange_id = row_id(owner.exchange_id)?;
     if !reports.is_empty() || completion.is_some() {
-        let encoded = reports
-            .iter()
-            .map(|(&slot, report)| Ok((slot, serde_json::to_string(report)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
         let changed = connection.execute(
             "UPDATE turn SET
                  usage_reports_json = json_patch(usage_reports_json, ?3),
@@ -350,7 +368,7 @@ fn write_prepared_usage(
                       WHEN ?4 IS NULL THEN usage_completion_duration_ms ELSE ?5 END
              WHERE id = ?1 AND exchange_id = ?2
                AND (?4 IS NULL OR usage_completion_position IS NULL OR usage_completion_position = ?4)",
-            params![row_id(owner.turn_id)?, exchange_id, serde_json::to_string(&encoded)?,
+            params![row_id(owner.turn_id)?, exchange_id, encode_reports(reports)?,
                 completion.map(|(position, _)| position), completion.and_then(|(_, duration)| duration)],
         )?;
         ensure!(changed == 1, "turn usage lost its admitted owner");
@@ -445,6 +463,15 @@ pub(super) fn reports(
     )
 }
 
+fn encode_reports(reports: &BTreeMap<usize, &TurnUsageReport>) -> Result<String> {
+    // Keep a report atomic when the completion transaction patches its position.
+    let records = reports
+        .iter()
+        .map(|(&position, report)| Ok((position, serde_json::to_string(report)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(serde_json::to_string(&records)?)
+}
+
 fn decode_reports(stored: &str) -> Result<BTreeMap<usize, TurnUsageReport>> {
     serde_json::from_str::<BTreeMap<usize, String>>(stored)?
         .into_iter()
@@ -462,7 +489,7 @@ mod tests {
     #[test]
     fn resident_usage_correction_writes_only_changed_totals() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v110.sql"))?;
+        connection.execute_batch(include_str!("schema_v111.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)

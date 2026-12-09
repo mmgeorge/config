@@ -747,13 +747,9 @@ async fn reset_notice_is_reported_by_one_session_start() -> Result<()> {
     Ok(())
 }
 
-/// An exchange that was running when its host stopped holds a baseline and no closing
-/// checkpoint. The next session start captures that checkpoint before it publishes the session,
-/// so the restored exchange reports the interruption with the edit made before the stop instead
-/// of waiting in finalization for the next prompt.
+/// Reopening settles host loss without capturing workspace edits made while Forge was offline.
 #[tokio::test]
-async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exchange() -> Result<()>
-{
+async fn reopened_interrupted_exchange_has_no_closing_checkpoint_for_undo() -> Result<()> {
     let workspace = crate::broker::test::git_repository();
     crate::checks::configure_fixture(workspace.path());
     let data = tempfile::tempdir()?;
@@ -778,7 +774,7 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
     };
     std::fs::write(
         workspace.path().join("seed.txt"),
-        "edited before the stop\n",
+        "edited while Forge was offline\n",
     )?;
 
     let restarted = service();
@@ -821,27 +817,30 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
         restored.state(),
         crate::exchange::ExchangeState::Interrupted
     );
-    let comparison = {
-        let manifest = |id: Option<&str>| -> Result<_> {
-            store
-                .load_checkpoint(id.context("exchange has no checkpoint reference")?)?
-                .context("checkpoint manifest is missing")
-        };
-        let before = manifest(restored.checkpoint_before.as_deref())?;
-        let after = manifest(restored.checkpoint_after.as_deref())?;
-        crate::checkpoint::checkpoint_diff(
-            &store.objects,
-            &restarted.repositories.reads,
-            &restarted.diff,
-            &before,
-            &after,
+    assert!(restored.checkpoint_before.is_some());
+    assert!(restored.checkpoint_after.is_none());
+    restarted
+        .dispatch(
+            Some(session_id),
+            Request {
+                id: 4,
+                method: "session.exchange.rollback.prepare".into(),
+                params: json!({"exchange_id":exchange_id}),
+            },
+            &sink,
         )
-        .await?
-    };
+        .await?;
+    let undo = response_for(&mut output, 4).await?;
+    assert_eq!(undo["error"]["code"], "rollback_missing_closing_checkpoint");
     assert!(
-        comparison.contains("edited before the stop"),
-        "session start left the exchange without its closing comparison: {:?}",
-        comparison
+        undo["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no closing workspace checkpoint")),
+        "{undo}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("seed.txt"))?,
+        "edited while Forge was offline\n"
     );
     restarted.shutdown(Duration::from_secs(5)).await?;
     Ok(())

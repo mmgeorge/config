@@ -1,6 +1,6 @@
 use super::explicit::ScopeBinding;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext, PreparedCheckRun};
-use super::publication::{CheckNotification, CheckPublication};
+use super::publication::CheckNotification;
 use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot, RunRequest};
 use crate::{
     broker::publication::{SessionUpdate, SessionUpdateSink},
@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const CHECK_HISTORY_VERSION: u32 = crate::storage::state::VERSION;
@@ -33,7 +33,6 @@ pub struct CheckSupervisorContext {
 #[derive(Clone, Copy)]
 struct CheckExecutionContext<'target> {
     sink: Option<&'target SessionUpdateSink>,
-    publication: &'target CheckPublication,
     deadline: Option<CheckDeadline>,
     planned_inputs: Option<&'target super::discovery::DiscoveryInputs>,
     process_owner: &'target Arc<dyn forge_shell::process::ProcessOwner>,
@@ -773,11 +772,7 @@ impl CheckSupervisor {
                 .find(|command| command.selected)
                 .context("explicit plan invocation selected no check")?;
             let position = run.commands.len();
-            let directory = self.root.join(&run.id);
             command.id = format!("{}:{position}", run.id);
-            command.stdout = directory.join(format!("{position}.stdout"));
-            command.stderr = directory.join(format!("{position}.stderr"));
-            command.output = directory.join(format!("{position}.output"));
             run.commands.push(command);
         }
         Ok(run)
@@ -830,7 +825,6 @@ impl CheckSupervisor {
             }
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = self.root.join(&id);
         let mut run = CheckRun {
             id: id.clone(),
             owner: Box::new(owner),
@@ -1016,11 +1010,8 @@ impl CheckSupervisor {
                 completed_at_ms: None,
                 exit_code: None,
                 error,
-                stdout: directory.join(format!("{position}.stdout")),
-                stderr: directory.join(format!("{position}.stderr")),
-                output: directory.join(format!("{position}.output")),
                 output_bytes: 0,
-                structured_log: None,
+                live_output: super::model::LiveCheckOutput::default(),
                 preview: String::new(),
                 result: None,
                 adapter_progress: None,
@@ -1083,12 +1074,8 @@ impl CheckSupervisor {
         prepared.id = previous.id.clone();
         prepared.started_at_ms = previous.started_at_ms;
         prepared.lifecycle = previous.lifecycle.clone();
-        let directory = self.root.join(&prepared.id);
         for (position, command) in prepared.commands.iter_mut().enumerate() {
             command.id = format!("{}:{position}", prepared.id);
-            command.stdout = directory.join(format!("{position}.stdout"));
-            command.stderr = directory.join(format!("{position}.stderr"));
-            command.output = directory.join(format!("{position}.output"));
         }
         Ok(prepared)
     }
@@ -1148,10 +1135,6 @@ impl CheckSupervisor {
         }
         for (position, (check, _)) in commands.iter_mut().enumerate() {
             check.id = format!("{}:{position}", run.id);
-            let directory = self.root.join(&run.id);
-            check.stdout = directory.join(format!("{position}.stdout"));
-            check.stderr = directory.join(format!("{position}.stderr"));
-            check.output = directory.join(format!("{position}.output"));
         }
         run.commands = commands
             .into_iter()
@@ -1428,7 +1411,7 @@ impl CheckSupervisor {
     ) -> Result<CheckRun> {
         let AdmittedCheckRun {
             mut run,
-            initial,
+            initial: _,
             tool_admitted,
             cancellation: cancelled,
             deadline,
@@ -1437,36 +1420,19 @@ impl CheckSupervisor {
             _workspace,
         } = admitted;
         let path = self.root.join(&run.id).join("record.json");
-        let supervisor = Arc::clone(self);
-        let write_cancellation = Arc::clone(&cancelled);
-        let saved_progress = Mutex::new((0, BTreeSet::new()));
-        let publication = CheckPublication::with_writer(path.clone(), initial, move |run| {
-            if run.completed_at_ms.is_some() {
-                supervisor.persist_collected_run(&path, run, &write_cancellation, tool_admitted)
-            } else if run.owner.exchange_id().is_none() {
-                write_record(&path, run)
-            } else {
-                supervisor.persist_check_report(
-                    run,
-                    &write_cancellation,
-                    tool_admitted,
-                    &saved_progress,
-                )
-            }
-        });
         let process_owner = _workspace.process_owner();
         use futures_util::FutureExt;
         let result = std::panic::AssertUnwindSafe(self.run_inner(
             &mut run,
             CheckExecutionContext {
                 sink: sink.as_ref(),
-                publication: &publication,
                 deadline,
                 planned_inputs: planned_inputs.as_ref(),
                 process_owner: &process_owner,
             },
             &cancelled,
             external_cancelled.as_ref(),
+            tool_admitted,
         ))
         .catch_unwind()
         .await
@@ -1502,7 +1468,7 @@ impl CheckSupervisor {
                     command.state = run.state;
                     command.completed_at_ms = Some(now_ms());
                     command.error = Some(format!("{error:#}"));
-                } else if command.state == CheckState::Pending {
+                } else if command.state == CheckState::Pending && run.state != CheckState::Interrupted {
                     command.state = CheckState::Skipped;
                     command.error = Some(format!("Not started: {error:#}"));
                 }
@@ -1517,14 +1483,28 @@ impl CheckSupervisor {
                 format!("Check execution stopped: {error:#}"),
             );
         }
-        if run.state != CheckState::Interrupted {
+        if run.state == CheckState::Interrupted {
+            for command in &mut run.commands {
+                if matches!(command.state, CheckState::Pending | CheckState::Running) {
+                    command.state = CheckState::Interrupted;
+                    command.completed_at_ms = Some(now_ms());
+                }
+            }
+        } else {
             run.cancelled_inputs = None;
         }
         run.completed_at_ms = Some(now_ms());
         // Save before publishing the terminal state, so the editor sees one terminal outcome
         // instead of a result that a failed save later replaces.
         let mut terminal = Arc::new(run.into_record());
-        let saved = publication.finish(Arc::clone(&terminal)).await;
+        let supervisor = Arc::clone(self);
+        let collected = Arc::clone(&terminal);
+        let saved = tokio::task::spawn_blocking(move || {
+            supervisor.persist_collected_run(&path, &collected, &cancelled, tool_admitted)
+        })
+        .await
+        .context("check result writer failed")
+        .and_then(|result| result);
         match &saved {
             Ok(()) => _workspace.published()?,
             Err(error) => _workspace.unresolved(format!(
@@ -1591,77 +1571,36 @@ impl CheckSupervisor {
         })?
     }
 
-    fn persist_check_report(
+    fn persist_check_finding(
         &self,
+        ordinal: usize,
         run: &CheckRun,
         cancellation: &CheckCancellation,
-        tool_admitted: bool,
-        saved_progress: &Mutex<(usize, BTreeSet<String>)>,
     ) -> Result<()> {
-        use super::completion::{definition_id, has_reportable_failure};
-        let mut saved = saved_progress
-            .lock()
-            .map_err(|_| anyhow::anyhow!("check reports lock poisoned"))?;
-        let collected = run
-            .commands
-            .iter()
-            .filter(|command| command.selected && command.completed_at_ms.is_some())
-            .count();
-        if collected <= saved.0 {
-            return Ok(());
-        }
-        let commands: Vec<_> = run
-            .commands
-            .iter()
-            .filter(|command| {
-                tool_admitted
-                    && has_reportable_failure(command)
-                    && !saved.1.contains(definition_id(command))
-            })
-            .cloned()
-            .collect();
-        let partial = (!commands.is_empty()).then(|| {
-            let mut partial = run.clone();
-            partial.commands = commands;
-            partial.state = CheckState::Failed;
-            partial
-        });
         let _state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
         let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
         writer.exclusive(|store| {
-            if cancellation.is_retired() {
-                return Ok(());
-            }
-            if let Some(message) = store.report_live_check_progress(run, partial.as_ref())? {
-                if let Some(partial) = &partial {
-                    saved.1.extend(
-                        partial
-                            .commands
-                            .iter()
-                            .map(definition_id)
-                            .map(str::to_owned),
-                    );
-                }
+            let pending = store.save_live_check_finding(ordinal, run, !cancellation.is_retired())?;
+            if let Some(message) = pending {
                 writer.publish_pending(message);
             }
-            saved.0 = collected;
             Ok(())
         })?
     }
 
     async fn run_inner(
-        &self,
+        self: &Arc<Self>,
         run: &mut PreparedCheckRun,
         execution: CheckExecutionContext<'_>,
         cancelled: &Arc<CheckCancellation>,
         external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+        tool_admitted: bool,
     ) -> Result<()> {
         let CheckExecutionContext {
             sink,
-            publication,
             deadline,
             planned_inputs,
             process_owner,
@@ -1788,7 +1727,7 @@ impl CheckSupervisor {
                             run.commands[index].error.as_deref().unwrap_or("")
                         ),
                     );
-                    self.update_progress(run, sink, publication)?;
+                    self.update_progress(run, sink)?;
                     continue;
                 }
                 CheckState::Passed | CheckState::Failed => continue,
@@ -1806,12 +1745,13 @@ impl CheckSupervisor {
             }
             run.commands[index].state = CheckState::Running;
             run.commands[index].started_at_ms = Some(now_ms());
+            run.commands[index].live_output = super::model::LiveCheckOutput::new();
             run.record(
                 CheckEventKind::CheckStarted,
                 Some(context.definition_id.clone()),
                 format!("Check started · {}", context.name),
             );
-            self.update_progress(run, sink, publication)?;
+            self.update_progress(run, sink)?;
             let execution_result = self
                 .execute(
                     run,
@@ -1832,7 +1772,25 @@ impl CheckSupervisor {
                 };
                 run.commands[index].error = Some(format!("{error:#}"));
             }
-            run.commands[index].completed_at_ms = Some(now_ms());
+            let command = &mut run.commands[index];
+            command.output_bytes = command.live_output.len();
+            command.completed_at_ms = Some(now_ms());
+            if tool_admitted
+                && run.owner.exchange_id().is_some()
+                && super::completion::has_reportable_failure(&run.commands[index])
+            {
+                let mut finding = run.clone().into_record();
+                finding.commands = vec![finding.commands.swap_remove(index)];
+                finding.lifecycle.clear();
+                finding.state = CheckState::Failed;
+                let supervisor = Arc::clone(self);
+                let cancellation = Arc::clone(cancelled);
+                tokio::task::spawn_blocking(move || {
+                    supervisor.persist_check_finding(index, &finding, &cancellation)
+                })
+                .await
+                .context("check finding writer failed")??;
+            }
             if let Err(error) = execution_result
                 && error.is::<CommandTimeout>()
             {
@@ -1859,7 +1817,7 @@ impl CheckSupervisor {
                     .unwrap_or_default()
             );
             run.record(kind, Some(context.definition_id), text);
-            self.update_progress(run, sink, publication)?;
+            self.update_progress(run, sink)?;
             if run.commands[index].state == CheckState::Interrupted {
                 run.interrupt();
                 return Ok(());
@@ -1965,7 +1923,6 @@ impl CheckSupervisor {
     ) -> Result<()> {
         let CheckExecutionContext {
             sink,
-            publication,
             deadline,
             planned_inputs: _,
             process_owner: _,
@@ -2079,9 +2036,6 @@ impl CheckSupervisor {
         };
         let watchdog = super::watchdog::CheckWatchdog::new();
         let result = async {
-            let mut output = tokio::fs::File::create(&run.commands[index].output).await?;
-            let mut stdout_file = tokio::fs::File::create(&run.commands[index].stdout).await?;
-            let mut stderr_file = tokio::fs::File::create(&run.commands[index].stderr).await?;
             let mut stdout_buffer = [0u8; 8192];
             let mut stderr_buffer = [0u8; 8192];
             let mut stdout_done = false;
@@ -2093,13 +2047,13 @@ impl CheckSupervisor {
                 tokio::select! {
                     result = stdout.read(&mut stdout_buffer), if !stdout_done => {
                         let bytes = result?; stdout_done = bytes == 0;
-                        if bytes > 0 { watchdog.update(); stdout_file.write_all(&stdout_buffer[..bytes]).await?; output.write_all(&stdout_buffer[..bytes]).await?;
+                        if bytes > 0 { watchdog.update(); run.commands[index].live_output.stdout(&stdout_buffer[..bytes], true);
                             run.commands[index].output_bytes += bytes as u64; append_preview(&mut run.commands[index].preview, &stdout_buffer[..bytes]);
                             publication_deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)); }
                     },
                     result = stderr.read(&mut stderr_buffer), if !stderr_done => {
                         let bytes = result?; stderr_done = bytes == 0;
-                        if bytes > 0 { watchdog.update(); stderr_file.write_all(&stderr_buffer[..bytes]).await?; output.write_all(&stderr_buffer[..bytes]).await?;
+                        if bytes > 0 { watchdog.update(); run.commands[index].live_output.stderr(&stderr_buffer[..bytes]);
                             run.commands[index].output_bytes += bytes as u64; append_preview(&mut run.commands[index].preview, &stderr_buffer[..bytes]);
                             publication_deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)); }
                     },
@@ -2115,14 +2069,10 @@ impl CheckSupervisor {
                         }
                     } => {
                         publication_deadline = None;
-                        output.flush().await?;
-                        self.update_progress(run, sink, publication)?;
+                                    self.update_progress(run, sink)?;
                     },
                 }
             }
-            output.flush().await?;
-            stdout_file.flush().await?;
-            stderr_file.flush().await?;
             let status = status.context("check process status missing")?;
             let command = &mut run.commands[index];
             command.exit_code = status.code();
@@ -2160,7 +2110,7 @@ impl CheckSupervisor {
         result
     }
 
-    /// Run either explicit backend through the same process, log, and progress contract.
+    /// Run either explicit backend through the same process, output, and progress contract.
     #[allow(clippy::too_many_arguments)]
     async fn execute_explicit(
         &self,
@@ -2221,20 +2171,19 @@ impl CheckSupervisor {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (progress_sink, mut progress) = tokio::sync::watch::channel(None);
         let (setup_sink, mut setup) = tokio::sync::watch::channel(None);
-        let log = run.commands[index].output.clone();
+        let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
         let processes =
-            AdapterProcesses::new(command.category, stopped, deadline.instant(), log.clone())
+            AdapterProcesses::new(command.category, stopped, deadline.instant(), scratch.path().to_owned())
+                .bind_output(run.commands[index].live_output.clone())
                 .owner_bind(Some(target.process_owner.clone()));
-        let scratch = log.with_extension("adapter");
         let workspace = dunce::canonicalize(&self.workspace)?;
         let context = ExecutionContext {
             adapter: AdapterContext {
                 workspace: &workspace,
                 directory,
                 processes: &processes,
-                scratch: &scratch,
+                scratch: scratch.path(),
             },
-            log: &log,
             progress: &progress_sink,
             setup: &setup_sink,
         };
@@ -2258,7 +2207,7 @@ impl CheckSupervisor {
                     update = setup.changed() => {
                         if update.is_ok() {
                             run.commands[index].preview = setup.borrow_and_update().clone().unwrap_or_default();
-                            if let Err(error) = self.update_progress(run, target.sink, target.publication) {
+                            if let Err(error) = self.update_progress(run, target.sink) {
                                 stop.send_replace(true);
                                 let _ = execution.as_mut().await;
                                 return Err(error);
@@ -2271,7 +2220,7 @@ impl CheckSupervisor {
                             processes.watchdog.update();
                             if let Some(progress) = progress
                                 && record_test_progress(&mut run.commands[index].adapter_progress, progress)
-                                && let Err(error) = self.update_progress(run, target.sink, target.publication)
+                                && let Err(error) = self.update_progress(run, target.sink)
                             {
                                 stop.send_replace(true);
                                 let _ = execution.as_mut().await;
@@ -2288,9 +2237,7 @@ impl CheckSupervisor {
         check.adapter_progress = progress.borrow().clone().map(AdapterProgress::Tests);
         let result = outcome?;
         tracing::info!(target: "forge::harness", event_name = "check.explicit.execution_finished",
-            log = %log.display(), "Explicit check adapter returned to the supervisor");
-        check.output = result.log;
-        check.structured_log = processes.structured_log().await?;
+            scratch = %scratch.path().display(), "Explicit check adapter returned to the supervisor");
         use forge_protocol::checks::ProcessOutcome;
         command.outcome = match &result.outcome {
             Outcome::Exited(exit) => exit.code.map(|code| ProcessOutcome::Exited { code }),
@@ -2306,9 +2253,6 @@ impl CheckSupervisor {
             }
             Outcome::RunnerFailed(_) => None,
         };
-        check.output_bytes = tokio::fs::metadata(&check.output)
-            .await
-            .map_or(0, |metadata| metadata.len());
         match result.outcome {
             Outcome::Exited(exit) => {
                 check.exit_code = exit.code;
@@ -2393,20 +2337,21 @@ impl CheckSupervisor {
         };
         deadline.check()?;
         let (stop, receiver) = tokio::sync::watch::channel(false);
+        let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
         let processes = AdapterProcesses::new(
             context.category,
             receiver,
             deadline.instant(),
-            run.commands[index].output.clone(),
+            scratch.path().to_owned(),
         )
+        .bind_output(run.commands[index].live_output.clone())
         .owner_bind(Some(target.process_owner.clone()));
-        let scratch = run.commands[index].output.with_extension("adapter");
         let workspace = self.workspace.canonicalize()?;
         let adapter_context = AdapterContext {
             workspace: &workspace,
             directory,
             processes: &processes,
-            scratch: &scratch,
+            scratch: scratch.path(),
         };
         match adapter {
             CategoryAdapter::Test(adapter) => {
@@ -2425,7 +2370,7 @@ impl CheckSupervisor {
                 let selection = resolved.as_ref().cloned().unwrap_or_default();
                 let mut events = super::adapter::events::TestEventSink::new(
                     selection.clone(),
-                    &scratch.join("cases"),
+                    &scratch.path().join("cases"),
                 )?;
                 let mut progress = events.progress_subscribe();
                 let outcome = if let Err(error) = resolved {
@@ -2447,7 +2392,7 @@ impl CheckSupervisor {
                                     let progress = progress.borrow_and_update().clone();
                                     processes.watchdog.update();
                                     if record_test_progress(&mut run.commands[index].adapter_progress, progress)
-                                        && let Err(error) = self.update_progress(run, target.sink, target.publication)
+                                        && let Err(error) = self.update_progress(run, target.sink)
                                     {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
@@ -2532,7 +2477,7 @@ impl CheckSupervisor {
                                 if changed.is_ok() {
                                     run.commands[index].adapter_progress = Some(AdapterProgress::Diagnostics(progress.borrow_and_update().clone()));
                                     processes.watchdog.update();
-                                    if let Err(error) = self.update_progress(run, target.sink, target.publication) {
+                                    if let Err(error) = self.update_progress(run, target.sink) {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
                                         return Err(error);
@@ -2631,7 +2576,7 @@ impl CheckSupervisor {
                                 if changed.is_ok() {
                                     run.commands[index].adapter_progress = Some(AdapterProgress::Format(progress.borrow_and_update().clone()));
                                     processes.watchdog.update();
-                                    if let Err(error) = self.update_progress(run, target.sink, target.publication) {
+                                    if let Err(error) = self.update_progress(run, target.sink) {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
                                         return Err(error);
@@ -2675,10 +2620,6 @@ impl CheckSupervisor {
                 run.commands[index].context = context;
                 run.commands[index].result = Some(AdapterResult::Format(result));
             }
-        }
-        run.commands[index].structured_log = processes.structured_log().await?;
-        if let Ok(metadata) = tokio::fs::metadata(&run.commands[index].output).await {
-            run.commands[index].output_bytes = metadata.len();
         }
         Ok(())
     }
@@ -2737,12 +2678,9 @@ impl CheckSupervisor {
         &self,
         run: &PreparedCheckRun,
         sink: Option<&SessionUpdateSink>,
-        publication: &CheckPublication,
     ) -> Result<()> {
         let run = Arc::new(run.clone().into_record());
-        self.update(&run, sink)?;
-        publication.update(run);
-        Ok(())
+        self.update(&run, sink)
     }
 
     fn update(&self, run: &Arc<CheckRun>, sink: Option<&SessionUpdateSink>) -> Result<()> {
@@ -2777,6 +2715,9 @@ impl CheckSupervisor {
             .presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?;
+        if run.completed_at_ms.is_some() && run.owner.exchange_id().is_some() {
+            presentation.remember_check_output(run);
+        }
         let needs_saved_owner = run.state != CheckState::Running
             && run
                 .owner

@@ -575,9 +575,7 @@ mod tests {
                 let append = crate::exchange::MessageAppend {
                     turn: address.clone(),
                     item: item.clone(),
-                    message_id: "response".into(),
                     offset: text.len(),
-                    character_offset: text.chars().count(),
                     sequence: index as u64 + 1,
                     text: delta.into(),
                     may_change_input_ownership: false,
@@ -632,9 +630,7 @@ mod tests {
                 let append = crate::exchange::MessageAppend {
                     turn: address.clone(),
                     item: item.clone(),
-                    message_id: "unicode-fold".into(),
                     offset: text.len(),
-                    character_offset: text.chars().count(),
                     sequence: index as u64 + 1,
                     text: delta.into(),
                     may_change_input_ownership: false,
@@ -702,9 +698,7 @@ mod tests {
                 let append = crate::exchange::MessageAppend {
                     turn: address.clone(),
                     item: item.clone(),
-                    message_id: "response".into(),
                     offset: authored.len(),
-                    character_offset: authored.chars().count(),
                     sequence: index as u64 + 1,
                     text: fragment.into(),
                     may_change_input_ownership: false,

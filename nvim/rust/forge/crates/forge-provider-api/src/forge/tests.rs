@@ -183,7 +183,7 @@ fn user_channel_renders_one_block_with_the_task_last() {
             state: "Failed".into(),
             exit_code: Some(101),
             error: Some("assertion failed: x < y".into()),
-            log: Some("D:/logs/rust-test.log".into()),
+            output_run_id: Some("run-1".into()),
         }])
         .unwrap(),
     });
@@ -768,7 +768,7 @@ fn check_failure_without_output_says_the_command_printed_nothing() {
             state: "Failed".into(),
             exit_code: Some(1),
             error: Some("formatter exited unsuccessfully".into()),
-            log: None,
+            output_run_id: None,
         }])
         .unwrap(),
     });

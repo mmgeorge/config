@@ -86,7 +86,6 @@ pub(super) struct ToolCall {
     pub(super) outcome: Option<ToolOutcome>,
     pub(super) outcome_diagnostic: Option<String>,
     pub(super) duration_ms: Option<u64>,
-    pub(super) output: Option<StreamRange>,
     pub(super) file_changes: Option<FileChanges>,
 }
 
@@ -103,8 +102,6 @@ pub(super) enum ToolOutcome {
 /// Reference provider-reported changes for one tool.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct FileChanges {
-    /// Stream of immutable provider operations.
-    pub(super) stream_id: String,
     /// Saved diff heading measurements, when the operations produced a diff.
     pub(super) count: Option<FileChangeCount>,
 }
@@ -195,7 +192,7 @@ stored_state!(CompactionState {
 });
 
 const TOOL_COLUMNS: &str = "item_id, kind, title, command_shell, outcome, outcome_diagnostic,
-    duration_ms, output_stream_id, output_end_byte, file_changes_stream_id, file_changed_count,
+    duration_ms, file_changes_json IS NOT NULL AS has_file_changes, file_changed_count,
     file_added_line_count, file_deleted_line_count";
 const COMPACTION_COLUMNS: &str = "provider_thread_id, provider_operation_id, started_at_ms,
     completed_at_ms, state, manual, turn_restarted, context_tokens_before, context_tokens_after,
@@ -433,10 +430,10 @@ fn read_tool(row: &Row<'_>) -> Result<Activity> {
         (None, None, None) => None,
         _ => bail!("tool has incomplete file change measurements"),
     };
-    let file_changes = match (row.get("file_changes_stream_id")?, count) {
-        (Some(stream_id), count) => Some(FileChanges { stream_id, count }),
-        (None, None) => None,
-        (None, Some(_)) => bail!("tool file change measurements lack a stream"),
+    let file_changes = match (row.get("has_file_changes")?, count) {
+        (true, count) => Some(FileChanges { count }),
+        (false, None) => None,
+        (false, Some(_)) => bail!("tool file change measurements lack operations"),
     };
     Ok(Activity::Tool(ToolCall {
         item_id: row.get("item_id")?,
@@ -448,7 +445,6 @@ fn read_tool(row: &Row<'_>) -> Result<Activity> {
             .map(|value| value.0),
         outcome_diagnostic: row.get("outcome_diagnostic")?,
         duration_ms: row.get("duration_ms")?,
-        output: range(row, "output_stream_id", "output_end_byte")?,
         file_changes,
     }))
 }

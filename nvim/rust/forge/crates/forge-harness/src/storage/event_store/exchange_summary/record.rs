@@ -20,6 +20,7 @@ impl StoredState for EditsUnavailableReason {
         match self {
             Self::InvalidPatch => 0,
             Self::InvalidDisplaySource => 1,
+            Self::MissingClosingCheckpoint => 2,
         }
     }
 
@@ -27,6 +28,7 @@ impl StoredState for EditsUnavailableReason {
         match code {
             0 => Ok(Self::InvalidPatch),
             1 => Ok(Self::InvalidDisplaySource),
+            2 => Ok(Self::MissingClosingCheckpoint),
             _ => Err(UnknownStateCode::new("EditsUnavailableReason", code)),
         }
     }
@@ -480,7 +482,7 @@ mod tests {
             reason = "exercise summary writes using a disposable schema"
         )]
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("../schema_v110.sql"))?;
+        connection.execute_batch(include_str!("../schema_v111.sql"))?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,

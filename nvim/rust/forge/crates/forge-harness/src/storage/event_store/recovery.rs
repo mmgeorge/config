@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     exchange::{ExchangeOutcome, ExchangeState},
-    storage::{DetachedExchangeClose, ExchangeCloseIntent, SqliteStore},
+    storage::{ExchangeCloseIntent, SqliteStore},
 };
 
 use super::{
@@ -97,17 +97,25 @@ impl SqliteStore {
             )
             .with_context(|| format!("settle detached exchange {exchange_id}"))?;
 
-            if exchange.baseline_checkpoint_id.is_some() {
+            if exchange.has_baseline {
                 ensure!(
                     exchange.session_id == session_id,
                     "child exchange {} unexpectedly owns a workspace baseline",
                     exchange.id
                 );
-                exchange::runtime::write_close_intent(&transaction, owner, &intent)?;
-                continue;
+                crate::storage::ownership::require_saved_descendants(
+                    &transaction,
+                    &exchange.session_id,
+                    exchange.id,
+                )?;
             }
-            write_detached_summary(&transaction, exchange.id, intent.outcome, None)?;
-            exchange::runtime::write_close(&transaction, owner, &intent, None)?;
+            write_detached_summary(&transaction, exchange.id, intent.outcome)?;
+            exchange::runtime::write_close(
+                &transaction,
+                owner,
+                &intent,
+                exchange.closing_checkpoint_id.as_deref(),
+            )?;
             if exchange.parent_id.is_some() {
                 delegation::publish_recovered_assignment(
                     &transaction,
@@ -146,88 +154,6 @@ impl SqliteStore {
         transaction.commit()?;
         Ok(())
     }
-
-    /// Get the saved checkpoint operations staged for the attached session.
-    pub(crate) fn detached_checkpoint_closes(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<DetachedExchangeClose>> {
-        let mut closes = Vec::new();
-        for exchange in detached_exchanges(&self.connection, session_id)? {
-            if let Some(baseline_checkpoint_id) = exchange.baseline_checkpoint_id {
-                let intent = exchange
-                    .intent
-                    .context("detached exchange has no close intent")?;
-                closes.push(DetachedExchangeClose {
-                    exchange_id: exchange.id,
-                    baseline_checkpoint_id,
-                    intent,
-                });
-            }
-        }
-        Ok(closes)
-    }
-
-    /// Commit recovered workspace evidence, summary, and outcome under the saved exchange ID.
-    pub(crate) fn commit_detached_checkpoint(
-        &mut self,
-        session_id: &str,
-        close: &DetachedExchangeClose,
-        checkpoint: &crate::checkpoint::CheckpointRecord,
-        patch: &str,
-    ) -> Result<()> {
-        ensure!(
-            self.session_lock.contains_key(session_id),
-            "recovery requires the session lock"
-        );
-        ensure!(
-            checkpoint.session_id == session_id,
-            "detached checkpoint crosses session ownership"
-        );
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let matches: bool = transaction.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2
-                  AND baseline_checkpoint_id = ?3 AND close_intent_json = ?4
-             )",
-            params![
-                session_id,
-                close.exchange_id,
-                close.baseline_checkpoint_id,
-                serde_json::to_string(&close.intent)?
-            ],
-            |row| row.get(0),
-        )?;
-        ensure!(matches, "detached checkpoint lost its saved close intent");
-        crate::storage::ownership::require_saved_descendants(
-            &transaction,
-            session_id,
-            close.exchange_id,
-        )?;
-
-        let checkpoint_id =
-            super::artifact::checkpoint_put(&transaction, &self.objects, checkpoint)?;
-        write_detached_summary(
-            &transaction,
-            close.exchange_id,
-            close.intent.outcome,
-            Some(super::checkpoint::EditsSummary::from_patch(patch)),
-        )?;
-        let exchange_id = close.exchange_id.to_string();
-        exchange::runtime::write_close(
-            &transaction,
-            exchange::ExchangeOwner {
-                session_id,
-                exchange_id: &exchange_id,
-            },
-            &close.intent,
-            Some(&checkpoint_id),
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
 }
 
 struct DetachedExchange {
@@ -237,7 +163,8 @@ struct DetachedExchange {
     close_cause: Option<String>,
     stopped: bool,
     parent_stopped: bool,
-    baseline_checkpoint_id: Option<String>,
+    has_baseline: bool,
+    closing_checkpoint_id: Option<String>,
     intent: Option<ExchangeCloseIntent>,
 }
 
@@ -255,8 +182,8 @@ pub(super) fn detached_elapsed_ms(connection: &Connection, exchange_id: i64) -> 
 fn detached_exchanges(connection: &Connection, session_id: &str) -> Result<Vec<DetachedExchange>> {
     let mut query = connection.prepare_cached(
         "SELECT work.id, work.assigning_exchange_id, work.close_cause,
-                coalesce(parent.close_cause = 'stopped', 0), work.baseline_checkpoint_id,
-                work.close_intent_json
+                coalesce(parent.close_cause = 'stopped', 0), work.close_intent_json,
+                work.baseline_checkpoint_id IS NOT NULL, work.closing_checkpoint_id
          FROM exchange AS work LEFT JOIN exchange AS parent ON parent.id = work.assigning_exchange_id
          WHERE work.session_id = ?1 AND work.state IN (?2, ?3) ORDER BY work.id",
     )?;
@@ -267,7 +194,7 @@ fn detached_exchanges(connection: &Connection, session_id: &str) -> Result<Vec<D
     ])?;
     let mut exchanges = Vec::new();
     while let Some(row) = rows.next()? {
-        let intent: Option<String> = row.get(5)?;
+        let intent: Option<String> = row.get(4)?;
         exchanges.push(DetachedExchange {
             id: row.get(0)?,
             session_id: session_id.to_owned(),
@@ -275,7 +202,8 @@ fn detached_exchanges(connection: &Connection, session_id: &str) -> Result<Vec<D
             close_cause: row.get(2)?,
             stopped: false,
             parent_stopped: row.get(3)?,
-            baseline_checkpoint_id: row.get(4)?,
+            has_baseline: row.get(5)?,
+            closing_checkpoint_id: row.get(6)?,
             intent: intent.as_deref().map(serde_json::from_str).transpose()?,
         });
     }
@@ -317,19 +245,6 @@ fn settle_owned_rows(
     for (turn_id, requested_at_ms, started_at_ms, observed_duration_ms, reported_duration_ms) in
         turns
     {
-        let observed_duration_ms = match (observed_duration_ms, started_at_ms) {
-            (None, Some(started_at_ms)) => {
-                last_turn_observation(connection, exchange_id, row_id(&turn_id)?)?.map(
-                    |observed_at_ms| {
-                        observed_at_ms
-                            .saturating_sub(started_at_ms)
-                            .max(0)
-                            .unsigned_abs()
-                    },
-                )
-            }
-            (retained, _) => retained,
-        };
         let finished_at_ms = started_at_ms.unwrap_or(requested_at_ms).saturating_add(
             observed_duration_ms
                 .map(i64::try_from)
@@ -377,41 +292,6 @@ fn settle_owned_rows(
     Ok(())
 }
 
-fn last_turn_observation(
-    connection: &Connection,
-    exchange_id: i64,
-    turn_id: i64,
-) -> Result<Option<i64>> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT max(observed_at_ms) FROM (
-             SELECT coalesce(finished_at_ms, display_at_ms) AS observed_at_ms
-             FROM exchange_text WHERE turn_id = ?2
-             UNION ALL
-             SELECT coalesce(completed_at_ms, started_at_ms, display_at_ms)
-             FROM tool_call WHERE turn_id = ?2
-             UNION ALL
-             SELECT observed_at_ms FROM compaction WHERE exchange_id = ?1 AND turn_id = ?2
-             UNION ALL
-             SELECT display_at_ms FROM steer WHERE exchange_id = ?1 AND turn_id = ?2
-             UNION ALL
-             SELECT display_at_ms FROM skill_read WHERE exchange_id = ?1 AND turn_id = ?2
-             UNION ALL
-             SELECT display_at_ms FROM instruction_read WHERE exchange_id = ?1 AND turn_id = ?2
-             UNION ALL
-             SELECT display_at_ms FROM notice
-             WHERE exchange_id = ?1 AND turn_id = ?2 AND retired_at_ms IS NULL
-             UNION ALL
-             SELECT display_at_ms FROM question WHERE exchange_id = ?1 AND asking_turn_id = ?2
-             UNION ALL
-             SELECT json_extract(report.value, '$.observed_at_ms')
-             FROM turn JOIN json_each(turn.usage_reports_json) AS report
-             WHERE turn.id = ?2
-         )",
-        )?
-        .query_row(params![exchange_id, turn_id], |row| row.get(0))?)
-}
-
 fn interrupt_remaining_background(
     connection: &Connection,
     session_id: &str,
@@ -439,26 +319,30 @@ fn write_detached_summary(
     connection: &Connection,
     exchange_id: i64,
     outcome: ExchangeOutcome,
-    edits: Option<super::checkpoint::EditsSummary>,
 ) -> Result<()> {
     use super::{
         activity::{TextKind, ToolOutcome},
-        checkpoint::EditsSummary,
+        checkpoint::EditsUnavailableReason,
         exchange_summary::record::CompletedExchangeSummary,
     };
 
     let mut summary = CompletedExchangeSummary::new(exchange_id, outcome);
     summary.exchange_elapsed_ms = Some(detached_elapsed_ms(connection, exchange_id)?);
     connection.query_row(
-        "SELECT CASE WHEN opening_stream_id IS NOT NULL THEN coalesce(
-            (SELECT byte_offset + length(bytes) FROM content_chunk
-             WHERE stream_id = exchange.opening_stream_id ORDER BY byte_offset DESC LIMIT 1), 0) END,
-            (SELECT access_label FROM turn WHERE exchange_id = ?1 ORDER BY id LIMIT 1)
+        "SELECT length(CAST(opening_text AS BLOB)),
+            (SELECT access_label FROM turn WHERE exchange_id = ?1 ORDER BY id LIMIT 1),
+            baseline_checkpoint_id IS NOT NULL AND closing_checkpoint_id IS NULL
          FROM exchange WHERE id = ?1",
         [exchange_id],
         |row| {
             summary.opening_text_end_byte = row.get(0)?;
             summary.opening_access_label = row.get(1)?;
+            if row.get(2)? {
+                summary.file_edits_unavailable_reason =
+                    Some(EditsUnavailableReason::MissingClosingCheckpoint);
+                summary.file_edits_diagnostic =
+                    Some("closing workspace checkpoint is missing".into());
+            }
             Ok(())
         },
     )?;
@@ -509,23 +393,6 @@ fn write_detached_summary(
         )
         .optional()?;
 
-    if let Some(edits) = edits {
-        match edits {
-            EditsSummary::Compared {
-                files,
-                additions,
-                deletions,
-            } => {
-                summary.file_changed_count = Some(u64::try_from(files)?);
-                summary.file_added_line_count = Some(u64::try_from(additions)?);
-                summary.file_deleted_line_count = Some(u64::try_from(deletions)?);
-            }
-            EditsSummary::Unavailable { kind, reason } => {
-                summary.file_edits_unavailable_reason = Some(kind);
-                summary.file_edits_diagnostic = Some(reason);
-            }
-        }
-    }
     super::exchange_summary::apply_sections(connection, &mut summary)?;
     summary.write_row(connection)
 }
@@ -594,13 +461,12 @@ mod tests {
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, started_at_ms)
              VALUES (1, 1, 'codex', 1, 100, 101), (2, 1, 'codex', 1, 104, 105),
                     (3, 2, 'codex', 1, 103, 104), (4, 3, 'codex', 1, 104, 105);
-             UPDATE turn SET reported_duration_ms = 11 WHERE id = 2;
+             UPDATE turn SET observed_duration_ms = 12, reported_duration_ms = 11 WHERE id = 2;
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, completion_reason)
              VALUES (5, 4, 'codex', 2, 51, 60, '\"normal\"');
              INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title,
-                                    background, duration_ms, output_stream_id, output_end_byte,
-                                    completion_output_stream_id, completion_output_end_byte)
-             VALUES ('session', 4, 5, 'terminal', 55, 0, 'terminal', 1, 3, 'output', 5, 'output', 3);
+                                    background, duration_ms)
+             VALUES ('session', 4, 5, 'terminal', 55, 0, 'terminal', 1, 3);
              INSERT INTO pending_messages (id, recipient_session_id, payload)
              VALUES ('carried', 'session', X'AABB');
              CREATE TRIGGER guard_unrelated_before_update BEFORE UPDATE ON exchange WHEN OLD.id = 3
@@ -670,11 +536,11 @@ mod tests {
                 _ => Authorization::Allow,
             }))?;
         store.connection().execute_batch(
-            "CREATE TRIGGER reject_parent_recovery BEFORE UPDATE OF close_intent_json ON exchange
-             WHEN NEW.id = 1 BEGIN SELECT raise(ABORT, 'fixture rejects the parent intent'); END;",
+            "CREATE TRIGGER reject_parent_recovery BEFORE UPDATE OF state ON exchange
+             WHEN NEW.id = 1 BEGIN SELECT raise(ABORT, 'fixture rejects the parent close'); END;",
         )?;
         let error = store.recover_event_work("session", 90_000).unwrap_err();
-        assert!(format!("{error:#}").contains("fixture rejects the parent intent"));
+        assert!(format!("{error:#}").contains("fixture rejects the parent close"));
         let child_after_rollback =
             store
                 .connection()
@@ -699,19 +565,6 @@ mod tests {
 
         store.recover_event_work("session", 90_000)?;
         store.recover_event_work("session", 90_100)?;
-        let closes = store.detached_checkpoint_closes("session")?;
-        let [close] = closes.as_slice() else {
-            anyhow::bail!("expected one staged recovered close")
-        };
-        assert_eq!(
-            (
-                close.exchange_id,
-                &close.baseline_checkpoint_id,
-                close.intent
-            ),
-            (1, &baseline_id, intended)
-        );
-
         let kept = turn::record::retained_finish(
             store.connection(),
             TurnOwner {
@@ -722,8 +575,8 @@ mod tests {
         )?;
         assert_eq!(kept, Some((103, original)));
         for (session_id, exchange_id, turn_id, observed, finished, cause) in [
-            ("session", "1", "2", 12, 117, InterruptionCause::OwnerLost),
-            ("child", "2", "3", 8, 112, InterruptionCause::Stopped),
+            ("session", "1", "2", Some(12), 117, InterruptionCause::OwnerLost),
+            ("child", "2", "3", None, 104, InterruptionCause::Stopped),
         ] {
             let terminal = turn::record::retained_finish(
                 store.connection(),
@@ -735,7 +588,7 @@ mod tests {
             )?
             .context("detached turn did not settle")?;
             assert_eq!(terminal.0, finished);
-            assert_eq!(terminal.1.observed_duration_ms, Some(observed));
+            assert_eq!(terminal.1.observed_duration_ms, observed);
             assert_eq!(
                 terminal.1.reported_duration_ms,
                 (turn_id == "2").then_some(11)
@@ -758,40 +611,16 @@ mod tests {
             StateCode(ExchangeState::Interrupted)
         );
         let background_timing = store.connection().query_row(
-            "SELECT interruption_cause, duration_ms, output_end_byte, completion_output_end_byte
+            "SELECT interruption_cause, duration_ms
              FROM tool_call WHERE exchange_id = 4 AND turn_id = 5 AND item_id = 'terminal'",
             [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )?;
-        assert_eq!(background_timing, ("owner_lost".into(), 3, 5, 3));
-
-        store.connection().execute_batch(
-            "CREATE TRIGGER reject_recovered_summary BEFORE INSERT ON exchange_summary WHEN NEW.exchange_id = 1
-             BEGIN SELECT raise(ABORT, 'fixture rejects the summary'); END;",
-        )?;
-        let closing = capture("closing", 90_101);
-        assert!(
-            store
-                .commit_detached_checkpoint("session", close, &closing, "")
-                .is_err()
-        );
-        assert_eq!(store.detached_checkpoint_closes("session")?.len(), 1);
-        store
-            .connection()
-            .execute_batch("DROP TRIGGER reject_recovered_summary")?;
-        store.commit_detached_checkpoint("session", close, &closing, "")?;
-        store.recover_event_work("session", 180_000)?;
-        assert!(store.detached_checkpoint_closes("session")?.is_empty());
+        assert_eq!(background_timing, ("owner_lost".into(), 3));
 
         let original_row = store.connection().query_row(
-            "SELECT exchange.state, closed_at_ms, closing_checkpoint_id, exchange_elapsed_ms
+            "SELECT exchange.state, closed_at_ms, baseline_checkpoint_id,
+                    closing_checkpoint_id, exchange_elapsed_ms
              FROM exchange JOIN exchange_summary ON exchange.id = exchange_summary.exchange_id
              WHERE exchange.id = 1",
             [],
@@ -800,19 +629,12 @@ mod tests {
                     row.get::<_, StateCode<ExchangeState>>(0)?.0,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, u64>(3)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, u64>(4)?,
                 ))
             },
         )?;
-        assert_eq!(
-            original_row,
-            (
-                ExchangeState::Failed,
-                117,
-                store.checkpoint_identity(&closing)?,
-                17
-            )
-        );
+        assert_eq!(original_row, (ExchangeState::Failed, 117, baseline_id, None, 17));
         assert_eq!(
             store
                 .connection()

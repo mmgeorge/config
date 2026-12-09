@@ -15,15 +15,15 @@ pub(super) fn definition() -> ControlToolDefinition {
         ("turn_id", string_schema()),
         (
             "fields",
-            json!({"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["input","output","normalized_changes"]}}),
+            json!({"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["input","normalized_changes"]}}),
         ),
     ];
     properties.push(cursor());
     ControlToolDefinition {
         name: NAME,
         description: "Read selected details of a tool occurrence without executing it. Omit session_id for current. \
-                turn_id disambiguates reused tool IDs. fields defaults to output. input is explicitly unavailable \
-                if not retained. Large outputs continue without truncation.",
+                turn_id disambiguates reused tool IDs. fields defaults to normalized_changes. input is explicitly unavailable \
+                if not retained.",
         input_schema: strict_object_input_schema(properties, &["exchange_id", "tool_call_id"]),
     }
 }

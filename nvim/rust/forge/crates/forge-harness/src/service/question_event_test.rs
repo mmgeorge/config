@@ -21,8 +21,6 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         cancellation_requested: false,
         stop_unrecorded_provider_work: false,
         check_owner: None,
-        output_store: None,
-        archived_output: Default::default(),
         input_message_id: None,
         provider_retry: None,
         agent_id: crate::session::HarnessSession::primary_agent_id(session),

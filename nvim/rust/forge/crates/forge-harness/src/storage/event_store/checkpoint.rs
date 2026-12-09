@@ -32,11 +32,12 @@ pub(crate) enum EditsSummary {
     },
 }
 
-/// Distinguish parsing a stored patch from preparing its display.
+/// Identify the saved evidence or projection step that prevented displaying edits.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum EditsUnavailableReason {
     InvalidPatch,
     InvalidDisplaySource,
+    MissingClosingCheckpoint,
 }
 
 impl EditsSummary {

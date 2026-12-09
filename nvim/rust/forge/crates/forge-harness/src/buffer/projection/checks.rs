@@ -221,8 +221,6 @@ enum LeafResult<'run> {
 #[derive(Clone)]
 struct CheckLeaf<'run> {
     check: &'run CommandCheck,
-    run_id: &'run str,
-    command_ordinal: usize,
     result: LeafResult<'run>,
     group: String,
     scope: String,
@@ -297,7 +295,7 @@ fn check_scope(check: &CommandCheck) -> (String, Option<String>) {
 /// Keeps independent execution identities even when the same check and source repeat.
 fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
     let mut result = Vec::new();
-    for (command_ordinal, check) in run.commands.iter().enumerate() {
+    for check in &run.commands {
         if check
             .context
             .as_ref()
@@ -316,8 +314,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             for case in &tests.cases {
                 result.push(CheckLeaf {
                     check,
-                    run_id: &run.id,
-                    command_ordinal,
+
+
                     result: LeafResult::Case(case),
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -331,8 +329,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             for id in &tests.not_found {
                 result.push(CheckLeaf {
                     check,
-                    run_id: &run.id,
-                    command_ordinal,
+
+
                     result: LeafResult::NotFound(id),
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -342,8 +340,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             if tests.cases.is_empty() && tests.not_found.is_empty() {
                 result.push(CheckLeaf {
                     check,
-                    run_id: &run.id,
-                    command_ordinal,
+
+
                     result: LeafResult::Command,
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -354,8 +352,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             let (scope, name) = check_scope(check);
             result.push(CheckLeaf {
                 check,
-                run_id: &run.id,
-                command_ordinal,
+
+
                 result: LeafResult::Command,
                 group: format!("{}:checks", run.id),
                 scope,
@@ -819,8 +817,8 @@ impl TimelineRenderer<'_> {
                 .map_or(&check.command, |context| &context.name);
             let log = CheckLeaf {
                 check,
-                run_id: attempts[0].run_id,
-                command_ordinal: attempts[0].command_ordinal,
+
+
                 result: LeafResult::Command,
                 group: attempts[0].group.clone(),
                 scope: attempts[0].scope.clone(),
@@ -1283,16 +1281,16 @@ impl TimelineRenderer<'_> {
             elapsed.map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
         );
         let mut output = if let LeafResult::Case(case) = leaf.result {
-            if let Some(path) = &case.output {
-                match std::fs::metadata(path) {
-                    Ok(metadata) => ToolOutputView::file(call_id, path.clone(), metadata.len()),
-                    Err(error) => ToolOutputView::new(
-                        call_id,
-                        &format!("Case output unavailable ({}): {error}", path.display()),
-                    ),
-                }
-            } else {
-                ToolOutputView::new(call_id, "No case output was captured.")
+            match &case.output {
+                Some(text) => ToolOutputView::from_stream(call_id, text.clone()),
+                None => ToolOutputView::new(
+                    call_id,
+                    if check.live_output.available() {
+                        "No case output was captured."
+                    } else {
+                        "Raw output is available only from the live run."
+                    },
+                ),
             }
         } else if let LeafResult::NotFound(_) = leaf.result {
             ToolOutputView::new(call_id, "The requested item has no case in the run plan.")
@@ -1302,22 +1300,7 @@ impl TimelineRenderer<'_> {
                 check.error.as_deref().unwrap_or("The check did not start."),
             )
         } else {
-            let (path, bytes) = check
-                .structured_log
-                .clone()
-                .unwrap_or_else(|| (check.output.clone(), check.output_bytes));
-            if let Some(root) = self.retained_check_root {
-                ToolOutputView::saved_check_log(
-                    call_id,
-                    root,
-                    leaf.run_id,
-                    leaf.command_ordinal,
-                    check.structured_log.is_some(),
-                    &path,
-                )
-            } else {
-                ToolOutputView::check_log(call_id, path, bytes)
-            }
+            ToolOutputView::check_log(call_id, check.live_output.clone())
         };
         output.heading(&heading, crate::turn::ToolInstant::wall(self.now_ms));
         output.group = leaf.group.clone();
@@ -1328,7 +1311,7 @@ impl TimelineRenderer<'_> {
             .copied()
             .unwrap_or(super::super::tool::INITIAL_INLINE_BYTES);
         if expanded {
-            output.load_prefix(limit)?;
+            output.load_check_log();
         }
         let width = self.content_width();
         let renderer = TranscriptRenderer::new(width)?;
@@ -1410,8 +1393,7 @@ impl TimelineRenderer<'_> {
         self.fold(start, &format!("{call_id}:tool"), true, NodeKind::Tool);
         if let Some(node) = &mut self.block[start].metadata.node {
             node.more = expanded
-                && (output.has_unloaded_output()
-                    || output.inline_prefix_chunks(limit)? < output.inline_chunks()?);
+                && output.inline_prefix_chunks(limit)? < output.inline_chunks()?;
         }
         self.tool.insert(call_id, output);
         Ok(())
@@ -1925,28 +1907,26 @@ mod tests {
         Ok(())
     }
 
-    /// Expand one capped log from the same file that activation opens.
+    /// Expand one capped log from the live capture.
     #[test]
     fn structured_stdout_renders_lazily_in_one_capped_log() -> Result<()> {
         use crate::checks::adapter::OutputFormat;
 
-        let scratch = tempfile::tempdir()?;
-        let log = scratch.path().join("command.log");
-        let stdout = "{\"count\":2}\n";
-        let combined = format!("runner stderr\n{stdout}");
-        std::fs::write(&log, &combined)?;
-        let preview_path = OutputFormat::Jsonl.preview_path(&log).unwrap();
-        let run: CheckRun = serde_json::from_value(json!({
+        let mut run: CheckRun = serde_json::from_value(json!({
             "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
             "shell":"system","executable":null,"workspace":".","environment_digest":"test",
             "started_at_ms":1,"completed_at_ms":11,"state":"passed",
             "progress":crate::plan::execution::SemanticProgress::default(),
             "workspace_identity":null,"workspace_digest":{},
             "commands":[{"id":"command","command":"test","state":"passed","started_at_ms":1,"completed_at_ms":11,
-                "exit_code":0,"error":null,"stdout":"unused","stderr":"unused","output":log,"output_bytes":combined.len(),"preview":"",
+                "exit_code":0,"error":null,"stdout":"unused","stderr":"unused","output_bytes":0,"preview":"",
                 "context":{"purpose":"verify","definition_id":"tests","name":"Tests","area":".","reason":"selected","matched_files":[],"category":"test","directory":".","selection":{"kind":"all"},"resolved":null,"depends_on":[]}}]
         }))?;
-        let mut entry = TimelineEntry::Checks {
+        let capture = crate::checks::LiveCheckOutput::new();
+        run.commands[0].live_output = capture.clone();
+        capture.stderr(b"runner stderr\n");
+        capture.stdout(b"{\"count\":2}\n", true);
+        let entry = TimelineEntry::Checks {
             id: run.id.clone(),
             created_at_ms: 1,
             run: run.into(),
@@ -1964,8 +1944,7 @@ mod tests {
             )
         };
         let legacy = render(&entry, &HashMap::new())?;
-        let (legacy_id, legacy_log) = legacy.tool.iter().next().context("missing legacy log")?;
-        assert_eq!(legacy_log.check_log_path()?.as_deref(), Some(log.as_path()));
+        let legacy_id = legacy.tool.keys().next().context("missing legacy log")?;
         let legacy_expanded = render(
             &entry,
             &HashMap::from([(format!("{legacy_id}:tool"), true)]),
@@ -1989,20 +1968,10 @@ mod tests {
                 .iter()
                 .all(|span| !span.capture.ends_with(".json"))
         );
-        std::fs::write(&preview_path, stdout.repeat(110))?;
-        let TimelineEntry::Checks { run, .. } = &mut entry else {
-            unreachable!()
-        };
-        run.commands[0].structured_log = Some((
-            preview_path.clone(),
-            std::fs::metadata(&preview_path)?.len(),
-        ));
+        assert!(capture.set_format(OutputFormat::Jsonl));
+        capture.adapter_stdout("{\"count\":2}\n".repeat(110).as_bytes(), false, OutputFormat::Jsonl);
         let collapsed = render(&entry, &HashMap::new())?;
         assert_eq!(collapsed.tool.len(), 1);
-        assert_eq!(
-            collapsed.tool.values().next().unwrap().check_log_path()?,
-            Some(preview_path)
-        );
         let mut expansion = HashMap::new();
         for id in collapsed.tool.keys() {
             expansion.insert(format!("{id}:tool"), true);
@@ -2057,9 +2026,6 @@ mod tests {
     /// Render contract outcomes, source navigation, and per-case output with stable identities.
     #[test]
     fn adapter_cases_preserve_status_locations_output_and_identity() -> Result<()> {
-        let scratch = tempfile::tempdir()?;
-        let output = scratch.path().join("case.output");
-        std::fs::write(&output, "case output only\n")?;
         let items = json!([
             {"id":"root#","label":"Suite"},
             {"id":"parent#","parent":"root#","label":"spec.lua"},
@@ -2068,7 +2034,7 @@ mod tests {
         ]);
         let cases = json!([
             {"id":"pass#","status":"passed","duration_ms":3,"failures":[],"item":{"id":"pass#","parent":"parent#","label":"works","case":true},"output":null,"output_truncated_bytes":0},
-            {"id":"fail#","status":"failed","duration_ms":4,"failures":[{"message":"expected value","path":"spec.lua","line":17}],"item":{"id":"fail#","parent":"parent#","label":"breaks","case":true},"output":output,"output_truncated_bytes":2},
+            {"id":"fail#","status":"failed","duration_ms":4,"failures":[{"message":"expected value","path":"spec.lua","line":17}],"item":{"id":"fail#","parent":"parent#","label":"breaks","case":true},"output_truncated_bytes":2},
             {"id":"other-fail#","status":"failed","duration_ms":4,"failures":[],"item":{"id":"other-fail#","parent":"other-parent#","label":"other failure","case":true},"output":null,"output_truncated_bytes":0},
             {"id":"pending#","status":null,"duration_ms":null,"failures":[],"item":{"id":"pending#","parent":"parent#","label":"unfinished","case":true},"output":null,"output_truncated_bytes":0}
         ]);
@@ -2083,6 +2049,12 @@ mod tests {
                 "context":{"purpose":"verify","definition_id":"tests","name":"Tests","area":".","reason":"selected","matched_files":[],"category":"test","directory":".","selection":{"kind":"all"},"resolved":null,"depends_on":[]},
                 "result":{"category":"tests","selection":{"ids":[],"affected":[]},"items":items,"widened":null,"cases":cases,"not_found":["missing#"],"error":null,"protocol_error":null,"exit":1,"cancelled":false,"unsupported":false,"output_truncated_bytes":2}}]
         }))?;
+        let Some(crate::checks::adapter::AdapterResult::Tests(result)) =
+            run.commands[0].result.as_mut()
+        else {
+            unreachable!("fixture has test results")
+        };
+        result.cases[1].output = Some("case output only\n".into());
         let mut registry = crate::buffer::identity::DisplayRegistry::default();
         let render = |run: &CheckRun, registry: &mut crate::buffer::identity::DisplayRegistry| {
             project(
@@ -2244,7 +2216,6 @@ mod tests {
             panic!("case output action missing")
         };
         let view = projected.tool.get_mut(call_id).unwrap();
-        view.load_prefix(1024)?;
         assert_eq!(view.preview(true)?.row, ["case output only"]);
         let Some(crate::checks::adapter::AdapterResult::Tests(tests)) = &mut run.commands[0].result
         else {
@@ -2272,7 +2243,6 @@ mod tests {
             row.metadata.node.as_ref().unwrap().parent.as_ref(),
             Some(&parent_id)
         );
-        std::fs::remove_file(output)?;
         let missing_output = render(&run, &mut registry)?;
         assert!(
             missing_output
@@ -2281,7 +2251,7 @@ mod tests {
                 .any(|view| view.preview(true).is_ok_and(|preview| preview
                     .row
                     .iter()
-                    .any(|row| row.contains("Case output unavailable"))))
+                    .any(|row| row.contains("Raw output is available only from the live run."))))
         );
         let mut retry = run.commands[0].clone();
         retry.id = "runner-only".into();

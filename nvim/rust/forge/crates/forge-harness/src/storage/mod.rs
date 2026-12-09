@@ -50,7 +50,7 @@ mod reader;
 pub(crate) use ownership::{DescendantObligation, DescendantUnsettled};
 pub(crate) use reader::HistoryReader;
 mod recovery;
-pub(crate) use recovery::{DetachedExchangeClose, ExchangeCloseIntent};
+pub(crate) use recovery::ExchangeCloseIntent;
 pub mod state;
 pub(crate) mod status_question;
 mod task;
@@ -62,7 +62,7 @@ pub(crate) use task::{
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition};
 mod tool_output;
-pub(crate) use tool_output::{SettledToolAppend, SettledToolReplacement, SettledToolUpdate};
+pub(crate) use tool_output::SettledToolUpdate;
 pub(crate) mod writer;
 
 #[cfg(test)]
@@ -1287,6 +1287,13 @@ pub(crate) mod test {
                 .message
                 .context("opening message was not accepted")?;
             assert!(store.save_addressed_item_admission(&exchange, Some(&observed), None)?);
+            let completed =
+                crate::turn::test_support::message_completed(&address, "prior", "durable text");
+            let crate::provider::HarnessEvent::Native { scope, event, .. } = &completed else {
+                unreachable!("fixture completion is native");
+            };
+            let completion = exchange.observe_provider_evidence(scope, event, 31, Vec::new())?;
+            assert!(store.save_addressed_message_lifecycle(&exchange, completion.message.as_ref())?);
         }
         let mut checkpoint = CheckpointRecord {
             id: "initial".into(),
@@ -1357,8 +1364,6 @@ pub(crate) mod test {
             cancellation_requested: false,
             stop_unrecorded_provider_work: false,
             check_owner: None,
-            output_store: None,
-            archived_output: Default::default(),
             input_message_id: None,
             provider_retry: None,
             agent_id: "session:agent:primary".into(),

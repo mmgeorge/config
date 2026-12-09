@@ -482,6 +482,9 @@ pub(crate) enum RollbackFailure {
     AuthorityUnavailable,
     #[error("rollback preparation failed")]
     PreparationFailed,
+    /// File rollback needs a completed workspace boundary for each affected exchange.
+    #[error("exchange {exchange_id} has no closing workspace checkpoint")]
+    MissingClosingCheckpoint { exchange_id: String },
     #[error("restoration did not complete; inspect retained recovery status")]
     RecoveryRequired,
     /// Retains the restore worker's cause, which is otherwise invisible because a
@@ -509,6 +512,7 @@ impl RollbackFailure {
             Self::JournalMissing => "restore_journal_missing",
             Self::AuthorityUnavailable => "rollback_authority_unavailable",
             Self::PreparationFailed => "rollback_preparation_failed",
+            Self::MissingClosingCheckpoint { .. } => "rollback_missing_closing_checkpoint",
             Self::RecoveryRequired
             | Self::RestoreIncomplete { .. }
             | Self::ConversationNotRewound { .. } => "restore_recovery_required",
@@ -516,6 +520,20 @@ impl RollbackFailure {
             Self::RewindFailed { .. } => "rollback_rewind_failed",
         }
     }
+}
+
+/// Require a saved closing checkpoint for each current exchange with a workspace baseline.
+pub(crate) fn require_workspace_checkpoints(exchanges: &[Exchange]) -> Result<(), RollbackFailure> {
+    if let Some(exchange) = exchanges.iter().find(|exchange| {
+        exchange.disposition() == HistoryDisposition::Current
+            && exchange.checkpoint_before.is_some()
+            && exchange.checkpoint_after.is_none()
+    }) {
+        return Err(RollbackFailure::MissingClosingCheckpoint {
+            exchange_id: exchange.id.clone(),
+        });
+    }
+    Ok(())
 }
 /// Fingerprint every retained authority field.
 fn digest(value: &impl Serialize) -> Result<String, RollbackFailure> {

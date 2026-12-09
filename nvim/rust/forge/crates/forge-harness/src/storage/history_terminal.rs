@@ -45,6 +45,8 @@ impl SqliteStore {
                         transaction.remove_pending(&exchange.session_id, id)?;
                     }
                 }
+                super::event_store::checklist::commit_checklist(transaction, exchange)?;
+                super::event_store::usage::commit_resident_usage(transaction, exchange)?;
                 super::event_store::commit_terminal(transaction, &exchange.session_id, terminal)?;
                 Ok(())
             },
@@ -339,7 +341,7 @@ mod tests {
         assert_eq!(retained.turn.native_completed_at_ms, Some(18));
         assert_eq!(retained.turn.reported_duration_ms, Some(7));
         assert_eq!(retained.turn.usage_report_count, 1);
-        assert_eq!(retained.message_state, 2);
+        assert_eq!(retained.message_state, 1);
         assert!(retained.tool_outcome.is_some());
         assert_eq!(retained.compaction, (3, Some(16)));
 
@@ -393,7 +395,6 @@ mod tests {
             .metrics
             .prepare_usage_report(&address, &prior_usage)?
             .context("prior usage accounts for measured time")?;
-        store.save_usage_report(&exchange, &mutation, 3)?;
         assert!(exchange.project_usage(mutation, 3));
         exchange.cancellation_requested = true;
         exchange.commit_stop(14, |stopped, edits| {
@@ -765,9 +766,7 @@ mod tests {
 
     fn remove_fixture_source(store: &SqliteStore, exchange_id: &str) -> Result<()> {
         let changed = store.connection().execute(
-            "DELETE FROM content_chunk WHERE stream_id IN (
-                SELECT stream_id FROM exchange_text WHERE exchange_id = ?1
-             )",
+            "UPDATE exchange_text SET body = NULL, text_end_byte = 1 WHERE exchange_id = ?1",
             [exchange_id],
         )?;
         assert!(changed > 0);

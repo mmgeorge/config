@@ -516,7 +516,7 @@ mod tests {
             .expect_err("rejected completion must not publish summary bytes");
         assert!(format!("{error:#}").contains("compaction completion rejected"));
         let written_summary: bool = store.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM content_chunk WHERE stream_id LIKE 'compaction-summary:%')",
+            "SELECT EXISTS(SELECT 1 FROM compaction WHERE summary_text IS NOT NULL)",
             [],
             |row| row.get(0),
         )?;

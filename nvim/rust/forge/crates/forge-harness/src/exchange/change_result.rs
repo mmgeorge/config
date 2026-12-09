@@ -78,11 +78,10 @@ impl<'source> ConversationSection<'source> {
         }
         match (previous, before, after) {
             (Some(comparison), _, _) => ExchangeChangeResult::Captured(comparison),
-            // A baseline obliges a closing checkpoint, which only a live owner captures: the
-            // session's next owner retries the finalization of an exchange its killed owner left,
-            // and the session preview shows that exchange settled before any owner has. A capture
-            // that fails records `finalization_error`, handled above, so this one is still due.
-            (None, Some(_), None) => ExchangeChangeResult::Pending { previous: None },
+            (None, Some(_), None) => ExchangeChangeResult::Unavailable {
+                previous: None,
+                reason: "closing workspace checkpoint is missing",
+            },
             (None, Some(_), Some(_)) => ExchangeChangeResult::Unavailable {
                 previous: None,
                 reason: "saved checkpoint comparison is missing",
@@ -110,11 +109,9 @@ mod tests {
     use super::*;
     use crate::exchange::ExchangeOutcome;
 
-    /// A finished record with a baseline and no closing checkpoint is pending: only the
-    /// session's next owner captures that checkpoint, and a capture that fails records its own
-    /// error. A record that never held checkpoints keeps the general reason.
+    /// An interrupted exchange keeps its baseline and explains the absent closing checkpoint.
     #[test]
-    fn finished_exchange_without_closing_checkpoint_is_pending() {
+    fn finished_exchange_without_closing_checkpoint_is_unavailable() {
         let finished = |baseline: Option<&str>, error: Option<&str>| {
             let mut exchange = crate::storage::test::running_exchange("interrupted");
             exchange.checkpoint_before = baseline.map(str::to_owned);
@@ -124,7 +121,10 @@ mod tests {
         };
         assert_eq!(
             finished(Some("baseline"), None).change_result(),
-            ExchangeChangeResult::Pending { previous: None }
+            ExchangeChangeResult::Unavailable {
+                previous: None,
+                reason: "closing workspace checkpoint is missing"
+            }
         );
         assert_eq!(
             finished(Some("baseline"), Some("capture failed")).change_result(),

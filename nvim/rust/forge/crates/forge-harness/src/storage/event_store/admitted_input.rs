@@ -1,6 +1,7 @@
 //! Retain effective input under the turn that Forge admitted.
 
 use anyhow::Result;
+#[cfg(test)]
 use rusqlite::Connection;
 
 #[cfg(test)]
@@ -9,8 +10,6 @@ use anyhow::Context;
 use rusqlite::{OptionalExtension, params};
 
 use crate::{provider::ProviderInput, storage::PromptId};
-
-use super::content;
 
 /// Retain the typed input and authored reference selected for one provider turn.
 pub(super) struct AdmittedTurnInput {
@@ -48,23 +47,11 @@ impl AdmittedTurnInput {
     pub(super) fn input_id(&self) -> Option<&str> {
         self.input_id.as_deref()
     }
-}
 
-/// Save the effective input reference in the transaction that admits its turn.
-pub(super) fn write(
-    connection: &Connection,
-    turn_id: &str,
-    request: &AdmittedTurnInput,
-) -> Result<String> {
-    let stream_id = format!("turn-input:{turn_id}");
-    content::append_prepared(
-        connection,
-        &stream_id,
-        0,
-        0,
-        &serde_json::to_string(&request.input)?,
-    )?;
-    Ok(stream_id)
+    /// Encode the exact input selected at admission.
+    pub(super) fn serialize(&self) -> Result<String> {
+        Ok(serde_json::to_string(&self.input)?)
+    }
 }
 
 #[cfg(test)]
@@ -96,12 +83,12 @@ fn read(
     exchange_id: &str,
     turn_id: &str,
 ) -> Result<Option<AdmittedTurnInput>> {
-    let Some((stream_id, authored_prompt_id, input_id)) = connection
+    let Some((contents, authored_prompt_id, input_id)) = connection
         .query_row(
-            "SELECT turn.admitted_input_stream_id, turn.authored_prompt_id, turn.admitted_input_id
+            "SELECT turn.admitted_input_json, turn.authored_prompt_id, turn.admitted_input_id
              FROM turn JOIN exchange ON exchange.id = turn.exchange_id
              WHERE exchange.session_id = ?1 AND turn.exchange_id = ?2 AND turn.id = ?3
-                 AND turn.admitted_input_stream_id IS NOT NULL",
+                 AND turn.admitted_input_json IS NOT NULL",
             params![session_id, exchange_id, turn_id],
             |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -109,7 +96,6 @@ fn read(
     else {
         return Ok(None);
     };
-    let contents = content::read_characters(connection, &stream_id, 0, usize::MAX)?.content;
     let input = serde_json::from_str(&contents)
         .with_context(|| format!("decode admitted input for turn {turn_id}"))?;
     Ok(Some(AdmittedTurnInput {

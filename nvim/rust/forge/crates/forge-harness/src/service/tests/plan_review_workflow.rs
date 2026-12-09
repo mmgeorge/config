@@ -1884,29 +1884,24 @@ async fn submission_refreshes_changed_sources_before_resubmission() -> Result<()
     assert!(!deleted_proposal.exists());
     assert!(!design.proposed_source.contains_key("settings.toml"));
     assert!(!design.baseline.contains_key("obsolete.rs"));
-    let store = fixture.store()?;
-    let revision = store
-        .latest_exchange(&fixture.session_id)?
-        .context("missing revision exchange")?;
-    let revision = store
-        .load_exchange(&revision.id)?
-        .context("missing revision tool output")?;
-    let replies = revision
-        .tools()
-        .map(|(_, tool)| tool.output.as_ref())
-        .collect::<Vec<_>>();
-    for message in [
-        "Draft not submitted",
-        "No changes to captured declarations",
-        "-size = 1",
-        "+size = 2",
-        "-pub fn obsolete();",
-        "resubmit it as is",
-    ] {
-        assert!(
-            replies.iter().any(|reply| reply.contains(message)),
-            "missing submission feedback: {message}"
-        );
+    {
+        let presentation = fixture.controller.presentation.lock().unwrap();
+        let revision = presentation
+            .latest_resident_exchange()
+            .context("missing resident revision exchange")?;
+        for message in [
+            "Draft not submitted",
+            "No changes to captured declarations",
+            "-size = 1",
+            "+size = 2",
+            "-pub fn obsolete();",
+            "resubmit it as is",
+        ] {
+            assert!(
+                revision.tools().any(|(_, tool)| tool.output.contains(message)),
+                "missing submission feedback: {message}"
+            );
+        }
     }
     fixture.finish().await
 }
@@ -2063,16 +2058,17 @@ async fn live_transcript_shows_a_submission_before_its_turn_settles() -> Result<
         submitted.model_revision, 2,
         "the revision was not submitted"
     );
-    let rows = fixture
-        .controller
-        .presentation
-        .lock()
-        .unwrap()
-        .snapshot(&transcript)?
-        .block
-        .iter()
-        .flat_map(|block| block.text.rows().map(str::to_owned).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
+    let rows = {
+        let mut presentation = fixture.controller.presentation.lock().unwrap();
+        let previous = presentation.snapshot(&transcript)?.revision;
+        presentation.sync(&transcript, previous)?;
+        presentation
+            .snapshot(&transcript)?
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows().map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
     control
         .dispatch(
             &fixture.session_id,
@@ -2539,7 +2535,7 @@ impl ReviewFixture {
         let mut statement = history.prepare(
             "SELECT turn.exchange_id, turn.id
              FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-             WHERE exchange.session_id = ?1 AND turn.admitted_input_stream_id IS NOT NULL
+             WHERE exchange.session_id = ?1 AND turn.admitted_input_json IS NOT NULL
              ORDER BY turn.id",
         )?;
         let turns = statement.query_map([session_id], |row| {

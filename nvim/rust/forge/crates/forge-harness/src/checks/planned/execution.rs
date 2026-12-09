@@ -771,11 +771,9 @@ mod tests {
             completed_at_ms: command.completed_at_ms,
             exit_code: command.exit_code,
             error: command.error,
-            stdout: command.stdout,
-            stderr: command.stderr,
-            output: command.output,
             output_bytes: command.output_bytes,
-            structured_log: command.structured_log,
+            live_output: command.live_output,
+
             preview: command.preview,
             result: command.result,
             adapter_progress: command.adapter_progress,

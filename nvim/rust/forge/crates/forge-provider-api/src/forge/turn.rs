@@ -386,9 +386,8 @@ pub struct CheckFailure {
     pub state: String,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
-    /// Path of the file holding the command's complete output, or `None` when the command
-    /// printed nothing on standard output or standard error.
-    pub log: Option<String>,
+    /// Run ID for commands that produced output. Raw logs remain available to the live owner.
+    pub output_run_id: Option<String>,
 }
 
 /// A finished child agent's report, rendered as `<agent_message type="final_answer">`.
@@ -999,24 +998,14 @@ impl CheckRepair {
                 .error
                 .as_deref()
                 .filter(|error| !error.trim().is_empty());
-            match &failure.log {
-                Some(log) => {
-                    attributes.push(("log", log.clone()));
-                    match error {
-                        Some(error) => writer.element("failure", &attributes, error),
-                        None => writer.empty("failure", &attributes),
-                    }
-                }
-                // Naming an empty log reads as missing evidence, so the failure says the command
-                // printed nothing, beside its exit status.
-                None => {
-                    let silence =
-                        "The command printed nothing on standard output or standard error.";
-                    let text = error
-                        .map_or_else(|| silence.to_owned(), |error| format!("{error}\n{silence}"));
-                    writer.element("failure", &attributes, &text);
-                }
-            }
+            let output = match &failure.output_run_id {
+                Some(run_id) => format!(
+                    "Use check_detail(run_id={run_id:?}) for structured evidence and live output."
+                ),
+                None => "The command printed nothing on standard output or standard error.".into(),
+            };
+            let text = error.map_or_else(|| output.clone(), |error| format!("{error}\n{output}"));
+            writer.element("failure", &attributes, &text);
         }
         writer.close();
     }

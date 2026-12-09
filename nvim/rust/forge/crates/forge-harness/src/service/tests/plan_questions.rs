@@ -617,7 +617,7 @@ async fn an_answer_accepted_during_its_turn_shows_in_the_live_transcript() -> Re
     crate::checks::configure_fixture(root.path());
     let session = PlanSession::open(&root, None).await?;
     let transcript = forge_buffer::identity::DocumentId("transcript:live-answer".into());
-    session.controller.presentation.lock().unwrap().open(
+    let opened = session.controller.presentation.lock().unwrap().open(
         transcript.clone(),
         forge_buffer::identity::ViewId("view:live-answer".into()),
         forge_buffer::width::WidthProfile::default(),
@@ -658,16 +658,16 @@ async fn an_answer_accepted_during_its_turn_shows_in_the_live_transcript() -> Re
         ),
     )
     .await??;
-    let rows = session
-        .controller
-        .presentation
-        .lock()
-        .unwrap()
-        .snapshot(&transcript)?
-        .block
-        .iter()
-        .flat_map(|block| block.text.rows().map(str::to_owned).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
+    let rows = {
+        let mut presentation = session.controller.presentation.lock().unwrap();
+        presentation.sync(&transcript, opened.transcript.revision)?;
+        presentation
+            .snapshot(&transcript)?
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows().map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
     control
         .dispatch(
             &session.session_id,

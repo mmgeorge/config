@@ -176,60 +176,27 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
     }
 }
 
-/// Recover a baselined exchange whose host stopped mid-turn and return its restored transcript.
-async fn recovered_transcript(edited: bool) -> String {
+/// Saved history explains the missing closing checkpoint of an interrupted exchange.
+#[tokio::test]
+async fn recovered_exchange_reports_its_missing_closing_checkpoint() {
     let repository = git_repository();
     let data = tempfile::tempdir().unwrap();
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     let exchange = super::test::save_host_interrupted_exchange(&mut broker, "capture").await;
-    if edited {
-        std::fs::write(
-            repository.path().join("seed.txt"),
-            "edited before the stop\n",
-        )
-        .unwrap();
-    }
-
     broker
         .store
         .interrupt_detached_execution(&broker.session.id)
         .unwrap();
-    broker.settle_recovered_finalization().await.unwrap();
 
     let restored = broker.store.load_exchange(&exchange.id).unwrap().unwrap();
     assert_eq!(restored.state(), ExchangeState::Interrupted);
+    assert!(restored.checkpoint_before.is_some());
+    assert!(restored.checkpoint_after.is_none());
+    let (_, snapshot) = reopen_indexed_transcript(&broker.store, &restored);
+    let rendered = snapshot_rows(&snapshot);
+    assert!(rendered.contains("Interrupted"), "{rendered}");
     assert!(
-        restored.checkpoint_after.is_some(),
-        "recovery finished the exchange without its closing checkpoint"
+        rendered.contains("Edits unavailable: closing workspace checkpoint is missing"),
+        "{rendered}"
     );
-    {
-        let retained = retained_checkpoint_diff(&broker, &broker.store, &restored).await;
-        if edited {
-            assert!(retained.contains("+edited before the stop"), "{retained}");
-        } else {
-            assert!(retained.is_empty(), "{retained}");
-        }
-        let (_, snapshot) = reopen_indexed_transcript(&broker.store, &restored);
-        let rendered = snapshot_rows(&snapshot);
-        assert!(rendered.contains("Interrupted"), "{rendered}");
-        assert!(!rendered.contains("Edits unavailable"), "{rendered}");
-        rendered
-    }
-}
-
-/// A host that stops mid-turn leaves a baselined exchange without its closing checkpoint.
-/// Session startup finishes the saved close intent and captures the workspace, so an edit made
-/// before the stop appears as Edits.
-#[tokio::test]
-async fn recovered_exchange_reports_edits_made_before_the_stop() {
-    let rendered = recovered_transcript(true).await;
-    assert!(rendered.contains("Edits 1 file"), "{rendered}");
-}
-
-/// The same recovery over an unchanged workspace records an empty comparison, which shows no
-/// Edits row instead of reporting missing evidence.
-#[tokio::test]
-async fn recovered_exchange_over_an_unchanged_workspace_shows_no_edits_row() {
-    let rendered = recovered_transcript(false).await;
-    assert!(!rendered.contains("Edits"), "{rendered}");
 }

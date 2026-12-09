@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 /// Disposable-state contract shared by databases, journals, plans, and captured files.
-pub const VERSION: u32 = 110;
+pub const VERSION: u32 = 111;
 
 /// Name of the history database inside this executable's state directory.
 pub(super) const HISTORY_DATABASE_NAME: &str = "state.sqlite3";

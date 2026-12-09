@@ -246,10 +246,10 @@ fn search_respects_workspace_read_boundary_and_explicit_denials() -> Result<()> 
     Ok(())
 }
 
-/// Report an unfinished exchange's commentary, the only account of a turn that is still running.
+/// Show completed commentary while its turn still runs.
 #[test]
-fn unfinished_exchange_reports_its_commentary() -> Result<()> {
-    use crate::turn::test_support::message;
+fn running_exchange_reports_only_completed_commentary() -> Result<()> {
+    use crate::{provider::events::HarnessEvent, turn::test_support::{message, message_completed}};
     let fixture = Fixture::new()?;
     let mut store = SqliteStore::open(fixture.root.path())?;
     let mut running = exchange(&fixture.scope.session, "running", "Fix the build");
@@ -263,7 +263,6 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
         "Reading the build log",
     );
     let turn_id = {
-        use crate::provider::events::HarnessEvent;
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         let HarnessEvent::Native { event, .. } = &commentary_event else {
@@ -308,6 +307,18 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
             .cloned()
             .collect())
     };
+    assert!(commentary(&running.id)?.is_empty());
+    let completion = message_completed(&address, "note", "Reading the build log");
+    let HarnessEvent::Native { event, .. } = completion else {
+        anyhow::bail!("fixture completion must be a native observation");
+    };
+    let observed = running.observe_provider_evidence(
+        &address.scope.clone().into(),
+        &event,
+        4,
+        Vec::new(),
+    )?;
+    assert!(store.save_addressed_message_lifecycle(&running, observed.message.as_ref())?);
     assert_eq!(
         commentary(&running.id)?,
         [json!({"kind":"commentary","turn_id":turn_id,"text":"Reading the build log"})]
@@ -402,7 +413,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
             arguments: InspectableArguments::new(json!({})),
         });
         let reply = format!("{name} parity answer");
-        { record_indexed_inspection_turn(store, source, address, command, &output, &reply, at) }
+        record_indexed_inspection_turn(store, source, address, command, &output, &reply, at)
     };
     record_turn(&mut store, &mut source, &initial, "First", 5)?;
     let follow_up = admit_indexed_inspection_steer(&fixture, &mut store, &mut source)?;
@@ -444,7 +455,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
     let search = || {
         fixture.invoke(
             "harness_session_search",
-            json!({"query":"parity","search_in":["messages","tool_outputs"]}),
+            json!({"query":"parity","search_in":["messages"]}),
         )
     };
     let matches = search()?;
@@ -458,18 +469,16 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
             "Goal started: Initial parity",
             "Next parity prompt",
             "Second parity answer",
-            "First parity output",
-            "Second parity output",
         ],
     );
-    for (hit, address, exchange_id) in [
-        (&matches[3], &initial, source.id.as_str()),
-        (&matches[4], &follow_up, source.id.as_str()),
-    ] {
+    for address in [&initial, &follow_up] {
         let turn = source.turn_by_address(address).context("tool turn")?;
-        assert_eq!(hit["exchange_id"], exchange_id);
-        assert_eq!(hit["turn_id"], turn.id());
-        assert_eq!(hit["tool_call_id"], "tool");
+        let detail = fixture.invoke(
+            "harness_session_tool",
+            json!({"exchange_id":source.id,"turn_id":turn.id(),"tool_call_id":"tool"}),
+        )?;
+        assert_eq!(detail["items"][0]["name"], "echo parity");
+        assert!(!detail.to_string().contains("parity output"));
     }
 
     let owner = store.acquire_session_lease(&fixture.scope.session.id, "inspection-fixture")?;
@@ -657,12 +666,7 @@ fn record_indexed_inspection_turn(
         at,
         Vec::new(),
     )?;
-    store.save_tool_output_delta(
-        source,
-        &output
-            .tool_output
-            .context("missing inspection tool output")?,
-    )?;
+    assert!(output.tool_output.is_some());
 
     let response =
         test_support::message(address, "answer", Some(AgentMessageRole::Response), reply);

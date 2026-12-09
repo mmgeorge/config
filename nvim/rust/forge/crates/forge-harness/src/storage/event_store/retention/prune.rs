@@ -173,11 +173,6 @@ pub(super) fn prune_reachable(connection: &Connection, retained: &RetainedHistor
         "SELECT id FROM checkpoint",
         &retained.checkpoints,
     )?;
-    let dead_streams = candidates::<String>(
-        connection,
-        "SELECT DISTINCT stream_id FROM content_chunk",
-        &retained.streams,
-    )?;
     let exchanges = serde_json::to_string(&dead_exchanges)?;
     let sessions = serde_json::to_string(&dead_sessions)?;
 
@@ -202,9 +197,6 @@ pub(super) fn prune_reachable(connection: &Connection, retained: &RetainedHistor
     )?;
     for statement in [
         "DELETE FROM exchange_summary WHERE exchange_id IN (SELECT value FROM json_each(?1))",
-        "DELETE FROM checklist_item WHERE checklist_id IN (
-             SELECT id FROM checklist WHERE exchange_id IN (SELECT value FROM json_each(?1))
-         )",
         "DELETE FROM checklist WHERE exchange_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM question_message WHERE question_id IN (
              SELECT id FROM question WHERE exchange_id IN (SELECT value FROM json_each(?1))
@@ -261,11 +253,6 @@ pub(super) fn prune_reachable(connection: &Connection, retained: &RetainedHistor
         connection,
         "DELETE FROM artifact WHERE id = ?1",
         &unused_artifacts,
-    )?;
-    remove(
-        connection,
-        "DELETE FROM content_chunk WHERE stream_id = ?1",
-        &dead_streams,
     )?;
     Ok(())
 }

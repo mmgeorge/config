@@ -60,10 +60,10 @@ impl SqliteStore {
 
     /// Read one saved exchange and its display data in a consistent snapshot.
     pub(in crate::storage) fn load_event_exchange(&self, id: &str) -> Result<Option<Exchange>> {
-        self.read_snapshot(|| load_owned(&self.connection, id, Some(&self.data_root), false, true))
+        self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), true))
     }
 
-    /// Read lifecycle and tool facts without opening message bodies or tool output.
+    /// Read lifecycle and tool facts without opening message bodies.
     pub(in crate::storage) fn load_event_exchange_metadata(
         &self,
         id: &str,
@@ -71,7 +71,7 @@ impl SqliteStore {
         self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), false))
     }
 
-    /// Read saved exchange messages and defer tool output to an addressed request.
+    /// Read a saved exchange and its message bodies.
     pub(crate) fn load_event_exchange_with_message_nodes(
         &self,
         id: &str,
@@ -107,23 +107,7 @@ impl SqliteStore {
 pub(in crate::storage) fn load(
     connection: &Connection,
     id: &str,
-    deferred_output: Option<&Path>,
-    read_messages: bool,
-) -> Result<Option<Exchange>> {
-    load_owned(
-        connection,
-        id,
-        deferred_output,
-        deferred_output.is_some(),
-        read_messages,
-    )
-}
-
-fn load_owned(
-    connection: &Connection,
-    id: &str,
     history_root: Option<&Path>,
-    defer_output: bool,
     read_messages: bool,
 ) -> Result<Option<Exchange>> {
     // Read the opening and close together under the caller's snapshot.
@@ -189,7 +173,6 @@ fn load_owned(
     exchange.input_message_id = opening.input_id;
     exchange.approval_mode = opening.approval_mode;
     exchange.opening_access_label = opening.access_label;
-    exchange.output_store = history_root.filter(|_| defer_output).map(Path::to_path_buf);
     exchange.checkpoint_before = baseline;
     exchange.checkpoint_after = checkpoint;
     exchange.check_owner = check_owner;
@@ -376,18 +359,9 @@ fn restore_nodes(
                 exchange.restore_saved_message(turn_index(turns, row.turn_id)?, row.message)?
             }
             SavedNode::Tool(row) => {
-                let Some(mut snapshot) = row.snapshot else {
+                let Some(snapshot) = row.snapshot else {
                     continue;
                 };
-                if read_messages
-                    && exchange.output_store.is_none()
-                    && let Some(range) = row.output
-                    && range.end_byte != 0
-                {
-                    let output =
-                        content::read_bytes(connection, &range.stream_id, 0, range.end_byte)?;
-                    snapshot.tool.output = String::from_utf8(output.content)?.into();
-                }
                 exchange.restore_saved_tool(
                     turn_index(turns, row.turn_id)?,
                     &row.item_id,

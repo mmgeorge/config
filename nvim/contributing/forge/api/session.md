@@ -355,7 +355,7 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 | `navigate_prompt` | Navigation result from the captured transcript input and requested direction. |
 | `tool_open` | `{ "snapshot": ..., "more": true, "title": ... }` for a new output document. |
 | `tool_demand` | [OutputDelivery](runtime-schemas.md#outputdelivery): optional patch and whether more output remains. |
-| `tool_export` | `{ "path": ... }` for a complete retained output exported under the session data root. |
+| `tool_export` | `{ "path": ... }` for the open output document's complete snapshot in an OS temporary file. Closing the output document removes the file. |
 | `highlight` | Empty object after captured syntax analysis is applied if its document generation is still current. |
 | `open_diff` | [SourceDelivery](repository-schemas.md#sourcedelivery) for complete saved diff text. |
 | `recap`, `session_name` | `{ "text": ... }` after generation using the requested model and captured conversation history. This can invoke the provider. |
@@ -467,6 +467,11 @@ Capture a rollback preview for an exchange.
 ### Contract
 
 Requires `exchange_id` in the current session. Collects active execution first, as applying does, so a running or paused turn is stopped and its task left paused before the preview reads history. Resolves its checkpoint owner, requires settled target-and-later exchange trees, rejects a target whose conversation rewind is unavailable, verifies that the target is still in current workspace history, and prepares a durable restore preview. Returns `preview_id`, total `files`, `warning_count`, first `warnings` page, and optional `next_offset`. Preparation reads current workspace/checkpoints and saves the preview but does not restore files. Missing Git/checkpoints, active child work, unresolved restore recovery, or I/O failure rejects preparation.
+
+Preparation reports `rollback_missing_closing_checkpoint` when the rollback
+depends on a current exchange with a baseline and no closing checkpoint. A
+host that exits before committing that checkpoint leaves the workspace
+evidence incomplete.
 
 ## `session.exchange.rollback.preview`
 

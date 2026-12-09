@@ -103,8 +103,6 @@ pub struct Message {
     #[serde(skip)]
     opened_at_ms: i64,
     #[serde(skip)]
-    text_character_count: usize,
-    #[serde(skip)]
     pub(crate) has_visible_text: bool,
     /// Sequence of nonempty native appends to this item.
     #[serde(default, skip_serializing)]
@@ -115,7 +113,6 @@ pub struct Message {
 #[derive(Debug)]
 pub(crate) struct MessageAppendUndo {
     bytes: usize,
-    characters: usize,
     sequence: u64,
     visible: bool,
 }
@@ -135,7 +132,6 @@ impl Message {
     pub(crate) fn stage_append(&self) -> MessageAppendUndo {
         MessageAppendUndo {
             bytes: self.text.len(),
-            characters: self.text_character_count,
             sequence: self.append_sequence,
             visible: self.has_visible_text,
         }
@@ -145,7 +141,6 @@ impl Message {
     pub(crate) fn restore_append(&mut self, previous: MessageAppendUndo) -> bool {
         let layout_changed = self.has_visible_text != previous.visible;
         self.text.truncate(previous.bytes);
-        self.text_character_count = previous.characters;
         self.append_sequence = previous.sequence;
         self.has_visible_text = previous.visible;
         layout_changed
@@ -218,7 +213,6 @@ impl Message {
             state: MessageState::Streaming,
             text: text.to_owned(),
             opened_at_ms: observed_at_ms,
-            text_character_count: text.chars().count(),
             has_visible_text: !text.trim().is_empty(),
             append_sequence: 0,
         })
@@ -246,7 +240,6 @@ impl Message {
             content,
             pending_check_results,
             state,
-            text_character_count: text.chars().count(),
             has_visible_text: !text.trim().is_empty(),
             text,
             opened_at_ms,
@@ -462,30 +455,20 @@ impl Message {
         &self.text
     }
 
-    /// Get the Unicode scalar length maintained alongside the resident byte range.
-    pub(crate) fn text_character_count(&self) -> usize {
-        self.text_character_count
-    }
-
     /// Get the original accepted timestamp used for saved message placement.
     pub(crate) fn opened_at_ms(&self) -> i64 {
         self.opened_at_ms
     }
 
     pub(super) fn push_text(&mut self, text: &str) {
-        self.text_character_count += text.chars().count();
         self.text.push_str(text);
     }
 
     pub(super) fn replace_text(&mut self, text: &str) {
-        self.text_character_count = text.chars().count();
         self.text.clear();
         self.text.push_str(text);
     }
 
-    pub(super) fn refresh_text_character_count(&mut self) {
-        self.text_character_count = self.text.chars().count();
-    }
 }
 
 /// Preserve first-seen native item positions within one host turn.
