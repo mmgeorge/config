@@ -337,6 +337,11 @@ impl SqliteStore {
             |transaction| {
                 super::super::tool::timeout::retain(transaction, exchange)?;
                 super::stop::settle_failed_execution(transaction, exchange, now_ms)?;
+                if let Some(inbox) = writer.pending(&exchange.session_id) {
+                    for id in inbox.pending_steer_ids(&exchange.id) {
+                        transaction.remove_pending(&exchange.session_id, &id)?;
+                    }
+                }
                 match exchange.state() {
                     ExchangeState::Finalizing => write_finalization(transaction, exchange, now_ms),
                     ExchangeState::Failed | ExchangeState::Cancelled => {

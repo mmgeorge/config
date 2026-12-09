@@ -771,7 +771,7 @@ impl ExchangeDriver {
                 && !active
                 && !stops_work
                 && self.execution_state == ExecutionState::Ready
-                && let Some(update) = services.input.drain_idle_stop_drafts(id.as_str())?
+                && let Some(update) = services.input.discard_idle_stop_inputs(id.as_str())?
             {
                 return Ok((
                     CommandOutcome::Cancelled(CancellationOutcome::Stopped),
@@ -808,7 +808,6 @@ impl ExchangeDriver {
                     ));
                 }
             }
-            let mut stopped_steers = Vec::new();
             let mut restored_input = None;
             if restore && self.execution_state == ExecutionState::Ready {
                 if let Some((input_id, submission)) = state
@@ -873,13 +872,11 @@ impl ExchangeDriver {
                     None
                 };
                 let update = if restore {
-                    let (update, steers) = services.input.suspend_and_return_stop_drafts(
+                    services.input.suspend_and_discard_stop_inputs(
                         id.as_str(),
                         unproven.as_deref(),
                         interrupted.as_ref(),
-                    )?;
-                    stopped_steers = steers;
-                    update
+                    )?
                 } else {
                     services.input.suspend_for_stop(
                         id.as_str(),
@@ -915,13 +912,6 @@ impl ExchangeDriver {
             };
             if broker.stopped_close_pending() && quiescence.is_none() {
                 quiescence = Some((services.children.begin_quiescence(), Vec::new()));
-            }
-            if restore
-                && let Some(update) = services
-                    .input
-                    .return_stopped_steers(id.as_str(), &stopped_steers)?
-            {
-                input.push(update);
             }
             let outcome = if let Some(pause) = pause {
                 let task = task.as_ref().ok_or(TaskCommandFailure::MissingTask)?;

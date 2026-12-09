@@ -155,7 +155,6 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
         }
         queue.apply(operation)?;
     }
-    let original_queue = serde_json::to_value(queue.snapshot()?)?;
     let original_exchange = crate::codec::to_value(&exchange)?;
     let original_prompt = exchange.prompt.as_ptr();
     let selected = [
@@ -169,17 +168,30 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
          CREATE TRIGGER forbid_exchange_rewrite BEFORE UPDATE ON exchange
          BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;"
     })?;
-    let error = queue
-        .transfer_restart_steering("interrupt", &mut exchange, &selected)
-        .err()
-        .context("steering transfer should fail at the exchange write")?;
-    assert!(format!("{error:#}").contains("steering transfer refused"));
-    assert_eq!(serde_json::to_value(queue.snapshot()?)?, original_queue);
+    let update = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
+    let error = update
+        .error
+        .context("steering transfer error was not reported")?;
+    assert!(error.contains("steering transfer refused"));
+    assert_eq!(
+        queue
+            .snapshot()?
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["before", "between", "after"],
+    );
     assert_eq!(crate::codec::to_value(&exchange)?, original_exchange);
     assert!(exchange.input_node("clarification").is_none());
     assert!(exchange.input_nodes().next().is_none());
     database.execute_batch("DROP TRIGGER refuse_steering_transfer;")?;
-    queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
+    let selected = [
+        crate::exchange::command::InputId::new("between")?,
+        crate::exchange::command::InputId::new("before")?,
+    ];
+    let update = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
+    assert!(update.error.is_none());
     assert_eq!(exchange.prompt.as_ptr(), original_prompt);
     drop(queue);
     let recovered = open()?.snapshot()?;
@@ -197,8 +209,8 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
     assert_eq!(
         inputs,
         [
-            ("follow-up", "draft follow-up".into()),
-            ("clarification", "draft clarification".into())
+            ("between", "draft between".into()),
+            ("before", "draft before".into())
         ]
     );
     Ok(())

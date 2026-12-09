@@ -7597,69 +7597,61 @@ impl HarnessBroker {
             self.host_settlement.begin_settlement(scope);
         }
         let result: Result<Option<String>> = async {
-            loop {
+            if let Some(scope) = &scope {
+                self.refresh_settlement(interaction, scope).await?;
+            }
+            let outcome = interaction.finalization_outcome().unwrap_or(outcome);
+            self.require_settled_resident_descendants(interaction)
+                .context("checkpoint save requires settled child work")?;
+            if outcome == crate::exchange::ExchangeOutcome::Cancelled
+                && let Some(runtime) = self.exchange_runtime.as_mut().filter(|runtime| {
+                    runtime.exchange_id == interaction.id && runtime.tools_blocked()
+                })
+            {
+                runtime
+                    .tool_gate
+                    .as_ref()
+                    .expect("blocked tool gate")
+                    .complete(Err(crate::checkpoint::CheckpointGateError::OwnerEnded));
+                runtime.checkpoint.take();
+            } else if self.checkpoint.is_none() {
+                let mut changes = crate::exchange::ProviderDiffBuilder::default();
+                self.visit_provider_exchanges(interaction, |_, exchange| changes.record(exchange))?;
+                interaction.attributed_diff_text = changes.finish();
+                interaction.attributed_matches_checkpoint = false;
+            } else {
+                self.collect_active_initial_checkpoint(interaction).await?;
+                let captured = match self.prepare_final_checkpoint(interaction, outcome) {
+                    Ok(capture) => capture.run().await,
+                    Err(error) => Err(error),
+                };
                 if let Some(scope) = &scope {
                     self.refresh_settlement(interaction, scope).await?;
                 }
-                let outcome = interaction.finalization_outcome().unwrap_or(outcome);
-                self.require_settled_resident_descendants(interaction)
-                    .context("checkpoint save requires settled child work")?;
-                if outcome == crate::exchange::ExchangeOutcome::Cancelled
-                    && let Some(runtime) = self.exchange_runtime.as_mut().filter(|runtime| {
-                        runtime.exchange_id == interaction.id && runtime.tools_blocked()
-                    })
+                match captured
+                    .and_then(|capture| self.commit_final_checkpoint(interaction, capture))
                 {
-                    runtime
-                        .tool_gate
-                        .as_ref()
-                        .expect("blocked tool gate")
-                        .complete(Err(crate::checkpoint::CheckpointGateError::OwnerEnded));
-                    runtime.checkpoint.take();
-                    interaction.finalization_error = None;
-                    interaction.finish(outcome, self.clock.now_ms())?;
-                    return Ok(None);
-                }
-                self.collect_active_initial_checkpoint(interaction).await?;
-                if self.checkpoint.is_none() {
-                    if let Some(scope) = &scope
-                        && self.refresh_settlement(interaction, scope).await?
-                    {
-                        continue;
+                    Ok(FinalCheckpointCommit::Committed(id)) => return Ok(Some(id)),
+                    Ok(FinalCheckpointCommit::Stale) => {
+                        interaction.finalization_error =
+                            Some("closing checkpoint became stale".into());
                     }
-                    let mut changes = crate::exchange::ProviderDiffBuilder::default();
-                    self.visit_provider_exchanges(interaction, |_, exchange| {
-                        changes.record(exchange)
-                    })?;
-                    interaction.attributed_diff_text = changes.finish();
-                    interaction.attributed_matches_checkpoint = false;
-                    interaction.finish(outcome, self.clock.now_ms())?;
-                    return Ok(None);
-                };
-                let capture = self.prepare_final_checkpoint(interaction, outcome)?;
-                let captured = capture.run().await?;
-                if let Some(scope) = &scope
-                    && self.refresh_settlement(interaction, scope).await?
-                {
-                    continue;
-                }
-                match self.commit_final_checkpoint(interaction, captured)? {
-                    FinalCheckpointCommit::Committed(id) => return Ok(Some(id)),
-                    FinalCheckpointCommit::Stale => continue,
+                    Err(error) if interaction.is_finished() => return Err(error),
+                    Err(error) => interaction.finalization_error = Some(format!("{error:#}")),
                 }
             }
+            self.require_settled_resident_descendants(interaction)?;
+            let outcome = interaction.finalization_outcome().unwrap_or(outcome);
+            interaction.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
+                self.store.save_event_exchange_close(closed)
+            })?;
+            self.resident_workspace_baseline.take();
+            self.remember_following_usage(interaction);
+            Ok(None)
         }
         .await;
         if let Some(scope) = &scope {
             self.host_settlement.end_settlement(scope);
-        }
-        if !matches!(&result, Ok(Some(_))) {
-            interaction.finalization_error =
-                result.as_ref().err().map(|error| format!("{error:#}"));
-            {
-                if result.is_ok() {
-                    self.store.save_event_exchange_close(interaction)?;
-                }
-            }
         }
         result
     }

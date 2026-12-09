@@ -164,10 +164,16 @@ impl HarnessBroker {
             state.exchange.attributed_matches_checkpoint = false;
             return self.close_prior_without_checkpoint(state, outcome, events);
         }
-        Ok(PriorFinalizationAction::Final(Box::new(PriorFinalJob {
-            capture: self.prepare_final_checkpoint(&state.exchange, outcome)?,
-            cancellation: self.turn_cancellation.capture(),
-        })))
+        match self.prepare_final_checkpoint(&state.exchange, outcome) {
+            Ok(capture) => Ok(PriorFinalizationAction::Final(Box::new(PriorFinalJob {
+                capture,
+                cancellation: self.turn_cancellation.capture(),
+            }))),
+            Err(error) => {
+                state.exchange.finalization_error = Some(format!("{error:#}"));
+                self.close_prior_without_checkpoint(state, outcome, events)
+            }
+        }
     }
 
     /// Persist a completed baseline only to the runtime that admitted it.
@@ -191,21 +197,37 @@ impl HarnessBroker {
         applied
     }
 
-    /// Commit only an unchanged final capture; stale evidence is recaptured by the caller.
+    /// Commit the capture or close with an unavailable workspace comparison.
     pub(crate) fn apply_prior_final(
         &mut self,
         state: &mut PriorFinalization,
         result: Result<checkpoint_settlement::FinalCheckpointResult>,
         events: &mut Vec<SessionEvent>,
     ) -> Result<PriorFinalizationAction> {
-        match self.commit_final_checkpoint(&mut state.exchange, result?)? {
-            checkpoint_settlement::FinalCheckpointCommit::Committed(_) => {
-                self.finish_prior_finalization(state, events)
-            }
-            checkpoint_settlement::FinalCheckpointCommit::Stale => {
-                self.advance_prior_finalization(state, events)
-            }
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<TurnCancelled>())
+        {
+            return Err(TurnCancelled.into());
         }
+        let diagnostic = match result
+            .and_then(|capture| self.commit_final_checkpoint(&mut state.exchange, capture))
+        {
+            Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {
+                return self.finish_prior_finalization(state, events);
+            }
+            Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
+                "closing checkpoint became stale".to_owned()
+            }
+            Err(error) if state.exchange.is_finished() => return Err(error),
+            Err(error) => format!("{error:#}"),
+        };
+        let outcome = state
+            .exchange
+            .finalization_outcome()
+            .context("prior finalization outcome is missing")?;
+        state.exchange.finalization_error = Some(diagnostic);
+        self.close_prior_without_checkpoint(state, outcome, events)
     }
 
     /// Commit a prior outcome that needs no closing workspace checkpoint.
@@ -215,12 +237,14 @@ impl HarnessBroker {
         outcome: crate::exchange::ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
     ) -> Result<PriorFinalizationAction> {
+        self.require_settled_resident_descendants(&state.exchange)?;
         let now_ms = self.clock.now_ms();
         {
             state.exchange.commit_finish(outcome, now_ms, |closed, _| {
                 self.store.save_event_exchange_close(closed)
             })?;
         }
+        self.resident_workspace_baseline.take();
         self.remember_following_usage(&state.exchange);
         self.finish_prior_finalization(state, events)
     }

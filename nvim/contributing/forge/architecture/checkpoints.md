@@ -78,6 +78,12 @@ Gitlinks identify submodules by their recorded commit pointer and mode. Identity
 
 Finalization commits the terminal checkpoint and exchange together. Standalone and task-owned closes use the same checkpoint writer inside their respective transactions. The broker stages checkpoint evidence and settles outstanding execution in place. If the write fails, the broker restores the prior checkpoint fields and the exchange restores the changed turn, tool, and input lifecycle records and their indexes. An empty patch shows no Edits row. **Edits unavailable** explains a capture failure or a missing closing checkpoint. A managed child delegates workspace evidence to its parent exchange.
 
+If the closing checkpoint cannot be prepared, captured, or committed, the
+broker closes with the original outcome and the checkpoint diagnostic when the
+history writer can still commit the exchange. It does not recapture the failed
+comparison to admit another prompt. The opening checkpoint remains intact, and
+file rollback still requires both boundaries.
+
 When the last invocation has a durable native terminal result, entry into
 finalization stores the new phase and frozen clock in the existing exchange.
 The terminal checkpoint transaction also settles pending input consumption.

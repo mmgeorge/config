@@ -447,6 +447,12 @@ impl HarnessBroker {
             Some(patch) => patch,
             None => self.reconcile_committed_live_interaction(parked)?,
         };
+        if let Some(error) = &update.error {
+            events.push(self.event(
+                "provider_event",
+                json!({"kind":"error","code":"input_steering_failed","text":error}),
+            )?);
+        }
         events.push(self.event("input_changed", serde_json::to_value(update)?)?);
         if !patch.is_empty() {
             events.push(self.event("document_changed", patch.notification())?);

@@ -368,6 +368,7 @@ impl HarnessBroker {
         outcome: crate::exchange::ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
     ) -> Result<()> {
+        self.require_settled_resident_descendants(exchange)?;
         self.capture_settled_child_measurements(exchange)?;
         let task_close = self.task_owns_exchange_progress(exchange)?;
         let mut decision = None;
@@ -383,6 +384,7 @@ impl HarnessBroker {
                 }
             },
         )?;
+        self.resident_workspace_baseline.take();
         self.remember_following_usage(exchange);
         self.publish_task_close(decision, events)
     }

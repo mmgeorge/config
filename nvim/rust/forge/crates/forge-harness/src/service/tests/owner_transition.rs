@@ -10,28 +10,28 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[tokio::test]
-async fn idle_stop_returns_queued_drafts_to_the_live_editor() -> Result<()> {
-    stop_returns_queued_drafts(StopDrafts::Idle).await
+async fn idle_stop_discards_queued_drafts() -> Result<()> {
+    stop_discards_queued_drafts(StopDrafts::Idle).await
 }
 
 #[tokio::test]
-async fn active_stop_returns_queued_drafts_without_replaying_them() -> Result<()> {
-    stop_returns_queued_drafts(StopDrafts::Queued).await
+async fn active_stop_discards_queued_drafts() -> Result<()> {
+    stop_discards_queued_drafts(StopDrafts::Queued).await
 }
 
 #[tokio::test]
 async fn active_stop_retires_acknowledged_steer_without_an_echo() -> Result<()> {
-    stop_returns_queued_drafts(StopDrafts::UnreadSteer).await
+    stop_discards_queued_drafts(StopDrafts::UnreadSteer).await
 }
 
 #[tokio::test]
 async fn active_stop_keeps_a_steer_that_echoes_during_interrupt() -> Result<()> {
-    stop_returns_queued_drafts(StopDrafts::LateEcho).await
+    stop_discards_queued_drafts(StopDrafts::LateEcho).await
 }
 
 #[tokio::test]
 async fn active_stop_retires_a_dispatched_steer_without_an_acknowledgment() -> Result<()> {
-    stop_returns_queued_drafts(StopDrafts::UnacknowledgedSteer).await
+    stop_discards_queued_drafts(StopDrafts::UnacknowledgedSteer).await
 }
 
 #[tokio::test]
@@ -281,7 +281,7 @@ enum StopDrafts {
     LateEcho,
 }
 
-async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
+async fn stop_discards_queued_drafts(scenario: StopDrafts) -> Result<()> {
     use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider, wait_gate};
 
     const BOUND: Duration = Duration::from_secs(3);
@@ -506,26 +506,10 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
             break value;
         }
     };
-    let expected = ["First queued draft", "Second queued draft"];
-    assert_eq!(
-        response["result"]["restored_drafts"],
-        json!(
-            expected
-                .iter()
-                .map(|text| { json!({"text": text, "attachments": []}) })
-                .collect::<Vec<_>>()
-        )
-    );
+    assert!(response["result"]["restored_drafts"].is_null());
+    assert!(response["result"]["restored_draft_ids"].is_null());
     let recovered = controller.coordinator.submissions.snapshot()?;
-    let drafts = recovered
-        .restored_stop_drafts("idle-stop")
-        .collect::<Vec<_>>();
-    assert_eq!(drafts.len(), expected.len());
-    assert!(
-        drafts
-            .iter()
-            .all(|draft| draft.delivery() == crate::input::InputDelivery::Failed)
-    );
+    assert!(recovered.restored_stop_drafts("idle-stop").next().is_none());
     assert!(
         recovered
             .messages
@@ -535,11 +519,6 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
     if !active {
         assert!(!controller.coordinator.submissions.has_pending()?.1);
     }
-    let identities = drafts
-        .iter()
-        .map(|draft| json!({"id": draft.id, "revision": draft.revision}))
-        .collect::<Vec<_>>();
-    assert_eq!(response["result"]["restored_draft_ids"], json!(identities));
     if scenario == StopDrafts::LateEcho {
         let history = crate::storage::HistoryReader::current(&controller.data_root)?;
         tokio::time::timeout(BOUND, async {
@@ -951,7 +930,7 @@ async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Resu
 }
 
 #[tokio::test]
-async fn steering_interrupt_keeps_drafts_when_replacement_fails_before_start() -> Result<()> {
+async fn steering_interrupt_discards_drafts_when_replacement_fails_before_start() -> Result<()> {
     steering_interrupt_during_collection(ReplacementStart::Failed).await
 }
 
@@ -1239,12 +1218,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
                 break value;
             }
         };
-        assert_eq!(
-            response["result"]["restored_drafts"],
-            json!([
-                {"text": "separate exchange", "attachments": []}
-            ])
-        );
+        assert!(response["result"]["restored_drafts"].is_null());
         service.shutdown(Duration::from_secs(5)).await?;
         reader.abort();
         return Ok(());
@@ -1267,17 +1241,17 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         }
         drop(controller.broker.lock().await);
         let snapshot = controller.coordinator.submissions.snapshot()?;
-        let drafts = snapshot
-            .messages
-            .iter()
-            .filter(|message| message.delivery() == crate::input::InputDelivery::Failed)
-            .map(|message| (message.text.as_str(), message.attachments.as_slice()))
-            .collect::<Vec<_>>();
-        let expected: [(&str, &[serde_json::Value]); 2] = [
-            ("before interrupt", &[]),
-            ("during interrupt", std::slice::from_ref(&attachment)),
-        ];
-        assert_eq!(drafts, expected);
+        assert!(snapshot.messages.iter().all(|message| {
+            !matches!(message.text.as_str(), "before interrupt" | "during interrupt")
+        }));
+        assert!(
+            controller
+                .observer
+                .pending
+                .pending_steer_ids(opening.scope.exchange_id.as_str())
+                .is_empty(),
+            "a failed replacement left steers eligible for another turn"
+        );
         // The failed native owner has already closed its mock engine.
         reader.abort();
         return Ok(());

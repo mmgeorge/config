@@ -1335,39 +1335,22 @@ that exchange, while checks and child agents keep running. If the provider has
 already confirmed every selected steer, the command does nothing. Forge sends the
 steers still awaiting confirmation after the interrupt together in the replacement
 turn, in order.
-If sending the replacement fails before the provider reports a start, the carried
-steers become recoverable drafts with their attachments. Use the queue's
-retry or edit controls to recover them.
-Ordinary queued follow-ups wait. If `Ctrl-C` stops the replacement before it starts,
-the steers reserved for it return to the composer ahead of those follow-ups.
+If sending the replacement fails, Forge reports the failure without creating
+retry drafts for the carried steers. Ordinary queued follow-ups wait.
 For example, if **Show the failing test** has echoed and **Keep the fix local**
 is still in status when you press Ctrl-I, the replacement starts with
 **Keep the fix local**. The first steer stays in the interrupted turn.
 
-`Ctrl-C` (**Cancel**) interrupts active work and returns queued user drafts
-to the composer, including when the session is idle. Returned drafts appear
-in order ahead of the current composer text. A steer still awaiting an echo
-returns ahead of queued follow-ups, whether or not the provider acknowledged it.
-Forge waits for the interrupt to settle before deciding which steers to return.
-A steer that echoes during the interrupt stays in the interrupted exchange.
-Attachments stay with their drafts, and Forge leaves one blank line between
-entries. Interrupting active work pauses queue delivery, and the status split shows
-`Queued follow-up inputs · paused · <M-r> resume`, with the configured retry key. Press
-it to resume the queue in its order. Submitting a new prompt also resumes the queue;
-that prompt runs first, ahead of the explicitly queued follow-ups and of any message the
-interrupt returned to the queue. If you interrupt that prompt too, it joins the queue behind
-the messages earlier interrupts returned: they wait in the order you sent them, ahead of
-the explicitly queued follow-ups, and a resume runs the oldest first. A queued message that is interrupted before the provider takes it stays at its place in the queue marked `[failed]`, ahead of the messages queued after it, and the retry key sends it first. Each press retries one failed message: with two failed messages in the queue, press the key once for each, and the queue heading reads `retry` until none is left and `resume` after that. With a child
-timeline selected, Ctrl-C interrupts that child and leaves the composer draft in place.
+`Ctrl-C` (**Cancel**) interrupts active work and discards queued user
+follow-ups and unsent steers, including when the session is idle. A steer the
+provider confirms during the interrupt stays in the interrupted exchange.
+Forge leaves your current composer text alone. With a child timeline selected,
+Ctrl-C interrupts that child and leaves the composer draft in place.
 A message sent to a selected child returns to the composer if the child rejects it.
 
-For example, if **Keep the fix local** still awaits an echo, **Explain the
-result** is queued, and the composer contains **Add a note**, Ctrl-C puts
-those three drafts in that order, with a blank line between each.
-
 If Forge can prove the opening prompt never reached the provider, it removes the
-provisional exchange and returns the opening draft ahead of the other drafts from
-Ctrl-C. The composer also keeps whatever you typed meanwhile.
+provisional exchange and returns that opening draft to the composer. The composer
+also keeps whatever you typed meanwhile.
 
 During the opening turn of an exchange you started, Ctrl-C also tries to undo
 that exchange if the agent has yet to produce commentary, answer text, or a tool

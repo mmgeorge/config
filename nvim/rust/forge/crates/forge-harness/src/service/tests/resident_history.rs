@@ -77,14 +77,18 @@ async fn resident_exchange() -> Result<()> {
             id: tool.clone(),
             event: TestToolEvent::ExecutionStarted,
         },
-        TestPromptStep::Barrier { id: before_output.clone() },
+        TestPromptStep::Barrier {
+            id: before_output.clone(),
+        },
         TestPromptStep::ToolEvent {
             id: tool.clone(),
             event: TestToolEvent::OutputDelta {
                 text: "live only λ output".into(),
             },
         },
-        TestPromptStep::Barrier { id: after_output.clone() },
+        TestPromptStep::Barrier {
+            id: after_output.clone(),
+        },
         TestPromptStep::ToolEvent {
             id: tool.clone(),
             event: TestToolEvent::Completed {
@@ -253,6 +257,99 @@ async fn resident_exchange() -> Result<()> {
     })).await;
     fixture.disarm().await?;
     outcome?;
+    fixture.finish().await
+}
+
+/// Save the completed answer and admit the next prompt when only checkpoint storage fails.
+#[tokio::test]
+async fn closing_checkpoint_failure_does_not_block_the_next_prompt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    forge_git::test_support::init_repository(workspace.path());
+    forge_git::test_support::set_identity(workspace.path());
+    std::fs::write(workspace.path().join("seed.txt"), "before\n")?;
+    forge_git::test_support::stage_and_commit(workspace.path(), &["seed.txt"], "Seed");
+    crate::checks::configure_fixture(workspace.path());
+    let mut request = initialize(&root, "mock");
+    request.workspace = workspace.path().to_string_lossy().into_owned();
+    let fixture = Box::pin(LiveHistoryFixture::start(request)).await?;
+    let database = fixture.database()?;
+    let hold = TestHoldId::new("before-closing-checkpoint")?;
+    fixture
+        .script(vec![
+            TestPromptStep::Barrier { id: hold.clone() },
+            TestPromptStep::Message {
+                content: TestMessageContent::Response,
+                text: "First answer.".into(),
+            },
+        ])
+        .await?;
+    fixture.submit("first", "First question").await?;
+    fixture.wait(&hold).await?;
+    let exchange = fixture.wait_for_started_exchange(&database).await?;
+    loop {
+        let baseline: bool = database.query_row(
+            "SELECT baseline_checkpoint_id IS NOT NULL FROM exchange WHERE id = ?1",
+            [exchange],
+            |row| row.get(0),
+        )?;
+        if baseline {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    std::fs::write(workspace.path().join("seed.txt"), "after\n")?;
+    database.execute_batch(
+        "CREATE TRIGGER reject_closing_checkpoint BEFORE UPDATE OF closing_checkpoint_id ON exchange
+         WHEN NEW.closing_checkpoint_id IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'test refused closing checkpoint'); END;",
+    )?;
+    fixture.release(&hold).await?;
+    SelectAudit::default()
+        .observe(
+            &fixture.errors,
+            Box::pin(async {
+                loop {
+                    let (closed, failed): (bool, bool) = database.query_row(
+                        "SELECT closed_at_ms IS NOT NULL,
+                 COALESCE(json_extract(close_intent_json, '$.outcome') = 'failed', FALSE)
+                 FROM exchange WHERE id = ?1",
+                        [exchange],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    assert!(
+                        !failed,
+                        "the checkpoint failure prevented the successful exchange close"
+                    );
+                    if closed {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let (state, after, diagnostic): (i64, Option<String>, String) = database.query_row(
+            "SELECT state, closing_checkpoint_id, close_diagnostic FROM exchange WHERE id = ?1",
+            [exchange],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+                assert_eq!(state, 3);
+                assert!(after.is_none());
+                assert!(
+                    diagnostic.contains("test refused closing checkpoint"),
+                    "{diagnostic}"
+                );
+                database.execute_batch("DROP TRIGGER reject_closing_checkpoint")?;
+                fixture
+                    .script(vec![TestPromptStep::Message {
+                        content: TestMessageContent::Response,
+                        text: "Second answer.".into(),
+                    }])
+                    .await?;
+                fixture.submit("second", "Second question").await?;
+                fixture.wait_for_text("Second answer.").await?;
+                Ok(())
+            }),
+        )
+        .await?;
     fixture.finish().await
 }
 
@@ -664,8 +761,10 @@ impl LiveHistoryFixture {
             .into_iter()
             .filter_map(|block| block.metadata.node)
             .find(|node| {
-                matches!(node.kind, NodeKind::Thought | NodeKind::ToolGroup | NodeKind::Tool)
-                    && node.display != NodeDisplay::Full
+                matches!(
+                    node.kind,
+                    NodeKind::Thought | NodeKind::ToolGroup | NodeKind::Tool
+                ) && node.display != NodeDisplay::Full
                     && expanded.insert(node.id.clone())
             })
         {

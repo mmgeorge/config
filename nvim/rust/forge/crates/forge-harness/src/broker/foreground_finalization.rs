@@ -410,19 +410,15 @@ impl ForegroundFinalization {
             self.phase == FinalizationPhase::SettlementCheckpoint,
             "unexpected final checkpoint"
         );
-        {
-            if let Some(captured) = broker.stage_final_checkpoint(exchange, result?)? {
-                self.closing_checkpoint = Some(captured);
-                self.phase = FinalizationPhase::FinalDrain;
-                return Ok(ForegroundAction::Wait);
+        match result.and_then(|capture| broker.stage_final_checkpoint(exchange, capture)) {
+            Ok(Some(captured)) => self.closing_checkpoint = Some(captured),
+            Ok(None) => {
+                exchange.finalization_error = Some("closing checkpoint became stale".into());
             }
-            let outcome = exchange
-                .finalization_outcome()
-                .context("exchange has no finalization outcome")?;
-            Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
-                Box::new(broker.prepare_final_checkpoint(exchange, outcome)?),
-            )))
+            Err(error) => exchange.finalization_error = Some(format!("{error:#}")),
         }
+        self.phase = FinalizationPhase::FinalDrain;
+        Ok(ForegroundAction::Wait)
     }
 
     /// Advance after the automatic-check transaction and its publication finish.
@@ -1340,19 +1336,24 @@ impl HarnessBroker {
                             .context("missing admitted close outcome")?
                     };
                     if let Some(checkpoint) = finalization.closing_checkpoint.take() {
-                        anyhow::ensure!(
-                            matches!(
-                                self.commit_owned_final_checkpoint(
-                                    interaction,
-                                    checkpoint,
-                                    outcome,
-                                    &mut admission.events
-                                )?,
-                                checkpoint_settlement::FinalCheckpointCommit::Committed(_)
-                            ),
-                            "closing checkpoint became stale after native settlement"
-                        );
-                    } else {
+                        match self.commit_owned_final_checkpoint(
+                            interaction,
+                            checkpoint,
+                            outcome,
+                            &mut admission.events,
+                        ) {
+                            Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {}
+                            Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
+                                interaction.finalization_error =
+                                    Some("closing checkpoint became stale".into());
+                            }
+                            Err(error) if interaction.is_finished() => return Err(error),
+                            Err(error) => {
+                                interaction.finalization_error = Some(format!("{error:#}"))
+                            }
+                        }
+                    }
+                    if !interaction.is_finished() {
                         self.close_foreground_without_checkpoint(
                             interaction,
                             outcome,
@@ -1812,16 +1813,24 @@ impl HarnessBroker {
             if self.checkpoint.is_some()
                 && finalization.closing_checkpoint.is_none()
                 && transaction.state.interaction.state() == ExchangeState::Finalizing
+                && transaction.state.interaction.finalization_error.is_none()
             {
                 let exchange = &transaction.state.interaction;
                 let outcome = exchange
                     .finalization_outcome()
                     .context("missing admitted close outcome")?;
-                let job = self.prepare_final_checkpoint(exchange, outcome)?;
-                finalization.phase = FinalizationPhase::SettlementCheckpoint;
-                return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
-                    Box::new(job),
-                )));
+                match self.prepare_final_checkpoint(exchange, outcome) {
+                    Ok(job) => {
+                        finalization.phase = FinalizationPhase::SettlementCheckpoint;
+                        return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
+                            Box::new(job),
+                        )));
+                    }
+                    Err(error) => {
+                        transaction.state.interaction.finalization_error =
+                            Some(format!("{error:#}"));
+                    }
+                }
             }
             let action = finalization.checks_delivered()?;
             if let ForegroundAction::Effect(ForegroundJob::SettlementCommit {

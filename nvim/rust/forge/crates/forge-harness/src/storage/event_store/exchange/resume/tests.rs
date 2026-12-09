@@ -82,9 +82,5 @@ fn parked_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()>
     assert!(matches!(
         source, pending_messages::PendingSource::Steering { exchange_id } if exchange_id == exchange.id
     ));
-    let restored =
-        SqliteStore::load_transferred_steer_draft(&store.connection, "session", "queued-steering")?;
-    assert_eq!(restored.text, draft.text);
-    assert_eq!(restored.attachments, [serde_json::to_value(selection)?]);
     Ok(())
 }

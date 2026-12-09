@@ -1292,10 +1292,9 @@ async fn a_stop_whose_interrupt_fails_reports_it_and_allows_new_input() -> Resul
 /// Keep the queue running when `Ctrl-C` arrives with nothing to stop.
 ///
 /// The status row can still read `Working` for a moment after a turn ends, so an idle session
-/// receives interrupts. An idle Stop returns a follow-up held for editing and leaves admission
-/// open for the next submission.
+/// receives interrupts. An idle Stop drops the reserved follow-up and leaves admission open.
 #[tokio::test]
-async fn idle_cancel_restores_a_held_follow_up() -> Result<()> {
+async fn idle_cancel_discards_a_held_follow_up() -> Result<()> {
     use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
@@ -1346,12 +1345,7 @@ async fn idle_cancel_restores_a_held_follow_up() -> Result<()> {
     .await?;
     let snapshot = input.snapshot()?;
     assert!(!snapshot.suspended);
-    assert!(snapshot.messages.iter().all(InputMessage::is_stop_return));
-    let restored = snapshot
-        .restored_stop_drafts("idle-cancel")
-        .next()
-        .context("missing held draft")?;
-    assert_eq!(restored.id, "stop-draft:11:idle-cancel:held");
+    assert!(snapshot.messages.is_empty());
     let response = loop {
         let frame = output.recv().await?.context("missing Stop response")?;
         let response: serde_json::Value = serde_json::from_slice(frame.bytes())?;
@@ -1359,14 +1353,8 @@ async fn idle_cancel_restores_a_held_follow_up() -> Result<()> {
             break response;
         }
     };
-    assert_eq!(
-        response["result"]["restored_draft_ids"],
-        json!([{"id":restored.id,"revision":restored.revision}])
-    );
-    assert_eq!(
-        response["result"]["restored_drafts"],
-        json!([{"text":"Original follow-up","attachments":[]}])
-    );
+    assert!(response["result"]["restored_draft_ids"].is_null());
+    assert!(response["result"]["restored_drafts"].is_null());
     controller.finish_exchange_owner().await?;
     Ok(())
 }

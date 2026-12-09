@@ -1,11 +1,9 @@
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId, forge::TurnKind};
-use rusqlite::Connection;
 
 use crate::attachment::PromptDraft;
-use crate::input::{InputDraft, InputIntent, InputMessage, InputPurpose};
 use crate::provider::{
     ScopeOwner, SessionId,
     session_execution::AcceptedInputDelivery,
@@ -82,44 +80,6 @@ impl SqliteStore {
             )
         })
         .await?
-    }
-
-    /// Load the exact pending draft transferred to a parked exchange.
-    pub(crate) fn load_transferred_steer_draft(
-        connection: &Connection,
-        session: &str,
-        id: &str,
-    ) -> Result<InputMessage> {
-        let pending = pending_messages::load(connection, session, id)?
-            .context("replacement steer has no pending input")?;
-        Self::decode_transferred_steer_draft(&pending)
-    }
-
-    /// Decode the authored input retained by a transferred steer.
-    pub(crate) fn decode_transferred_steer_draft(
-        pending: &pending_messages::PendingMessage,
-    ) -> Result<InputMessage> {
-        let (input, source) = pending.decode()?.into_input_and_source()?;
-        ensure!(
-            matches!(source, pending_messages::PendingSource::Steering { .. }),
-            "replacement draft has a different pending input source"
-        );
-        let mut message = InputMessage::queued(InputDraft {
-            id: pending.id.clone(),
-            text: input.text(),
-            purpose: InputPurpose::User,
-            intent: InputIntent::Auto,
-            attachments: input
-                .attachments()
-                .iter()
-                .map(|attachment| serde_json::to_value(attachment.path()))
-                .collect::<serde_json::Result<_>>()?,
-            config: None,
-        });
-        if let Some(prompt) = input.authored_prompt_id() {
-            message.bind_prompt(prompt);
-        }
-        Ok(message)
     }
 
     /// Save a composer draft for recall independently of queue ownership.

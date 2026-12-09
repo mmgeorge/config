@@ -9,7 +9,6 @@ pub(crate) struct ForegroundFailure {
     original: anyhow::Error,
     cleanup: Option<ProviderError>,
     secondary: Vec<String>,
-    steer_recovery_attempted: bool,
     checkpoint_pending: bool,
     checkpoint_done: bool,
     retraction_waiting: bool,
@@ -336,6 +335,18 @@ impl std::fmt::Display for ForegroundFailureContext {
 
 impl std::error::Error for ForegroundFailureContext {}
 
+fn checkpoint_diagnostic(
+    result: Result<checkpoint_settlement::FinalCheckpointCommit>,
+) -> Option<String> {
+    match result {
+        Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => None,
+        Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
+            Some("closing checkpoint became stale".into())
+        }
+        Err(error) => Some(format!("{error:#}")),
+    }
+}
+
 impl HarnessBroker {
     fn commit_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
         self.store.save_event_foreground_failure(exchange, now_ms)?;
@@ -353,10 +364,12 @@ impl HarnessBroker {
         exchange: &mut Exchange,
         outcome: ExchangeOutcome,
     ) -> Result<()> {
+        self.require_settled_resident_descendants(exchange)?;
         let now_ms = self.clock.now_ms();
         exchange.commit_finish(outcome, now_ms, |settled, _| {
             self.commit_failed_exchange(settled, now_ms)
         })?;
+        self.resident_workspace_baseline.take();
         self.store.publish_checkpoint_exchange(exchange)
     }
 
@@ -656,7 +669,6 @@ impl HarnessBroker {
                     return Ok(ForegroundAction::Wait);
                 }
                 admission.failure = Some(ForegroundFailure {
-                    steer_recovery_attempted: false,
                     original: error,
                     cleanup: None,
                     secondary: Vec::new(),
@@ -970,8 +982,9 @@ impl HarnessBroker {
                 Ok(None) => {}
                 Err(error) => {
                     staged.exchange.finalization_error = Some(format!("{error:#}"));
-                    if let Err(save) =
-                        self.persist_failed_exchange(&staged.exchange, self.clock.now_ms())
+                    if let Some(outcome) = staged.exchange.finalization_outcome()
+                        && let Err(save) =
+                            self.finish_failed_exchange(&mut staged.exchange, outcome)
                     {
                         failure
                             .secondary
@@ -1029,40 +1042,19 @@ impl HarnessBroker {
             .staged_interaction
             .as_mut()
             .context("staged exchange disappeared")?;
-        match result.and_then(|result| self.commit_final_checkpoint(&mut staged.exchange, result)) {
-            Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {}
-            Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
-                match self.retained_settlement_exchange(&staged.exchange.id) {
-                    Ok(Some(mut exchange)) => {
-                        super::host_settlement::preserve_local_settlement(
-                            &staged.exchange,
-                            &mut exchange,
-                        );
-                        staged.exchange = exchange;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failure
-                            .secondary
-                            .push(format!("inspect staged exchange: {error:#}"));
-                        failure.admission_baseline_failed = true;
-                    }
-                }
-            }
-            Err(error) => {
-                staged.exchange.finalization_error = Some(format!("{error:#}"));
-                if let Err(save) =
-                    self.persist_failed_exchange(&staged.exchange, self.clock.now_ms())
-                {
+        if let Some(diagnostic) = checkpoint_diagnostic(
+            result.and_then(|capture| self.commit_final_checkpoint(&mut staged.exchange, capture)),
+        ) {
+            failure.secondary.push(diagnostic.clone());
+            if let Some(outcome) = staged.exchange.finalization_outcome() {
+                staged.exchange.finalization_error = Some(diagnostic);
+                if let Err(error) = self.finish_failed_exchange(&mut staged.exchange, outcome) {
                     failure
                         .secondary
-                        .push(format!("record staged checkpoint failure: {save:#}"));
+                        .push(format!("close staged exchange: {error:#}"));
                 }
-                failure
-                    .secondary
-                    .push(format!("staged final checkpoint: {error:#}"));
-                failure.admission_baseline_failed = true;
             }
+            failure.admission_baseline_failed = true;
         }
         self.advance_staged_admission_failure(admission)
     }
@@ -1092,7 +1084,6 @@ impl HarnessBroker {
                 FailureSettlementCommit::Closed
             };
             transaction.failure = Some(ForegroundFailure {
-                steer_recovery_attempted: false,
                 original,
                 cleanup: cleanup.err(),
                 secondary: std::mem::take(&mut transaction.failure_secondary),
@@ -1121,42 +1112,6 @@ impl HarnessBroker {
                 .push(format!("foreground observation drain failed: {error:#}"));
         }
         self.advance_foreground_failure(dispatch)
-    }
-
-    /// Recover only the drafts still bound to this failed replacement.
-    fn recover_failed_replacement_steers(
-        &self,
-        exchange: &Exchange,
-        request: &ProviderRequest,
-    ) -> Result<Option<crate::input::InputUpdate>> {
-        use crate::provider::submission::SendAttemptState;
-
-        let Some(receipt) = &request.submission else {
-            return Ok(None);
-        };
-        let retained = request
-            .input
-            .turn()
-            .restarted_steering_ids()
-            .filter(|id| {
-                exchange.input_node(id).is_some_and(|input| {
-                    input.restarted_submission.as_ref() == Some(receipt.receipt_id())
-                        && !input.consumption.is_consumed()
-                })
-            })
-            .collect::<Vec<_>>();
-        if retained.is_empty() {
-            return Ok(None);
-        }
-        let reason = match receipt.record()?.delivery {
-            SendAttemptState::Prepared | SendAttemptState::Cancelled => {
-                "Replacement failed before it started. Retry to send this steer."
-            }
-            _ => "Replacement delivery unconfirmed. Retrying may send this steer again.",
-        };
-        self.observer
-            .input
-            .recover_restart_steering(receipt.receipt_id(), &retained, reason)
     }
 
     /// Advance to failure publication after retained observations have been applied.
@@ -1192,33 +1147,6 @@ impl HarnessBroker {
             || transaction.observation_publication_in_flight
         {
             return Ok(ForegroundAction::Wait);
-        }
-        let failure = transaction
-            .failure
-            .as_mut()
-            .expect("foreground failure was checked above");
-        if transaction.collection.is_none() && !failure.steer_recovery_attempted {
-            failure.steer_recovery_attempted = true;
-            match self.recover_failed_replacement_steers(
-                &transaction.state.interaction,
-                &transaction.request,
-            ) {
-                Ok(Some(update)) => {
-                    let mut delivery =
-                        self.prepare_provider_delivery(AppliedProviderEvent::None)?;
-                    delivery
-                        .events
-                        .push(self.event("input_changed", serde_json::to_value(update)?)?);
-                    transaction.observation_publication_in_flight = true;
-                    return Ok(ForegroundAction::Effect(
-                        ForegroundJob::ObservationPublication(delivery),
-                    ));
-                }
-                Ok(None) => {}
-                Err(error) => failure
-                    .secondary
-                    .push(format!("recover failed replacement steers: {error:#}")),
-            }
         }
         if let Some(action) = self.collect_failed_exchange_children(transaction)? {
             return Ok(action);
@@ -1456,8 +1384,8 @@ impl HarnessBroker {
                             self.host_settlement.end_settlement(&scope);
                         }
                         interaction.finalization_error = Some(format!("{error:#}"));
-                        if let Err(save) =
-                            self.persist_failed_exchange(interaction, self.clock.now_ms())
+                        if let Some(outcome) = interaction.finalization_outcome()
+                            && let Err(save) = self.finish_failed_exchange(interaction, outcome)
                         {
                             failure
                                 .secondary
@@ -1649,81 +1577,24 @@ impl HarnessBroker {
             "unexpected failure checkpoint result"
         );
         failure.checkpoint_pending = false;
-        match result.and_then(|result| {
-            self.commit_final_checkpoint(&mut transaction.state.interaction, result)
-        }) {
-            Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
-                match transaction.session_events.drain() {
-                    Ok(observations) => transaction
-                        .pending_session_observations
-                        .extend(observations),
-                    Err(error) => failure
-                        .secondary
-                        .push(format!("drain stale checkpoint observations: {error:#}")),
-                }
-                match self.retained_settlement_exchange(&transaction.state.interaction.id) {
-                    Ok(Some(mut exchange)) => {
-                        super::host_settlement::preserve_local_settlement(
-                            &transaction.state.interaction,
-                            &mut exchange,
-                        );
-                        *transaction.state.interaction = exchange;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failure
-                            .secondary
-                            .push(format!("inspect failure exchange: {error:#}"));
-                        failure.checkpoint_done = true;
-                    }
-                }
-                if failure.checkpoint_done
-                    && let Some(scope) = transaction
-                        .state
-                        .interaction
-                        .turn
-                        .last()
-                        .map(|turn| turn.provider().scope.clone())
-                {
-                    self.host_settlement.end_settlement(&scope);
-                }
-            }
-            Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {
-                failure.checkpoint_done = true;
-                if let Some(scope) = transaction
-                    .state
-                    .interaction
-                    .turn
-                    .last()
-                    .map(|turn| turn.provider().scope.clone())
-                {
-                    self.host_settlement.end_settlement(&scope);
-                }
-            }
-            Err(error) => {
-                failure
-                    .secondary
-                    .push(format!("final failure checkpoint: {error:#}"));
-                transaction.state.interaction.finalization_error = Some(format!("{error:#}"));
-                if let Err(save) = self
-                    .persist_failed_exchange(&transaction.state.interaction, self.clock.now_ms())
-                {
+        let exchange = &mut transaction.state.interaction;
+        if let Some(diagnostic) = checkpoint_diagnostic(
+            result.and_then(|capture| self.commit_final_checkpoint(exchange, capture)),
+        ) {
+            failure.secondary.push(diagnostic.clone());
+            if let Some(outcome) = exchange.finalization_outcome() {
+                exchange.finalization_error = Some(diagnostic);
+                if let Err(error) = self.finish_failed_exchange(exchange, outcome) {
                     failure
                         .secondary
-                        .push(format!("record failure checkpoint: {save:#}"));
+                        .push(format!("close failed exchange: {error:#}"));
                 }
-                if let Some(scope) = transaction
-                    .state
-                    .interaction
-                    .turn
-                    .last()
-                    .map(|turn| turn.provider().scope.clone())
-                {
-                    self.host_settlement.end_settlement(&scope);
-                }
-                failure.checkpoint_done = true;
             }
         }
+        if let Some(turn) = exchange.turn.last() {
+            self.host_settlement.end_settlement(&turn.provider().scope);
+        }
+        failure.checkpoint_done = true;
         self.advance_foreground_failure(dispatch)
     }
 

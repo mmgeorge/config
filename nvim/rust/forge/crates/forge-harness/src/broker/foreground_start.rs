@@ -347,6 +347,10 @@ impl HarnessBroker {
                 continue;
             }
             let (input, source) = payload.into_input_and_source()?;
+            // Only the replacement request carrying these exact steer IDs may send them.
+            if matches!(source, PendingSource::Steering { .. }) {
+                continue;
+            }
             if let PendingSource::Question(question) = source {
                 if let Some(task_id) = question.task_id
                     && self

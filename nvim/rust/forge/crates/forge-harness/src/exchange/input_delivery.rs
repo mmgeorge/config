@@ -1140,8 +1140,7 @@ impl InputDeliveryRun {
                 }
                 let record = submission.record().map_err(OperationFailure::Domain)?;
                 let activity = self.destination.receipt_activity(&record.delivery)?;
-                // A Stop retires the steers it meets and returns or resends them, so the failure
-                // of a steer that the Stop's own termination ended is not news to the user.
+                // Stop already retired these sends, so their later failures need no notice.
                 if let Some(error) = steering_failure
                     && !record.retired_for_stop()
                     && !(matches!(record.delivery, SendAttemptState::Prepared)

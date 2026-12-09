@@ -21,7 +21,6 @@ enum Undo {
     Content(usize, Box<ContentUndo>),
     Insert(usize, Box<InputMessage>, Option<String>),
     Remove(usize),
-    Swap(usize, usize),
 }
 
 impl<'queue> QueueMutation<'queue> {
@@ -140,22 +139,6 @@ impl<'queue> QueueMutation<'queue> {
         update.control_revision = self.snapshot.control_revision;
     }
 
-    /// Apply a permutation represented by the original position at every destination.
-    pub(super) fn reorder(&mut self, order: Vec<usize>) {
-        let mut positions = (0..order.len()).collect::<Vec<_>>();
-        let mut originals = positions.clone();
-        for (index, original) in order.into_iter().enumerate() {
-            let previous = positions[original];
-            if previous != index {
-                positions[originals[index]] = previous;
-                positions[original] = index;
-                originals.swap(index, previous);
-                self.snapshot.messages.swap(index, previous);
-                self.undo.push(Undo::Swap(index, previous));
-            }
-        }
-    }
-
     pub(super) fn commit(mut self) {
         self.committed = true;
     }
@@ -178,7 +161,6 @@ impl Drop for QueueMutation<'_> {
                 Undo::Remove(index) => {
                     self.snapshot.messages.remove(index);
                 }
-                Undo::Swap(first, second) => self.snapshot.messages.swap(first, second),
             }
         }
         self.snapshot.revision = self.revision;

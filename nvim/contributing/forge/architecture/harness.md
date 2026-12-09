@@ -1040,7 +1040,16 @@ Failure finalization settles every turn still `Running` as the exchange outcome 
 
 Typed provider cancellation enters the same collection path for root and managed-child requests. A native interruption remains `TurnOutcome::Interrupted` after a settings change; finishing host cleanup cannot turn it into normal completion. `Completed { stop_reason: Normal }` alone permits automatic continuation. Token limits, request limits, and refusals retain their exact stop reason and stop automatic retry or task/agent continuation until the user authorizes more work. It stops retries and cancels unsent child submissions while retaining evidence for uncertain or accepted sends. Provider error text does not determine cancellation, and a child cleanup failure remains a failure that requires collection.
 
-Changing workflow mode interrupts the provider and pauses the exchange, which keeps its request, plan, goal, and initial checkpoint. Task controls collect running work through the same parking. The next admission closes a parked exchange, so a control that leaves no current task, such as Clear, closes it before releasing control. Collection whose provider turn already completed instead leaves the exchange finalizing, with its final checkpoint deferred to that next admission. When the control leaves no current task, the task command therefore runs a follow-up cancellation settlement (`TaskStage::SettlingFinalization`) that captures the checkpoint and finishes the exchange before the control reports completion; otherwise the transcript showed **Saving exchange** until unrelated input arrived. A configuration change or task control that fails after its collection parked the exchange schedules no continuation, so the exchange once kept its collection, and the label the collection then had, with nothing running until the next Ctrl-C. Its failure path records the command in `ExchangeDriver::failed_parking_command`, and once no turn, queued turn, command, or retained stop remains, `ExchangeDriver::failed_parking_release` has `HarnessBroker::owner_fail_parked_exchange` close the exchange as failed, stating that the change that stopped the turn failed. A closed exchange that never started a provider turn is cancelled rather than reported as completed work. A parked continuation in which the model produced nothing, such as one `/goal pause` stopped before its provider answered, is deleted rather than closed: `Exchange::is_output_free_continuation` admits only an `ExchangeOpening::TaskContinuation` with no nodes, tool calls, check runs, checklist, or host edits, and `HarnessBroker::close_parked_exchange` removes it, so the next prompt draws no continuation notice above an empty `Thought 0s` heading. An exchange that a user prompt or a task start (`/goal …`, `/plan …`) opened always stays, with its start row. A cleanup or checkpoint failure leaves the exchange finalizing and blocks new admission, and Ctrl-C, new prompts, and goal resume retry finalization first. Stop cancels queued child assignments before their execution slots are released. A later exchange can assign new work to those child conversations. Normal completion waits while children run, cancellation collects them through its control transition, and failure settlement interrupts the failed exchange's children and services their completions.
+Changing workflow mode interrupts the provider and pauses the exchange, which keeps its request, plan, goal, and initial checkpoint. Task controls collect running work through the same parking. The next admission closes a parked exchange, so a control that leaves no current task, such as Clear, closes it before releasing control. Collection whose provider turn already completed instead leaves the exchange finalizing, with its final checkpoint deferred to that next admission. When the control leaves no current task, the task command therefore runs a follow-up cancellation settlement (`TaskStage::SettlingFinalization`) that closes the exchange before the control reports completion. A configuration change or task control that fails after its collection parked the exchange schedules no continuation. Its failure path records the command in `ExchangeDriver::failed_parking_command`, and once no turn, queued turn, command, or retained stop remains, `ExchangeDriver::failed_parking_release` has `HarnessBroker::owner_fail_parked_exchange` close the exchange as failed, stating that the change that stopped the turn failed. A closed exchange that never started a provider turn is cancelled rather than reported as completed work. A parked continuation in which the model produced nothing, such as one `/goal pause` stopped before its provider answered, is deleted rather than closed: `Exchange::is_output_free_continuation` admits only an `ExchangeOpening::TaskContinuation` with no nodes, tool calls, check runs, checklist, or host edits, and `HarnessBroker::close_parked_exchange` removes it, so the next prompt draws no continuation notice above an empty `Thought 0s` heading. An exchange that a user prompt or a task start (`/goal …`, `/plan …`) opened always stays, with its start row.
+
+A closing checkpoint failure leaves no workspace comparison but does not
+block admission if the exchange itself can be saved. Unsettled native or child
+work and a history write failure can still prevent closure. Stop cancels
+queued child assignments before their execution slots are released. A later
+exchange can assign new work to those child conversations. Normal completion
+waits while children run, cancellation collects them through its control
+transition, and failure settlement interrupts the failed exchange's children
+and services their completions.
 
 On attach, the replacement host acquires session and child leases and settles unfinished work under its original exchange IDs, children first. Finished turns keep their outcomes and native boundaries. A recorded Stop keeps the cancellation cause. An existing close intent keeps its outcome. Remaining work closes as interrupted, and the owner pauses the task. Recovery uses recorded timing and excludes the interval when no host owned the exchange.
 
@@ -1105,13 +1114,15 @@ exchange. It checks current compaction metadata in that exchange and records
 the once-per-turn decision before dispatch. Selection leaves transcript content
 and compaction summaries in their streams.
 
+When an interrupt carries steers into another turn, the broker commits the
+transfer on the execution record and publishes only the adopted input rows.
+The timeline cannot overwrite the opening checkpoint. If the transfer write
+fails, the broker reports the error and drops the selected steers. A turn that
+fails to start does not recreate them as drafts. Stop discards waiting user
+follow-ups and unsent steers while keeping provider acceptance evidence.
+
 When a manual compaction stops a turn, indexed history records the attempt
-inside the parked exchange before dispatch. The broker commits the transfer on
-the execution record and publishes only the adopted input rows to the live
-timeline. The timeline cannot supply a replacement execution record for this
-handoff, so it cannot overwrite the opening checkpoint. Late input receipts
-addressed to the paused exchange also update its execution record before
-publication. Provider notifications and the
+inside the parked exchange before dispatch. Provider notifications and the
 terminal result update that same item. Exchange recovery restores its position
 between the stopped turn and the restart.
 

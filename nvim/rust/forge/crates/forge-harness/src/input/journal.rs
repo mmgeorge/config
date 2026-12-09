@@ -49,16 +49,6 @@ impl InputJournal {
             .exclusive(|store| store.transfer_exchange_inputs(exchange, transfer))?
     }
 
-    pub(super) fn load_transferred_steer(&self, id: &str) -> Result<super::InputMessage> {
-        if let Some(inbox) = self.writer.pending(&self.session_id)
-            && let Some(pending) = inbox.get(id)
-        {
-            return SqliteStore::decode_transferred_steer_draft(&pending);
-        }
-        let connection = self.writer.connection()?;
-        SqliteStore::load_transferred_steer_draft(&connection, &self.session_id, id)
-    }
-
     /// Save authored inputs while keeping the live queue on its session owner.
     pub(super) fn save<'input>(
         &mut self,
