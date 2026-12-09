@@ -1023,7 +1023,7 @@ impl CommandOutcome {
     pub(crate) const CONFIGURATION_RESUME_FAILURE_CODE: &'static str =
         "configuration_resume_failed";
     pub(crate) const CONFIGURATION_RESUME_FAILURE: &'static str =
-        "The write scope changed, but the interrupted turn did not resume.";
+        "Settings were applied, but the interrupted turn did not resume.";
 
     /// Report replay failure independently of the durable configuration commit.
     pub(crate) fn configuration_resume_failed(&self) -> bool {

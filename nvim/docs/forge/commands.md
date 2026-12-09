@@ -466,6 +466,9 @@ file list but have no excerpts, including license files with Markdown or text ex
 `Alt+,` and `Alt+.` preview each thinking-level step immediately in the winbar.
 Harness applies the final selection after 400 ms without another step, so stepping
 through an intermediate level does not restart a running turn twice.
+When a running turn restarts, Harness keeps it in the same exchange and reuses
+its original input with the new thinking level. If the restart fails after the
+change applies, Harness reports that the settings changed but the turn did not resume.
 
 If another editor controls the session you open with `oa`, choose **Select other
 session** to open the session browser. It starts on **Workspace**. Press `Tab`

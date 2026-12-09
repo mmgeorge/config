@@ -3646,6 +3646,9 @@ configure_now = function(next_config, completed)
     end
     -- The winbar rejection describes the latest settings attempt, so an accepted change retires it.
     if not failure then state.configuration_error = nil
+    elseif detail and detail.code == "configuration_resume_failed" then
+      state.configuration_error = nil
+      notifications.error(failure, "ForgeHarness")
     elseif not detail or detail.code ~= "command_interrupted" then report_configuration_error(failure) end
     if completed then completed(not failure) end
     M.with_state(state, M.refresh_winbar)

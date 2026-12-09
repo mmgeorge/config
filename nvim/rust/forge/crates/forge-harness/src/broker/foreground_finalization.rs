@@ -1415,9 +1415,6 @@ impl HarnessBroker {
                 }
                 let mut events = std::mem::take(&mut admission.events);
                 finalization.submission.take();
-                let retain_restart_input = finalization.collection
-                    == Some(ForegroundCollection::Restart)
-                    && transaction.state.interaction.is_parked();
                 transaction.steering.active.retire();
                 let old = std::mem::replace(dispatch, TurnTransaction::Transitioning);
                 let TurnTransaction::Finalizing {
@@ -1437,11 +1434,6 @@ impl HarnessBroker {
                         transaction.state.interaction.into_record(),
                         &mut events,
                     )?;
-                } else if retain_restart_input {
-                    self.collected_turn_input = Some((
-                        transaction.state.scope.clone(),
-                        transaction.request.input.clone(),
-                    ));
                 }
                 drop(admission);
                 *dispatch = super::foreground_dispatch::TurnTransaction::Done(DispatchResult {

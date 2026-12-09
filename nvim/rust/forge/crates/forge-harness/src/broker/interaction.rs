@@ -557,14 +557,10 @@ impl HarnessBroker {
                 );
             }
         }
-        let selected_workflow_resume = selected.is_some()
-            && admission.is_none()
-            && (mode == PromptMode::GoalContinuation
-                || (matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
-                    && interaction.is_parked()));
+        let selected_resume = selected.is_some() && admission.is_none() && interaction.is_parked();
         let resume = (continuing
             && (mode == PromptMode::Chat
-                || selected_workflow_resume
+                || selected_resume
                 || selected_result_resume
                 || question_discussion
                 || answer.is_some())

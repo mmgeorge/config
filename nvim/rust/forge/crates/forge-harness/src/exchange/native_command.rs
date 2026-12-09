@@ -86,7 +86,7 @@ impl NativeCommandRun {
             | NativeCommandStage::AwaitingReplay { work: expected, .. } if expected == work)
     }
 
-    /// Fail the committed write change's replay if its foreground ended without accepting input.
+    /// Fail the committed change's replay if its foreground ended without accepting input.
     pub(super) fn dispatch_lost(&mut self, work: uuid::Uuid) {
         if matches!(&self.stage, NativeCommandStage::AwaitingReplay { work: expected, acceptance }
             if *expected == work && !*acceptance.borrow())
@@ -564,10 +564,9 @@ impl NativeCommandRun {
                 })
             }
             NativeCommandEvent::ReplacementAuthorized { result, prompt } => {
-                if result.is_err() && self.write_scope_change {
-                    return Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED));
+                if let Err(error) = result {
+                    return self.replacement_failed(broker, services, error.into());
                 }
-                result.map_err(|error| OperationFailure::Domain(error.into()))?;
                 self.stage = NativeCommandStage::PreparingReplacement {
                     prompt: Some(prompt),
                 };
@@ -611,10 +610,9 @@ impl NativeCommandRun {
                             .map(|selected| broker.owner_resume_selected(selected))
                         {
                             Some(Ok(eligible)) => eligible,
-                            Some(Err(_)) if self.write_scope_change => {
-                                return Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED));
+                            Some(Err(error)) => {
+                                return self.replacement_failed(broker, services, error);
                             }
-                            Some(Err(error)) => return Err(OperationFailure::Domain(error)),
                             None => false,
                         };
                         let Some(prompt) = prompt.filter(|_| eligible) else {
@@ -673,13 +671,10 @@ impl NativeCommandRun {
                             Ok(None) => {
                                 return Ok(self.finish_replay(InvocationDisposition::COMMITTED));
                             }
-                            Err(_) if self.write_scope_change => {
-                                return Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED));
-                            }
-                            Err(error) => return Err(OperationFailure::Domain(error)),
+                            Err(error) => return self.replacement_failed(broker, services, error),
                         };
                         let work = uuid::Uuid::new_v4();
-                        self.stage = if self.write_scope_change {
+                        self.stage = if self.settings_committed_before_replacement() {
                             let acceptance = transaction
                                 .prepared_acceptance()
                                 .expect("prepared replacement retains input");
@@ -693,6 +688,7 @@ impl NativeCommandRun {
                             execution: self.execution.take().expect("collected policy changes acquired exclusive execution before commit"),
                         }))
                     }
+
                     NativeCommandStage::Ready(outcome) => {
                         self.stage = NativeCommandStage::Ready(outcome.clone());
                         let outcome = match &self.command.record.request.command {
@@ -762,6 +758,34 @@ impl NativeCommandRun {
                 }
             }
         }
+    }
+
+    /// Identify commands whose settings have committed before the replacement is scheduled.
+    fn settings_committed_before_replacement(&self) -> bool {
+        matches!(self.work, NativeWork::Settings(_)) || self.write_scope_change
+    }
+
+    /// Keep a restart failure separate from the settings already committed.
+    fn replacement_failed(
+        &mut self,
+        broker: &HarnessBroker,
+        services: &OwnerServices,
+        error: anyhow::Error,
+    ) -> Result<NativeCommandProgress, OperationFailure> {
+        if !self.settings_committed_before_replacement() {
+            return Err(OperationFailure::Domain(error));
+        }
+        tracing::dispatcher::with_default(&broker.trace.dispatch(), || {
+            tracing::warn!(
+                target: "forge::exchange",
+                session_id = services.observer.session_id(),
+                event_name = "exchange.configuration.resume_failed",
+                command_id = self.command.record.request.id.as_str(),
+                error = %format!("{error:#}"),
+                "Settings committed but turn restart failed"
+            );
+        });
+        Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED))
     }
 
     fn finish_replay(&mut self, disposition: InvocationDisposition) -> NativeCommandProgress {

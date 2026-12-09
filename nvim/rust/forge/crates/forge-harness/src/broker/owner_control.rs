@@ -161,12 +161,16 @@ impl HarnessBroker {
         selected: Option<&[crate::exchange::command::InputId]>,
     ) -> Result<ProviderInput> {
         let last_turn = exchange.turn.last().map(|turn| &turn.provider().scope);
-        let collected = self.collected_turn_input.take_if(|(scope, _)| {
-            scope.exchange_id.as_str() == exchange.id
-                && last_turn.is_none_or(|last| last == &*scope)
-        });
-        let mut input = if let Some((_, input)) = collected {
-            input
+        let retained = self
+            .exchange_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.last_turn_input.as_ref())
+            .filter(|(scope, _)| {
+                scope.exchange_id.as_str() == exchange.id
+                    && last_turn.is_none_or(|last| last == scope)
+            });
+        let mut input = if let Some((_, input)) = retained {
+            input.clone()
         } else if last_turn.is_some() {
             anyhow::bail!("selected turn has no collected input under the current owner");
         } else {

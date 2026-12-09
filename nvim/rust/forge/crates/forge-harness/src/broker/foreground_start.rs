@@ -245,11 +245,14 @@ impl HarnessBroker {
             self.turn_cancellation.capture(),
             watchdog,
         )?;
-        let state = self.begin_owned_foreground(
+        let mut state = self.begin_owned_foreground(
             staged_interaction,
             scope,
             request.pending_message_ids.clone().into(),
         )?;
+        if let Some(runtime) = state.runtime.as_mut() {
+            runtime.last_turn_input = Some((state.scope.clone(), request.input.clone()));
+        }
         self.pending_host_settlement = Some(settlement.clone());
         // Prior-turn usage remains useful for display but cannot authorize maintenance
         // for a new submission until that submission reports fresh context usage.

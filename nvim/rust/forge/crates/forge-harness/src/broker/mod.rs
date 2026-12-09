@@ -1982,6 +1982,7 @@ pub(crate) struct ExchangeRuntime {
     tool_gate: Option<crate::checkpoint::ToolGate>,
     exchange_id: String,
     parked: Option<Box<Exchange>>,
+    last_turn_input: Option<(crate::provider::InvocationScope, ProviderInput)>,
     checklist: ChecklistTracker,
     retraction_eligibility: RetractionEligibility,
     active_wait: Option<ActiveWait>,
@@ -2683,7 +2684,6 @@ pub struct HarnessBroker {
     pub(crate) pending: Arc<crate::storage::pending_messages::PendingInbox>,
     submitted_attachments: Vec<crate::attachment::InputAttachment>,
     active_wait_projection: Option<ActiveWait>,
-    collected_turn_input: Option<(crate::provider::InvocationScope, ProviderInput)>,
     pub(crate) parent_input: crate::provider::SteeringLane,
     timeline_reconciled_after_dispatch: bool,
     turn_cancellation: Arc<TurnCancellation>,
@@ -3243,7 +3243,6 @@ impl HarnessBroker {
             history_writer,
             pending,
             active_wait_projection: None,
-            collected_turn_input: None,
             parent_input: Default::default(),
             submitted_attachments: Vec::new(),
             timeline_reconciled_after_dispatch: false,
@@ -7346,6 +7345,7 @@ impl HarnessBroker {
             tool_gate,
             exchange_id: interaction.id.clone(),
             parked: None,
+            last_turn_input: None,
             checklist: interaction
                 .checklist
                 .clone()
@@ -7485,6 +7485,7 @@ impl HarnessBroker {
             tool_gate: None,
             exchange_id: interaction.id.clone(),
             parked: None,
+            last_turn_input: None,
             checklist: interaction
                 .checklist
                 .clone()

@@ -177,12 +177,15 @@ For commands handled by the transport coordinator, the first response from the m
 
 Settings, permission, model, resource, compaction, and cancellation commands
 enter the exchange owner's FIFO in admission order. A transition collects
-conflicting execution, applies the latest intent, and resumes the same exchange
-when its task remains active. The resumed turn receives the exact typed input
-from the live request captured before collection. A history-selected continuation
-reads the retained input of its selected turn. The request preserves plan
-revision context, check results, notices, and selected attachments. A later pause
-prevents an earlier change from restarting work.
+conflicting execution and applies the latest intent. After a settings commit,
+the owner queues a restart of the same exchange if it is still current and
+parked. The exchange runtime retains the latest turn's typed input and
+attachments until the next turn replaces them or the runtime closes. The
+restart reuses that input with a `TurnRestarted` notice and the new settings.
+Turn admission does not use workflow mode to decide whether to resume. A later
+pause prevents an earlier change from restarting work. If the settings commit
+but the provider does not accept the replacement, the command reports a
+restart failure without treating the settings as rejected.
 
 Permission toggles compose with the preceding pending selection. Approval-mode
 changes apply directly to bound callbacks and their pending mode-governed

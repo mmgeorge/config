@@ -2189,7 +2189,8 @@ mod owned_tests {
             input: forge_provider_api::PromptInput::Text("Review the implementation".into()),
         })
         .with_attachments(files);
-        broker.collected_turn_input = Some((scope, typed.clone()));
+        broker.resume_exchange_runtime(&exchange)?;
+        broker.exchange_runtime.as_mut().unwrap().last_turn_input = Some((scope, typed.clone()));
         let restarted =
             broker.restarted_turn_input(&exchange, "Continue.".into(), Some(&selected))?;
         let mut expected = typed;
