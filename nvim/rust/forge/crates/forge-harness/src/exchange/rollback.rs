@@ -288,7 +288,7 @@ impl ExchangeRollbackReview {
                 elapsed_ms: exchange.elapsed(now_ms),
                 edits: captured_edit_stats(&exchange),
                 task_command: task_command(&exchange, plan_list),
-                paused: exchange.is_parked(),
+                paused: exchange.is_waiting(),
                 exchange,
                 rollback_unavailable,
             })

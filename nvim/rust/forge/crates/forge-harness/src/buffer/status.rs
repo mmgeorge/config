@@ -464,9 +464,10 @@ fn primary_text(status: &SessionPhase, now_ms: i64) -> String {
         SessionPhase::PlanningFailed { reason, .. } => {
             format!("Planning stopped · {reason}")
         }
-        SessionPhase::WaitingForAgent { agent_count: 0 } => "Waiting for agents".into(),
+        SessionPhase::WaitingForAgent { agent_count: 0 } => "Working".into(),
+        SessionPhase::WaitingForAgent { agent_count: 1 } => "Working · 1 agent running".into(),
         SessionPhase::WaitingForAgent { agent_count } => {
-            format!("Waiting for agents · {agent_count} running")
+            format!("Working · {agent_count} agents running")
         }
     }
 }
@@ -1630,7 +1631,7 @@ mod tests {
             (SessionPhase::Idle, "Agents · 1 running"),
             (
                 SessionPhase::WaitingForAgent { agent_count: 1 },
-                "Waiting for agents · 1 running",
+                "Working · 1 agent running",
             ),
         ] {
             let block = StatusView {

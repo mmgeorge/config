@@ -1,5 +1,47 @@
 use super::*;
 
+#[tokio::test]
+async fn submit_warns_about_missing_attachment_and_keeps_available_input() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let controller = receipt_test_controller(root.path()).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let missing = root.path().join("missing.txt");
+    let retained = root.path().join("retained.txt");
+    std::fs::write(&retained, "attachment")?;
+    controller
+        .input_request(
+            Request {
+                id: 1,
+                method: "session.input.apply".into(),
+                params: json!({"id":"attach","action":{"kind":"submit","message":{
+                    "id":"draft","text":"Retain the text","intent":"queue","attachments":[missing,retained]
+                }}}),
+            },
+            RuntimeMethod::SessionInputApply,
+            &sink,
+        )
+        .await?;
+    let snapshot = controller.coordinator.submissions.snapshot()?;
+    let [draft] = snapshot.messages.as_slice() else {
+        anyhow::bail!("the submit did not retain one draft");
+    };
+    assert_eq!(draft.text, "Retain the text");
+    assert_eq!(draft.attachments, [json!(retained)]);
+    loop {
+        let frame = output.recv().await?.context("missing attachment warning")?;
+        let message: Value = serde_json::from_slice(frame.bytes())?;
+        if message.get("event") == Some(&json!("provider_event")) {
+            assert_eq!(message["payload"]["data"]["severity"], "warning");
+            let warning = message["payload"]["text"]
+                .as_str()
+                .context("warning text")?;
+            assert!(warning.contains("missing.txt not attached:"), "{warning}");
+            break;
+        }
+    }
+    controller.finish_exchange_owner().await
+}
+
 /// A fresh operation cannot reuse an already submitted input ID or remove an absent draft.
 #[tokio::test]
 async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
@@ -1940,7 +1982,7 @@ async fn failed_stop_keeps_the_parked_exchange_check_delivery() -> Result<()> {
     let retained = store
         .load_exchange(&exchange.id)?
         .context("retained check owner")?;
-    assert!(retained.is_parked());
+    assert!(retained.is_waiting());
     assert!(
         controller
             .observer
@@ -2023,7 +2065,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let parked = history
         .load_exchange(&original.id)?
         .context("parked goal exchange")?;
-    assert!(parked.is_parked());
+    assert!(parked.is_waiting());
     let (charged, turn) = budget()?;
     assert_eq!(charged, 0, "an open exchange spent goal allowance");
     assert!(
@@ -2348,7 +2390,7 @@ async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> R
         let retained = history
             .load_exchange(&original.id)?
             .context("original check exchange")?;
-        assert!(retained.is_parked());
+        assert!(retained.is_waiting());
         assert_eq!(retained.turn.len(), position + 1);
         assert_eq!(history.list_exchange(&fixture.session)?.len(), 1);
         finish_check()?;
@@ -2482,7 +2524,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .load_exchange(&original.id)?
         .context("parked check owner")?;
     assert!(
-        parked.is_parked(),
+        parked.is_waiting(),
         "check delivery was outstanding at {:?}",
         parked.state()
     );
@@ -2614,7 +2656,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let parked = history
         .load_exchange(&original.id)?
         .context("steered check owner")?;
-    assert!(parked.is_parked());
+    assert!(parked.is_waiting());
     assert_eq!(parked.turn.len(), 2);
     assert!(
         parked.response().is_none(),
@@ -2961,6 +3003,155 @@ async fn prompt_during_the_continuation_after_children_steers_it() -> Result<()>
     fixture.finish().await
 }
 
+/// Start a user turn in the same exchange while a child still owns pending work.
+#[tokio::test]
+async fn prompt_continues_the_parent_while_a_child_is_active() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
+    let fixture = DelegatingSession::start("parent-prompt-with-child").await?;
+    let barrier = forge_provider_api::testing::TestHoldId::new("before-child")?;
+    fixture
+        .script(TestPromptScript {
+            acceptance: TestInputAcceptance::BeforeResponse,
+            steps: vec![TestPromptStep::Barrier {
+                id: barrier.clone(),
+            }],
+            terminal: TestPromptTerminal::Completed,
+        })
+        .await?;
+    fixture.submit("delegate", "Delegate an inspection")?;
+    fixture
+        .control(MockResponseCommand::Wait {
+            id: barrier.as_str().into(),
+        })
+        .await?;
+    let history = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+    let mut parent = history
+        .latest_exchange(&fixture.session)?
+        .context("active parent")?;
+    let launch_hold = hold_child_assignment(&fixture, &mut parent)?;
+    fixture
+        .control(MockResponseCommand::Release {
+            id: barrier.as_str().into(),
+        })
+        .await?;
+    loop {
+        if history.load_exchange(&parent.id)?.is_some_and(|exchange| {
+            exchange
+                .turn
+                .last()
+                .is_some_and(|turn| matches!(turn.state(), crate::turn::TurnState::Finished { .. }))
+        }) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        fixture
+            .controller
+            .agent_coordinator
+            .has_active_task(&parent.id)
+    );
+    let next = fixture
+        .control(MockResponseCommand::Hold {
+            mode: None,
+            any_session: false,
+        })
+        .await?;
+    let next = next["id"].as_str().context("mock hold")?.to_owned();
+    fixture.submit("continue", "Do the review you can do now")?;
+    let sent = {
+        let turn = fixture.control(MockResponseCommand::Wait { id: next.clone() });
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                result = &mut turn => break result?,
+                result = fixture.controller.exchange_owner.input_ready(fixture.sink.clone()) => {
+                    assert!(
+                        !matches!(result?, crate::exchange::InputReadiness::WaitExecution),
+                        "a finished parent turn must release execution while its child is active"
+                    );
+                }
+            }
+        }
+    };
+    assert!(
+        sent["prompt"]
+            .as_str()
+            .is_some_and(|prompt| { prompt.contains("Do the review you can do now") })
+    );
+    assert_eq!(history.list_exchange(&fixture.session)?.len(), 1);
+    assert!(
+        fixture
+            .controller
+            .agent_coordinator
+            .has_active_task(&parent.id)
+    );
+    fixture
+        .control(MockResponseCommand::Release { id: next })
+        .await?;
+    drop(launch_hold);
+    let exchanges = fixture.settled_exchanges(1).await?;
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(exchanges[0].id, parent.id);
+    assert_eq!(exchanges[0].turn.len(), 3);
+    fixture.finish().await
+}
+
+/// Commit a child assignment behind the coordinator's launch gate.
+fn hold_child_assignment(
+    fixture: &DelegatingSession,
+    parent: &mut crate::exchange::Exchange,
+) -> Result<impl Drop + use<>> {
+    let coordinator = &fixture.controller.agent_coordinator;
+    let spawn = crate::agent::SpawnAgentRequest {
+        fork: false,
+        profile: Some("worker".into()),
+        access: None,
+        text: "Inspect the sources".into(),
+    };
+    let reservation = coordinator.reserve_spawn(
+        &crate::agent::AgentRequest {
+            selection: None,
+            operation_id: "inspect-sources".into(),
+            source: crate::agent::AgentSource::Model,
+            operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
+        },
+        &spawn,
+        crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
+            builtin: None,
+            forked: false,
+            profile: "worker".into(),
+            instructions: String::new(),
+            provider: fixture
+                .controller
+                .provider_handle()
+                .descriptor()
+                .kind
+                .clone(),
+            model: "default".into(),
+            reasoning_effort: "low".into(),
+            context_window: None,
+            service_tier: crate::provider::ServiceTier::Standard,
+            access: Default::default(),
+            approval_mode: crate::session::ApprovalMode::Ask,
+        }),
+        &parent.id,
+        1,
+    )?;
+    parent.append_agent_task(&reservation.task)?;
+    let admitted = crate::storage::SqliteStore::open(&fixture.controller.data_root)?
+        .admit_agent_task(&reservation.agent, &reservation.task, parent)?;
+    let launch_hold = coordinator.hold_launches()?;
+    ensure!(
+        matches!(reservation.commit(admitted)?, crate::agent::AgentCommit::Admitted(work) if !work.launch),
+        "child must be queued"
+    );
+    Ok(launch_hold)
+}
+
 /// Let a check result continue its parked parent while a child still owns pending work.
 #[tokio::test]
 async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<()> {
@@ -3033,49 +3224,7 @@ async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<(
         &check_scope,
         check,
     )?;
-    let spawn = crate::agent::SpawnAgentRequest {
-        fork: false,
-        profile: Some("worker".into()),
-        access: None,
-        text: "Inspect the sources".into(),
-    };
-    let reservation = coordinator.reserve_spawn(
-        &crate::agent::AgentRequest {
-            selection: None,
-            operation_id: "inspect-sources".into(),
-            source: crate::agent::AgentSource::Model,
-            operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
-        },
-        &spawn,
-        crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
-            builtin: None,
-            forked: false,
-            profile: "worker".into(),
-            instructions: String::new(),
-            provider: fixture
-                .controller
-                .provider_handle()
-                .descriptor()
-                .kind
-                .clone(),
-            model: "default".into(),
-            reasoning_effort: "low".into(),
-            context_window: None,
-            service_tier: crate::provider::ServiceTier::Standard,
-            access: Default::default(),
-            approval_mode: crate::session::ApprovalMode::Ask,
-        }),
-        &parent.id,
-        1,
-    )?;
-    parent.append_agent_task(&reservation.task)?;
-    let admitted = crate::storage::SqliteStore::open(&fixture.controller.data_root)?
-        .admit_agent_task(&reservation.agent, &reservation.task, &parent)?;
-    let launch_hold = coordinator.hold_launches()?;
-    ensure!(
-        matches!(reservation.commit(admitted)?, crate::agent::AgentCommit::Admitted(work) if !work.launch),
-        "child must be queued"
-    );
+    let launch_hold = hold_child_assignment(&fixture, &mut parent)?;
     fixture
         .control(MockResponseCommand::Release {
             id: "before-spawn".into(),

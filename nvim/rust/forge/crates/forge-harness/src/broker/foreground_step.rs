@@ -907,7 +907,7 @@ impl HarnessBroker {
         if let Some(parked) = self
             .exchange_runtime
             .as_mut()
-            .and_then(|runtime| runtime.parked.as_deref_mut())
+            .and_then(|runtime| runtime.waiting.as_deref_mut())
             && parked.id == exchange.id
         {
             parked.collection = exchange.collection;

@@ -417,7 +417,8 @@ impl HarnessBroker {
         output.dispatched_task_permit = transaction.dispatched_task_permit.clone();
         output.dispatched_execution_id = transaction.dispatched_execution_id.clone();
         output.dispatched_entry_id = transaction.dispatched_entry_id.clone();
-        let stopped_child = self.requires_explicit_continuation(&transaction.state.interaction)?;
+        let explicit_continuation =
+            self.requires_explicit_continuation(&transaction.state.interaction)?;
         let user_decision = question_override.is_some()
             || output.plan_question.is_some()
             || output.question_withdrawal.is_some()
@@ -446,10 +447,8 @@ impl HarnessBroker {
             transaction.native_ready_awaits_children = true;
             return Ok(ForegroundAction::Wait);
         }
-        // A child stop that requires authorization suppresses automatic continuation, but running
-        // siblings still own the exchange: finalizing now would capture an unsettled tree.
         if !user_decision && transaction.collection.is_none() {
-            if !stopped_child {
+            if !explicit_continuation {
                 while let Some(input) = transaction.steering.active.try_receive() {
                     transaction.steering.deferred.push_back(input);
                 }
@@ -469,71 +468,19 @@ impl HarnessBroker {
                 transaction.native_ready_parked = true;
                 return Ok(ForegroundAction::Wait);
             }
-            let exchange = &transaction.state.interaction;
-            let ready_reports = if stopped_child {
-                Vec::new()
-            } else {
-                self.pending_child_reports(&exchange.id)?
-            };
-            let waiting_for_children = self.agent_coordinator.has_active_task(&exchange.id);
-            let resume_input = !stopped_child && !transaction.steering.deferred.is_empty();
-            let child_continuation = !resume_input
-                && ready_reports
-                    .iter()
-                    .any(|(_, input)| self.child_report_wakes_parent(input));
-            if (resume_input || child_continuation || !waiting_for_children)
-                && self
-                    .active_wait_projection
-                    .as_ref()
-                    .is_some_and(|wait| wait.exchange_id == transaction.state.interaction.id)
+            if !explicit_continuation
+                && let Some(command) = transaction.steering.deferred.pop_front()
             {
-                transaction.pending_native_ready = Some(Ok(output));
-                let delivery = self
-                    .publish_child_wait(transaction, crate::provider::ChildWaitEvent::Finished)?;
-                return Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-                    delivery,
-                )));
-            }
-            if resume_input || child_continuation {
-                let reports = ready_reports
-                    .iter()
-                    .flat_map(|(_, input)| input.turn().child_results().iter().cloned());
-                if child_continuation {
-                    anyhow::ensure!(
-                        transaction.continuation_count < self.goal_max_turns,
-                        "child-result continuation reached the session turn limit"
-                    );
-                    transaction.continuation_count += 1;
-                }
-                let command = transaction.steering.deferred.pop_front();
-                // The deferred input keeps the typed request its receipt owns. Child results join
-                // that request or continue the parent's work on their own.
-                let (input, submission) = if let Some(command) = &command {
-                    let mut input = if let Some(submission) = &command.submission {
-                        submission.record()?.request.input
-                    } else {
-                        ProviderInput::from_user_text(command.text.clone())
-                            .with_attachments(command.attachments.clone())
-                    };
-                    input.push_child_results(reports);
-                    (input, command.submission.clone())
+                transaction.request.input = if let Some(submission) = &command.submission {
+                    submission.record()?.request.input
                 } else {
-                    (
-                        ProviderInput::new(
-                            forge_provider_api::forge::TurnInput::child_continuation(
-                                reports.collect(),
-                            )
-                            .context("child continuation has no settled results")?,
-                        ),
-                        None,
-                    )
+                    ProviderInput::from_user_text(command.text.clone())
+                        .with_attachments(command.attachments.clone())
                 };
-                transaction.request.input = input;
-                transaction.request.submission = submission;
+                transaction.request.submission = command.submission.clone();
                 transaction.request.recovered_input = Default::default();
                 transaction.request.pending_inputs = Default::default();
-                transaction.request.pending_message_ids =
-                    ready_reports.into_iter().map(|(id, _)| id).collect();
+                transaction.request.pending_message_ids.clear();
                 if let Some(submission) = &transaction.request.submission
                     && let Some(id) = submission.record()?.input_message_id
                     && self.pending.contains(&id)
@@ -546,7 +493,7 @@ impl HarnessBroker {
                     sink: transaction.provider_event_sink.clone(),
                     trace: self.trace.clone(),
                     store: self.submission_store.clone(),
-                    continuation: command,
+                    continuation: Some(command),
                     settlement: transaction.settlement.clone(),
                     retry: Default::default(),
                 };
@@ -554,26 +501,6 @@ impl HarnessBroker {
                 transaction.native_open = true;
                 transaction.question_enabled = true;
                 return Ok(ForegroundAction::Wait);
-            }
-            if waiting_for_children {
-                transaction.pending_native_ready = Some(Ok(output));
-                transaction.native_ready_parked = true;
-                let agent_count = self.agent_coordinator.active_count();
-                let prior = self
-                    .active_wait_projection
-                    .as_ref()
-                    .filter(|wait| wait.exchange_id == transaction.state.interaction.id);
-                let event = match prior {
-                    Some(wait) if wait.agent_count == agent_count => {
-                        return Ok(ForegroundAction::Wait);
-                    }
-                    Some(_) => crate::provider::ChildWaitEvent::Updated { agent_count },
-                    None => crate::provider::ChildWaitEvent::Started { agent_count },
-                };
-                let delivery = self.publish_child_wait(transaction, event)?;
-                return Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-                    delivery,
-                )));
             }
         }
         // Close parent admission before checkpoint work can make this exchange terminal.

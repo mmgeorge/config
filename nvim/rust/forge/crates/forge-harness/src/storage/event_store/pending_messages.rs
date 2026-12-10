@@ -202,6 +202,26 @@ impl PendingMessage {
 }
 
 impl PendingPayload {
+    /// Find the owning exchange of a result delivered to its root agent.
+    pub(crate) fn deliverable_exchange(&self) -> Option<&str> {
+        match self {
+            Self::Provider(ProviderPayload {
+                source:
+                    PendingSource::ChildReport {
+                        assigning_exchange_id,
+                    },
+                ..
+            }) => Some(assigning_exchange_id),
+            Self::Provider(ProviderPayload { input, .. }) => match input.turn().kind() {
+                forge_provider_api::forge::TurnKind::CheckResult { result } => {
+                    Some(&result.exchange_id)
+                }
+                _ => None,
+            },
+            Self::ManagedMessage(_) => None,
+        }
+    }
+
     /// Check whether an explicit history restore removes this input's owning exchange.
     pub(crate) fn invalidated_by(
         &self,

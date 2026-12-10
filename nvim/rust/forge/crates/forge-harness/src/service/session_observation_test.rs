@@ -1193,7 +1193,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     .await
     .context("the completed native turn did not release check continuation")??;
     assert_eq!(
-        fixture.controller.broker.lock().await.parked_exchange_id(),
+        fixture.controller.broker.lock().await.waiting_exchange_id(),
         Some(first.exchange_id.as_str()),
     );
     finish_check()?;

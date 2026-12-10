@@ -43,7 +43,7 @@ pub enum InputRoute {
 pub(crate) enum SteeringInputKind {
     User,
     Question,
-    CheckResult,
+    Deliverable,
 }
 
 /// Result of selecting from the inputs addressed to an active invocation.
@@ -195,6 +195,17 @@ pub enum InputPurpose {
         completed_turn_id: crate::task::TaskTurnId,
         reason: String,
     },
+}
+
+impl InputPurpose {
+    pub(crate) fn deliverable_exchange(&self) -> Option<&str> {
+        match self {
+            Self::ChildResults { exchange_id } | Self::CheckResult { exchange_id, .. } => {
+                Some(exchange_id)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl InputPurpose {
@@ -941,7 +952,7 @@ impl SessionInputQueue {
             .lock()
             .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
         ensure!(
-            !retained.snapshot.suspended && exchange.is_parked(),
+            !retained.snapshot.suspended && exchange.is_waiting(),
             "steering transfer no longer eligible"
         );
         let mut journal = self
@@ -1059,6 +1070,71 @@ impl SessionInputQueue {
         update.control_revision = snapshot.control_revision;
         self.changed.notify_one();
         Ok(update)
+    }
+
+    /// Restore proven unsent replacement drafts without leaving their adopted copies eligible.
+    pub(crate) fn restore_unsent_steering(
+        &self,
+        unsent: &[InputMessage],
+        cause: &str,
+    ) -> Result<()> {
+        if unsent.is_empty() {
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
+        let mut mutation = QueueMutation::new(&mut state.snapshot);
+        let mut update = InputUpdate::default();
+        let mut restored = Vec::new();
+        let reason = format!("The steer was not sent: {cause}");
+        for message in unsent {
+            if let Some(submission) = message.submission_id() {
+                let store = self
+                    .submissions
+                    .as_ref()
+                    .context("missing steering journal")?;
+                if store.submission(submission)?.retire_prepared_for_queue()?
+                    != crate::provider::submission::SubmissionRetirement::Cancelled
+                {
+                    continue;
+                }
+            }
+            if let Some(index) = mutation
+                .messages()
+                .iter()
+                .position(|entry| entry.id == message.id)
+            {
+                if !mutation.messages()[index].is_pending_steering()
+                    || mutation.messages()[index].submission_id() != message.submission_id()
+                {
+                    continue;
+                }
+                mutation.remove(index);
+            }
+            let draft = message
+                .recoverable_copy(format!("steering-retry:{}", uuid::Uuid::new_v4()), &reason);
+            restored.push((message.id.as_str(), draft.id.clone()));
+            mutation.insert(mutation.messages().len(), draft);
+        }
+        if restored.is_empty() {
+            return Ok(());
+        }
+        mutation.advance(&mut update);
+        if let Some(journal) = &self.journal {
+            journal
+                .lock()
+                .map_err(|_| anyhow::anyhow!("input journal lock poisoned"))?
+                .retire_unsent_steering(restored.iter().map(|(id, _)| *id))?;
+        }
+        mutation.commit();
+        state
+            .submitted
+            .extend(restored.into_iter().map(|(_, id)| id));
+        drop(state);
+        self.changed.notify_one();
+        Ok(())
     }
 
     /// Retire prior sends and pause the queue in one commit.

@@ -26,6 +26,12 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
+Wire version 71 adds `session.performance.get`. A history read worker compares
+completed turns across the selected session and its subagents, the last 24 hours,
+the last seven days, and the last 30 days. The host computes medians from saved text and tool
+timestamps and groups by provider, model, reasoning effort, and the optional
+requested tier saved at turn admission.
+
 Wire version 63 adds `session.turn.interrupt` and removes the `staging`
 operation from `session.document`. The editor submits each composer draft via
 `session.input.apply`. The receipt wakes document sync, which can read admitted

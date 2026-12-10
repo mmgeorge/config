@@ -633,37 +633,22 @@ pub(crate) fn commit_input_command(
     if !matches!(record.state, CommandState::Active { .. }) {
         return Err(CommandJournalError::NotActive);
     }
-    if !matches!(record.request.command, Command::Input(_)) {
+    let Command::Input(command) = &record.request.command else {
         return Err(CommandJournalError::IdentityConflict);
-    }
-    let outcome = input_outcome(&record.request, update);
+    };
+    let outcome = input_outcome(command, update);
     finish_record(&mut record, outcome)?;
     Ok(Some(PendingCommandState { owner, record }))
 }
 
-/// Normalize legacy input receipts without parsing diagnostic strings.
+/// Normalize input receipts using their typed rejection or mutation.
 pub(crate) fn input_outcome(
-    request: &CommandRequest,
+    command: &InputCommand,
     update: &crate::input::InputUpdate,
 ) -> Result<CommandOutcome, CommandFailure> {
     if let Some(error) = update.error_code {
         return Err(CommandFailure::Input(error));
     }
-    if update.error.is_some() {
-        return Err(CommandFailure::LegacyInputRejected);
-    }
-    let command = match &request.command {
-        Command::Input(command) => command,
-        Command::Agent(_)
-        | Command::ContinueWorkflow(_)
-        | Command::Rollback(_)
-        | Command::Task(_)
-        | Command::CancelExchange(_)
-        | Command::CompactContext(_)
-        | Command::ConfigureSession(_) => {
-            return Err(CommandFailure::PrerequisiteFailed);
-        }
-    };
     let changed = |id: &InputId| {
         let message = update
             .upsert

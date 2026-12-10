@@ -26,7 +26,7 @@ impl SqliteStore {
             return Err(failure.into());
         }
         ensure!(
-            exchange.is_parked()
+            exchange.is_waiting()
                 && exchange.disposition() == HistoryDisposition::Current
                 && transfer.source_start <= exchange.source_node_count(),
             "steering transfer lost its parked exchange"

@@ -90,10 +90,11 @@ pub(crate) struct ExchangeDriver {
     /// settles that exchange once no work remains to own it.
     failed_parking_command: Option<CommandId>,
     failed_parking_reason: Option<&'static str>,
+    failed_steering_exchange: Option<crate::provider::ExchangeId>,
     input_receipts: InputReceipts,
     input_delivery: Option<InputDeliveryRun>,
     question_inputs: super::question_input::QuestionInputs,
-    check_results: super::check_result::CheckResults,
+    deliverables: super::deliverable::Deliverables,
     question_waits: super::question_wait::QuestionWaits,
     question_tools: VecDeque<super::question_tool::QuestionTool>,
     pending_approval_timeout: Option<u64>,
@@ -140,10 +141,11 @@ impl ExchangeDriver {
             deferred_configuration: None,
             failed_parking_command: None,
             failed_parking_reason: None,
+            failed_steering_exchange: None,
             input_receipts: InputReceipts::default(),
             input_delivery: None,
             question_inputs: super::question_input::QuestionInputs::default(),
-            check_results: super::check_result::CheckResults::default(),
+            deliverables: super::deliverable::Deliverables::default(),
             question_waits: super::question_wait::QuestionWaits::default(),
             question_tools: VecDeque::new(),
             pending_approval_timeout: None,
@@ -414,7 +416,7 @@ impl ExchangeDriver {
                 self.turns_advance(&env, &mut state, step, closed, foreground_at_entry)
                     .await;
                 self.failed_parking_release(&env, &mut state, step).await;
-                self.check_results_advance(&env, &mut state, step, closed)
+                self.deliverables_advance(&env, &mut state, step, closed)
                     .await;
             }
             match self.step_finish_check(&env, &mut state, step, closed, &ready_wake) {
@@ -516,12 +518,35 @@ impl ExchangeDriver {
             );
             return;
         }
-        let update = match prepared {
+        let update = match &prepared {
             Ok(prepared) => apply_input(&run, prepared, services),
-            Err(error) => Err(InputCommandFailure::Rejected(error)),
+            Err(error) => Err(InputCommandFailure::Rejected(error.clone())),
         };
         match update {
             Ok(update) => {
+                if (update.error.is_none()
+                    || update.error_code == Some(crate::input::InputRejection::MissingContent))
+                    && let Ok(prepared) = prepared
+                {
+                    for warning in prepared.warnings {
+                        if let Err(error) = retain_publication(
+                            forge_protocol::message::SessionEvent {
+                                session_id: session.into(),
+                                event: "provider_event".into(),
+                                payload: serde_json::json!({"kind":"error","text":warning,"data":{"severity":"warning"}}),
+                            },
+                            messages,
+                            services,
+                            trace,
+                            session,
+                            step,
+                        ) {
+                            trace.record(session, "exchange.input.publication_failed", serde_json::json!({
+                                "command_id":run.command.record.request.id.as_str(),"update_step":step,"error":error.to_string(),
+                            }));
+                        }
+                    }
+                }
                 if matches!(&run.command.record.request.command,
                     super::command::Command::Input(super::command::InputCommand::Submit(input))
                         if !matches!(input.target, super::command::InputSubmissionTarget::Conversation
@@ -572,8 +597,10 @@ impl ExchangeDriver {
                             .complete(run.command, record, trace, session, step)
                     }
                     Ok(Some(_)) | Ok(None) => {
-                        let outcome =
-                            super::journal::input_outcome(&run.command.record.request, &update);
+                        let super::command::Command::Input(command) = &run.command.record.request.command else {
+                            unreachable!("input preparation only owns input commands");
+                        };
+                        let outcome = super::journal::input_outcome(command, &update);
                         self.commands
                             .finish(run.command, outcome, trace, session, step);
                     }
@@ -661,7 +688,7 @@ impl ExchangeDriver {
             .capture()
             .is_some_and(|parent| parent.is_open());
         let checks_running =
-            checks_pending || ready.checks_running || view.parked_for_check_results;
+            checks_pending || ready.checks_running || view.waiting_for_deliverables;
         let policy = if checks_running || services.execution.available_permits() == 0 && steerable {
             InputQueuePolicy::AllowSteering
         } else {
@@ -723,15 +750,6 @@ impl ExchangeDriver {
         };
         let direct = if reply.is_some() {
             reply
-        } else if services.execution.available_permits() > 0
-            && queued
-                .as_ref()
-                .is_none_or(|message| matches!(message.purpose, crate::input::InputPurpose::User))
-            && let Some(selection) = &view.selection
-        {
-            broker
-                .pending_child_result_input(selection.id().as_str())
-                .map_err(InputOfferError::Queue)?
         } else if at_task_boundary && after_steers {
             let continuation = super::question_input::pending_continuation(services, &snapshot)
                 .map_err(InputOfferError::Queue)?;
@@ -770,10 +788,10 @@ impl ExchangeDriver {
                     return Ok(CandidateAdmission::Waiting);
                 }
                 if matches!(message.purpose, crate::input::InputPurpose::User)
-                    && !(view.parked_for_check_results
+                    && !(view.waiting_for_deliverables
                         && message.steering_kind() == Some(crate::input::SteeringInputKind::User))
                     && broker
-                        .exchange_waits_for_check_results()
+                        .exchange_waits_for_deliverables()
                         .map_err(InputOfferError::Queue)?
                 {
                     return Ok(CandidateAdmission::Waiting);
@@ -1008,7 +1026,7 @@ fn steering_input_eligible(
     }
     Ok(match &message.purpose {
         InputPurpose::User => true,
-        InputPurpose::CheckResult { .. } => {
+        InputPurpose::CheckResult { .. } | InputPurpose::ChildResults { .. } => {
             matches!(admission, SteeringAdmission::Parked)
                 || services
                     .observer
@@ -1949,7 +1967,10 @@ impl SteeringAdmission {
     fn admits(self, purpose: &crate::input::InputPurpose) -> bool {
         match self {
             Self::Open => true,
-            Self::Parked => matches!(purpose, crate::input::InputPurpose::CheckResult { .. }),
+            Self::Parked => matches!(
+                purpose,
+                crate::input::InputPurpose::CheckResult { .. } | crate::input::InputPurpose::ChildResults { .. }
+            ),
             Self::Closed => false,
         }
     }

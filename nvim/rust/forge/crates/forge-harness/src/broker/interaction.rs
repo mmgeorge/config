@@ -443,15 +443,15 @@ impl HarnessBroker {
     }
 
     /// Read whether the current exchange must still receive its tool check results.
-    pub(crate) fn exchange_waits_for_check_results(&self) -> Result<bool> {
-        Ok(self.exchange_waiting_for_check_results()?.is_some())
+    pub(crate) fn exchange_waits_for_deliverables(&self) -> Result<bool> {
+        Ok(self.exchange_waiting_for_deliverables()?.is_some())
     }
 
     /// Get the current exchange that still owns an undelivered check result.
-    pub(crate) fn exchange_waiting_for_check_results(
+    pub(crate) fn exchange_waiting_for_deliverables(
         &self,
     ) -> Result<Option<crate::provider::ExchangeId>> {
-        let exchange_id = match self.parked_exchange_id() {
+        let exchange_id = match self.waiting_exchange_id() {
             Some(id) => Some(id.to_owned()),
             None => self
                 .presentation
@@ -463,11 +463,9 @@ impl HarnessBroker {
         let Some(exchange_id) = exchange_id else {
             return Ok(None);
         };
-        Ok((!self
-            .check_runner
-            .pending_exchange_check_ids(&exchange_id)?
-            .is_empty())
-        .then(|| crate::provider::ExchangeId::from(exchange_id.as_str())))
+        Ok(self
+            .exchange_has_outstanding_deliverables(&exchange_id)?
+            .then(|| crate::provider::ExchangeId::from(exchange_id.as_str())))
     }
 
     /// Apply interaction admission and retain all presentation for ordered delivery.
@@ -504,7 +502,7 @@ impl HarnessBroker {
             let exchange = self
                 .exchange_runtime
                 .as_ref()
-                .and_then(|runtime| runtime.parked.as_deref())
+                .and_then(|runtime| runtime.waiting.as_deref())
                 .filter(|exchange| selected.is_some_and(|id| id.as_str() == exchange.id))
                 .context("result delivery lost its resident exchange")?;
             (exchange.clone(), false, Vec::new(), Vec::new())
@@ -545,18 +543,18 @@ impl HarnessBroker {
             anyhow::ensure!(
                 selected.is_some_and(|owner| owner.as_str() == interaction.id)
                     && interaction.session_id == self.session.id
-                    && interaction.is_parked()
+                    && interaction.is_waiting()
                     && interaction.disposition() == crate::exchange::HistoryDisposition::Current,
                 "result delivery or steering requires its original parked exchange"
             );
             if selected_user_resume {
                 anyhow::ensure!(
-                    self.exchange_waiting_for_check_results()?.as_ref() == selected,
-                    "steering lost its exchange waiting for checks"
+                    self.exchange_waiting_for_deliverables()?.as_ref() == selected,
+                    "steering lost its exchange waiting for deliverables"
                 );
             }
         }
-        let selected_resume = selected.is_some() && admission.is_none() && interaction.is_parked();
+        let selected_resume = selected.is_some() && admission.is_none() && interaction.is_waiting();
         let resume = (continuing
             && (mode == PromptMode::Chat
                 || selected_resume

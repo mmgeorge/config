@@ -1152,6 +1152,14 @@ The transcript winbar summarizes quota windows and available earned resets after
 `/usage` again to refresh it. Press Escape to close the picker. The bottom border
 shows the configured help shortcut, which defaults to `?`.
 
+Enter `/health` to compare median turn timings for the models used in this
+session. **Session** includes subagents. **Day**, **Wk**, and **Month** compare the same
+model, thinking level, and recorded service tier across the last 24 hours, seven days,
+and 30 days, respectively. **First output** starts with the first saved model item, **First
+tool** measures when the first tool starts, and **Final output** measures when
+the final assistant response finishes. All timings measure from turn start.
+A dash indicates a missing measurement.
+
 The provider determines which data is available. Claude Code reports the last
 observed limits and estimated session cost on its stream. Codex and Copilot
 can report native session consumption when their runtime supplies it.
@@ -1326,22 +1334,22 @@ While a tool approval is pending, `Ctrl-S` can steer the active turn. The steer 
 under **Steering active turn** while the provider handles it. The approval still governs
 its own tool request. An explicitly queued follow-up waits for the exchange to finish
 and for any pending question to be answered.
-If a native turn has finished and its exchange is still waiting for check results,
-`Ctrl-S` can start another turn in that exchange. `Ctrl-Q` waits to start a separate
-exchange after the results have reached the provider and the exchange closes.
-A message sent while the parent waits for its children (`Waiting for agents`) waits
-under "Queued follow-up inputs", because the parent has no running turn to steer. When
-the children report, it steers into the turn that continues the parent with their
-results, or, if that turn has already ended, runs once after it as a follow-up. Either
-way, on every provider, the parent's report and the message both reach the transcript.
+Pending check or child work keeps the exchange open and its status **Working**.
+When the provider turn has finished, `Ctrl-S` can start another turn in that
+exchange while checks or children are still running. Ready results can travel
+with that turn. If a provider can accept steering into an active turn, Forge
+delivers results there. Otherwise the results stay pending for the next turn.
+`Ctrl-Q` waits to open a separate exchange after the existing exchange closes.
 `Ctrl-I` (**Interrupt**) appears while user steering is pending on the active root turn.
 Forge interrupts the root turn running when it handles the keypress and continues
 that exchange, while checks and child agents keep running. If the provider has
 already confirmed every selected steer, the command does nothing. Forge sends the
 steers still awaiting confirmation after the interrupt together in the replacement
 turn, in order.
-If sending the replacement fails, Forge reports the failure without creating
-retry drafts for the carried steers. Ordinary queued follow-ups wait.
+If the replacement fails before dispatch, Forge reports the cause and returns
+proven-unsent steers as failed drafts for explicit retry. If the provider's
+acceptance is uncertain, Forge reports that uncertainty. Ordinary queued
+follow-ups wait.
 For example, if **Show the failing test** has echoed and **Keep the fix local**
 is still in status when you press Ctrl-I, the replacement starts with
 **Keep the fix local**. The first steer stays in the interrupted turn.

@@ -6,10 +6,10 @@ use crate::storage::pending_messages::PendingSource;
 
 impl HarnessBroker {
     /// Get the still-resident exchange whose provider turn is waiting for a continuation.
-    pub(crate) fn parked_exchange_id(&self) -> Option<&str> {
+    pub(crate) fn waiting_exchange_id(&self) -> Option<&str> {
         self.exchange_runtime
             .as_ref()?
-            .parked
+            .waiting
             .as_ref()
             .map(|exchange| exchange.id.as_str())
     }
@@ -63,36 +63,23 @@ impl HarnessBroker {
         }
         if staged.exchange.turn.is_empty() {
             self.include_pending_input(&mut request, sent_input.as_deref())?;
-        } else if matches!(
-            request.input.turn().kind(),
-            forge_provider_api::forge::TurnKind::ChildResults
-        ) || request.input.turn().notices().iter().any(|notice| {
-            matches!(
-                notice,
-                forge_provider_api::forge::Notice::TurnRestarted { .. }
-            )
-        }) {
-            for (id, input) in self.pending_child_reports(&staged.exchange.id)? {
-                if request.pending_message_ids.contains(&id) {
+        } else {
+            let mut deliverables = Vec::new();
+            for pending in self.pending.snapshot() {
+                if request.pending_message_ids.contains(&pending.id)
+                    || self.pending.awaits_tool_confirmation(&pending.id)
+                    || !self.submission_store.pending_delivery_ready(&self.session.id, &pending.id, None)?
+                {
                     continue;
                 }
-                let reports = input
-                    .turn()
-                    .child_results()
-                    .iter()
-                    .filter(|report| {
-                        !request
-                            .input
-                            .turn()
-                            .child_results()
-                            .iter()
-                            .any(|carried| carried.task_id == report.task_id)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                request.input.push_child_results(reports);
-                request.pending_message_ids.push(id);
+                let payload = pending.decode()?;
+                if payload.deliverable_exchange() == Some(staged.exchange.id.as_str()) {
+                    let (input, _) = payload.into_input_and_source()?;
+                    deliverables.push(input);
+                    request.pending_message_ids.push(pending.id.clone());
+                }
             }
+            request.pending_inputs = deliverables.into();
         }
         let prompt_id = match (request.input.authored_prompt_id(), sent_input.as_deref()) {
             (Some(id), _) => Some(id),
@@ -271,7 +258,6 @@ impl HarnessBroker {
             request,
             mode,
             settlement,
-            continuation_count: 0,
             dispatched_task_permit: task_permit,
             dispatched_execution_id,
             dispatched_entry_id: entry_id,
@@ -390,6 +376,7 @@ impl HarnessBroker {
     }
 
     /// Read child results assigned to this resident exchange from its committed inbox.
+    #[cfg(test)]
     pub(super) fn pending_child_reports(
         &self,
         exchange_id: &str,

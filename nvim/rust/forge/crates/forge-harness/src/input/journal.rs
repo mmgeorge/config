@@ -1,5 +1,5 @@
 use super::{InputSnapshot, InputState, InputUpdate, SteeringTransfer};
-use crate::storage::{SqliteStore, pending_messages::PendingMessage, writer::WriteScope};
+use crate::storage::{pending_messages::PendingMessage, writer::WriteScope};
 use anyhow::{Result, ensure};
 
 /// Persist active input separately from immutable idempotency receipts.
@@ -42,11 +42,27 @@ impl InputJournal {
         transfer: SteeringTransfer<'_>,
     ) -> Result<()> {
         ensure!(
-            self.session_id == exchange.session_id && exchange.is_parked(),
+            self.session_id == exchange.session_id && exchange.is_waiting(),
             "steering transfer requires this session's parked exchange"
         );
         self.writer
             .exclusive(|store| store.transfer_exchange_inputs(exchange, transfer))?
+    }
+
+    /// Retire adopted copies before their explicit retry drafts become visible.
+    pub(super) fn retire_unsent_steering<'input>(
+        &mut self,
+        input: impl IntoIterator<Item = &'input str>,
+    ) -> Result<()> {
+        self.writer.commit_borrowed(
+            WriteScope::Session(self.session_id.clone()),
+            |transaction| {
+                for id in input {
+                    transaction.remove_pending(&self.session_id, id)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Save authored inputs while keeping the live queue on its session owner.

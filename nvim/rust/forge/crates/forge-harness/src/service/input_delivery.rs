@@ -81,8 +81,7 @@ impl SessionController {
                 match outcome {
                     Ok(_) => {}
                     Err(crate::exchange::command::ExecuteCommandError::Failed(
-                        crate::exchange::command::CommandFailure::Input(_)
-                        | crate::exchange::command::CommandFailure::LegacyInputRejected,
+                        crate::exchange::command::CommandFailure::Input(_),
                     )) if self
                         .coordinator
                         .submissions
@@ -295,7 +294,7 @@ impl SessionController {
                 {
                     return CommandFailure::Task(failure.clone());
                 }
-                CommandFailure::PrerequisiteFailed
+                CommandFailure::QueuedTaskFailed(format!("{error:#}"))
             });
             self.exchange_owner
                 .settle_local_input(

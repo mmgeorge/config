@@ -20,6 +20,10 @@ pub(super) enum OperationFailure {
     Domain(#[source] anyhow::Error),
     #[error("the provider worker ended before it confirmed the dispatch")]
     DispatchLost,
+    #[error("the replacement did not confirm steering acceptance")]
+    SteeringAcceptanceUnconfirmed,
+    #[error("replacement failed before dispatch")]
+    SteeringUnsent(#[source] anyhow::Error),
     #[error("owner operation cannot start another effect after storage certification failed")]
     StorageUncommitted,
     #[error("owner operation exceeded its observation deadline")]
@@ -88,9 +92,9 @@ impl OperationFailure {
     /// A lost deadline reports a timeout, contention that rolled the outcome back reports a
     /// retryable busy failure, other storage failures leave the outcome uncommitted, an
     /// explicit rejection keeps its own failure, a domain rule that refused the command reports
-    /// a failed prerequisite, and every other cause means the stop could not prove the provider
+    /// the operation and its cause, and every other cause means the stop could not prove the provider
     /// idle.
-    pub(super) fn into_stopped_command(self) -> StoppedCommand {
+    pub(super) fn into_stopped_command(self, operation: &str) -> StoppedCommand {
         use super::command::CommandFailure;
         match self {
             // Contentious writes roll back and can be retried. If a provider mutation may
@@ -104,7 +108,10 @@ impl OperationFailure {
             Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error))
                 if !storage_failure(&error) =>
             {
-                StoppedCommand::Failed(CommandFailure::PrerequisiteFailed)
+                StoppedCommand::Failed(CommandFailure::OperationRejected {
+                    operation: operation.into(),
+                    reason: format!("{error:#}"),
+                })
             }
             Self::Domain(_)
             | Self::StorageUncommitted
@@ -118,6 +125,8 @@ impl OperationFailure {
             Self::InputObservation(_)
             | Self::Compaction { .. }
             | Self::DispatchLost
+            | Self::SteeringAcceptanceUnconfirmed
+            | Self::SteeringUnsent(_)
             | Self::JobObservationLost(_)
             | Self::Validation(_)
             | Self::ExecutionUnavailable
@@ -150,6 +159,8 @@ impl OperationFailure {
                 "operation_state_commit_failed"
             }
             Self::DispatchLost => "provider_dispatch_unconfirmed",
+            Self::SteeringAcceptanceUnconfirmed => "steering_acceptance_unconfirmed",
+            Self::SteeringUnsent(_) => "steering_replacement_failed",
             Self::StorageUncommitted => "operation_state_uncommitted",
             Self::JobDeadline => "operation_timeout",
             Self::JobObservationLost(_) => "operation_observation_lost",
@@ -213,6 +224,8 @@ impl OperationFailure {
             )
             | Self::Domain(_)
             | Self::DispatchLost
+            | Self::SteeringAcceptanceUnconfirmed
+            | Self::SteeringUnsent(_)
             | Self::StorageUncommitted
             | Self::JobDeadline
             | Self::JobObservationLost(_)
@@ -247,7 +260,7 @@ mod tests {
             TaskCommandFailure::RejectedBecause { .. }
         ));
         assert!(matches!(
-            OperationFailure::Domain(rejected.into()).into_stopped_command(),
+            OperationFailure::Domain(rejected.into()).into_stopped_command("task"),
             StoppedCommand::Failed(_)
         ));
         assert!(matches!(
@@ -265,7 +278,7 @@ mod tests {
     #[test]
     fn rolled_back_contention_finishes_the_command_as_busy() {
         assert!(matches!(
-            OperationFailure::Domain(busy()).into_stopped_command(),
+            OperationFailure::Domain(busy()).into_stopped_command("task"),
             StoppedCommand::Failed(super::super::command::CommandFailure::StorageBusy)
         ));
         assert_eq!(
@@ -279,7 +292,7 @@ mod tests {
     fn contention_with_uncertain_delivery_stays_uncommitted() {
         let error = busy().context(crate::provider::ProviderError::MutationUnconfirmed);
         assert!(matches!(
-            OperationFailure::Domain(error).into_stopped_command(),
+            OperationFailure::Domain(error).into_stopped_command("task"),
             StoppedCommand::Uncommitted
         ));
         let corrupt: anyhow::Error = rusqlite::Error::SqliteFailure(
@@ -288,7 +301,7 @@ mod tests {
         )
         .into();
         assert!(matches!(
-            OperationFailure::Domain(corrupt).into_stopped_command(),
+            OperationFailure::Domain(corrupt).into_stopped_command("task"),
             StoppedCommand::Uncommitted
         ));
     }

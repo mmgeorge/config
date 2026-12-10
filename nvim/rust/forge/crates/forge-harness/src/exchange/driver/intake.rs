@@ -297,24 +297,25 @@ impl ExchangeDriver {
                     let Some(parent) = broker.parent_input.capture().filter(crate::provider::SteeringTarget::is_open) else {
                         return Ok(false);
                     };
-                    if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &message.purpose
+                    if let crate::input::InputPurpose::CheckResult { exchange_id, .. }
+                    | crate::input::InputPurpose::ChildResults { exchange_id } = &message.purpose
                         && parent.exchange().is_none_or(|owner| owner.as_str() != exchange_id)
                     {
-                        self.check_results.defer(session, &message, super::super::check_result::DeliveryDeferral::OtherExchange);
+                        self.deliverables.defer(session, &message, super::super::deliverable::DeliveryDeferral::OtherExchange);
                         return Ok(false);
                     }
                     let view = broker.owner_control_view().map_err(InputOfferError::Queue)?;
                     publish_input_events(view.events, Some(&output), services, trace, session, &input, step);
                     let target = SteeringDispatchTarget::parent(parent, broker.execution_registry(), crate::provider::ThreadOwner::root(session));
                     if outbox_reply {
-                        self.check_results.dispatched(session, &message, crate::input::InputRoute::Steering);
+                        self.deliverables.dispatched(session, &message, crate::input::InputRoute::Steering);
                         self.steering.insert(input.id.clone(), InputDeliveryRun::start_steering(message, control, order, target, output.clone(), services));
                         return Ok(true);
                     }
                     let Some(claim) = store.claim(input.id.as_str(), input.revision, crate::input::InputRoute::Steering).map_err(InputOfferError::Queue)? else { return Ok(false); };
                     let message = claim.message;
                     let claimed_revision = message.revision;
-                    self.check_results.dispatched(session, &message, crate::input::InputRoute::Steering);
+                    self.deliverables.dispatched(session, &message, crate::input::InputRoute::Steering);
                     self.steering.insert(input.id.clone(), InputDeliveryRun::start_steering(message, control, order, target, output.clone(), services));
                     if let Some(update) = claim.update {
                         publish_input_observation(update, Some(&output), services, trace, session, step);
@@ -388,25 +389,18 @@ impl ExchangeDriver {
                         }
                         let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
                         let current = match &selected.purpose {
-                            crate::input::InputPurpose::CheckResult { exchange_id, .. } => {
-                                if broker.parked_exchange_id() != Some(exchange_id.as_str()) {
+                            crate::input::InputPurpose::CheckResult { exchange_id, .. }
+                            | crate::input::InputPurpose::ChildResults { exchange_id } => {
+                                if broker.waiting_exchange_id() != Some(exchange_id.as_str()) {
                                     return Ok(false);
                                 }
-                                crate::exchange::check_result::pending(
+                                crate::exchange::deliverable::pending(
                                     services,
                                     exchange_id,
                                     None,
                                     |_| false,
                                 )
                                 .map_err(InputOfferError::Queue)?
-                            }
-                            crate::input::InputPurpose::ChildResults { exchange_id } => {
-                                if broker.parked_exchange_id() != Some(exchange_id.as_str()) {
-                                    return Ok(false);
-                                }
-                                broker
-                                    .pending_child_result_input(exchange_id)
-                                    .map_err(InputOfferError::Queue)?
                             }
                             crate::input::InputPurpose::Question { .. } => {
                                 crate::exchange::question_input::pending_reply(
@@ -448,7 +442,7 @@ impl ExchangeDriver {
                         {
                             return Ok(false);
                         }
-                        self.check_results.dispatched(
+                        self.deliverables.dispatched(
                             session,
                             &current,
                             crate::input::InputRoute::Turn,
@@ -500,7 +494,7 @@ impl ExchangeDriver {
                     Ok(Some(message)) => {
                         let mut check_owner = None;
                         if matches!(message.purpose, crate::input::InputPurpose::User) {
-                            let gate = broker.lock().await.exchange_waiting_for_check_results();
+                            let gate = broker.lock().await.exchange_waiting_for_deliverables();
                             match gate {
                                 Ok(None) => {}
                                 Ok(Some(owner))
@@ -593,7 +587,7 @@ impl ExchangeDriver {
                         }
                         let message = claim.message;
                         let claimed_revision = message.revision;
-                        self.check_results.dispatched(
+                        self.deliverables.dispatched(
                             session,
                             &message,
                             crate::input::InputRoute::Turn,

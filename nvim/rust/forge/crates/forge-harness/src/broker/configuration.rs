@@ -2028,7 +2028,7 @@ impl HarnessBroker {
             .owner_live_exchange(selected.as_str())?
             .context("no Harness interaction is available to resume")?;
         anyhow::ensure!(
-            interaction.is_parked(),
+            interaction.is_waiting(),
             "the selected Harness exchange is not paused for resumption"
         );
         let pending_plan = if self.active_plan_awaits_input()? {

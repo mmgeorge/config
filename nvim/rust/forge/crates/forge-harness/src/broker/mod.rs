@@ -647,7 +647,6 @@ pub(crate) struct ForegroundTransaction {
     pub(crate) request: ProviderRequest,
     pub(crate) mode: PromptMode,
     pub(crate) settlement: Arc<crate::provider::session_execution::SettlementCell>,
-    pub(crate) continuation_count: u32,
     pub(crate) dispatched_task_permit: Option<crate::task::TaskPermit>,
     pub(crate) dispatched_execution_id: Option<String>,
     pub(crate) dispatched_entry_id: Option<crate::task::TaskInputId>,
@@ -1973,7 +1972,7 @@ pub(crate) struct ExchangeRuntime {
     checkpoint: Option<crate::checkpoint::CheckpointTask>,
     tool_gate: Option<crate::checkpoint::ToolGate>,
     exchange_id: String,
-    parked: Option<Box<Exchange>>,
+    waiting: Option<Box<Exchange>>,
     last_turn_input: Option<(crate::provider::InvocationScope, ProviderInput)>,
     checklist: ChecklistTracker,
     retraction_eligibility: RetractionEligibility,
@@ -7269,7 +7268,7 @@ impl HarnessBroker {
             checkpoint,
             tool_gate,
             exchange_id: interaction.id.clone(),
-            parked: None,
+            waiting: None,
             last_turn_input: None,
             checklist: interaction
                 .checklist
@@ -7409,7 +7408,7 @@ impl HarnessBroker {
             checkpoint: None,
             tool_gate: None,
             exchange_id: interaction.id.clone(),
-            parked: None,
+            waiting: None,
             last_turn_input: None,
             checklist: interaction
                 .checklist
@@ -7745,7 +7744,7 @@ impl HarnessBroker {
             .exchange_runtime
             .take()
             .expect("runtime validated above");
-        runtime.parked.take();
+        runtime.waiting.take();
         Ok(OwnedForegroundTransaction {
             scope,
             pending_message_ids,
@@ -7859,6 +7858,9 @@ impl HarnessBroker {
             );
             transaction.state.pending_message_ids =
                 transaction.engine.pending_message_ids(scope)?;
+            if let Some(runtime) = transaction.state.runtime.as_mut() {
+                runtime.last_turn_input = Some((scope.clone(), transaction.request.input.clone()));
+            }
             transaction.state.scope = scope.clone();
         }
         let retraction_boundary = match &observation {
@@ -9780,42 +9782,6 @@ impl HarnessBroker {
         }))
     }
 
-    /// Publish actual Harness child-wait transitions under their admitted parent turn.
-    fn publish_child_wait(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        event: ChildWaitEvent,
-    ) -> Result<PendingProviderDelivery> {
-        let scope = transaction.state.scope.clone();
-        let observation = HarnessEvent::Host {
-            scope: scope.clone().into(),
-            event: HostEvent::ChildWait {
-                thread_id: scope.owner().thread_id(),
-                turn_id: scope.turn_id()?,
-                event,
-            },
-        };
-        self.trace.record(
-            &self.session.id,
-            "host.child_wait",
-            serde_json::to_value(&observation)?,
-        );
-        let runtime = transaction
-            .state
-            .runtime
-            .as_mut()
-            .context("child wait has no retained parent runtime")?;
-        let effects = self.apply_provider_event(
-            runtime,
-            &mut transaction.state.interaction,
-            observation,
-            &mut Vec::new(),
-            None,
-            &[],
-        )?;
-        self.prepare_provider_delivery(effects)
-    }
-
     /// Apply a parent wait transition and prepare its ordered publication.
     fn apply_parent_boundary(
         &mut self,
@@ -11734,14 +11700,26 @@ impl HarnessBroker {
             interaction,
         );
         let running_children = self.agent_coordinator.visible_active_count();
-        if status == crate::session::state_machine::SessionPhase::Idle
-            && running_children > 0
-            && !interaction
-                .is_some_and(|exchange| exchange.is_finished() && exchange.cancellation_requested)
+        let waiting = if matches!(
+            status,
+            crate::session::state_machine::SessionPhase::Idle
+                | crate::session::state_machine::SessionPhase::Paused { .. }
+        ) && let Some(exchange) =
+            interaction.filter(|exchange| exchange.is_waiting() && !exchange.cancellation_requested)
         {
-            status = crate::session::state_machine::SessionPhase::WaitingForAgent {
-                agent_count: running_children,
-            };
+            self.exchange_has_outstanding_deliverables(&exchange.id)?
+        } else {
+            false
+        };
+        if waiting
+            || (status == crate::session::state_machine::SessionPhase::Idle
+                && running_children > 0
+                && !interaction.is_some_and(|exchange| {
+                    exchange.is_finished() && exchange.cancellation_requested
+                }))
+        {
+            status =
+                crate::session::state_machine::SessionPhase::working_between_turns(interaction);
         }
         if let Some(task) = &runtime.active_task {
             match &task.workflow {
@@ -11873,7 +11851,7 @@ impl HarnessBroker {
             return Ok((interaction, false, Vec::new(), Vec::new()));
         }
         anyhow::ensure!(
-            !self.exchange_waits_for_check_results()?,
+            !self.exchange_waits_for_deliverables()?,
             "the current exchange is waiting for check results"
         );
         // The resident exchange and committed predecessor exclude rolled-back history.
@@ -12904,7 +12882,7 @@ impl HarnessBroker {
                 if let Some(parked) = self
                     .exchange_runtime
                     .as_mut()
-                    .and_then(|runtime| runtime.parked.as_deref_mut())
+                    .and_then(|runtime| runtime.waiting.as_deref_mut())
                     .filter(|exchange| exchange.id == exchange_id)
                 {
                     Self::apply_durable_input_acceptance(
@@ -13003,14 +12981,14 @@ impl HarnessBroker {
             && self
                 .exchange_runtime
                 .as_ref()
-                .and_then(|runtime| runtime.parked.as_ref())
+                .and_then(|runtime| runtime.waiting.as_ref())
                 .is_some_and(|exchange| exchange.has_invocation(invocation))
         {
             let mut runtime = self
                 .exchange_runtime
                 .take()
                 .expect("checked parked runtime");
-            let mut exchange = runtime.parked.take().expect("checked parked exchange");
+            let mut exchange = runtime.waiting.take().expect("checked parked exchange");
             let mut events = Vec::new();
             let applied = self.apply_provider_event(
                 &mut runtime,
@@ -13020,7 +12998,7 @@ impl HarnessBroker {
                 None,
                 &[],
             );
-            runtime.parked = Some(exchange);
+            runtime.waiting = Some(exchange);
             self.exchange_runtime = Some(runtime);
             events.extend(self.prepare_provider_delivery(applied?)?.events);
             return Ok(events);

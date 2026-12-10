@@ -100,7 +100,19 @@ pub enum PausedWait {
 }
 
 impl SessionPhase {
-    /// Pause the task this phase belongs to, keeping a plan review that waits for the user.
+    /// Keep the exchange working while its background owners can still deliver results.
+    pub(crate) fn working_between_turns(exchange: Option<&Exchange>) -> Self {
+        Self::Working {
+            started_at_ms: None,
+            duration_ms: exchange.map_or(0, Exchange::duration_ms),
+            activity: WorkflowActivity::Working,
+            reasoning_summary: None,
+            running_tool: None,
+            execution: None,
+        }
+    }
+
+/// Pause the task this phase belongs to, keeping a plan review that waits for the user.
     ///
     /// Only a phase in which nothing runs yields. A turn still stopping keeps that phase,
     /// because its pause has not taken effect and showing Paused first would flash before

@@ -20,7 +20,7 @@ pub(crate) struct ForegroundFinalization {
     checks: Option<check_admission::AutomaticCheckTransaction>,
     closing_checkpoint: Option<checkpoint_settlement::FinalCheckpointResult>,
     closing_outcome: Option<crate::exchange::ExchangeOutcome>,
-    waiting_for_check_results: bool,
+    waiting_for_deliverables: bool,
     check_result: Option<(Value, Vec<SessionEvent>)>,
     auto_compaction_job: Option<compaction::CompactionJob>,
     pub(crate) prepared_response: Option<Response>,
@@ -203,7 +203,7 @@ impl ForegroundFinalization {
             checks: None,
             closing_checkpoint: None,
             closing_outcome: None,
-            waiting_for_check_results: false,
+            waiting_for_deliverables: false,
             check_result: None,
             auto_compaction_job: None,
             prepared_response: None,
@@ -272,19 +272,17 @@ impl ForegroundFinalization {
             return Ok(ForegroundAction::Wait);
         }
         if exchange.state() == ExchangeState::Running
-            && outcome != crate::exchange::ExchangeOutcome::Cancelled
-            && !broker
-                .check_runner
-                .pending_exchange_checks(exchange)?
-                .is_empty()
+            && outcome == crate::exchange::ExchangeOutcome::Complete
+            && self.collection.is_none()
+            && broker.exchange_has_outstanding_deliverables(&exchange.id)?
         {
-            // Release this native turn while the same exchange still owns check delivery.
+            // The open exchange owns delivery while the completed turn releases execution.
             let patch = broker.present_clock_stop(exchange)?;
             if !patch.is_empty() {
                 self.events
                     .push(broker.event("document_changed", patch.notification())?);
             }
-            self.waiting_for_check_results = true;
+            self.waiting_for_deliverables = true;
             self.phase = FinalizationPhase::Checks;
             return Ok(ForegroundAction::Wait);
         }
@@ -523,7 +521,7 @@ impl ForegroundFinalization {
         self.checks = None;
         self.closing_checkpoint = None;
         self.closing_outcome = None;
-        self.waiting_for_check_results = false;
+        self.waiting_for_deliverables = false;
         self.check_result = None;
         self.auto_compaction_job = None;
         self.prepared_response = None;
@@ -1415,12 +1413,12 @@ impl HarnessBroker {
                     .take()
                     .context("settled response is missing")?;
                 if transaction.state.interaction.awaiting_input()
-                    || finalization.waiting_for_check_results
+                    || finalization.waiting_for_deliverables
                     || (finalization.collection == Some(ForegroundCollection::Restart)
-                        && transaction.state.interaction.is_parked())
+                        && transaction.state.interaction.is_waiting())
                 {
                     if let Some(runtime) = transaction.state.runtime.as_mut() {
-                        runtime.parked = Some(Box::new((*transaction.state.interaction).clone()));
+                        runtime.waiting = Some(Box::new((*transaction.state.interaction).clone()));
                     }
                     self.exchange_runtime = transaction.state.runtime.take();
                 } else {
@@ -1671,7 +1669,7 @@ impl HarnessBroker {
             )?);
             finalization.exchange_event_staged = true;
         }
-        if finalization.waiting_for_check_results {
+        if finalization.waiting_for_deliverables {
             return self.prepare_final_response(
                 finalization,
                 admission.request.id,

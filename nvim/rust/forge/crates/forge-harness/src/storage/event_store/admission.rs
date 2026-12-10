@@ -225,6 +225,7 @@ fn allocate_scope(
 ) -> Result<InvocationScope> {
     let owner = request.owner()?;
     let mut input = AdmittedTurnInput::new(request.input.clone());
+    input.bind_service_tier(request.service_tier);
     if let Some(prompt_id) = prompt_id.or_else(|| request.input.authored_prompt_id()) {
         input.bind_prompt(prompt_id);
     }

@@ -894,12 +894,23 @@ pub(crate) enum CommandFailure {
     /// Retained attachments could not be validated before committing an edit.
     #[error("a retained input attachment is unavailable")]
     AttachmentUnavailable,
-    /// A legacy receipt records rejection without a machine-readable category.
-    #[error("the stored input operation was rejected by an earlier runtime")]
-    LegacyInputRejected,
-    /// A prerequisite failed without a supported domain recovery category.
-    #[error("the command prerequisite could not be completed")]
-    PrerequisiteFailed,
+    /// An owner operation rejected its state change after admission.
+    #[error("{operation} failed while applying the operation: {reason}")]
+    OperationRejected { operation: String, reason: String },
+    /// The original turn settled but Forge could not prepare the replacement.
+    #[error("The original turn settled. The steer was not sent: {0}")]
+    SteeringReplacementFailed(String),
+    /// The replacement could have received the steer but did not confirm it.
+    #[error(
+        "The original turn settled. The provider did not confirm whether the replacement accepted the steer."
+    )]
+    SteeringAcceptanceUnconfirmed,
+    /// A queued task could not complete its dispatch.
+    #[error("Queued task failed: {0}")]
+    QueuedTaskFailed(String),
+    /// Provider dispatch could not start because Forge could not record the submission.
+    #[error("The input was not sent because its submission could not be recorded")]
+    SubmissionReceiptFailed,
     /// Another writer held a state database past the command's deadline, and the write that
     /// would have committed its outcome rolled back.
     #[error("the session's state database stayed busy, so the change was not saved; retry it")]
@@ -963,8 +974,11 @@ impl CommandFailure {
             Self::Input(_) => "input_rejected",
             Self::Interrupted => "command_interrupted",
             Self::AttachmentUnavailable => "input_attachment_unavailable",
-            Self::LegacyInputRejected => "legacy_input_rejected",
-            Self::PrerequisiteFailed => "command_prerequisite_failed",
+            Self::OperationRejected { .. } => "command_operation_rejected",
+            Self::SteeringReplacementFailed(_) => "steering_replacement_failed",
+            Self::SteeringAcceptanceUnconfirmed => "steering_acceptance_unconfirmed",
+            Self::QueuedTaskFailed(_) => "queued_task_failed",
+            Self::SubmissionReceiptFailed => "input_submission_receipt_failed",
             Self::StorageBusy => "command_storage_busy",
             Self::OwnerStopping => "command_owner_stopping",
             Self::OwnerUnavailable(_) => "session_unavailable",

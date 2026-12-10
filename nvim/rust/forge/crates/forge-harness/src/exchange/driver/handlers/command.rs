@@ -562,6 +562,13 @@ impl ExchangeDriver {
                     }
                 }
                 let id = run.command.record.request.id.clone();
+                let preparing_steering_replacement = run.preparing_steering_replacement()
+                    && matches!(&event, crate::exchange::native_command::NativeCommandEvent::Ready);
+                let stage = if preparing_steering_replacement {
+                    "preparing_steering_replacement"
+                } else {
+                    event.name()
+                };
                 trace.record(session_id, "exchange.command.event", serde_json::json!({
                         "command_id":id.as_str(),"sequence":run.command.record.sequence,"event":event.name(),"update_step":step,"compaction_id":run.compaction_id().map(|id| id.as_str()),
                     }));
@@ -671,8 +678,9 @@ impl ExchangeDriver {
                         );
                     }
                     Err(error) => {
+                        let steering_unsent = matches!(&error, OperationFailure::SteeringUnsent(_));
                         trace.record(session_id, "exchange.configuration.effect_failed", serde_json::json!({
-                                "command_id":id.as_str(),"code":error.code(),"storage_cause":error.storage_cause(),"reason":error.diagnostic(),"update_step":step,
+                                "command_id":id.as_str(),"stage":stage,"code":error.code(),"storage_cause":error.storage_cause(),"error":format!("{error:#}"),"update_step":step,
                             }));
                         if let OperationFailure::Validation(error) = error {
                             if error
@@ -814,6 +822,13 @@ impl ExchangeDriver {
                                         step,
                                     )
                                 }
+                                OperationFailure::SteeringAcceptanceUnconfirmed => self.commands.finish(
+                                    queued,
+                                    Err(CommandFailure::SteeringAcceptanceUnconfirmed),
+                                    trace,
+                                    session_id,
+                                    step,
+                                ),
                                 OperationFailure::DispatchLost => self.commands.finish(
                                     queued,
                                     Err(CommandFailure::DispatchLost),
@@ -821,7 +836,23 @@ impl ExchangeDriver {
                                     session_id,
                                     step,
                                 ),
-                                failure @ (OperationFailure::Domain(_)
+                                OperationFailure::SteeringUnsent(error) | OperationFailure::Domain(error)
+                                    if (steering_unsent || preparing_steering_replacement)
+                                        && !crate::exchange::failure::storage_failure(&error) =>
+                                {
+                                    self.failed_steering_exchange = queued.stop_target.as_ref()
+                                        .and_then(|target| target.invocation.as_ref())
+                                        .map(|scope| scope.exchange_id.clone());
+                                    self.failed_parking_reason = Some("The original turn settled, but the steer was not sent.");
+                                    self.commands.finish(
+                                        queued,
+                                        Err(CommandFailure::SteeringReplacementFailed(format!("{error:#}"))),
+                                        trace,
+                                        session_id,
+                                        step,
+                                    );
+                                }
+                                failure @ (OperationFailure::Domain(_) | OperationFailure::SteeringUnsent(_)
                                 | OperationFailure::Transition(
                                     TransitionFailure::Domain(_),
                                 )
@@ -858,7 +889,8 @@ impl ExchangeDriver {
         let DriverEnv {
             trace, session_id, ..
         } = env;
-        match failure.into_stopped_command() {
+        let operation = queued.record.request.command.name();
+        match failure.into_stopped_command(operation) {
             crate::exchange::failure::StoppedCommand::Failed(failure) => {
                 self.commands
                     .finish(queued, Err(failure), trace, session_id, step)

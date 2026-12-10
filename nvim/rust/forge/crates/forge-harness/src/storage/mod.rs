@@ -444,7 +444,7 @@ impl SqliteStore {
         transfer: crate::input::SteeringTransfer<'_>,
     ) -> Result<()> {
         anyhow::ensure!(
-            exchange.is_parked(),
+            exchange.is_waiting(),
             "steering transfer lost its parked exchange"
         );
         { self.transfer_event_exchange_inputs(exchange, transfer) }

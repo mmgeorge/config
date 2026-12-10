@@ -930,7 +930,12 @@ async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Resu
 }
 
 #[tokio::test]
-async fn steering_interrupt_discards_drafts_when_replacement_fails_before_start() -> Result<()> {
+async fn steering_interrupt_retains_drafts_when_replacement_fails_before_dispatch() -> Result<()> {
+    steering_interrupt_during_collection(ReplacementStart::Rejected).await
+}
+
+#[tokio::test]
+async fn steering_interrupt_does_not_resend_after_replacement_handoff() -> Result<()> {
     steering_interrupt_during_collection(ReplacementStart::Failed).await
 }
 
@@ -943,6 +948,7 @@ async fn active_stop_retires_steers_when_the_replacement_crossed_handoff() -> Re
 enum ReplacementStart {
     Success,
     Failed,
+    Rejected,
     Stopped,
 }
 
@@ -981,6 +987,8 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     let replacement_gate = start_replacement.clone();
     let finish_replacement = Arc::new(tokio::sync::Semaphore::new(0));
     let replacement_completion = finish_replacement.clone();
+    let before_dispatch = replacement_pending.clone();
+    let pre_dispatch_gate = start_replacement.clone();
     let opened = std::sync::atomic::AtomicBool::new(false);
     let native = EventFixtureProvider::new(
         forge_providers::registry::descriptor(
@@ -1024,6 +1032,20 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
             }
         },
     );
+    if replacement_start == ReplacementStart::Rejected {
+        native.with_pre_dispatch(move |request| {
+            let before_dispatch = before_dispatch.clone();
+            let pre_dispatch_gate = pre_dispatch_gate.clone();
+            async move {
+                if request.input.restarted_steering_ids().next().is_none() {
+                    return Ok(());
+                }
+                let _ = before_dispatch.send(());
+                wait_gate(&pre_dispatch_gate).await?;
+                Err(crate::provider::ProviderError::NotConsumed)
+            }
+        });
+    }
     native.with_steering(|_| async { Err(crate::provider::ProviderError::NotConsumed) });
     let collect_after_interrupt = collect.clone();
     let interrupted = std::sync::atomic::AtomicBool::new(false);
@@ -1224,7 +1246,10 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         return Ok(());
     }
     start_replacement.add_permits(1);
-    if replacement_start == ReplacementStart::Failed {
+    if matches!(
+        replacement_start,
+        ReplacementStart::Failed | ReplacementStart::Rejected
+    ) {
         let (interrupt, queued, later) = tokio::join!(interrupt, queued, later);
         interrupt?;
         queued?;
@@ -1241,12 +1266,27 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         }
         drop(controller.broker.lock().await);
         let snapshot = controller.coordinator.submissions.snapshot()?;
-        assert!(snapshot.messages.iter().all(|message| {
-            !matches!(
-                message.text.as_str(),
-                "before interrupt" | "during interrupt"
-            )
-        }));
+        let retained = snapshot
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message.text.as_str(),
+                    "before interrupt" | "during interrupt"
+                )
+            })
+            .collect::<Vec<_>>();
+        if replacement_start == ReplacementStart::Rejected {
+            assert_eq!(retained.len(), 2, "{retained:?}");
+            assert!(retained.iter().all(|message| {
+                message.delivery() == crate::input::InputDelivery::Failed
+                    && message
+                        .error()
+                        .is_some_and(|error| error.contains("not sent"))
+            }));
+        } else {
+            assert!(retained.is_empty(), "{retained:?}");
+        }
         assert!(
             controller
                 .observer

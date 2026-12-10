@@ -16,6 +16,7 @@ pub(super) struct AdmittedTurnInput {
     input: ProviderInput,
     authored_prompt_id: Option<i64>,
     input_id: Option<String>,
+    requested_service_tier: Option<forge_provider_api::ServiceTier>,
 }
 
 impl AdmittedTurnInput {
@@ -25,12 +26,18 @@ impl AdmittedTurnInput {
             input,
             authored_prompt_id: None,
             input_id: None,
+            requested_service_tier: None,
         }
     }
 
     /// Record the original authored prompt for this send.
     pub(super) fn bind_prompt(&mut self, prompt_id: PromptId) {
         self.authored_prompt_id = Some(prompt_id.get());
+    }
+
+    /// Retain the tier requested at native turn admission.
+    pub(super) fn bind_service_tier(&mut self, tier: forge_provider_api::ServiceTier) {
+        self.requested_service_tier = Some(tier);
     }
 
     /// Get the authored prompt reference for retention and addressed history reads.
@@ -50,7 +57,17 @@ impl AdmittedTurnInput {
 
     /// Encode the exact input selected at admission.
     pub(super) fn serialize(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self.input)?)
+        #[derive(serde::Serialize)]
+        struct StoredInput<'a> {
+            #[serde(flatten)]
+            input: &'a ProviderInput,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            requested_service_tier: Option<forge_provider_api::ServiceTier>,
+        }
+        Ok(serde_json::to_string(&StoredInput {
+            input: &self.input,
+            requested_service_tier: self.requested_service_tier,
+        })?)
     }
 }
 
@@ -102,5 +119,26 @@ fn read(
         input,
         authored_prompt_id,
         input_id,
+        requested_service_tier: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_service_tier_preserves_the_admitted_input_format() -> Result<()> {
+        let input = ProviderInput::from_user_text("Continue");
+        let mut admitted = AdmittedTurnInput::new(input.clone());
+        let previous = admitted.serialize()?;
+        assert_eq!(serde_json::from_str::<ProviderInput>(&previous)?, input);
+
+        admitted.bind_service_tier(forge_provider_api::ServiceTier::Fast);
+        let encoded = admitted.serialize()?;
+        assert_eq!(serde_json::from_str::<ProviderInput>(&encoded)?, input);
+        let row: serde_json::Value = serde_json::from_str(&encoded)?;
+        assert_eq!(row["requested_service_tier"], "fast");
+        Ok(())
+    }
 }

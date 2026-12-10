@@ -322,7 +322,7 @@ impl TaskCommand {
         current: Option<&Task>,
         source_plan: Option<&crate::plan::PlanRecord>,
         previous: Option<&Command>,
-    ) -> Result<Option<Self>, TaskCommandFailure> {
+    ) -> Result<Self, TaskCommandFailure> {
         match action {
             SessionAction::Resume { request } => {
                 if let Some(previous) = previous {
@@ -330,15 +330,15 @@ impl TaskCommand {
                         return Err(TaskCommandFailure::IdentityConflict);
                     };
                     return if prior.matches_request(request) {
-                        Ok(Some(Self::Resume(prior.clone())))
+                        Ok(Self::Resume(prior.clone()))
                     } else {
                         Err(TaskCommandFailure::IdentityConflict)
                     };
                 }
-                return Ok(Some(Self::Resume(TaskResumeRequest::capture(
+                return Ok(Self::Resume(TaskResumeRequest::capture(
                     current.ok_or(TaskCommandFailure::MissingTask)?,
                     request,
-                )?)));
+                )?));
             }
             SessionAction::RequestChanges { review } | SessionAction::CancelPlan { review } => {
                 if let Some(previous) = previous {
@@ -347,25 +347,23 @@ impl TaskCommand {
                             SessionAction::RequestChanges { .. },
                             Command::Task(Self::RequestPlanChanges(prior)),
                         ) if prior.selection().matches_request(review) => {
-                            Ok(Some(Self::RequestPlanChanges(prior.clone())))
+                            Ok(Self::RequestPlanChanges(prior.clone()))
                         }
                         (
                             SessionAction::CancelPlan { .. },
                             Command::Task(Self::CancelPlan(prior)),
                         ) if prior.selection().matches_request(review) => {
-                            Ok(Some(Self::CancelPlan(prior.clone())))
+                            Ok(Self::CancelPlan(prior.clone()))
                         }
                         _ => Err(TaskCommandFailure::IdentityConflict),
                     };
                 }
                 let plan = source_plan.ok_or(TaskCommandFailure::PlanMissing)?;
-                return Ok(Some(
-                    if matches!(action, SessionAction::RequestChanges { .. }) {
+                return Ok(if matches!(action, SessionAction::RequestChanges { .. }) {
                         Self::RequestPlanChanges(PlanChangeRequest::capture(plan, current, review)?)
                     } else {
                         Self::CancelPlan(PlanCancellation::capture(plan, current, review)?)
-                    },
-                ));
+                });
             }
             SessionAction::NewGoal { .. }
             | SessionAction::NewPlan { .. }
@@ -375,8 +373,12 @@ impl TaskCommand {
             | SessionAction::Fork { .. }
             | SessionAction::Replan { .. }
             | SessionAction::Pause
-            | SessionAction::Clear
-            | SessionAction::ReserveContinuation { .. } => {}
+            | SessionAction::Clear => {}
+            SessionAction::ReserveContinuation { .. } => {
+                return Err(TaskCommandFailure::RejectedBecause {
+                    reason: "the continuation command requires its input route".into(),
+                });
+            }
         }
         let intent = match action {
             SessionAction::NewGoal { text } => TaskIntent::StartGoal(NewGoal::new(text.clone())?),
@@ -401,7 +403,7 @@ impl TaskCommand {
             SessionAction::Resume { .. }
             | SessionAction::ReserveContinuation { .. }
             | SessionAction::RequestChanges { .. }
-            | SessionAction::CancelPlan { .. } => return Ok(None),
+            | SessionAction::CancelPlan { .. } => unreachable!("addressed actions resolve above"),
         };
         if let Some(previous) = previous {
             let Command::Task(previous) = previous else {
@@ -409,7 +411,7 @@ impl TaskCommand {
             };
             let matches = intent == previous.replay_intent();
             return if matches {
-                Ok(Some(previous.clone()))
+                Ok(previous.clone())
             } else {
                 Err(TaskCommandFailure::IdentityConflict)
             };
@@ -421,7 +423,7 @@ impl TaskCommand {
             }
             PlanSelection::capture(plan)
         };
-        Ok(Some(match intent {
+        Ok(match intent {
             TaskIntent::StartGoal(goal) => Self::StartGoal(goal),
             TaskIntent::StartPlan(plan) => Self::StartPlan(plan),
             TaskIntent::AttachPlan(id) => Self::AttachPlan(source(&id)?),
@@ -448,7 +450,7 @@ impl TaskCommand {
                 target: TaskSelection::capture(current.ok_or(TaskCommandFailure::MissingTask)?),
                 enabled,
             }),
-        }))
+        })
     }
 }
 

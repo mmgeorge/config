@@ -32,6 +32,7 @@ pub(super) struct NativeCommandRun {
     write_drain: Option<crate::provider::tool_timeout::WriteScopeDrain>,
     work: NativeWork,
     stage: NativeCommandStage,
+    steering_replacement: Option<SteeringReplacement>,
     selected: Option<ExchangeId>,
     /// Execution policy observed when a permission change resolved, before its commit.
     policy_baseline: Option<crate::broker::PolicyBaseline>,
@@ -39,6 +40,11 @@ pub(super) struct NativeCommandRun {
     generation: Option<ProviderGenerationPermit>,
     control: Option<tokio::sync::OwnedSemaphorePermit>,
     deadline: Option<tokio::time::Instant>,
+}
+
+struct SteeringReplacement {
+    submission: std::sync::Arc<crate::provider::submission::Submission>,
+    drafts: Vec<crate::input::InputMessage>,
 }
 
 impl NativeCommandRun {
@@ -209,6 +215,7 @@ impl NativeCommandRun {
             write_drain: None,
             work,
             stage,
+            steering_replacement: None,
             selected: None,
             policy_baseline: None,
             execution: None,
@@ -576,9 +583,34 @@ impl NativeCommandRun {
                 })
             }
             NativeCommandEvent::ReplayAccepted => {
+                if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
+                    return Ok(NativeCommandProgress::Finished(CommandOutcome::Cancelled(
+                        super::command::CancellationOutcome::Stopped,
+                    )));
+                }
                 Ok(self.finish_replay(InvocationDisposition::COMMITTED))
             }
             NativeCommandEvent::ReplayFailed => {
+                if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
+                    if let Some(replacement) = self.steering_replacement.take()
+                        && let Ok(record) = replacement.submission.record()
+                        && matches!(
+                            record.delivery,
+                            crate::provider::submission::SendAttemptState::Prepared
+                                | crate::provider::submission::SendAttemptState::Cancelled
+                        )
+                    {
+                        let cause = record.error.unwrap_or_else(|| {
+                            "the replacement ended before provider dispatch".into()
+                        });
+                        return self.steering_preparation_failed(
+                            services,
+                            &replacement.drafts,
+                            anyhow::anyhow!(cause),
+                        );
+                    }
+                    return Err(OperationFailure::SteeringAcceptanceUnconfirmed);
+                }
                 Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED))
             }
             NativeCommandEvent::Ready => {
@@ -596,6 +628,14 @@ impl NativeCommandRun {
                 let stage = std::mem::replace(&mut self.stage, NativeCommandStage::Consumed);
                 match stage {
                     NativeCommandStage::PreparingReplacement { prompt } => {
+                        let drafts = if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
+                            services.input.snapshot().map_err(OperationFailure::Domain)?
+                                .messages.into_iter()
+                                .filter(crate::input::InputMessage::is_pending_steering)
+                                .collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        };
                         let selected = if matches!(self.work, NativeWork::SteeringInterrupt { .. })
                         {
                             self.command
@@ -609,6 +649,9 @@ impl NativeCommandRun {
                         let eligible =
                             match selected.map(|selected| broker.owner_resume_selected(selected)) {
                                 Some(Ok(eligible)) => eligible,
+                                Some(Err(error)) if matches!(self.work, NativeWork::SteeringInterrupt { .. }) => {
+                                    return self.steering_preparation_failed(services, &drafts, error);
+                                }
                                 Some(Err(error)) => {
                                     return self.replacement_failed(broker, services, error);
                                 }
@@ -631,29 +674,24 @@ impl NativeCommandRun {
                                     .as_ref()
                                     .and_then(|target| target.invocation.as_ref())
                                     .expect("collected steering has a scope");
-                                let queued = services
-                                    .input
-                                    .snapshot()
-                                    .map_err(OperationFailure::Domain)?;
                                 let mut seen: std::collections::HashSet<_> =
                                     inputs.iter().map(|id| id.as_str().to_owned()).collect();
-                                for message in queued.messages {
-                                    if message.is_pending_steering()
-                                        && seen.insert(message.id.clone())
-                                    {
-                                        inputs.push(InputId::new(message.id).map_err(|error| {
+                                for message in &drafts {
+                                    if seen.insert(message.id.clone()) {
+                                        inputs.push(InputId::new(message.id.clone()).map_err(|error| {
                                             OperationFailure::Domain(error.into())
                                         })?);
                                     }
                                 }
-                                events = broker
-                                    .adopt_restart_steering(
-                                        scope,
-                                        &services.input,
-                                        &self.command.record.request.id,
-                                        inputs,
-                                    )
-                                    .map_err(OperationFailure::Domain)?;
+                                events = match broker.adopt_restart_steering(
+                                    scope,
+                                    &services.input,
+                                    &self.command.record.request.id,
+                                    inputs,
+                                ) {
+                                    Ok(events) => events,
+                                    Err(error) => return self.steering_preparation_failed(services, &drafts, error),
+                                };
                                 Some(inputs.as_slice())
                             } else {
                                 None
@@ -667,16 +705,35 @@ impl NativeCommandRun {
                         );
                         let transaction = match transaction {
                             Ok(Some(transaction)) => transaction,
+                            Ok(None) if steering.is_some() => {
+                                return self.steering_preparation_failed(
+                                    services,
+                                    &drafts,
+                                    anyhow::anyhow!("the selected exchange could not start its replacement"),
+                                );
+                            }
                             Ok(None) => {
                                 return Ok(self.finish_replay(InvocationDisposition::COMMITTED));
+                            }
+                            Err(error) if steering.is_some() => {
+                                return self.steering_preparation_failed(services, &drafts, error);
                             }
                             Err(error) => return self.replacement_failed(broker, services, error),
                         };
                         let work = uuid::Uuid::new_v4();
-                        self.stage = if self.settings_committed_before_replacement() {
-                            let acceptance = transaction
-                                .prepared_acceptance()
+                        self.stage = if self.settings_committed_before_replacement()
+                            || matches!(self.work, NativeWork::SteeringInterrupt { .. })
+                        {
+                            let submission = transaction
+                                .prepared_submission()
                                 .expect("prepared replacement retains input");
+                            let acceptance = submission.acceptance();
+                            if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
+                                self.steering_replacement = Some(SteeringReplacement {
+                                    submission: submission.clone(),
+                                    drafts,
+                                });
+                            }
                             NativeCommandStage::AwaitingReplay { work, acceptance }
                         } else {
                             NativeCommandStage::Scheduled { work }
@@ -762,6 +819,23 @@ impl NativeCommandRun {
     /// Identify commands whose settings have committed before the replacement is scheduled.
     fn settings_committed_before_replacement(&self) -> bool {
         matches!(self.work, NativeWork::Settings(_)) || self.write_scope_change
+    }
+
+    /// Return drafts that could not have reached either invocation to the explicit input queue.
+    fn steering_preparation_failed(
+        &self,
+        services: &OwnerServices,
+        unsent: &[crate::input::InputMessage],
+        error: anyhow::Error,
+    ) -> Result<NativeCommandProgress, OperationFailure> {
+        if !super::failure::storage_failure(&error) {
+            services
+                .input
+                .restore_unsent_steering(unsent, &format!("{error:#}"))
+                .map_err(OperationFailure::Domain)?;
+            return Err(OperationFailure::SteeringUnsent(error));
+        }
+        Err(OperationFailure::Domain(error))
     }
 
     /// Keep a restart failure separate from the settings already committed.

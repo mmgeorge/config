@@ -392,7 +392,7 @@ impl TimelineStream {
         // Trailing derived rows can move when the newly committed source changes their anchor.
         if exchange.source_node_count() != source_start
             || projected_tail.map(ExchangeNode::id) != committed_tail.map(ExchangeNode::id)
-            || !exchange.is_parked()
+            || !exchange.is_waiting()
             || exchange
                 .turn
                 .last()

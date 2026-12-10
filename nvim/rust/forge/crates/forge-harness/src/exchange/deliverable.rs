@@ -5,7 +5,7 @@ use forge_provider_api::InvocationScope;
 
 /// Avoid repeating a deferral trace until the delivery barrier changes.
 #[derive(Default)]
-pub(super) struct CheckResults {
+pub(super) struct Deliverables {
     deferred: Option<(String, DeliveryDeferral)>,
 }
 
@@ -24,7 +24,7 @@ pub(super) enum DeliveryDeferral {
     OtherExchange,
 }
 
-impl CheckResults {
+impl Deliverables {
     /// Log a changed delivery barrier once instead of once per owner iteration.
     pub(super) fn defer(
         &mut self,
@@ -34,14 +34,8 @@ impl CheckResults {
     ) {
         let observation = (message.id.clone(), reason);
         if self.deferred.as_ref() != Some(&observation) {
-            if let InputPurpose::CheckResult {
-                exchange_id,
-                run_id,
-            } = &message.purpose
-            {
-                tracing::info!(target: "forge::harness", event_name = "check_result.deferred", session_id = session,
-                    exchange_id, run_id, input_id = message.id, deferral = ?reason, "Check result delivery deferred");
-            }
+            tracing::info!(target: "forge::harness", event_name = "deliverable.deferred", session_id = session,
+                exchange_id = message.purpose.deliverable_exchange(), input_id = message.id, deferral = ?reason, "Deliverable dispatch deferred");
             self.deferred = Some(observation);
         }
     }
@@ -54,39 +48,43 @@ impl CheckResults {
         route: crate::input::InputRoute,
     ) {
         self.deferred = None;
-        if let InputPurpose::CheckResult {
-            exchange_id,
-            run_id,
-        } = &message.purpose
-        {
-            tracing::info!(target: "forge::harness", event_name = "check_result.dispatched", session_id = session,
-                exchange_id, run_id, input_id = message.id, ?route, "Dispatching check result");
-        }
+        tracing::info!(target: "forge::harness", event_name = "deliverable.dispatched", session_id = session,
+            exchange_id = message.purpose.deliverable_exchange(), input_id = message.id, ?route, "Dispatching deliverable");
     }
 }
 
-/// Select an owed check result only for the exchange still resident in this owner.
+/// Select an owed deliverable only for the exchange still resident in this owner.
 pub(super) fn pending(
     services: &OwnerServices,
     exchange_id: &str,
     active: Option<&InvocationScope>,
     in_flight: impl Fn(&str) -> bool,
 ) -> Result<Option<InputMessage>> {
-    for (message, run_id) in services.pending.pending_check_results(exchange_id) {
-        if in_flight(&message.id)
+    for message in services.pending.snapshot() {
+        let payload = message.decode()?;
+        if payload.deliverable_exchange() != Some(exchange_id)
+            || in_flight(&message.id)
             || !super::question_input::pending_delivery_ready(services, &message.id, active)?
         {
             continue;
         }
-        let (input, _) = message.decode()?.into_input_and_source()?;
+        let (input, _) = payload.into_input_and_source()?;
+        let purpose = match input.turn().kind() {
+            forge_provider_api::forge::TurnKind::CheckResult { result } => {
+                InputPurpose::CheckResult {
+                    exchange_id: exchange_id.to_owned(),
+                    run_id: result.run_id.clone(),
+                }
+            }
+            _ => InputPurpose::ChildResults {
+                exchange_id: exchange_id.to_owned(),
+            },
+        };
         return Ok(Some(
             InputMessage::queued(InputDraft {
                 id: message.id.clone(),
                 text: input.turn().label(),
-                purpose: InputPurpose::CheckResult {
-                    exchange_id: exchange_id.to_owned(),
-                    run_id,
-                },
+                purpose,
                 attachments: Vec::new(),
                 config: None,
                 intent: InputIntent::Auto,

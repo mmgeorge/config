@@ -3075,3 +3075,48 @@ async fn input_retry_reuses_the_prompt_id_with_a_fresh_attempt() -> Result<()> {
     reader.await??;
     Ok(())
 }
+
+/// Submit through the session owner and wait for its exchange, including deliverables, to settle.
+pub(crate) async fn settle_fixture_prompt(broker: HarnessBroker, text: &str) -> Result<()> {
+    use crate::input::{
+        InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
+    };
+
+    let session_id = broker.observer().session_id().to_owned();
+    let controller = SessionController::new(broker).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    controller.attach_input(&sink).await?;
+    let drain =
+        tokio::spawn(
+            async move { while output.recv().await.is_ok_and(|message| message.is_some()) {} },
+        );
+    controller.coordinator.submissions.apply(InputOperation {
+        id: "fixture-submit".into(),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Submit {
+            message: Box::new(InputMessage::queued(InputDraft {
+                id: "fixture-prompt".into(),
+                purpose: InputPurpose::User,
+                text: text.into(),
+                attachments: Vec::new(),
+                config: None,
+                intent: InputIntent::Auto,
+            })),
+        },
+    })?;
+    let history = SqliteStore::read_only(&controller.data_root)?;
+    loop {
+        if history
+            .list_exchange(&session_id)?
+            .first()
+            .is_some_and(|exchange| exchange.is_finished())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let result = controller.finish_exchange_owner().await;
+    drain.abort();
+    result
+}

@@ -911,14 +911,18 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
         method: "session.turn.cancel".into(),
         params: json!({"operation_id":"opening-stop", "restore_prompt_if_no_output":true}),
     };
-    super::super::cancellation::apply(&fixture.controller, &request, &sink).await?;
-    let response = loop {
-        let frame = frames.recv().await?.context("Stop response missing")?;
-        let value: serde_json::Value = serde_json::from_slice(frame.bytes())?;
-        if value["id"] == 802 {
-            break value;
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        super::super::cancellation::apply(&fixture.controller, &request, &sink).await?;
+        loop {
+            let frame = frames.recv().await?.context("Stop response missing")?;
+            let value: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+            if value["id"] == 802 {
+                break Ok::<_, anyhow::Error>(value);
+            }
         }
-    };
+    })
+    .await
+    .context("the owner did not acknowledge the stopped opening")??;
     assert!(response["error"].is_null(), "{response}");
     let exchange = fixture
         .exchanges()?
@@ -934,6 +938,15 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
         assert!(exchange.input_node("opening-steer").is_some());
     }
     assert!(response["result"]["restored_drafts"].is_null());
+    // Stop acknowledges before native collection. Let collection release execution before
+    // asking the fixture to retire the provider generation.
+    let permit = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.controller.coordinator.execution.acquire(),
+    )
+    .await
+    .context("the interrupted provider did not release execution")??;
+    drop(permit);
     fixture.finish().await
 }
 
@@ -1103,7 +1116,7 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
                     .into_iter()
                     .next()
                     .context("the stopped exchange disappeared")?;
-                if exchange.collection.is_none() && !exchange.is_parked() {
+                if exchange.collection.is_none() && !exchange.is_waiting() {
                     break Ok::<_, anyhow::Error>(exchange);
                 }
                 changed.await;
@@ -1463,14 +1476,14 @@ impl MockOwnerFixture {
         Ok(())
     }
 
-    /// Delegate one child, then wait until the parent's own turn has finished and parked for it.
-    async fn park_parent_for_child(&mut self) -> Result<()> {
+    /// Delegate one child, then wait until the parent's turn has settled and released execution.
+    async fn wait_until_parent_releases_turn(&mut self) -> Result<()> {
         use crate::provider::mock_response::MockResponseCommand;
         use forge_provider_api::testing::{
             TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
             TestPromptTerminal,
         };
-        // Retain an exclusive repository operation while the parent parks for its child.
+        // Retain an exclusive repository operation while the child awaits launch.
         self.reservation = Some(crate::repository_access::RepositoryReservation::acquire(
             &self.controller.data_root,
             self.root.path(),
@@ -1507,12 +1520,11 @@ impl MockOwnerFixture {
                     exchange_summary(exchange)
                 );
             }
-            // The owner publishes this wait while retaining the foreground transaction.
             if let Some(exchange) = exchanges.first()
                 && self.controller.agent_coordinator.active_count() == 1
             {
-                let wait = self.controller.broker.lock().await.snapshot()?.active_wait;
-                if wait.is_some_and(|wait| wait.exchange_id == exchange.id && wait.agent_count == 1)
+                if self.controller.broker.lock().await.waiting_exchange_id()
+                    == Some(exchange.id.as_str())
                 {
                     return Ok(());
                 }
@@ -2396,7 +2408,7 @@ async fn cancel_while_the_parent_waits_for_children_settles_cancelled() -> Resul
     };
 
     let mut fixture = MockOwnerFixture::start("wait-cancel").await?;
-    fixture.park_parent_for_child().await?;
+    fixture.wait_until_parent_releases_turn().await?;
     let parent_id = fixture
         .exchanges()?
         .first()
@@ -2477,7 +2489,7 @@ async fn cancel_while_the_parent_waits_for_children_settles_cancelled() -> Resul
 #[tokio::test]
 async fn agent_tools_off_while_a_child_runs_keeps_the_exchange_running() -> Result<()> {
     let mut fixture = MockOwnerFixture::start("tools-off").await?;
-    fixture.park_parent_for_child().await?;
+    fixture.wait_until_parent_releases_turn().await?;
     let command = super::super::native_settings::decode_command(&Request {
         id: 1,
         method: "session.configure".into(),
@@ -2519,7 +2531,7 @@ async fn agent_tools_off_while_a_child_runs_keeps_the_exchange_running() -> Resu
 #[tokio::test]
 async fn reasoning_change_while_the_parent_waits_for_children_restarts_the_turn() -> Result<()> {
     let mut fixture = MockOwnerFixture::start("wait-configure").await?;
-    fixture.park_parent_for_child().await?;
+    fixture.wait_until_parent_releases_turn().await?;
     let command = super::super::native_settings::decode_command(&Request {
         id: 1,
         method: "session.configure".into(),
@@ -2630,7 +2642,7 @@ async fn editor_exit_during_a_running_turn_reopens_cancelled() -> Result<()> {
 #[tokio::test]
 async fn editor_exit_while_the_parent_waits_for_children_reopens_cancelled() -> Result<()> {
     let mut fixture = MockOwnerFixture::start("exit-waiting").await?;
-    fixture.park_parent_for_child().await?;
+    fixture.wait_until_parent_releases_turn().await?;
     let exchanges = fixture.exit_and_reopen().await?;
     ensure!(
         exchanges[0].state() == crate::exchange::ExchangeState::Cancelled,

@@ -5,6 +5,7 @@ use super::services::OwnerServices;
 use super::command::{Command, CommandFailure, InputCommand};
 use super::queue::QueuedCommand;
 use crate::input::InputUpdate;
+use std::collections::HashSet;
 
 /// Hold a command's active stage and resolver ownership in the persistent driver.
 pub(super) struct InputCommandRun {
@@ -63,7 +64,7 @@ impl InputCommandRun {
             | InputCommand::CommitEdit(_)
             | InputCommand::CancelEdit(_)
             | InputCommand::ReleaseInput(_)
-            | InputCommand::Remove(_) => InputStage::Ready(Ok(PreparedInput)),
+            | InputCommand::Remove(_) => InputStage::Ready(Ok(PreparedInput::default())),
         };
         Self { command, stage }
     }
@@ -81,7 +82,15 @@ impl InputCommandRun {
             }
             InputStage::Waiting(task) => task
                 .await
-                .unwrap_or(Err(CommandFailure::PrerequisiteFailed)),
+                .unwrap_or_else(|error| {
+                    Ok(PreparedInput {
+                        omit_attachments: true,
+                        warnings: vec![format!(
+                            "Attachments not attached because preparation did not finish: {error}"
+                        )],
+                        ..PreparedInput::default()
+                    })
+                }),
             InputStage::Consumed => std::future::pending().await,
         };
         self.stage = InputStage::Consumed;
@@ -96,36 +105,78 @@ enum InputStage {
 }
 
 /// Carry preparation evidence without giving a worker input/exchange mutation authority.
-pub(super) struct PreparedInput;
+#[derive(Default)]
+pub(super) struct PreparedInput {
+    unavailable: HashSet<crate::attachment::AttachmentSelection>,
+    omit_attachments: bool,
+    pub(super) warnings: Vec<String>,
+}
+
+impl PreparedInput {
+    fn retain_available(&self, attachments: &mut Vec<crate::attachment::AttachmentSelection>) {
+        if self.omit_attachments {
+            attachments.clear();
+        } else {
+            attachments.retain(|path| !self.unavailable.contains(path));
+        }
+    }
+}
 
 /// Validate the retained attachment sources without applying input or lifecycle changes.
 fn prepare_attachments(
     workspace: std::path::PathBuf,
     drafts: Vec<Vec<crate::attachment::AttachmentSelection>>,
 ) -> InputStage {
-    InputStage::Waiting(tokio::spawn(async move {
-        for attachments in drafts {
-            crate::attachment::resolve_selections(&workspace, attachments)
-                .map_err(|_| CommandFailure::AttachmentUnavailable)?;
+    InputStage::Waiting(tokio::task::spawn_blocking(move || {
+        let mut prepared = PreparedInput::default();
+        let mut checked = HashSet::new();
+        for path in drafts.into_iter().flatten() {
+            if !checked.insert(path.clone()) {
+                continue;
+            }
+            let result = crate::attachment::InputAttachment::select(&workspace, &path).and_then(
+                |attachment| {
+                    attachment
+                        .prepare(forge_provider_api::input::ImageAttachmentDelivery::SourcePath)
+                },
+            );
+            if let Err(error) = result {
+                prepared
+                    .warnings
+                    .push(format!("{} not attached: {error:#}", path.display()));
+                prepared.unavailable.insert(path);
+            }
         }
-        Ok(PreparedInput)
+        Ok(prepared)
     }))
 }
 
 /// Revalidate preparation and commit input mutation in the owning update step.
 pub(super) fn apply_input(
     run: &InputCommandRun,
-    _prepared: PreparedInput,
+    prepared: &PreparedInput,
     services: &OwnerServices,
 ) -> Result<InputUpdate, InputCommandFailure> {
     let policy = services
         .input
         .snapshot()
         .map_err(InputCommandFailure::Domain)?;
-    let mut operation = run
-        .command
-        .record
-        .request
+    let mut request = run.command.record.request.clone();
+    match &mut request.command {
+        Command::Input(InputCommand::Submit(input)) => {
+            prepared.retain_available(&mut input.attachments);
+            if let Some(authored) = &mut input.authored {
+                prepared.retain_available(&mut authored.attachments);
+            }
+        }
+        Command::Input(InputCommand::CommitEdit(edit)) => {
+            for draft in &mut edit.edits {
+                prepared.retain_available(&mut draft.attachments);
+            }
+        }
+        _ => {}
+    }
+    let mut operation = request
         .input_operation(&policy)
         .map_err(InputCommandFailure::Codec)?;
     let target = match &run.command.record.request.command {

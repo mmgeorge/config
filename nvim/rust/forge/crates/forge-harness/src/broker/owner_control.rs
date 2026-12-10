@@ -18,7 +18,7 @@ pub(crate) struct ExchangeControlView {
     /// Latest normalized invocation selected from the same accepted observation prefix.
     pub(crate) steering_scope: Option<crate::provider::InvocationScope>,
     /// A parked exchange still owns a complete check result that can outlive this process.
-    pub(crate) parked_for_check_results: bool,
+    pub(crate) waiting_for_deliverables: bool,
     /// Committed observation updates awaiting outbound publication.
     pub(crate) events: Vec<SessionEvent>,
 }
@@ -246,20 +246,19 @@ impl HarnessBroker {
     pub(crate) fn owner_control_view(&mut self) -> Result<ExchangeControlView> {
         let events = self.drain_session_events()?;
         let current = self.owner_current_exchange()?;
-        let parked_for_check_results = match &current {
-            Some(exchange) if exchange.is_parked() => !self
-                .check_runner
-                .pending_exchange_checks(exchange)?
-                .is_empty(),
+        let waiting_for_deliverables = match &current {
+            Some(exchange) if exchange.is_waiting() => {
+                self.exchange_has_outstanding_deliverables(&exchange.id)?
+            }
             _ => false,
         };
         Ok(ExchangeControlView {
             steering_scope: current
                 .as_ref()
-                .filter(|_| !parked_for_check_results)
+                .filter(|_| !waiting_for_deliverables)
                 .and_then(|exchange| exchange.turn.last())
                 .map(|turn| turn.provider().scope.clone()),
-            parked_for_check_results,
+            waiting_for_deliverables,
             selection: current.map(|exchange| ExchangeControlSelection {
                 continuation: match exchange.activity() {
                     crate::exchange::ExchangeActivity::Paused
@@ -417,11 +416,11 @@ impl HarnessBroker {
         let parked = self
             .exchange_runtime
             .as_mut()
-            .and_then(|runtime| runtime.parked.as_deref_mut())
+            .and_then(|runtime| runtime.waiting.as_deref_mut())
             .context("missing interrupted exchange")?;
         anyhow::ensure!(
             parked.id == scope.exchange_id.as_str()
-                && parked.is_parked()
+                && parked.is_waiting()
                 && parked
                     .turn
                     .last()
@@ -430,10 +429,13 @@ impl HarnessBroker {
         );
         let source_start = parked.source_node_count();
         let update = queue.transfer_restart_steering(operation.as_str(), parked, inputs)?;
+        if let Some(error) = &update.error {
+            anyhow::bail!("{error}");
+        }
         let parked = self
             .exchange_runtime
             .as_ref()
-            .and_then(|runtime| runtime.parked.as_deref())
+            .and_then(|runtime| runtime.waiting.as_deref())
             .expect("steering transfer retains the exchange");
         let status = self.live_interaction_status(Some(parked))?;
         let projected = self
@@ -451,12 +453,6 @@ impl HarnessBroker {
             Some(patch) => patch,
             None => self.reconcile_committed_live_interaction(parked)?,
         };
-        if let Some(error) = &update.error {
-            events.push(self.event(
-                "provider_event",
-                json!({"kind":"error","code":"input_steering_failed","text":error}),
-            )?);
-        }
         events.push(self.event("input_changed", serde_json::to_value(update)?)?);
         if !patch.is_empty() {
             events.push(self.event("document_changed", patch.notification())?);
@@ -777,7 +773,7 @@ impl HarnessBroker {
     fn owner_release_parked_collection(&mut self) -> Result<Vec<SessionEvent>> {
         let Some(exchange) = self
             .owner_current_exchange()?
-            .filter(|exchange| exchange.is_parked() && exchange.collection.is_some())
+            .filter(|exchange| exchange.is_waiting() && exchange.collection.is_some())
         else {
             return Ok(Vec::new());
         };
@@ -798,7 +794,7 @@ impl HarnessBroker {
         if let Some(parked) = self
             .exchange_runtime
             .as_mut()
-            .and_then(|runtime| runtime.parked.as_deref_mut())
+            .and_then(|runtime| runtime.waiting.as_deref_mut())
             && parked.id == exchange.id
         {
             parked.collection = collection;
@@ -832,7 +828,7 @@ impl HarnessBroker {
         if self.task_controller.current()?.is_some() {
             return self.owner_release_parked_collection();
         }
-        let Some(exchange) = self.owner_current_exchange()?.filter(Exchange::is_parked) else {
+        let Some(exchange) = self.owner_current_exchange()?.filter(Exchange::is_waiting) else {
             return Ok(Vec::new());
         };
         self.owner_close_parked(exchange, super::ParkedClosure::Cleared)
@@ -845,13 +841,22 @@ impl HarnessBroker {
     /// that, no continuation is scheduled, so the exchange ends failed with `reason` instead of
     /// resting on `Stopping` until the next interrupt. Call this only once no turn, queued turn,
     /// command, or stop collection remains to own the exchange.
-    pub(crate) fn owner_fail_parked_exchange(&mut self, reason: &str) -> Result<Vec<SessionEvent>> {
-        let Some(mut exchange) = self
-            .owner_current_exchange()?
-            .filter(|exchange| exchange.is_parked() && exchange.collection.is_some())
-        else {
+    pub(crate) fn owner_fail_parked_exchange(
+        &mut self,
+        reason: &str,
+        target: Option<&crate::provider::ExchangeId>,
+    ) -> Result<Vec<SessionEvent>> {
+        let Some(mut exchange) = self.owner_current_exchange()?.filter(|exchange| {
+            exchange.is_waiting()
+                && target.map_or(exchange.collection.is_some(), |id| {
+                    id.as_str() == exchange.id
+                })
+        }) else {
             return Ok(Vec::new());
         };
+        if target.is_some() && self.exchange_has_outstanding_deliverables(&exchange.id)? {
+            return self.owner_release_parked_collection();
+        }
         exchange.collection = None;
         exchange.finalization_error = Some(reason.to_owned());
         self.owner_close_parked(exchange, super::ParkedClosure::StopFailed)
@@ -885,7 +890,7 @@ impl HarnessBroker {
             if finished {
                 self.exchange_runtime.take();
             } else if let Some(runtime) = self.exchange_runtime.as_mut() {
-                runtime.parked = Some(Box::new(exchange.clone()));
+                runtime.waiting = Some(Box::new(exchange.clone()));
             }
         }
         events.push(self.event(
@@ -953,7 +958,7 @@ impl HarnessBroker {
         if let Some(parked) = self
             .exchange_runtime
             .as_ref()
-            .and_then(|runtime| runtime.parked.as_deref())
+            .and_then(|runtime| runtime.waiting.as_deref())
             && !parked.is_finished()
         {
             return Ok(Some(parked.clone()));
@@ -972,7 +977,7 @@ impl HarnessBroker {
         if let Some(parked) = self
             .exchange_runtime
             .as_ref()
-            .and_then(|runtime| runtime.parked.as_deref())
+            .and_then(|runtime| runtime.waiting.as_deref())
         {
             return Ok(parked.background_interrupt_scope().cloned());
         }
@@ -990,7 +995,7 @@ impl HarnessBroker {
         if let Some(parked) = self
             .exchange_runtime
             .as_ref()
-            .and_then(|runtime| runtime.parked.as_deref())
+            .and_then(|runtime| runtime.waiting.as_deref())
             && parked.state() == ExchangeState::Finalizing
         {
             return Ok(Some(parked.clone()));
@@ -1008,7 +1013,7 @@ impl HarnessBroker {
         if let Some(parked) = self
             .exchange_runtime
             .as_ref()
-            .and_then(|runtime| runtime.parked.as_deref())
+            .and_then(|runtime| runtime.waiting.as_deref())
             && parked.id == id
             && !parked.is_finished()
         {

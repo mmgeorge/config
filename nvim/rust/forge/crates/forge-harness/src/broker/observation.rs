@@ -847,14 +847,31 @@ impl BrokerObserver {
             )
         };
         let running_children = self.agent_coordinator.visible_active_count();
-        if status == crate::session::state_machine::SessionPhase::Idle
-            && running_children > 0
-            && !status_exchange
-                .is_some_and(|exchange| exchange.is_finished() && exchange.cancellation_requested)
+        let waiting = if matches!(
+            status,
+            crate::session::state_machine::SessionPhase::Idle
+                | crate::session::state_machine::SessionPhase::Paused { .. }
+        ) && let Some(exchange) = status_exchange
+            .filter(|exchange| exchange.is_waiting() && !exchange.cancellation_requested)
         {
-            status = crate::session::state_machine::SessionPhase::WaitingForAgent {
-                agent_count: running_children,
-            };
+            super::continuation_policy::outstanding_deliverables(
+                &self.agent_coordinator,
+                &self.check_runner,
+                &self.pending,
+                &exchange.id,
+            )?
+        } else {
+            false
+        };
+        if waiting
+            || (status == crate::session::state_machine::SessionPhase::Idle
+                && running_children > 0
+                && !status_exchange.is_some_and(|exchange| {
+                    exchange.is_finished() && exchange.cancellation_requested
+                }))
+        {
+            status =
+                crate::session::state_machine::SessionPhase::working_between_turns(status_exchange);
         }
         // Children that still run keep the session from reading Paused, as in the live status,
         // which also applies the pause after it names the running agents.

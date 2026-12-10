@@ -20,6 +20,7 @@ local command_list = {
   { label = "/config", detail = "Configure Harness settings" },
   { label = "/capabilities", detail = "Inspect supported and unsupported provider capabilities" },
   { label = "/usage", detail = "Show this session's usage and provider account limits" },
+  { label = "/health", detail = "Compare model timings for this session, day, and week" },
   { label = "/context", detail = "Inspect session context" },
   { label = "/log", detail = "Select the logging severity threshold" },
   { label = "/log open", detail = "Open the current session debug log" },
@@ -115,6 +116,9 @@ function CommandSource.accepts_prompt(text)
   end
   if trimmed:match("^/usage%s") then
     return false, "Use /usage to show provider usage."
+  end
+  if trimmed:match("^/health%s") then
+    return false, "Use /health to compare model timings."
   end
   if trimmed:match("^/context%s") then
     return false, "Use /context to inspect session context."

@@ -52,6 +52,7 @@ pub(super) use steering::{
 mod tool;
 pub use tool::changes::IndexedFileChanges;
 mod admitted_input;
+mod performance;
 mod transcript;
 mod turn;
 pub(super) mod usage;

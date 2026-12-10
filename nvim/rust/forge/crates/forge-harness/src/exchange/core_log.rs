@@ -310,13 +310,16 @@ impl CoreOutcome {
                 | CommandFailure::Task(_)
                 | CommandFailure::TaskSynchronization { .. }
                 | CommandFailure::Compaction(_)
-                | CommandFailure::StorageBusy,
+                | CommandFailure::StorageBusy
+                | CommandFailure::OperationRejected { .. }
+                | CommandFailure::QueuedTaskFailed(_)
+                | CommandFailure::SubmissionReceiptFailed
+                | CommandFailure::SteeringReplacementFailed(_)
+                | CommandFailure::SteeringAcceptanceUnconfirmed,
             ) => Self::Failed,
             Err(
                 CommandFailure::Input(_)
                 | CommandFailure::AttachmentUnavailable
-                | CommandFailure::LegacyInputRejected
-                | CommandFailure::PrerequisiteFailed
                 | CommandFailure::OwnershipUnavailable
                 | CommandFailure::OwnerUnavailable(_)
                 | CommandFailure::ExchangeChanged

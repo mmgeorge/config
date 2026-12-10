@@ -32,6 +32,7 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
             | RuntimeMethod::PermissionsDocumentOpen
             | RuntimeMethod::PermissionsDocumentSave
             | RuntimeMethod::SessionList
+            | RuntimeMethod::SessionPerformanceGet
             | RuntimeMethod::SessionPinSet
             | RuntimeMethod::SessionArchiveSet
             | RuntimeMethod::SessionNew
@@ -114,6 +115,17 @@ pub(super) async fn dispatch(
             permissions(registry, request, message_sink).await
         }
         RuntimeMethod::SessionList => list_sessions(registry, request, message_sink).await,
+        RuntimeMethod::SessionPerformanceGet => {
+            let session_id = session_id.context("performance requires a session")?;
+            let root = PathBuf::from(&registry.initialize.data_root);
+            let result = tokio::task::spawn_blocking(move || {
+                let now_ms = crate::broker::Clock::now_ms(&crate::broker::SystemClock);
+                crate::storage::HistoryReader::current(&root)?.model_performance(&session_id, now_ms)
+            })
+            .await??;
+            message_sink.send_response(Response::success(request.id, result)?).await?;
+            Ok(())
+        }
         RuntimeMethod::SessionPinSet | RuntimeMethod::SessionArchiveSet => {
             use crate::storage::preferences::SessionListPreference;
 

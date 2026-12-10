@@ -1064,21 +1064,16 @@ async fn child_results_reach_their_parent_exchange_once_on_continuation() -> Res
         let provider = Arc::new(ResultReceivingProvider::default());
         broker.provider = super::workflow_fixture_bridge(&broker, provider.fixture());
         broker.agent_coordinator.set_enabled(true);
-        broker
-            .run_interaction(
-                "Research".into(),
-                PromptMode::Chat,
-                Some(ExchangeAdmission::chat("Research".into())),
-            )
-            .await?;
+        let session_id = broker.session.id.clone();
+        crate::service::tests::settle_fixture_prompt(broker, "Research").await?;
+        let history = crate::storage::SqliteStore::read_only(data.path())?;
         let turn_count = provider.turn.load(Ordering::Acquire);
         let input = provider.input.lock().unwrap();
         let (opening, continuation) = input.split_first().context("no root turn started")?;
         assert!(!opening.contains("CHILD_REPORT_"));
         assert!((2..=3).contains(&turn_count));
-        for (task, result) in broker
-            .store
-            .list_agent_task(&broker.session.id)?
+        for (task, result) in history
+            .list_agent_task(&session_id)?
             .iter()
             .zip(["first", "second"])
         {
@@ -1107,7 +1102,7 @@ async fn child_results_reach_their_parent_exchange_once_on_continuation() -> Res
             );
             assert!(!message.contains("parent_reported"), "{message}");
         }
-        let exchanges = broker.store.list_exchange(&broker.session.id)?;
+        let exchanges = history.list_exchange(&session_id)?;
         assert_eq!(exchanges.len(), 1);
         assert_eq!(exchanges[0].state(), ExchangeState::Complete);
         assert_eq!(exchanges[0].turn.len(), turn_count);
@@ -2213,7 +2208,7 @@ async fn recovery_settles_children_before_closing_parent() -> Result<()> {
     assert_eq!(recovered.state(), ExchangeState::Interrupted);
     assert!(recovered.checkpoint_before.is_some());
     assert!(recovered.checkpoint_after.is_none());
-    assert!(restarted.pending_child_result_input(&parent.id)?.is_none());
+    assert!(restarted.waiting_exchange_id().is_none());
     let queued_reports = restarted
         .pending_child_reports(&parent.id)?
         .into_iter()
@@ -2943,7 +2938,7 @@ enum UserChildCancel {
 /// Drive one delegating root whose first turn spawns two children, then has the user cancel
 /// as `cancel` selects before a writing child starts; return the root's turn inputs.
 async fn run_parent_with_user_cancelled_child(
-    broker: &mut HarnessBroker,
+    mut broker: HarnessBroker,
     workspace: &std::path::Path,
     cancel: UserChildCancel,
 ) -> Result<Arc<std::sync::Mutex<Vec<String>>>> {
@@ -2977,7 +2972,14 @@ async fn run_parent_with_user_cancelled_child(
                 start.observed(0).await?;
                 let text = crate::provider::test_support::input_text(&request.input);
                 let first = recorded.lock().unwrap().is_empty();
-                recorded.lock().unwrap().push(text);
+                let delivered = request
+                    .recovered_inputs
+                    .iter()
+                    .map(|earlier| crate::provider::test_support::input_text(&earlier.input))
+                    .chain(std::iter::once(text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                recorded.lock().unwrap().push(delivered);
                 if first {
                     let sibling = match cancel {
                         UserChildCancel::WritingChild => ("reader", "SURVIVING_CHILD_TASK"),
@@ -3059,13 +3061,7 @@ async fn run_parent_with_user_cancelled_child(
         provider,
     );
     broker.agent_coordinator.set_enabled(true);
-    broker
-        .run_interaction(
-            "Delegate two inspections".into(),
-            PromptMode::Chat,
-            Some(ExchangeAdmission::chat("Delegate two inspections".into())),
-        )
-        .await?;
+    crate::service::tests::settle_fixture_prompt(broker, "Delegate two inspections").await?;
     Ok(input)
 }
 
@@ -3079,9 +3075,10 @@ async fn run_parent_with_user_cancelled_child(
 async fn user_cancelled_child_leaves_sibling_result_to_continue_the_parent() -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
-    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let broker = planning_question_broker(repository.path(), data.path(), false);
+    let session_id = broker.session.id.clone();
     let input = run_parent_with_user_cancelled_child(
-        &mut broker,
+        broker,
         repository.path(),
         UserChildCancel::WritingChild,
     )
@@ -3106,13 +3103,14 @@ async fn user_cancelled_child_leaves_sibling_result_to_continue_the_parent() -> 
             && continuation.contains("Cancelled by the user"),
         "the cancelled child's report does not name the user's cancel: {continuation}"
     );
-    let tasks = broker.store.list_agent_task(&broker.session.id)?;
+    let history = crate::storage::SqliteStore::read_only(data.path())?;
+    let tasks = history.list_agent_task(&session_id)?;
     assert_eq!(tasks.len(), 2);
     assert!(
         tasks.iter().all(|task| task.parent_reported),
         "a delivered report stays pending for a later turn"
     );
-    let exchanges = broker.store.list_exchange(&broker.session.id)?;
+    let exchanges = history.list_exchange(&session_id)?;
     assert_eq!(exchanges.len(), 1);
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
     Ok(())
@@ -3127,26 +3125,27 @@ async fn user_cancelled_child_leaves_sibling_result_to_continue_the_parent() -> 
 async fn user_cancel_of_every_child_continues_the_parent_with_their_reports() -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
-    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let broker = planning_question_broker(repository.path(), data.path(), false);
+    let session_id = broker.session.id.clone();
     let input = run_parent_with_user_cancelled_child(
-        &mut broker,
+        broker,
         repository.path(),
         UserChildCancel::EveryChild,
     )
     .await?;
     let input = input.lock().unwrap().clone();
-    assert_eq!(
-        input.len(),
-        2,
+    assert!(
+        input.len() > 1,
         "the parent did not continue after every child was cancelled: {input:#?}"
     );
-    let continuation = &input[1];
+    let continuation = input[1..].join("\n");
     assert_eq!(
         continuation.matches("Cancelled by the user").count(),
         2,
         "the continuation does not carry both cancelled reports: {continuation}"
     );
-    let tasks = broker.store.list_agent_task(&broker.session.id)?;
+    let history = crate::storage::SqliteStore::read_only(data.path())?;
+    let tasks = history.list_agent_task(&session_id)?;
     assert_eq!(tasks.len(), 2);
     assert!(
         tasks.iter().all(|task| task.parent_reported
@@ -3154,7 +3153,7 @@ async fn user_cancel_of_every_child_continues_the_parent_with_their_reports() ->
             && task.cancelled_by == Some(crate::agent::AgentSource::User)),
         "a cancelled report stays pending or lost its cancelling source: {tasks:#?}"
     );
-    let exchanges = broker.store.list_exchange(&broker.session.id)?;
+    let exchanges = history.list_exchange(&session_id)?;
     assert_eq!(exchanges.len(), 1);
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
     Ok(())

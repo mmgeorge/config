@@ -259,7 +259,9 @@ impl InputMessage {
         match &self.purpose {
             InputPurpose::User => Some(SteeringInputKind::User),
             InputPurpose::Question { .. } => Some(SteeringInputKind::Question),
-            InputPurpose::CheckResult { .. } => Some(SteeringInputKind::CheckResult),
+            InputPurpose::CheckResult { .. } | InputPurpose::ChildResults { .. } => {
+                Some(SteeringInputKind::Deliverable)
+            }
             _ => None,
         }
     }

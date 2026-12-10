@@ -488,6 +488,27 @@ impl SubmissionStore {
             .cloned())
     }
 
+    /// Check whether another send can claim this pending message without duplicate delivery.
+    pub(crate) fn pending_delivery_ready(
+        &self,
+        session_id: &str,
+        id: &str,
+        active: Option<&super::InvocationScope>,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .latest_input_record(session_id, id)?
+            .is_none_or(|record| match record.delivery {
+                SendAttemptState::Prepared => true,
+                SendAttemptState::Cancelled => match record.steering_target() {
+                    Some((scope, _)) => Some(scope) != active,
+                    None => record.returns_to_queue(),
+                },
+                SendAttemptState::Sending { .. }
+                | SendAttemptState::Accepted { .. }
+                | SendAttemptState::Discarded => false,
+            }))
+    }
+
     /// List unfinished attempts in admission order.
     #[cfg(test)]
     pub fn pending(

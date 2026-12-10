@@ -299,20 +299,9 @@ pub(super) fn pending_delivery_ready(
     id: &str,
     active: Option<&crate::provider::InvocationScope>,
 ) -> anyhow::Result<bool> {
-    use crate::provider::submission::SendAttemptState;
-    Ok(services
+    services
         .submissions
-        .latest_input_record(services.observer.session_id(), id)?
-        .is_none_or(|record| match record.delivery {
-            SendAttemptState::Prepared => true,
-            SendAttemptState::Cancelled => match record.steering_target() {
-                Some((scope, _)) => Some(scope) != active,
-                None => record.returns_to_queue(),
-            },
-            SendAttemptState::Sending { .. }
-            | SendAttemptState::Accepted { .. }
-            | SendAttemptState::Discarded => false,
-        }))
+        .pending_delivery_ready(services.observer.session_id(), id, active)
 }
 
 /// Build the reserved question continuation only while its original source still owns it.

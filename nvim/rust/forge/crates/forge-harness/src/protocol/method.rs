@@ -41,6 +41,8 @@ pub enum RuntimeMethod {
     SessionCommandOperationGet,
     #[serde(rename = "session.health.get")]
     SessionHealthGet,
+    #[serde(rename = "session.performance.get")]
+    SessionPerformanceGet,
     #[serde(rename = "session.state.get")]
     SessionStateGet,
     #[serde(rename = "session.list")]

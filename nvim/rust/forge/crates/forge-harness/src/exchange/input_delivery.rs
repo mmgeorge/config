@@ -764,7 +764,7 @@ impl InputDeliveryRun {
                     Err(error) => {
                         return Err(OperationFailure::Validation(
                             anyhow::Error::new(error)
-                                .context(super::command::CommandFailure::PrerequisiteFailed),
+                                .context(super::command::CommandFailure::SubmissionReceiptFailed),
                         ));
                     }
                 };
@@ -876,11 +876,6 @@ impl InputDeliveryRun {
                         })?,
                     });
                     let steering = match &message.purpose {
-                        crate::input::InputPurpose::ChildResults { .. } => {
-                            return Err(OperationFailure::Domain(anyhow::anyhow!(
-                                "child results require a new turn in their assigning exchange"
-                            )));
-                        }
                         crate::input::InputPurpose::TaskEntry {
                             start: Some(start), ..
                         } => crate::provider::SteeringInput::TaskEntry {
@@ -898,6 +893,7 @@ impl InputDeliveryRun {
                         crate::input::InputPurpose::Clarification { .. }
                         | crate::input::InputPurpose::User
                         | crate::input::InputPurpose::CheckResult { .. }
+                        | crate::input::InputPurpose::ChildResults { .. }
                         | crate::input::InputPurpose::Question { .. }
                         | crate::input::InputPurpose::QuestionContinuation { .. }
                         | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
@@ -1073,7 +1069,8 @@ impl InputDeliveryRun {
                             Err(crate::provider::ProviderError::NotConsumed),
                             SendAttemptState::Prepared
                         )
-                    ) && matches!(self.message.purpose, crate::input::InputPurpose::User);
+                    ) && (matches!(self.message.purpose, crate::input::InputPurpose::User)
+                        || self.message.purpose.deliverable_exchange().is_some());
                 // Collection can retire a staged steer before the native stop closes its lane.
                 // The suspended queue preserves the text while that stop finishes.
                 let collecting = !user_cancelled

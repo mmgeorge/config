@@ -1005,7 +1005,7 @@ mod tests {
     /// Hold the writer inside an exclusive command so later commands queue deterministically.
     fn park(writer: &HistoryWriter) -> (mpsc::Sender<()>, std::thread::JoinHandle<Result<()>>) {
         let (release, released) = mpsc::channel::<()>();
-        let (parked, is_parked) = mpsc::channel::<()>();
+        let (parked, is_waiting) = mpsc::channel::<()>();
         let parking = writer.clone();
         let holder = std::thread::spawn(move || {
             parking.exclusive(move |_| {
@@ -1013,7 +1013,7 @@ mod tests {
                 let _ = released.recv();
             })
         });
-        is_parked.recv().unwrap();
+        is_waiting.recv().unwrap();
         (release, holder)
     }
 

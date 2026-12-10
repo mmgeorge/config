@@ -217,10 +217,7 @@ async fn apply_owned_command(
             source_plan.as_ref(),
             previous.as_ref().map(|record| &record.request.command),
         )
-        .map_err(|error| ExecuteCommandError::Failed(CommandFailure::Task(error)))?
-        .ok_or(ExecuteCommandError::Failed(
-            CommandFailure::PrerequisiteFailed,
-        ))?;
+        .map_err(|error| ExecuteCommandError::Failed(CommandFailure::Task(error)))?;
         let owned_command = Command::Task(intent);
         controller
             .execute_command(

@@ -247,14 +247,6 @@ impl ProviderInput {
             .set_restarted_steering(messages);
     }
 
-    /// Report settled child results with this input.
-    pub(crate) fn push_child_results(
-        &mut self,
-        results: impl IntoIterator<Item = forge_provider_api::forge::AgentResult>,
-    ) {
-        Arc::make_mut(&mut self.0).turn.push_child_results(results);
-    }
-
     /// Describe this input for transcripts: the user's text, or a short label for Harness input.
     pub fn text(&self) -> String {
         self.0.turn.label()

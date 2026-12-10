@@ -60,7 +60,10 @@ pub(crate) enum InputAbandonment {
 /// Carry native facts to the owner without allowing the producer to select queue state.
 pub(crate) enum InputReceiptFact {
     /// Report a failed preparation/dispatch worker at its original claimed revision.
-    WorkerFailed { input: InputRevision },
+    WorkerFailed {
+        input: InputRevision,
+        reason: String,
+    },
     /// Bind a prepared receipt to the exact claimed input revision before dispatch.
     Prepared {
         input: InputRevision,
@@ -110,7 +113,7 @@ impl InputReceiptFact {
     #[cfg(test)]
     pub(super) fn input(&self) -> Option<&InputRevision> {
         match self {
-            Self::WorkerFailed { input } | Self::Prepared { input, .. } => Some(input),
+            Self::WorkerFailed { input, .. } | Self::Prepared { input, .. } => Some(input),
             Self::Acceptance { .. } | Self::Settled { .. } | Self::Abandoned { .. } => None,
         }
     }
@@ -239,7 +242,7 @@ impl InputReceipts {
             return Ok(None);
         }
         match fact {
-            InputReceiptFact::WorkerFailed { input } => {
+            InputReceiptFact::WorkerFailed { input, reason } => {
                 let registered = self
                     .pending
                     .iter()
@@ -252,7 +255,7 @@ impl InputReceipts {
                         InputReceiptFact::Settled {
                             submission,
                             result: InputExecutionResult::Failed(
-                                "Provider stopped before accepting input".into(),
+                                reason,
                             ),
                             activity: InputDispatchActivity::Active,
                         },
@@ -266,7 +269,7 @@ impl InputReceipts {
                         InputDeliveryGuard::Claimed(input.revision),
                         Some(InputDelivery::Failed),
                         None,
-                        Some("Input preparation failed before provider dispatch".into()),
+                        Some(reason),
                     )
                     .map_err(InputReceiptError::Queue)
             }

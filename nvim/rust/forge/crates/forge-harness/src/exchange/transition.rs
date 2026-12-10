@@ -455,9 +455,10 @@ impl ExchangeStop {
                 self.stage = TransitionStage::Preparing { ownership };
                 let view: crate::broker::ExchangeControlView =
                     broker.owner_control_view().map_err(transition_failure)?;
-                let target = view.selection.filter(|_| {
-                    !(view.parked_for_check_results
-                        && matches!(self.id, TransitionIdentity::Shutdown(_)))
+                let target = view.selection.filter(|selection| {
+                    !(view.waiting_for_deliverables
+                        && matches!(self.id, TransitionIdentity::Shutdown(_))
+                        && !services.children.has_active_task(selection.id().as_str()))
                 });
                 let input = match self.intent {
                     StopIntent::Cancel(_) => {

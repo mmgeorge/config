@@ -4904,7 +4904,7 @@ fn agent_summary(run: &crate::agent::Agent, exchange: Option<&Exchange>, now_ms:
                 ExchangeState::Running
                     if exchange.activity() == ExchangeActivity::WaitingForAgent =>
                 {
-                    "Waiting for agents"
+                    "Working"
                 }
                 ExchangeState::Running
                     if matches!(exchange.activity(), ExchangeActivity::Compacting { .. }) =>
@@ -5650,7 +5650,7 @@ fn exchange_activity_kind(
     } else if status == ExchangeActivity::AwaitingInput {
         "Waiting for your answer"
     } else if status == ExchangeActivity::WaitingForAgent {
-        "Waiting for agents"
+        "Working"
     } else if let Some((started_at_ms, completed_at_ms)) = heading_compaction(section, status) {
         // A compaction stops the turn it interrupts, so the exchange has no live execution and
         // reads as paused; the status row names the compaction and counts it from its start,

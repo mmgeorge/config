@@ -129,15 +129,17 @@ impl TurnTransaction {
         }
     }
 
-    /// Observe acceptance of the exact input prepared for a replacement foreground.
-    pub(crate) fn prepared_acceptance(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+    /// Get the exact submission prepared for a replacement foreground.
+    pub(crate) fn prepared_submission(
+        &self,
+    ) -> Option<&Arc<crate::provider::submission::Submission>> {
         let Self::Admitting(admission) = self else {
             return None;
         };
         admission
             .staged_interaction
             .as_ref()
-            .map(|staged| staged.submission.acceptance())
+            .map(|staged| &staged.submission)
     }
 
     /// Capture the current wait using only state owned by the exchange driver.
@@ -2975,7 +2977,7 @@ mod tests {
             .load_exchange(&original.id)?
             .context("original exchange")?;
 
-        assert!(retained.is_parked());
+        assert!(retained.is_waiting());
         assert_eq!(
             retained.state(),
             if true {
@@ -3014,7 +3016,7 @@ mod tests {
                 .latest_exchange(&original.session_id)?
                 .context("current exchange")?;
             assert_eq!(latest.id, original.id);
-            assert!(latest.is_parked());
+            assert!(latest.is_waiting());
             Ok(())
         }
     }

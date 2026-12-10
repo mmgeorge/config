@@ -2701,6 +2701,11 @@ function M.submit()
     provider_usage.open(state, picker_host(state), function() M.with_state(state, function() write_winbar(state) end) end)
     return
   end
+  if text == "/health" then
+    set_composer_text(state.composer_buf, "")
+    require("forge.views.harness.health_picker").open(picker_host(state), state.session.id)
+    return
+  end
   if text == "/context" then
     set_composer_text(state.composer_buf, "")
     require("forge.views.harness.context").open(state, picker_host(state))
@@ -3088,7 +3093,7 @@ function M.steer_submit()
   local state = harness_state()
   local text = composer_text(state.composer_buf)
   local command = text:match("^%S+")
-  if not state.queue_edit and (command == "/autocompact" or command == "/usage" or command == "/context") then
+  if not state.queue_edit and (command == "/autocompact" or command == "/usage" or command == "/health" or command == "/context") then
     M.submit()
     return
   end

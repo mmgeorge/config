@@ -215,6 +215,7 @@ impl ExchangeDriver {
                     .apply(
                         InputReceiptFact::WorkerFailed {
                             input: input.clone(),
+                            reason: error.diagnostic(),
                         },
                         services,
                     )

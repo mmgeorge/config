@@ -336,7 +336,7 @@ impl Drop for ActiveSteering {
 }
 
 impl SteerCommand {
-    /// Return an undispatched ordinary user message for independent turn admission.
+    /// Return undispatched user input and deliverables to the session owner for admission.
     pub(crate) fn release_as_follow_up(mut self) -> Result<Option<Self>> {
         let Some(submission) = &self.submission else {
             return Ok(Some(self));
@@ -349,6 +349,8 @@ impl SteerCommand {
                 TurnKind::UserMessage { .. }
                     | TurnKind::PendingQuestions { .. }
                     | TurnKind::PlanDiscussion { .. }
+                    | TurnKind::CheckResult { .. }
+                    | TurnKind::ChildResults
             )
         {
             return Ok(Some(self));

@@ -6248,12 +6248,13 @@ end
 -- requires-forge-host
 T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   local workspace = temp.directory("interrupt-steering")
+  local evidence = dofile("nvim/lua/forge/tests/support/evidence_directory.lua")("interrupt-steering")
   vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
-  host.start({ config = true })
+  local client = host.start({ config = true, data = evidence.path .. "/data" }).client
   local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
   local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   vim.fn.chdir(workspace)
-  require("forge").setup({ diff_logging = false, harness = { provider = "mock" } })
+  require("forge").setup({ diff_logging = false, harness_logging = true, harness = { provider = "mock" } })
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
@@ -6301,7 +6302,14 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   local original_foreground = state.activity.foreground_id
   local next_turn = mock_provider.hold(state.session.id)
   keymap.invoke("<C-i>", { window = state.composer_win })
-  local replacement = next_turn:wait().prompt
+  local arrived, failure
+  client.request({ session_id = state.session.id, method = "session.provider.mock_response",
+    params = { operation = "wait", id = next_turn.id } }, function(value, error) arrived, failure = value, error end)
+  wait_until(function() return arrived or failure end, "the provider did not receive the replacement", {
+    timeout_ms = 1600, errors = diagnostics, context = function() return evidence.path end,
+  })
+  eq(failure, nil)
+  local replacement = arrived.prompt
   eq(replacement:find("Wait on the first turn", 1, true) ~= nil, true)
   local first_at = assert(replacement:find("Prioritize this steer", 1, true))
   local second_at = assert(replacement:find("Then apply this clarification", 1, true))
@@ -6334,6 +6342,7 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   keymap.invoke("<C-c>", { window = state.composer_win })
   wait_until(function() return state.input and state.input.suspended end, "Cancel did not pause the queue", { errors = diagnostics })
   eq(host.stop(), true)
+  eq(evidence.release(true), nil)
 end
 
 -- requires-forge-host
@@ -6792,6 +6801,42 @@ T["usage_shows_antigravity_model_group_quotas"] = function()
   eq(buffer.find_row(panel_buf, "Resets in") ~= nil, true)
   eq(buffer.find_row(panel_buf, "Other Models") ~= nil, true)
   eq(buffer.text(panel_buf):lower():find("unavailable", 1, true), nil)
+end
+
+T["health_compares_saved_model_timings"] = function()
+  local requests = mock_client.record()
+  local session = require("forge.session")
+  local state = session.new_harness_state()
+  require("forge.infra.config").setup({})
+  state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win =
+    require("forge.views.harness.layout").open("health")
+  state.session = { id = "incident", provider = "codex", model = "gpt-6-luna" }
+  state.activity = { revision = 1, phase = "working", foreground_id = "existing-turn" }
+  state.command_set = { order = {}, action_by_id = {} }
+  session.select_harness(state)
+  vim.api.nvim_set_current_win(assert(state.composer_win))
+  buffer.set(assert(state.composer_buf), { "/health" })
+  require("forge.views.harness.controller").steer_submit()
+  local request = assert(requests[1])
+  eq(request.spec, { method = "session.performance.get", session_id = "incident" })
+  local complete = assert(request.callback)
+  complete({
+    { provider = "codex", model = "gpt-6-luna", thinking = "medium", service_tier = "fast",
+      session = { first_output_ms = 5700, first_tool_ms = 168640 },
+      day = { first_output_ms = 1190, first_tool_ms = 3020, final_output_ms = 51650 },
+      week = { first_output_ms = 1190, final_output_ms = 51650 },
+      month = { final_output_ms = 53750 } },
+    { provider = "antigravity", model = "gemini-4-neon", thinking = "high",
+      session = { first_output_ms = 10 }, day = {}, week = {} },
+  })
+  local picker = assert(require("forge.views.picker")._state_for_test())
+  local page = assert(picker.spec.page_list[1])
+  eq(page.column_headers, { "", "Session", "Day", "Wk", "Month" })
+  eq(page.option_list[1].section, "gpt-6-luna · Med · Fast")
+  eq(page.option_list[2].columns, { "First tool", "2m 48.6s", "3.0s", "—", "—" })
+  eq(page.option_list[3].columns, { "Final output", "—", "51.7s", "51.7s", "53.8s" })
+  eq(page.option_list[4].section, "gemini-4-neon · High")
+  eq(buffer.find_row(picker.buf, "gpt-6-luna · Med · Fast") ~= nil, true)
 end
 
 T["usage_formats_copilot_credits_in_thousands"] = function()

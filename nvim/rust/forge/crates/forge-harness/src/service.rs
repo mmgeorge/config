@@ -4171,4 +4171,4 @@ fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

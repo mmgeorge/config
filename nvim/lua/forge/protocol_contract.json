@@ -1,5 +1,5 @@
 {
-  "version": 70,
+  "version": 71,
   "node": {
     "kind": [
       "exchange",
@@ -1059,6 +1059,12 @@
       "session_context": "required",
       "readiness": "runtime",
       "admission": "control",
+      "recovery": "none"
+    },
+    "session.performance.get": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
       "recovery": "none"
     },
     "session.initialize": {

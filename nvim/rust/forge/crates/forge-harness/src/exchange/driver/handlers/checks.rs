@@ -4,28 +4,28 @@ use super::super::*;
 
 impl ExchangeDriver {
     /// Deliver retained results directly from the owner loop, independent of caller queue controls.
-    pub(in crate::exchange::driver) async fn check_results_advance(
+    pub(in crate::exchange::driver) async fn deliverables_advance(
         &mut self,
         env: &DriverEnv,
         state: &mut DriverState,
         step: u64,
         closed: bool,
     ) {
-        if let Err(error) = self.check_result_dispatch(env, state, step, closed).await {
-            tracing::error!(target: "forge::harness", event_name = "check_result.dispatch_failed",
-                session_id = env.session_id, error = %format!("{error:#}"), "Check result dispatch failed");
+        if let Err(error) = self.deliverable_dispatch(env, state, step, closed).await {
+            tracing::error!(target: "forge::harness", event_name = "deliverable.dispatch_failed",
+                session_id = env.session_id, error = %format!("{error:#}"), "Deliverable dispatch failed");
         }
     }
 
     /// Claim a result only after its original exchange and provider destination remain eligible.
-    async fn check_result_dispatch(
+    async fn deliverable_dispatch(
         &mut self,
         env: &DriverEnv,
         state: &mut DriverState,
         step: u64,
         closed: bool,
     ) -> Result<()> {
-        use crate::exchange::check_result::DeliveryDeferral;
+        use crate::exchange::deliverable::DeliveryDeferral;
         let services = &env.services;
         if services.pending.is_empty() {
             return Ok(());
@@ -40,13 +40,26 @@ impl ExchangeDriver {
             env.broker
                 .lock()
                 .await
-                .parked_exchange_id()
+                .waiting_exchange_id()
                 .map(str::to_owned)
         };
         let Some(exchange_id) = exchange_id else {
             return Ok(());
         };
-        let Some(message) = crate::exchange::check_result::pending(
+        if active_scope.is_none() {
+            let input = services.input.snapshot()?;
+            if !input.suspended
+                && input.messages.iter().any(|message| {
+                    message.steering_kind() == Some(crate::input::SteeringInputKind::User)
+                        && message.delivery() == crate::input::InputDelivery::Queued
+                        && message.reservation().is_none()
+                })
+            {
+                // Prompt admission attaches the same ready results to the user turn.
+                return Ok(());
+            }
+        }
+        let Some(message) = crate::exchange::deliverable::pending(
             services,
             &exchange_id,
             active_scope.as_ref(),
@@ -74,14 +87,14 @@ impl ExchangeDriver {
             None
         };
         if let Some(reason) = reason {
-            self.check_results.defer(&env.session_id, &message, reason);
+            self.deliverables.defer(&env.session_id, &message, reason);
             return Ok(());
         }
         let Some(output) = state.command_messages.clone() else {
             return Ok(());
         };
         let Ok(control) = services.control.clone().try_acquire_owned() else {
-            self.check_results
+            self.deliverables
                 .defer(&env.session_id, &message, DeliveryDeferral::ControlBusy);
             return Ok(());
         };
@@ -109,7 +122,7 @@ impl ExchangeDriver {
                 if !services.observer.native_steer_supported()?
                     || self.steering.len() >= crate::provider::SteeringLane::CAPACITY
                 {
-                    self.check_results.defer(
+                    self.deliverables.defer(
                         &env.session_id,
                         &message,
                         DeliveryDeferral::ProviderBusy,
@@ -117,7 +130,7 @@ impl ExchangeDriver {
                     return Ok(());
                 }
                 let Ok(order) = self.steering_order.clone().try_acquire_owned() else {
-                    self.check_results.defer(
+                    self.deliverables.defer(
                         &env.session_id,
                         &message,
                         DeliveryDeferral::ProviderBusy,

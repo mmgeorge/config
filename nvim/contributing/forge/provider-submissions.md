@@ -12,6 +12,13 @@ Return `NotConsumed` only when the adapter has positive proof that the attempt c
 
 Acceptance proves native admission. Consumption identifies where the model reads a steer. The live owner keeps an accepted steer awaiting consumption until a correlated native user item arrives. The item carries the submission identity and arrives on the admitted invocation. Harness uses the observed placement even when the acknowledgement arrives later. Saved history records accepted steering under its original turn.
 
+The exchange owner selects ready check results and child reports by exchange
+identity from the same pending inbox. A deliverable can steer the owning active
+turn or travel with the next turn in the open exchange. The admitted invocation
+lists the exact pending rows it carries so acceptance can retire them together.
+Outstanding producers and unaccepted results keep the exchange open after the
+provider turn releases execution.
+
 Before dispatch, the steering claim saves the prepared input and its exchange address in the recipient's pending queue. When the provider accepts the steer, the owner inserts its history row and deletes the pending row in one transaction. The steering row names its admitted turn and original authored prompt, whose text and attachment paths remain available for recall. A correlated consumption observation can update the row's display time.
 
 - **Codex** acknowledges input through the native `turn/start` or `turn/steer` response. The adapter sends an attempt-specific `clientUserMessageId` and reports consumption from the matching native `userMessage.clientId`.
@@ -34,7 +41,7 @@ When the user selects an unsent draft for a live replacement, the transfer saves
 
 ## Attachments
 
-Prompt editors capture ordered source paths separately from authored text. Harness resolves relative paths against the destination workspace and saves absolute paths with the authored prompt or owning review annotation. Send and Retry resolve each current source path. Providers that require inline content read the file at handoff. Text-based question, feedback, and child delivery can include escaped source references in the owning message. When a source is unavailable, the owning operation reports its path.
+Prompt editors capture ordered source paths separately from authored text. Harness resolves relative paths against the destination workspace and saves absolute paths with the authored prompt or owning review annotation. Send and Retry resolve each current source path. Providers that require inline content read the file at handoff. Text-based question, feedback, and child delivery can include escaped source references in the owning message. When a submit or queue edit includes an unavailable source, Forge warns with the path and cause and keeps the text and available attachments.
 
 Parse a leading skill selector from the authored body before adding source excerpts
 or other generated context. Ordinary requests and Ask use the provider's existing

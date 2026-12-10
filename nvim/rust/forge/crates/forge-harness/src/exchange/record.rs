@@ -3211,7 +3211,7 @@ impl Exchange {
     ///
     /// Collection leaves this state after [`Self::pause_for_restart`]. Only a continuation
     /// selected for that exact exchange or a later admission closes it.
-    pub(crate) fn is_parked(&self) -> bool {
+    pub(crate) fn is_waiting(&self) -> bool {
         self.state() == ExchangeState::Running
             && self.execution_started_at_ms().is_none()
             && self
@@ -3875,7 +3875,7 @@ impl Exchange {
         now_ms: i64,
     ) -> anyhow::Result<ExchangeInput> {
         anyhow::ensure!(
-            self.is_parked() && message.is_pending_steering(),
+            self.is_waiting() && message.is_pending_steering(),
             "steering transfer lost its parked exchange or pending input"
         );
         anyhow::ensure!(

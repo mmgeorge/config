@@ -275,7 +275,12 @@ impl ExchangeDriver {
         let reason = self.failed_parking_reason.take().unwrap_or(
             "The turn was stopped to apply a change that then failed, so it did not run again.",
         );
-        let released = env.broker.lock().await.owner_fail_parked_exchange(reason);
+        let target = self.failed_steering_exchange.take();
+        let released = env
+            .broker
+            .lock()
+            .await
+            .owner_fail_parked_exchange(reason, target.as_ref());
         match released {
             Ok(events) => publish_control(events, None, env.context(step), &command),
             Err(error) => env.trace.record(
@@ -577,7 +582,7 @@ impl ExchangeDriver {
                 && (active
                     || provider_work
                     || task_has_work
-                    || broker.exchange_waits_for_check_results()?);
+                    || broker.exchange_waits_for_deliverables()?);
             if stops_work {
                 // The trace store keeps only allowlisted scalar fields, so the choice between
                 // interrupt and termination goes into `route`, the send's progress into

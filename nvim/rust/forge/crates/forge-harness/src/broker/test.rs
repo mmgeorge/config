@@ -46,7 +46,7 @@ pub(crate) fn park_fixture_exchange(broker: &mut HarnessBroker, exchange: &Excha
         .exchange_runtime
         .as_mut()
         .context("fixture exchange runtime")?
-        .parked = Some(Box::new(exchange.clone()));
+        .waiting = Some(Box::new(exchange.clone()));
     Ok(())
 }
 
@@ -1687,7 +1687,7 @@ fn failed_live_commit_never_publishes_dependent_observations() -> Result<()> {
         checkpoint: None,
         tool_gate: None,
         exchange_id: exchange.id.clone(),
-        parked: None,
+        waiting: None,
         last_turn_input: None,
         checklist: ChecklistTracker::default(),
         retraction_eligibility: RetractionEligibility::output_free(),
@@ -3323,7 +3323,7 @@ fn checklist_tool_output_stays_resident_until_settlement() -> Result<()> {
         checkpoint: None,
         tool_gate: None,
         exchange_id: exchange.id.clone(),
-        parked: None,
+        waiting: None,
         last_turn_input: None,
         checklist,
         retraction_eligibility: RetractionEligibility::output_free(),

@@ -614,11 +614,11 @@ impl HarnessBroker {
         }
         let parked = self.exchange_runtime.as_mut().and_then(|runtime| {
             if runtime
-                .parked
+                .waiting
                 .as_ref()
                 .is_some_and(|exchange| exchange.id == exchange_id)
             {
-                runtime.parked.take()
+                runtime.waiting.take()
             } else {
                 None
             }
@@ -635,7 +635,7 @@ impl HarnessBroker {
         self.exchange_runtime
             .as_mut()
             .expect("parked compaction retains its runtime")
-            .parked = Some(exchange);
+            .waiting = Some(exchange);
         publication.map(Some)
     }
 
