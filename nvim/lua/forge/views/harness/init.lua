@@ -9,16 +9,15 @@ local layout = require("forge.views.harness.layout")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
 local session_navigation = require("forge.views.harness.session_navigation")
-local picker = require("forge.views.picker")
+local session_open = require("forge.views.harness.session_open")
+local saved_navigation = require("forge.views.harness.saved_navigation")
+local saved_transcript = require("forge.views.harness.saved_transcript")
 
 local function valid_window(win) return win and vim.api.nvim_win_is_valid(win) end
 
 ---@class ForgeHarnessStartActivation
 ---@field open_mode? "current"|"tab"
 ---@field insert? boolean
----@field build_hidden? boolean Build a session other than the one `state` shows behind its panes
----  and swap it in once rendered, as a same-provider session switch does, so the view keeps the
----  session being left on screen instead of drawing a blank transcript.
 ---@field on_settled? fun() Runs once the activated session is on screen.
 ---@field on_ready? fun(result: table)
 ---@field on_error? fun(failure: string)
@@ -31,7 +30,7 @@ local function apply_snapshot(state, result, activation)
   -- `state` issued the request, so it is the activation's source even when the user has selected
   -- another tab meanwhile; focus follows only when it is still selected.
   session_navigation.activate(result, {
-    state = not activation.build_hidden and activation.open_mode ~= "tab" and state or nil,
+    state = activation.open_mode ~= "tab" and state or nil,
     source_state = state,
     interaction_mode = "reconcile",
     open_mode = activation.open_mode,
@@ -42,94 +41,8 @@ local function apply_snapshot(state, result, activation)
   })
 end
 
----@param conflict table
----@return ForgeChoicePopupOption[]
-function M.lease_conflict_options(conflict)
-  local option_list = {
-    { key = "n", value = "new", label = "Start new session" },
-    { key = "s", value = "select", label = "Select other session" },
-    { key = "r", value = "retry", label = "Retry session" },
-  }
-  if conflict.native_fork == true then
-    table.insert(option_list, 3, { key = "f", value = "fork", label = "Fork session" })
-  end
-  return option_list
-end
-
-local function finish_start(state, result, start_error, error_detail, callback)
+local function finish_start(state, result, start_error, callback)
   local startup = state.startup_trace
-  local conflict = error_detail and error_detail.code == "session_lease_conflict" and error_detail.data or nil
-  if conflict then
-    if startup then startup.mark("lease_conflict") end
-    local confirmed = false
-    local option_list = M.lease_conflict_options(conflict)
-    for _, option in ipairs(option_list) do option.detail = option.desc end
-    picker.open({
-      host = {
-        window_list = { state.transcript_win, state.composer_win },
-        control_win = state.composer_win,
-      },
-      page_list = {
-        {
-          id = "lease-conflict",
-          title = "Session in Use",
-          subtitle = "Another Neovim instance controls this Harness session.",
-          column_headers = { "Action" },
-          option_list = option_list,
-        },
-      },
-      on_confirm = function(result)
-        confirmed = true
-        local action = result.option.value
-        if action == "select" then
-          picker.close(false, "user")
-          local provider, workspace = config.options.harness.provider, vim.fn.getcwd()
-          require("forge.views.harness.session_picker").open({
-            window_list = { state.transcript_win, state.composer_win }, control_win = state.composer_win,
-            transcript_win = state.transcript_win,
-          }, {
-            leased_id = conflict.session_id,
-            native_fork = conflict.native_fork,
-            disabled_reason = function(entry)
-              if not session_navigation.same_workspace(entry.workspace, workspace) then
-                return "Open Harness in the session's worktree to resume or fork it."
-              end
-              if entry.provider ~= provider then
-                return "Startup recovery can only resume or fork sessions on " .. provider .. "."
-              end
-            end,
-            on_select = function(entry, selection)
-              selection.close()
-              local activation = callback
-              -- The first launch already has a new tab waiting for its initial session.
-              if state.session then
-                activation = vim.tbl_extend("force", callback or {}, {
-                  open_mode = selection.open_mode, build_hidden = selection.open_mode == "current",
-                })
-              end
-              local recovery_action = selection.action == "fork" and "fork" or "retry"
-              client.session_resolve_lease_conflict(recovery_action, { session_id = entry.id },
-                function(next_result, failure, detail) finish_start(state, next_result, failure, detail, activation) end)
-            end,
-            on_cancel = function() finish_start(state, nil, start_error, error_detail, callback) end,
-          })
-          return false
-        end
-        client.session_resolve_lease_conflict(action, conflict, function(next_result, next_error, next_detail)
-          finish_start(state, next_result, next_error, next_detail, callback)
-        end)
-      end,
-      on_close = function()
-        if not confirmed then
-          if startup then startup.finish("cancelled") end
-          state.initial_snapshot_pending = nil
-          controller.with_state(state, controller.render)
-          if callback and callback.on_error then callback.on_error("Session selection cancelled") end
-        end
-      end,
-    })
-    return
-  end
   if start_error then
     if startup then startup.finish("failed", { error = start_error }) end
     state.initial_snapshot_pending = nil
@@ -151,12 +64,61 @@ local function finish_start(state, result, start_error, error_detail, callback)
   if callback and callback.on_ready then callback.on_ready(result) end
 end
 
+---@param state ForgeHarnessPresentationState
+---@param target_session_id? string
+---@param callback? ForgeHarnessStartActivation
+---@param require_live? boolean
+local function start(state, target_session_id, callback, require_live)
+  local tab, window, buffer = assert(state.timeline_tab), assert(state.transcript_win), assert(state.transcript_buf)
+  local startup = state.startup_trace
+  local composer, composer_buffer = assert(state.composer_win), assert(state.composer_buf)
+  local session_id = state.session and state.session.id
+  local function failed(failure) finish_start(state, nil, failure, callback) end
+  session_open.open({
+    destination = { tab = tab, window = window, buffer = buffer },
+    expected_id = target_session_id,
+    owns_destination = function()
+      return state.transcript_buf == buffer and state.composer_win == composer and state.startup_trace == startup
+        and (state.session and state.session.id) == session_id and valid_window(composer)
+        and vim.api.nvim_win_get_buf(composer) == composer_buffer
+    end,
+    startup = startup,
+    live = function(result) finish_start(state, result, nil, callback) end,
+    saved = not require_live and function(result, current, settle)
+      saved_transcript.prepare(result, current, function(view, failure)
+        settle()
+        if not view then failed(assert(failure)) return end
+        local installed, install_failure = session_navigation.install_saved(state, view)
+        if not installed then
+          saved_transcript.release(view)
+          failed(install_failure or "Could not replace Harness with the saved transcript")
+          return
+        end
+        state.initial_snapshot_pending = nil
+        if callback and callback.on_settled then callback.on_settled() end
+        if startup then startup.finish("saved") end
+      end)
+    end or nil,
+    failed = failed,
+    abandoned = function()
+      if startup then startup.finish("closed_before_ready") end
+      if callback and callback.on_settled then callback.on_settled() end
+    end,
+  }, true)
+end
+
 ---@param target_session_id? string Explicit destination when reopening the active session.
-function M.open(target_session_id)
+---@param require_live? boolean
+function M.open(target_session_id, require_live)
+  local saved = not require_live and saved_transcript.in_tab(vim.api.nvim_get_current_tabpage())
+  if saved and (not target_session_id or saved.session.id == target_session_id) then
+    saved_navigation.retry(saved)
+    return
+  end
   local state = session.harness
   if valid_window(state.composer_win) then
     -- A view whose host stopped resumes its saved session in place.
-    M.reconnect(state)
+    M.reconnect(state, require_live)
     vim.api.nvim_set_current_win(state.composer_win)
     return
   end
@@ -183,25 +145,19 @@ function M.open(target_session_id)
     layout.open(timeline_key, "tab")
   layout.attach_auto_height(state.composer_buf, state.composer_win)
   layout.attach_scroll_boundary(state.transcript_buf, state.transcript_win)
-  controller.attach()
   controller.render()
   startup.mark("layout.ready")
   if target_session_id and state.host_error then
     state.initial_snapshot_pending = nil
-    if M.reconnect(state) then
+    if M.reconnect(state, require_live) then
       startup.finish("reconnecting")
       vim.api.nvim_set_current_win(state.composer_win)
       return
     end
     state.initial_snapshot_pending = true
   end
-  local transcript_buffer = assert(state.transcript_buf)
-  client.session_initialize(function(result, start_error, error_detail)
-    if state.transcript_buf ~= transcript_buffer or not vim.api.nvim_buf_is_valid(transcript_buffer)
-      or not valid_window(state.composer_win) then startup.finish("closed_before_ready") return end
-    finish_start(state, result, start_error, error_detail)
-  end, target_session_id and { session_id = target_session_id } or nil, startup)
-  vim.api.nvim_set_current_win(state.composer_win)
+  start(state, target_session_id, nil, require_live)
+  if valid_window(state.composer_win) then vim.api.nvim_set_current_win(state.composer_win) end
 end
 
 ---Focus or reopen the explicitly activated session, if one is bound.
@@ -213,10 +169,10 @@ function M.open_active(on_open)
   local target = session.harness_by_id[session_id]
   if target and target.session and target.session.id == session_id then
     session.select_harness(target)
-    M.open(session_id)
+    M.open(session_id, on_open ~= nil)
     if on_open then on_open(target) end
   else
-    session_navigation.resume(session_id, on_open and { on_open = on_open } or nil)
+    session_navigation.resume(session_id, { on_open = on_open })
   end
   return true
 end
@@ -270,9 +226,10 @@ end
 
 ---Resume this view's saved session after its host stops, keeping the composer draft unsent.
 ---@param state ForgeHarnessPresentationState
+---@param require_live? boolean
 ---@return boolean handled False when the view is not waiting for its host; true when the return
 ---  started, is already running, or was refused with its reason reported.
-function M.reconnect(state)
+function M.reconnect(state, require_live)
   local saved = state.diagnostic and state.diagnostic.host_error
   if not (state.host_error and saved and saved.text == state.host_error and saved.recovery == "reconnect"
     and state.session and state.session.id) then
@@ -285,22 +242,20 @@ function M.reconnect(state)
   local composer_insert = state.composer_win ~= nil and vim.api.nvim_get_current_win() == state.composer_win
     and vim.fn.mode(1):sub(1, 1) == "i"
   local function settle() state.switching_provider, state.switch_notice = false, nil end
-  client.session_initialize(function(result, start_error, error_detail)
-    finish_start(state, result, start_error, error_detail, {
-      open_mode = "current",
-      insert = composer_insert,
-      on_settled = settle,
-      on_ready = function()
-        settle()
-        controller.with_state(state, controller.render)
-      end,
-      on_error = function(reconnect_error)
-        settle()
-        notifications.error("Failed to reconnect Harness: " .. reconnect_error, "ForgeHarness")
-        controller.with_state(state, controller.render)
-      end,
-    })
-  end, { session_id = session_id })
+  start(state, session_id, {
+    open_mode = "current",
+    insert = composer_insert,
+    on_settled = settle,
+    on_ready = function()
+      settle()
+      controller.with_state(state, controller.render)
+    end,
+    on_error = function(reconnect_error)
+      settle()
+      notifications.error("Failed to reconnect Harness: " .. reconnect_error, "ForgeHarness")
+      controller.with_state(state, controller.render)
+    end,
+  }, require_live)
   return true
 end
 

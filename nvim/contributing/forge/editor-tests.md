@@ -164,7 +164,7 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 
 ## Control provider timing
 
-An interaction test often has to act after the provider receives a prompt but before it responds. Elapsed-time sleeps make these tests flaky, so `nvim/lua/forge/tests/support/mock_provider.lua` holds the real host's `MockProvider` through `session.provider.mock_response` instead. Create the hold before submitting, then wait for the prompt to arrive:
+An interaction test often has to act after the provider receives a prompt but before it responds. Elapsed-time sleeps make these tests flaky, so `nvim/lua/forge/tests/support/mock_provider.lua` holds the real host's `MockProvider` through `session.active.provider.mock_response` instead. Create the hold before submitting, then wait for the prompt to arrive:
 
 ```lua
 local mock = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
@@ -189,17 +189,17 @@ Approval timeouts follow the same rule. Configure an approval timeout long enoug
 
 ## Unscripted mock turns
 
-A fixture that does not script `session.provider.mock_response` receives the mock provider's default turn. Planning fixtures depend on that default reaching a reviewable plan, so the mock acts as a minimal planner instead of only echoing its prompt. Scripted turns skip all of the behavior below.
+A fixture that does not script `session.active.provider.mock_response` receives the mock provider's default turn. Planning fixtures depend on that default reaching a reviewable plan, so the mock acts as a minimal planner instead of only echoing its prompt. Scripted turns skip all of the behavior below.
 
 1. A setup turn whose prompt names the `forge-checks` skill first reads `check_definition_list`. When checks are unconfigured or invalid, the mock resubmits the listed definitions through `check_definition_edit`, so the edit follows the session's approval mode. Harness issues setup while a plan waits in `configuring_checks`, then starts the original planning request after the configuration is saved.
 2. A Plan turn with `plan_capture_file` authority uses the invocation's authoring root and active plan ID. The mock writes `docs/overview.md` and `files/src/change.rs` through normalized file-write permission callbacks, then calls `plan_submit` without an expected version. A fixture whose repository already contains an uncaptured `src/change.rs` gets a rejected addition. Scripted responses can use a `file_write` step with `path` and `text` to exercise the same file-edit boundary. To stream assistant prose whose role arrives only at completion, as Copilot reports it, a script names the message in an `unclassified_message_start` step (`item`, `text`), appends to it with `message_delta` steps, and classifies and freezes it with a `message_completion` step whose `content` is `commentary` or `response`.
 3. Every unscripted turn ends with a `Mock response:` echo of its prompt.
 
-Fixtures answer the resulting approvals and review questions through shared helpers rather than private copies of the request shapes. `support/approval.lua` answers each pending approval request once through `session.approval.resolve`, and accepts a callback that inspects each request before it is answered. A resolution failure arrives in an asynchronous callback, where raising it would only log the error, so the responder retains the first failure and raises it from the next `answer_pending` call inside the fixture's wait loop. `support/plan_acceptance.lua` answers the execution tool-approval question that `session.plan.accept` raises before execution starts.
+Fixtures answer the resulting approvals and review questions through shared helpers rather than private copies of the request shapes. `support/approval.lua` answers each pending approval request once through `session.active.approval.resolve`, and accepts a callback that inspects each request before it is answered. A resolution failure arrives in an asynchronous callback, where raising it would only log the error, so the responder retains the first failure and raises it from the next `answer_pending` call inside the fixture's wait loop. `support/plan_acceptance.lua` answers the execution tool-approval question that `session.active.plan.accept` raises before execution starts.
 
 ## Observe state and activity
 
-Read session state through `support/state.lua` in any fixture that opens the Harness view. `session.state.get` is the reconnect primitive, not a passive read. Its response carries a retained `owner_publication` page, and the host records that page as delivered once the response reaches output. A fixture that calls the method directly and discards the page consumes live events such as `activity_changed`, and the presentation then waits for an idle transition it will never receive. The helper calls `controller.synchronize_state`, which sends the client's publication cursor and replays the page through `snapshot.apply`:
+Read session state through `support/state.lua` in any fixture that opens the Harness view. `session.active.state.get` is the reconnect primitive, not a passive read. Its response carries a retained `owner_publication` page, and the host records that page as delivered once the response reaches output. A fixture that calls the method directly and discards the page consumes live events such as `activity_changed`, and the presentation then waits for an idle transition it will never receive. The helper calls `controller.synchronize_state`, which sends the client's publication cursor and replays the page through `snapshot.apply`:
 
 ```lua
 local state_snapshot = dofile("nvim/lua/forge/tests/support/state.lua")
@@ -208,4 +208,4 @@ local snapshot = state_snapshot.get()
 
 Load the helper at file scope by its repository path, before the fixture changes directory, because the runner starts every test from the repository root. Fixtures that test the method's own wire behavior still issue it directly.
 
-Observe execution through `require("forge.views.harness.activity").busy(state)`, which reads the host-published `state.activity` phase. `session.prompt.submit` responds when the host admits the input, not when the turn finishes, so await a turn through activity or the concrete plan, question, or transcript state it produces. Lua unit fixtures without a host set activity through `support/activity.lua`, whose `set_busy` advances the activity revision the way a host publication does.
+Observe execution through `require("forge.views.harness.activity").busy(state)`, which reads the host-published `state.activity` phase. `session.active.prompt.submit` responds when the host admits the input, not when the turn finishes, so await a turn through activity or the concrete plan, question, or transcript state it produces. Lua unit fixtures without a host set activity through `support/activity.lua`, whose `set_busy` advances the activity revision the way a host publication does.

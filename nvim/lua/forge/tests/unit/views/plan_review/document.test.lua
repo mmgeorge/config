@@ -50,7 +50,7 @@ T["file expansion waits for the body and a second toggle cancels it"] = function
   for _, cancel_expansion in ipairs({ false, true }) do
     local requests = {}
     client.request = function(specification, callback)
-      if specification.method ~= "session.document" then return end
+      if specification.method ~= "session.active.document" then return end
       requests[#requests + 1] = { params = specification.params, callback = encode_delivery(callback) }
     end
     local buffer = buffer_support.scratch(nil, { name = vim.fn.tempname() .. ".md" })
@@ -129,7 +129,7 @@ T["document"] = function()
     -- list finishes loading; leaving its requests pending keeps it out of this fixture.
     if vim.startswith(method, "text.") then return end
     callback = encode_delivery(callback)
-    assert(method == "session.document" or method == "session.plan.entity.rename")
+    assert(method == "session.active.document" or method == "session.active.plan.entity.rename")
     requests[#requests + 1] = { method = method, params = params, callback = callback }
   end
   local path = temp.file("plan.md", { "# Native plan", "", "Task" })
@@ -204,7 +204,7 @@ T["document"] = function()
   local settled = {}
   local before = #requests
   for _, name in ipairs({ "first", "second", "third" }) do
-    assert(owner.submit("session.plan.entity.rename", { name = name }, function(_, problem)
+    assert(owner.submit("session.active.plan.entity.rename", { name = name }, function(_, problem)
       assert(not problem, problem)
       settled[#settled + 1] = name
     end))
@@ -286,7 +286,7 @@ T["drafts"] = function()
     -- Comment buffers attach text correction; leaving its requests pending keeps it out of this fixture.
     if vim.startswith(method, "text.") then return end
     callback = encode_delivery(callback)
-    assert(method == "session.document" or method == "session.plan.changes.request")
+    assert(method == "session.active.document" or method == "session.active.plan.changes.request")
     pending[#pending + 1] = { method = method, params = vim.deepcopy(params), callback = callback }
   end
   local native_buffer = buffer_support.scratch(nil, { name = vim.fn.tempname() .. ".md" })
@@ -334,7 +334,7 @@ T["drafts"] = function()
   vim.cmd("write")
   eq(#pending, 4)
   local submitted
-  owner.submit("session.plan.changes.request", { comment = "revise" }, function(result, error_message)
+  owner.submit("session.active.plan.changes.request", { comment = "revise" }, function(result, error_message)
     assert(not error_message, error_message)
     submitted = result
   end)
@@ -342,7 +342,7 @@ T["drafts"] = function()
   vim.api.nvim_buf_set_lines(native_buffer, body_row, body_row + 1, false, { "typing after submit" })
   vim.api.nvim_exec_autocmds("TextChanged", { buffer = native_buffer })
   pending[4].callback({ saved = true })
-  assert(#pending == 5 and pending[5].method == "session.plan.changes.request")
+  assert(#pending == 5 and pending[5].method == "session.active.plan.changes.request")
   eq(pending[5].params.draft_annotation[1].source.body, "newer unsaved", { fail_reason = "queued submission recaptured typing" })
   pending[5].callback({ submitted = true })
   assert(submitted.submitted and vim.bo[native_buffer].modified)
@@ -362,7 +362,7 @@ T["drafts"] = function()
   assert(not vim.wo.number and not vim.wo.relativenumber and vim.wo.statuscolumn == "",
     "reopening the draft restored editor line numbers")
   eq(comments.capture(native_buffer)[1].source.body, "typing after submit", { fail_reason = "hide and reopen lost the draft" })
-  owner.submit("session.plan.changes.request", { comment = "reentrant completion" }, function(result, error_message)
+  owner.submit("session.active.plan.changes.request", { comment = "reentrant completion" }, function(result, error_message)
     assert(result and not error_message, error_message)
     vim.cmd("write")
   end)
@@ -399,7 +399,7 @@ T["questions"] = function()
     local params = request_specification.params or {}
 
     callback = encode_delivery(callback)
-    if method == "session.document" and params.operation == "plan_save_annotations" then
+    if method == "session.active.document" and params.operation == "plan_save_annotations" then
       saves[#saves + 1] = vim.deepcopy(params)
       callback({ saved = true })
       return
@@ -442,7 +442,7 @@ T["questions"] = function()
   finish_input({ "Why own this state?" })
   assert(table.concat(frame_lines(buffer), "\n"):find("Plan question", 1, true), "question used the ordinary comment heading")
   vim.cmd("write")
-  eq(pending[2].method, "session.plan.question.answer", { fail_reason = "saving did not ask the LLM" })
+  eq(pending[2].method, "session.active.plan.question.answer", { fail_reason = "saving did not ask the LLM" })
   eq(saves[1].annotation[1].kind, "question", { fail_reason = "question kind was lost in the saved annotation" })
   local question_id = saves[1].annotation[1].id
   eq(pending[2].params.question_ids[1], question_id, { fail_reason = "answer request lost its saved question identity" })
@@ -487,7 +487,7 @@ T["questions"] = function()
   assert(#saves == 2 and #pending == 2, "saving an answered question asked it again")
   replace_body("Why this interface?")
   vim.cmd("write")
-  eq(pending[3].method, "session.plan.question.answer", { fail_reason = "editing an answered question did not ask again" })
+  eq(pending[3].method, "session.active.plan.question.answer", { fail_reason = "editing an answered question did not ask again" })
   replace_body("Newer unsaved question?")
   pending[3].callback(response("Why this interface?", "This is an older answer."))
   assert(vim.bo[buffer].modified and comments.capture(buffer)[1].source.body == "Newer unsaved question?", "late answer overwrote newer typing")
@@ -501,7 +501,7 @@ T["questions"] = function()
   assert(buffer_support.text(buffer):find("No answer · failed: Provider unavailable · <C-s> to regenerate", 1, true),
     "provider failure left the question without an explicit failed state")
   vim.cmd("write")
-  eq(pending[5].method, "session.plan.question.answer", { fail_reason = "retry did not resubmit the unanswered question" })
+  eq(pending[5].method, "session.active.plan.question.answer", { fail_reason = "retry did not resubmit the unanswered question" })
   pending[5].callback(response("Newer unsaved question?", "The interface establishes the ownership boundary."))
   pending[4].progress({ question_id = question_id, model = "obsolete-model", effort = "low" })
   assert(not buffer_support.text(buffer):find("obsolete-model", 1, true), "retired request progress replaced the completed answer")
@@ -527,7 +527,7 @@ T["questions"] = function()
   local follow_up_id = captured[2].id
   assert(follow_up_id ~= question_id, "follow-up reused the parent question identity")
   vim.cmd("write")
-  assert(pending[7].method == "session.plan.question.answer" and saves[#saves].annotation[2].parent_id == question_id and pending[7].params.question_ids[1] == follow_up_id,
+  assert(pending[7].method == "session.active.plan.question.answer" and saves[#saves].annotation[2].parent_id == question_id and pending[7].params.question_ids[1] == follow_up_id,
     "question request omitted the follow-up identity")
   local threaded = response("Newer unsaved question?", "The interface establishes the ownership boundary.")
   threaded.annotation[2] = { id = follow_up_id, kind = "question", parent_id = question_id,
@@ -654,7 +654,7 @@ local function open_saving_review(annotation, source_text)
     if echo_markdown_preview(request_specification, callback) then return end
     local params = request_specification.params or {}
     callback = encode_delivery(callback)
-    if request_specification.method == "session.document" and params.operation == "plan_save_annotations" then
+    if request_specification.method == "session.active.document" and params.operation == "plan_save_annotations" then
       saves[#saves + 1] = vim.deepcopy(params)
       callback({ saved = true })
       return

@@ -435,7 +435,7 @@ async fn verify_session_stop() -> Result<()> {
     dispatch(
         Some(session.clone()),
         3,
-        "session.input.apply",
+        "session.active.input.apply",
         json!({"id":"queued-input","control_revision":control_revision,
             "action":{"kind":"submit","message":{
             "id":"queued-input","text":"Keep this queued","intent":"queue","attachments":[]}}}),
@@ -453,7 +453,7 @@ async fn verify_session_stop() -> Result<()> {
     drop(controller);
 
     // Confirm the stop settled execution and reject the late request before listing history.
-    dispatch(Some(session.clone()), 4, "session.stop", json!({})).await?;
+    dispatch(Some(session.clone()), 4, "session.active.stop", json!({})).await?;
     let stopped = response_for(&mut output, 4).await?;
     assert_eq!(
         stopped["result"],
@@ -469,7 +469,7 @@ async fn verify_session_stop() -> Result<()> {
         exchanges[0].state(),
         crate::exchange::ExchangeState::Cancelled
     );
-    dispatch(Some(session.clone()), 5, "session.state.get", json!({}))
+    dispatch(Some(session.clone()), 5, "session.active.state.get", json!({}))
         .await
         .expect_err("a late state read must not reopen the stopped session");
     dispatch(None, 6, "session.list", json!({"scope":"all"})).await?;
@@ -482,6 +482,16 @@ async fn verify_session_stop() -> Result<()> {
         .find(|entry| entry["id"] == session)
         .context("stopped session missing from saved history")?;
     assert_eq!(entry["active"], false, "{listed}");
+
+    dispatch(
+        Some(session.clone()),
+        8,
+        "session.active.stop",
+        json!({}),
+    )
+    .await?;
+    let retried = response_for(&mut output, 8).await?;
+    assert_eq!(retried["result"], stopped["result"]);
 
     // The reopened owner has its own queue. Recall keeps the prompt the previous owner saved.
     dispatch(
@@ -824,7 +834,7 @@ async fn reopened_interrupted_exchange_has_no_closing_checkpoint_for_undo() -> R
             Some(session_id),
             Request {
                 id: 4,
-                method: "session.exchange.rollback.prepare".into(),
+                method: "session.active.exchange.rollback.prepare".into(),
                 params: json!({"exchange_id":exchange_id}),
             },
             &sink,

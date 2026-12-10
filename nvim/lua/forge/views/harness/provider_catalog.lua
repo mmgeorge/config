@@ -64,13 +64,13 @@ end
 ---@param callback fun(value: table[]?, error: string?)
 ---@param owner? ForgeHarnessPresentationState
 function M.skills(force, callback, owner)
-  request_catalog(skill_cache, "session.provider.skill.list", force, callback, owner)
+  request_catalog(skill_cache, "session.active.provider.skill.list", force, callback, owner)
 end
 
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
 function M.mcp(force, callback, owner)
-  request_catalog(mcp_cache, "session.provider.mcp.list", force, callback, owner)
+  request_catalog(mcp_cache, "session.active.provider.mcp.list", force, callback, owner)
 end
 
 ---@param name string
@@ -79,7 +79,7 @@ function M.mcp_details(name, callback, owner)
   local active = (owner or session.harness).session
   client.request({
     session_id = active and active.id,
-    method = "session.provider.mcp.list",
+    method = "session.active.provider.mcp.list",
     params = { details = name },
   }, callback)
 end
@@ -134,7 +134,7 @@ function M.models(force, callback, owner)
     refresh_winbar()
   end
   local key = cache_key(state)
-  request_catalog(model_cache, "session.provider.model.list", force, function(value, failure)
+  request_catalog(model_cache, "session.active.provider.model.list", force, function(value, failure)
     if (not owner and state ~= session.harness) or key ~= cache_key(state) then return end
     if revision ~= state.model_catalog_revision then
       M.models(false, callback, owner)

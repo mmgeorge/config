@@ -9,6 +9,21 @@ pub(in crate::storage::event_store::projection) fn unfinished_preview(
     show_token_usage: bool,
     owned: bool,
 ) -> Result<Option<(DisplayOrder, ProjectedEntry)>> {
+    let Some(exchange) = unfinished_exchange(connection, session_id, None, owned)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        exchange.display_order(),
+        render_exchange(connection, width, &exchange, show_token_usage)?,
+    )))
+}
+
+pub(super) fn unfinished_exchange(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: Option<i64>,
+    recorded: bool,
+) -> Result<Option<SavedExchange>> {
     let sql = format!(
         "SELECT owner.id, owner.state,
                 owner.opening_text_end_byte, owner.observed_elapsed_ms, owner.opening_access_label,
@@ -16,6 +31,7 @@ pub(in crate::storage::event_store::projection) fn unfinished_preview(
                 owner.close_intent_json, coalesce(owner.close_cause = 'stopped', 0)
          FROM exchange AS owner {VISIBLE_OPENINGS}
          AND owner.closed_at_ms IS NULL AND owner.state IN (?2, ?3, ?4)
+         AND (?5 IS NULL OR owner.id = ?5)
          ORDER BY owner.opened_at_ms DESC, owner.id DESC LIMIT 1"
     );
     let mut statement = connection.prepare_cached(&sql)?;
@@ -24,13 +40,14 @@ pub(in crate::storage::event_store::projection) fn unfinished_preview(
         StateCode(ExchangeState::Queued),
         StateCode(ExchangeState::Running),
         StateCode(ExchangeState::Finalizing),
+        exchange_id,
     ])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
     let exchange_id = row.get(0)?;
     let StateCode(state) = row.get::<_, StateCode<ExchangeState>>(1)?;
-    let (projected_state, elapsed_ms) = if owned {
+    let (projected_state, elapsed_ms) = if recorded {
         (state, row.get(3)?)
     } else {
         let intent: Option<String> = row.get(6)?;
@@ -90,10 +107,7 @@ pub(in crate::storage::event_store::projection) fn unfinished_preview(
     if let DisplaySummary::Open(summary) = &mut exchange.summary {
         summary.state = projected_state;
     }
-    Ok(Some((
-        exchange.display_order(),
-        render_exchange(connection, width, &exchange, show_token_usage)?,
-    )))
+    Ok(Some(exchange))
 }
 
 fn last_saved_response(connection: &Connection, exchange_id: i64) -> Result<Option<SavedResponse>> {

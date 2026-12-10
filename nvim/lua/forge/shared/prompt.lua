@@ -224,7 +224,7 @@ function M.models(editor, callback)
     callback(catalog.models or {})
   end
   if (target.profile or target.child_id) and target.session and target.session.session and target.provider then
-    client.request({ session_id = target.session.session.id, method = "session.agent.model.list",
+    client.request({ session_id = target.session.session.id, method = "session.active.agent.model.list",
       params = { provider = target.provider } }, receive)
   else
     client.request({ method = "settings.get", params = { workspace = M.workspace(editor),

@@ -42,8 +42,8 @@ T["semantic_tools_wait_for_rust_workspace_and_preserve_write_access"] = function
       wait_until(function() return done end, method .. " did not answer", { timeout_ms = 4000 })
       if not failure then return value end
       local diagnostic = tostring(failure)
-      local rejected_setup = method == "session.configure" and diagnostic:find("configuration authority changed", 1, true)
-        or method == "session.prompt.submit" and (diagnostic:find("Harness cleanup is still running", 1, true)
+      local rejected_setup = method == "session.active.configure" and diagnostic:find("configuration authority changed", 1, true)
+        or method == "session.active.prompt.submit" and (diagnostic:find("Harness cleanup is still running", 1, true)
           or diagnostic:find("no permits available", 1, true))
       assert(rejected_setup, method .. ": " .. diagnostic)
       vim.wait(25, function() return false end, 5)
@@ -54,11 +54,11 @@ T["semantic_tools_wait_for_rust_workspace_and_preserve_write_access"] = function
   local function query(tool, arguments)
     sequence = sequence + 1
     local marker = "rename-completed-" .. sequence
-    request("session.provider.mock_response", { operation = "script", script = { steps = {
+    request("session.active.provider.mock_response", { operation = "script", script = { steps = {
       { kind = "tool_call", name = tool, arguments = arguments },
       { kind = "message", content = "response", text = marker },
     }, terminal = "completed" } })
-    request("session.prompt.submit", { text = "Run " .. tool .. " " .. vim.json.encode(arguments) })
+    request("session.active.prompt.submit", { text = "Run " .. tool .. " " .. vim.json.encode(arguments) })
     wait_until(function()
       return state.transcript_buf and buffer.text(state.transcript_buf):find(marker, 1, true) ~= nil
     end, "tool did not finish", { timeout_ms = 4000, context = error_text })
@@ -94,7 +94,7 @@ T["semantic_tools_wait_for_rust_workspace_and_preserve_write_access"] = function
   require("forge.views.harness").open()
   wait_until(function() return state.session ~= nil end, "Harness did not start",
     { timeout_ms = 4000, context = error_text })
-  request("session.configure", { lsp_tools = true })
+  request("session.active.configure", { lsp_tools = true })
   vim.lsp.get_configs = function() return { { name = "rename-fixture", filetypes = { "rust" } } } end
   startup.selected = function(_, _, callback) callback(mock) return function() end end
   vim.lsp.get_clients = function() return { mock } end
@@ -159,7 +159,7 @@ T["semantic_tools_wait_for_rust_workspace_and_preserve_write_access"] = function
   assert(table.concat(vim.fn.readfile(workspace .. "/src/item.rs"), "\n"):find("fn count", 1, true), result)
   assert(table.concat(vim.fn.readfile(workspace .. "/src/lib.rs"), "\n"):find("item::count()", 1, true), result)
   assert(buffer.line(item_buffer, 1):find("fn count", 1, true), "editor did not refresh")
-  request("session.configure", { access = vim.tbl_extend("force", state.session.access, { write_access = "off" }) })
+  request("session.active.configure", { access = vim.tbl_extend("force", state.session.access, { write_access = "off" }) })
   result = query("lsp_rename_symbol", { workspace = { path = ".", language = "rust" }, path = "src/item.rs", line = 1, column = 8, new_name = "blocked" })
   assert(table.concat(vim.fn.readfile(workspace .. "/src/item.rs"), "\n"):find("fn count", 1, true), result)
   assert(#(state.approval or {}) == 0, "write-off opened approval")
@@ -206,13 +206,13 @@ T["workspace_diagnostics_include_pull_reports"] = function()
     wait_until(function() return done end, method .. " did not answer")
     MiniTest.expect.equality(failure, nil)
   end
-  request("session.configure", { lsp_tools = true })
+  request("session.active.configure", { lsp_tools = true })
   local function query(marker)
-    request("session.provider.mock_response", { operation = "script", script = { steps = {
+    request("session.active.provider.mock_response", { operation = "script", script = { steps = {
       { kind = "tool_call", name = "lsp_diagnostics", arguments = { workspace = { path = "nested", language = "rust" } } },
       { kind = "message", content = "response", text = marker },
     }, terminal = "completed" } })
-    request("session.prompt.submit", { text = "Read published diagnostics " .. marker })
+    request("session.active.prompt.submit", { text = "Read published diagnostics " .. marker })
     wait_until(function() return state.transcript_buf and buffer.text(state.transcript_buf):find(marker, 1, true) end,
       "diagnostics did not finish")
     wait_until(function() return state_fixture.get(1000).status.kind == "idle" end, "provider did not settle")
@@ -309,13 +309,13 @@ T["editor_diagnostic_replacement_reaches_agent"] = function()
     wait_until(function() return done end, method .. " did not answer")
     MiniTest.expect.equality(failure, nil)
   end
-  request("session.configure", { lsp_tools = true })
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.configure", { lsp_tools = true })
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "tool_call", name = "lsp_diagnostics", arguments = {
       workspace = { path = ".", language = "rust" }, path = "lib.rs" } },
     { kind = "message", content = "response", text = "diagnostic-replacement-complete" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Check the edited Rust file" })
+  request("session.active.prompt.submit", { text = "Check the edited Rust file" })
   wait_until(function() return state.transcript_buf
     and buffer.text(state.transcript_buf):find("diagnostic-replacement-complete", 1, true) end,
     "replacement response did not reach the agent")
@@ -372,16 +372,16 @@ T["lua_project_selection_reaches_only_the_configured_server"] = function()
     wait_until(function() return done end, method .. " did not answer")
     MiniTest.expect.equality(failure, nil)
   end
-  request("session.configure", { lsp_tools = true })
+  request("session.active.configure", { lsp_tools = true })
   local symbol_arguments = vim.deepcopy(lua_selection_recording.arguments)
   symbol_arguments.operation = nil
   symbol_arguments.workspace.path = "."
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "tool_call", name = "lsp_workspace_list", arguments = {} },
     { kind = "tool_call", name = "lsp_symbols", arguments = symbol_arguments },
     { kind = "message", content = "response", text = "lua-selection-complete" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "List Lua workspaces and find sample" })
+  request("session.active.prompt.submit", { text = "List Lua workspaces and find sample" })
   wait_until(function() return state.transcript_buf and buffer.text(state.transcript_buf):find("lua-selection-complete", 1, true) end,
     "Lua selection did not finish")
   wait_until(function() return state_fixture.get(1000).status.kind == "idle" end, "provider did not settle")

@@ -313,7 +313,7 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
         .input_request(
             Request {
                 id: 1,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({
                     "id":"clarify-operation","control_revision":control.control_revision,
                     "target":{"owner":"interaction","id":exchange_id,"set_id":"continue-set",

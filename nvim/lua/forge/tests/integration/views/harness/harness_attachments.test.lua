@@ -164,7 +164,7 @@ if vim.g.forge_attachments_burst then
   require("forge.infra.notifications").warn = function(message) warnings[#warnings + 1] = message end
   local request = client.request
   client.request = function(spec, callback)
-    local action = spec.method == "session.input.apply" and spec.params.action
+    local action = spec.method == "session.active.input.apply" and spec.params.action
     if action and action.kind == "submit" then submitted[#submitted + 1] = action.message.text end
     return request(spec, callback)
   end

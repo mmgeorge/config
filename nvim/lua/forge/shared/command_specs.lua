@@ -154,6 +154,12 @@ M.view_specs = {
         for _, entry in ipairs(state.queue or {}) do if entry.error then return "retry input" end end
         if state.input and state.input.suspended and #(state.queue or {}) > 0 then return "resume queue" end
       end } },
+    { id = "retry_saved", label = "try to take control", desc = "Try to take control or reload the saved transcript", modes = "n", pinned = false,
+      hints = { saved_status = function() return "try to take control" end } },
+    { id = "collapse_saved", label = "collapse", desc = "Collapse the saved transcript section", modes = "n", pinned = false },
+    { id = "fork_saved", label = "fork", desc = "Fork this saved session", modes = "n", pinned = false },
+    { id = "fork_saved_at", label = "fork at", desc = "Fork this saved session at a settled turn", modes = "n", pinned = false },
+    { id = "usage_saved", label = "usage", desc = "Show recorded session usage", modes = "n", pinned = false },
     { id = "cancel", label = "cancel", desc = "Cancel", modes = { "n", "i" }, pinned = false,
       hints = { composer = function(state) if require("forge.views.harness.activity").busy(state) then return "cancel" end end,
         working_status = function() return "cancel" end,

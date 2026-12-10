@@ -26,11 +26,11 @@ T["instructions shows saved exclusions and toggles the selected source"] = funct
     apply_to = { "**/*.ts", "**/*.tsx" }, excluded = true,
   }
   mock_client.respond({
-    ["session.provider.instructions.list"] = function(spec, callback)
+    ["session.active.provider.instructions.list"] = function(spec, callback)
       eq(spec.session_id, "copilot-session")
       callback({ excluded, enabled })
     end,
-    ["session.provider.instructions.set"] = function(spec, callback)
+    ["session.active.provider.instructions.set"] = function(spec, callback)
       eq(spec.session_id, "copilot-session")
       eq(spec.params, { id = "repo", excluded = false })
       callback({ vim.tbl_extend("force", excluded, { excluded = false }), enabled })
@@ -97,7 +97,7 @@ T["provider_catalog"] = function()
   local workspace_mcp_enabled = false
 
   local catalog_requests = mock_client.respond({
-    ["session.provider.skill.list"] = function(_, callback)
+    ["session.active.provider.skill.list"] = function(_, callback)
       callback({
         {
           name = "walkthrough",
@@ -131,7 +131,7 @@ T["provider_catalog"] = function()
       skill_enabled[params.name] = params.enabled
       callback({ name = params.name, enabled = params.enabled, restart_required = false })
     end,
-    ["session.provider.mcp.list"] = function(_, callback)
+    ["session.active.provider.mcp.list"] = function(_, callback)
       callback({
         {
           name = "github-mcp",
@@ -343,7 +343,7 @@ T["provider_catalog"] = function()
   local pending_refresh
   local pending_tools
   mock_client.respond({
-    ["session.provider.mcp.list"] = function(request, callback)
+    ["session.active.provider.mcp.list"] = function(request, callback)
       if request.params.details == "starting-server" then
         pending_tools = callback
         return
@@ -418,7 +418,7 @@ T["provider_catalog"] = function()
   picker.close(false)
   local old_refresh = pending_refresh
   mock_client.respond({
-    ["session.provider.mcp.list"] = function(_, callback)
+    ["session.active.provider.mcp.list"] = function(_, callback)
       callback({ { name = "replacement", enabled = true, status = "connected" } })
     end,
   })
@@ -435,7 +435,7 @@ T["provider_catalog"] = function()
       fail_refresh = true
       callback({ name = "server", enabled = true, restart_required = true })
     end,
-    ["session.provider.mcp.list"] = function(_, callback)
+    ["session.active.provider.mcp.list"] = function(_, callback)
       if fail_refresh then
         callback(nil, "simulated refresh failure")
       else
@@ -465,8 +465,8 @@ T["future_resource_default_preserves_live_selection"] = function()
     { id = "skill_mutation", support = "unsupported" }, { id = "mcp_mutation", support = "unsupported" },
   } } }
   local requests = mock_client.respond({
-    ["session.provider.skill.list"] = { { name = "guide", enabled = true, resource_id = "skill:guide", scope = "workspace" } },
-    ["session.provider.mcp.list"] = { { name = "tool", enabled = true, status = "connected", resource_id = "mcp:tool", scope = "global" } },
+    ["session.active.provider.skill.list"] = { { name = "guide", enabled = true, resource_id = "skill:guide", scope = "workspace" } },
+    ["session.active.provider.mcp.list"] = { { name = "tool", enabled = true, status = "connected", resource_id = "mcp:tool", scope = "global" } },
     ["settings.skill.set_enabled"] = { state = "saved" },
     ["settings.mcp.set_enabled"] = { state = "saved" },
   })

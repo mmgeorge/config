@@ -63,10 +63,9 @@ local function displayed_state(tab)
   return nil
 end
 
----@param state ForgeHarnessPresentationState
+---@param name? string
 ---@return string
-local function session_label(state)
-  local name = not state.initial_snapshot_pending and state.session and state.session.name or nil
+local function session_label(name)
   if not name or name == "" then return "[unnamed]" end
   return vim.fn.strcharpart((name:gsub("%s+", " ")), 0, name_width)
 end
@@ -74,8 +73,10 @@ end
 ---@param tab integer
 ---@return string
 local function label_for(tab)
+  local saved = require("forge.views.harness.saved_transcript").in_tab(tab)
+  if saved then return session_label(saved.session.name) end
   local state = displayed_state(tab)
-  if state then return session_label(state) end
+  if state then return session_label(not state.initial_snapshot_pending and state.session and state.session.name or nil) end
   -- A focused popup holds a scratch buffer; the tab is named after the window it floats over.
   local window = vim.api.nvim_tabpage_get_win(tab)
   if vim.api.nvim_win_get_config(window).relative ~= "" then
@@ -112,7 +113,10 @@ end
 local function synchronize(closing_tab)
   local displayed = false
   for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-    if tab ~= closing_tab and displayed_state(tab) then displayed = true break end
+    if tab ~= closing_tab and (displayed_state(tab) or require("forge.views.harness.saved_transcript").in_tab(tab)) then
+      displayed = true
+      break
+    end
   end
   if displayed and previous_tabline == nil then
     previous_tabline = vim.o.tabline

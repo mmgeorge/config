@@ -218,25 +218,25 @@ T["command_reconciliation"] = function()
     if sending then sending(generation) end
     requests[#requests + 1] = { method = method, params = params, callback = callback }
   end
-  command.dispatch(transport, "session", "session.rename", { name = "New name" },
+  command.dispatch(transport, "session", "session.active.rename", { name = "New name" },
     function(result, failure) outcome[#outcome + 1] = { result = result, failure = failure } end)
   requests[1].callback(nil, "lost acknowledgement")
-  assert(requests[2].method == "session.command.status.get", "unknown delivery replayed the mutation")
+  assert(requests[2].method == "session.active.command.status.get", "unknown delivery replayed the mutation")
   requests[2].callback({ state = "active" })
   assert(#requests == 2 and #outcome == 0, "running work was polled or marked complete")
   emit("command_completed", { id = requests[1].params._command.id, revision = 3 })
-  assert(#requests == 3 and requests[3].method == "session.command.status.get")
+  assert(#requests == 3 and requests[3].method == "session.active.command.status.get")
   requests[3].callback({ state = "completed", response = { result = { name = "New name" } } })
   assert(#outcome == 1 and outcome[1].result.name == "New name")
   requests[1].callback({ name = "New name" })
   emit("command_completed", { id = requests[1].params._command.id, revision = 3 })
   assert(#outcome == 1 and #requests == 3 and next(subscribers) == nil, "completed command retained a waiter or replayed")
-  command.dispatch(transport, "session", "session.rename", { name = "Uncertain" },
+  command.dispatch(transport, "session", "session.active.rename", { name = "Uncertain" },
     function(_, failure) outcome[#outcome + 1] = { failure = failure } end)
   generation = 2
   requests[4].callback(nil, "host stopped")
   assert(#requests == 4 and outcome[2].failure:find("Host restarted", 1, true), "host replacement replayed a mutation")
-  command.dispatch(transport, "session", "session.question.answer", {
+  command.dispatch(transport, "session", "session.active.question.answer", {
     command = { operation_id = "question-intent", question_id = "question", revision = 1, action = { kind = "skip" } },
   }, function() end)
   assert(requests[#requests].params._command.id == "question-intent", "question command changed recovery identity")
@@ -246,7 +246,7 @@ T["command_reconciliation"] = function()
   -- A recovered plan mutation may need one readback through its original review route.
   local offset = #requests
   local reviewed = {}
-  command.dispatch(transport, "session", "session.plan.entity.rename", {
+  command.dispatch(transport, "session", "session.active.plan.entity.rename", {
     review_document = { id = "review" }, plan_id = "plan", entity_id = "entity", name = "Renamed",
   }, function(result, failure) reviewed[#reviewed + 1] = { result = result, failure = failure } end, true)
   requests[offset + 1].callback(nil, "lost response")
@@ -260,7 +260,7 @@ T["command_reconciliation"] = function()
   -- Completion arriving during the status read must wake the retained waiter.
   offset = #requests
   local raced = 0
-  command.dispatch(transport, "session", "session.rename", { name = "Raced" }, function() raced = raced + 1 end)
+  command.dispatch(transport, "session", "session.active.rename", { name = "Raced" }, function() raced = raced + 1 end)
   requests[offset + 1].callback(nil, "lost response")
   emit("command_completed", { id = requests[offset + 1].params._command.id, revision = 2 })
   requests[offset + 2].callback({ state = "active" })

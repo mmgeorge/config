@@ -552,7 +552,7 @@ OS isolation is enabled only by an adapter's explicit `os_sandbox` declaration. 
 
 ## Test provider
 
-The native mock implements normalized prompt scripts and session-scoped response holds through `ProviderTestControl`. Its response begins when the initial hold releases, which is where it drains `MockInputPhase::Receiving`, so the mock consumes queued steering there and publishes one completed user item per consumed steer before any output, as real providers report consumption. `provider/mock_response.rs` translates the host test-control route into those typed commands. `session.provider.mock_response` works without the broker execution lock, so a test can control a response while its real turn owns that lock. [Editor tests](../editor-tests.md#control-provider-timing) shows how to use it.
+The native mock implements normalized prompt scripts and session-scoped response holds through `ProviderTestControl`. Its response begins when the initial hold releases, which is where it drains `MockInputPhase::Receiving`, so the mock consumes queued steering there and publishes one completed user item per consumed steer before any output, as real providers report consumption. `provider/mock_response.rs` translates the host test-control route into those typed commands. `session.active.provider.mock_response` works without the broker execution lock, so a test can control a response while its real turn owns that lock. [Editor tests](../editor-tests.md#control-provider-timing) shows how to use it.
 
 ## Catalog and accounting normalization
 

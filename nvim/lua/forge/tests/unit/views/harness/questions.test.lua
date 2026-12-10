@@ -349,7 +349,7 @@ T["questions"] = function()
   buffer.set(instance.input_buf, { clarification })
   keymap.invoke("<C-s>", { buffer = picker._state_for_test().input_buf })
   local clarification_request = sent[#sent]
-  eq(clarification_request.spec.method, "session.question.answer")
+  eq(clarification_request.spec.method, "session.active.question.answer")
   local clarification_command = clarification_request.spec.params.command
   eq(clarification_command.action, { kind = "clarify", text = "Option: Sidebar\n\n" .. clarification })
   eq(state.question_answer_state.answers["clarify-then-answer"], nil)
@@ -464,7 +464,7 @@ T["answers_stay_editable_until_the_last_question"] = function()
   eq(#requests, 0)
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   eq(#requests, 1)
-  eq(requests[1].spec.method, "session.question.answer_batch")
+  eq(requests[1].spec.method, "session.active.question.answer_batch")
   eq(requests[1].spec.params.answers[1].action.answer.option_id, "sidebar")
   eq(requests[1].spec.params.answers[2].action.answer.option_id, "tabs")
 end
@@ -490,7 +490,7 @@ T["an_answer_during_a_running_turn_is_sent_as_an_answer"] = function()
   questions.open(state, { window_list = { window }, control_win = window })
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   if #requests == 0 then keymap.invoke("<CR>", { buffer = picker._state_for_test().buf }) end
-  eq(vim.tbl_map(function(request) return request.spec.method end, requests), { "session.question.answer_batch" })
+  eq(vim.tbl_map(function(request) return request.spec.method end, requests), { "session.active.question.answer_batch" })
   local answer = requests[1].spec.params.answers[1]
   eq({ answer.question_id, answer.action.answer.option_id }, { "layout", "tabs" })
 end
@@ -511,7 +511,7 @@ T["keys typed right after answering reach the window beneath"] = function()
         { id = "tabs", label = "Tabs", description = "Compact" },
       } } }
   end
-  mock_client.respond({ ["session.question.answer_batch"] = { revision = 2, questions = { layout("answered") } } })
+  mock_client.respond({ ["session.active.question.answer_batch"] = { revision = 2, questions = { layout("answered") } } })
   local state = { session = { id = "answering" }, questions = { revision = 1, questions = { layout("pending") } } }
   local window = vim.api.nvim_get_current_win()
   local composer = vim.api.nvim_get_current_buf()

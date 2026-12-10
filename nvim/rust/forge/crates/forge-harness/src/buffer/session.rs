@@ -134,8 +134,6 @@ pub struct PresentationOpen {
     pub syntax_pending: bool,
     pub transcript: BufferSnapshot,
     pub startup_timing: std::collections::BTreeMap<&'static str, f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub history_has_older: Option<bool>,
     /// Milliseconds until a running elapsed label changes, as in `PresentationSync`.
     pub activity_due_in_ms: Option<u64>,
 }
@@ -152,8 +150,6 @@ pub struct PresentationSync<'presentation> {
     pub syntax_pending: bool,
     pub patch: Vec<&'presentation BufferPatch>,
     pub snapshot: Option<BufferSnapshot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub history_has_older: Option<bool>,
     /// Milliseconds until a running elapsed label changes, absent while no clock runs. The
     /// editor synchronizes again after this delay, so a silent turn still counts every second.
     pub activity_due_in_ms: Option<u64>,
@@ -237,7 +233,6 @@ pub enum PresentationRequest {
         view: ViewId,
         width: WidthProfile,
     },
-    #[serde(alias = "history_older")]
     Sync {
         document: DocumentId,
         revision: DocumentRevision,
@@ -300,10 +295,6 @@ impl OpenPresentation {
         self.history
             .as_ref()
             .filter(|_| self.agent_scope.is_none() || self.saved_agent_scope)
-    }
-
-    fn history_has_older(&self) -> Option<bool> {
-        self.history.as_ref().map(|_| false)
     }
 
     fn materialize_indexed_fold(
@@ -2515,7 +2506,6 @@ impl SessionPresentation {
                 status: open.status.snapshot(),
                 syntax_pending: syntax_pending(open),
                 transcript: open.sections.document.snapshot()?,
-                history_has_older: open.history_has_older(),
                 startup_timing: std::collections::BTreeMap::from([(
                     "reuse_ms",
                     started.elapsed().as_secs_f64() * 1000.0,
@@ -2701,7 +2691,6 @@ impl SessionPresentation {
             status: open.status.snapshot(),
             syntax_pending,
             transcript: snapshot,
-            history_has_older: open.history_has_older(),
             startup_timing,
             activity_due_in_ms: self
                 .activity_due_ms
@@ -2815,7 +2804,6 @@ impl SessionPresentation {
             syntax_pending: syntax_pending(open),
             patch,
             snapshot,
-            history_has_older: open.history_has_older(),
             activity_due_in_ms,
         })
     }
@@ -3580,6 +3568,37 @@ pub(crate) fn preview_snapshot(
         .snapshot()
 }
 
+/// Render a longer saved message through the indexed text renderer.
+pub(crate) fn saved_text_page(
+    block: &mut forge_buffer::block::BufferBlock,
+    body: &DocumentTextBody,
+    width: &WidthProfile,
+) -> Result<()> {
+    *block = project_indexed_text(block, body, width, &Default::default())?.block;
+    Ok(())
+}
+
+/// Replace the reserved detail block with the loaded saved Markdown.
+pub(crate) fn saved_summary_page(
+    block: &mut [forge_buffer::block::BufferBlock],
+    heading: usize,
+    text: &str,
+    more: bool,
+    width: &WidthProfile,
+) -> Result<()> {
+    let (head, tail) = block.split_at_mut(heading + 1);
+    let heading = &mut head[heading];
+    let body = tail.first_mut().context("saved summary body is missing")?;
+    *body = project_indexed_summary(body, text, width, &Default::default())?.block;
+    heading.metadata.node.as_mut().context("saved summary heading has no node")?.more = more;
+    for fold in &mut heading.metadata.fold {
+        if fold.end.block == body.id {
+            fold.end.position.row = body.text.row_count();
+        }
+    }
+    Ok(())
+}
+
 /// Select the newest exchange before checking its metrics, so older speeds cannot leak forward.
 fn timeline_speed(timeline: &TimelineStream, agent: Option<&str>) -> Option<String> {
     let exchange = match agent {
@@ -4028,19 +4047,7 @@ fn install_indexed_summary_page(
     bytes.extend_from_slice(&page.bytes);
     let text = DocumentBodyPage::visible_text(&bytes, page.next_offset.is_some())?;
     let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-    let indent = previous
-        .metadata
-        .layout
-        .as_ref()
-        .map_or(2, |layout| layout.indent);
-    let rendered = super::projection::reproject_message(
-        previous,
-        text,
-        Some(super::projection::MarkdownRole::Detail),
-        indent,
-        width,
-        &open.excerpts,
-    )?;
+    let rendered = project_indexed_summary(previous, text, width, &open.excerpts)?;
     let mut heading = open
         .transcript
         .document
@@ -4067,6 +4074,18 @@ fn install_indexed_summary_page(
         },
     );
     Ok(())
+}
+
+fn project_indexed_summary(
+    previous: &forge_buffer::block::BufferBlock,
+    text: &str,
+    width: &WidthProfile,
+    excerpts: &super::source_excerpt::ExcerptCache,
+) -> Result<super::projection::ProjectedMessage> {
+    let indent = previous.metadata.layout.as_ref().map_or(2, |layout| layout.indent);
+    super::projection::reproject_message(
+        previous, text, Some(super::projection::MarkdownRole::Detail), indent, width, excerpts,
+    )
 }
 
 fn release_indexed_summary(open: &mut OpenPresentation, identity: &str) -> Result<()> {

@@ -80,7 +80,7 @@ T["renders_share_from_the_same_window_report"] = function()
   }
   view.open()
   eq(view.requests[1].spec.session_id, "source-session")
-  eq(view.requests[1].spec.method, "session.provider.context.get")
+  eq(view.requests[1].spec.method, "session.active.provider.context.get")
   eq(view.requests[1].spec.params, { kind = "snapshot" })
   view.requests[1].callback(snapshot({ breakdown = breakdown(34800, measured), last_usage = { used = 100, size = 200 } }))
   eq(view.page().title, "Context")

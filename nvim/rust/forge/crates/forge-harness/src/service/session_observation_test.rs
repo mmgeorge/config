@@ -117,7 +117,7 @@ async fn open_root_binding_through_prompt(
         controller,
         Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":operation_id,"text":"Open the native binding"}),
         },
         message_sink,

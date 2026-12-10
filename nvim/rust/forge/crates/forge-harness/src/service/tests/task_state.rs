@@ -60,7 +60,7 @@ async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
         .await?;
     service.dispatch(Some(session_id.clone()), Request {
         id: 3,
-        method: "session.input.apply".into(),
+        method: "session.active.input.apply".into(),
         params: json!({"id":"queue-after-goal","action":{"kind":"submit","message":{
             "id":"follow-up","text":"Run this after the goal","intent":"queue","attachments":[]
         }}}),
@@ -403,7 +403,7 @@ async fn goal_request_waits_for_native_completion(blocked: bool, interrupted: bo
                     Some(session_id.clone()),
                     Request {
                         id: 3,
-                        method: "session.prompt.submit".into(),
+                        method: "session.active.prompt.submit".into(),
                         params: json!({"operation_id":"after-goal","text":"Continue after completion"}),
                     },
                     &sink,
@@ -439,14 +439,14 @@ async fn directory_planning_submits_real_files_and_preserves_review_snapshot() -
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.permission.set".into(),
+                method: "session.active.permission.set".into(),
                 params: json!({"operation_id":"allow-draft-files","change":{"kind":"enable_yolo"}}),
             },
             &sink,
         )
         .await?;
     service.dispatch(Some(session_id.clone()), Request {
-        id: 3, method: "session.command.apply".into(),
+        id: 3, method: "session.active.command.apply".into(),
         params: json!({"operation_id":"directory-plan","action":"plan","text":"Add an isolated callable"}),
     }, &sink).await?;
     let plan = tokio::time::timeout(Duration::from_secs(2), async {
@@ -600,7 +600,7 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     });
     controller.attach_input(&sink).await?;
-    service.dispatch(Some(session_id.clone()), Request { id: 2, method: "session.prompt.submit".into(),
+    service.dispatch(Some(session_id.clone()), Request { id: 2, method: "session.active.prompt.submit".into(),
         params: json!({"operation_id":"planning-response-input","text":"Explain the proposed implementation."}) }, &sink).await?;
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -1018,7 +1018,7 @@ fn goal_command_request(transport: &str, command: &str, id: u64) -> Request {
     let operation = format!("{transport}-{command}-{id}");
     let (method, params) = match transport {
         "transition" => (
-            "session.command.apply".to_owned(),
+            "session.active.command.apply".to_owned(),
             if command == "goal" {
                 json!({"operation_id":operation,"action":"goal","text":"Preserve the held provider"})
             } else {
@@ -1026,11 +1026,11 @@ fn goal_command_request(transport: &str, command: &str, id: u64) -> Request {
             },
         ),
         "rpc" if command == "goal" => (
-            "session.goal.set".into(),
+            "session.active.goal.set".into(),
             json!({"operation_id":operation,"text":"Preserve the held provider"}),
         ),
         "rpc" => (
-            format!("session.goal.{command}"),
+            format!("session.active.goal.{command}"),
             json!({"operation_id":operation}),
         ),
         _ => unreachable!(),
@@ -1101,7 +1101,7 @@ async fn task_control_heading_phases(action: &str) -> Result<Vec<String>> {
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":"held-task-input","action":{"kind":"submit","message":{
             "id":"held-task-input","text":"Inspect startup","intent":"auto","attachments":[]}}}),
             },
@@ -1252,7 +1252,7 @@ async fn task_control_sent_while_stopping(action: &str) -> Result<Option<crate::
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":"held-task-input","action":{"kind":"submit","message":{
             "id":"held-task-input","text":"Inspect startup","intent":"auto","attachments":[]}}}),
             },
@@ -1267,7 +1267,7 @@ async fn task_control_sent_while_stopping(action: &str) -> Result<Option<crate::
         Some(session_id.clone()),
         Request {
             id: 9,
-            method: "session.turn.cancel".into(),
+            method: "session.active.turn.cancel".into(),
             params: json!({"operation_id":"stop-before-control","restore_prompt_if_no_output":true}),
         },
         &sink,
@@ -1409,7 +1409,7 @@ async fn interrupted_task_start_keeps_its_exchange(
             Some(session_id.clone()),
             Request {
                 id: 3,
-                method: "session.turn.cancel".into(),
+                method: "session.active.turn.cancel".into(),
                 params: json!({"operation_id":"interrupt-start","restore_prompt_if_no_output":true}),
             },
             &sink,
@@ -1478,7 +1478,7 @@ async fn interrupted_task_start_keeps_its_exchange(
 #[tokio::test]
 async fn interrupted_goal_start_keeps_its_exchange_and_pauses() -> Result<()> {
     let task = interrupted_task_start_keeps_its_exchange(
-        "session.goal.set",
+        "session.active.goal.set",
         json!({"operation_id":"start-task","text":"Inspect startup"}),
     )
     .await?;
@@ -1489,7 +1489,7 @@ async fn interrupted_goal_start_keeps_its_exchange_and_pauses() -> Result<()> {
 #[tokio::test]
 async fn interrupted_plan_start_keeps_its_exchange_and_pauses() -> Result<()> {
     let task = interrupted_task_start_keeps_its_exchange(
-        "session.command.apply",
+        "session.active.command.apply",
         json!({"operation_id":"start-task","action":"plan","text":"Inspect startup"}),
     )
     .await?;
@@ -1718,7 +1718,7 @@ async fn paused_output_free_continuation_leaves_no_exchange() -> Result<()> {
             Some(session_id.clone()),
             Request {
                 id: 12,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"after-pause","text":"Which file did you create last?"}),
             },
             &sink,
@@ -1821,7 +1821,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":"held-task-input","action":{"kind":"submit","message":{
             "id":"held-task-input","text":"Inspect startup","intent":"auto","attachments":[]}}}),
             },
@@ -2157,7 +2157,7 @@ async fn goal_continue_on_paused_task_is_rejected_without_fencing_the_session() 
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"before-continue","text":"Answer once"}),
             },
             &sink,
@@ -2429,7 +2429,7 @@ async fn a_turn_that_runs_while_its_task_is_paused_reads_as_working() -> Result<
             Some(session_id.clone()),
             Request {
                 id: 10,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"while-paused","text":"Answer the lost question."}),
             },
             &sink,

@@ -196,7 +196,7 @@ Apply an explicit settings mutation.
 
 ## Shared mutation settlement
 
-Without a session, a settings mutation returns `{ id, state = "saved", revision, restart_required = false }`. This records durable settings without creating a session or invoking its provider. With explicit session context, the mutation is saved first, then `session.command.apply` applies the captured settings revision. Its receipt can initially be accepted and later settle through `task_operation`. A later application failure does not imply that settings persistence failed. Reconcile both the receipt and the current settings snapshot.
+Without a session, a settings mutation returns `{ id, state = "saved", revision, restart_required = false }`. This records durable settings without creating a session or invoking its provider. With explicit session context, the mutation is saved first, then `session.active.command.apply` applies the captured settings revision. Its receipt can initially be accepted and later settle through `task_operation`. A later application failure does not imply that settings persistence failed. Reconcile both the receipt and the current settings snapshot.
 
 These methods use the runtime readiness policy and normal admission. They emit no request-progress stream. Settings application with a session can emit session configuration and task-operation events. Profile, permission-document, and pin writes use their own store semantics rather than the session command receipt protocol. A transport failure after such a write requires rereading its current document or list.
 

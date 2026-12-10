@@ -523,7 +523,7 @@ impl Run {
                 self.tasks.push(tokio::spawn(async move {
                     let request = Request {
                         id,
-                        method: "session.turn.cancel".into(),
+                        method: "session.active.turn.cancel".into(),
                         params,
                     };
                     if let Err(error) = cancellation::apply(&controller, &request, &sink).await {
@@ -586,7 +586,7 @@ impl Run {
         id
     }
 
-    /// Send one `session.input.apply` under the queue control the editor has seen.
+    /// Send one `session.active.input.apply` under the queue control the editor has seen.
     fn input(&mut self, action: Action, world: &World, input_action: Value) -> u64 {
         let id = self.request_id(action);
         let params = json!({
@@ -601,7 +601,7 @@ impl Run {
         self.tasks.push(tokio::spawn(async move {
             let request = Request {
                 id,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params,
             };
             let sent = controller

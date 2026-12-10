@@ -25,7 +25,7 @@ T["saved_diff_controls"] = function()
   end
   adapter._set_runner_for_test(function(method, params, callback)
     if params.operation == "open_diff" then
-      assert(method == "session.document")
+      assert(method == "session.active.document")
       bind_document(fixture, fixture.initial.snapshot.document, params.document)
       callback(fixture.initial)
     elseif params.operation == "demand" then

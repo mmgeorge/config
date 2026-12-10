@@ -68,7 +68,7 @@ async fn owner_startup_failure_reports_cause_and_rejects_prompt() -> Result<()> 
         &controller,
         Request {
             id: 61,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":"unavailable-input","text":"keep my draft"}),
         },
         &sink,
@@ -189,7 +189,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         &controller,
         Request {
             id: 50,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":"cleanup-live-input","text":"Wait for cleanup"}),
         },
         &sink,
@@ -199,7 +199,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     let before = controller.observer.snapshot()?.session.access;
     let command = native_permission::decode_command(&Request {
         id: 51,
-        method: "session.command.apply".into(),
+        method: "session.active.command.apply".into(),
         params: json!({"operation_id":"owner-cleanup-timeout","action":"permission","change":{"kind":"toggle_write_enabled"}}),
     })?;
     let mut operation = Box::pin(

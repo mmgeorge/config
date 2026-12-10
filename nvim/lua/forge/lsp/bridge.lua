@@ -36,7 +36,7 @@ function M.handle(event, payload, session_id, generation)
         batch[#batch + 1] = paths[index]
         index = index + 1
       end
-      client.request({ session_id = session_id, method = "session.lsp.authorize", params = { id = payload.id, paths = batch } }, function(result, failure)
+      client.request({ session_id = session_id, method = "session.active.lsp.authorize", params = { id = payload.id, paths = batch } }, function(result, failure)
         if failure then receive(nil, failure) return end
         for path, permitted in pairs(result) do allowed[path] = permitted end
         next_batch()
@@ -52,7 +52,7 @@ function M.handle(event, payload, session_id, generation)
       if not current() then receive(nil, "editor connection changed") return end
       local ending = math.min(#contents, offset + 32768)
       while ending < #contents and contents:byte(ending + 1) >= 128 and contents:byte(ending + 1) < 192 do ending = ending - 1 end
-      client.request({ session_id = session_id, method = "session.lsp.analyze", params = { id = payload.id, path = path,
+      client.request({ session_id = session_id, method = "session.active.lsp.analyze", params = { id = payload.id, path = path,
         source = contents:sub(offset + 1, ending), source_offset = offset, source_total = #contents } }, function(result, failure)
         if failure then receive(nil, failure) return end
         offset = ending
@@ -73,7 +73,7 @@ function M.handle(event, payload, session_id, generation)
         while ending < #encoded and encoded:byte(ending + 1) >= 128 and encoded:byte(ending + 1) < 192 do ending = ending - 1 end
         local part = { mutation_chunk = encoded:sub(offset + 1, ending), offset = offset }
         if offset == #encoded then part = { mutation_complete = true } end
-        client.request({ session_id = session_id, method = "session.lsp.respond", params = { id = payload.id, result = part } }, function(_, err)
+        client.request({ session_id = session_id, method = "session.active.lsp.respond", params = { id = payload.id, result = part } }, function(_, err)
           if err then require("forge.lsp.rename").release(payload.id, false) return end
           if offset == #encoded then return end
           offset = ending
@@ -83,7 +83,7 @@ function M.handle(event, payload, session_id, generation)
       next_chunk()
       return
     end
-    client.request({ session_id = session_id, method = "session.lsp.respond", params = { id = payload.id, result = result, failure = failure } }, function(_, response_error)
+    client.request({ session_id = session_id, method = "session.active.lsp.respond", params = { id = payload.id, result = result, failure = failure } }, function(_, response_error)
       if response_error and not response_error:find("no longer active", 1, true) then
         require("forge.infra.notifications").error(response_error, "Harness LSP")
       end

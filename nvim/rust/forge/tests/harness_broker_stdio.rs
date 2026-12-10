@@ -112,7 +112,7 @@ impl BrokerProcess {
         let query_id = self.next_query_id;
         self.next_query_id += 1;
         self.request(json!({"id": query_id, "session_id": session_id,
-            "method": "session.provider.mock_response", "params": {"operation": "hold"}}));
+            "method": "session.active.provider.mock_response", "params": {"operation": "hold"}}));
         let response = self.read_response(query_id).pop().unwrap();
         response["result"]["id"]
             .as_str()
@@ -125,7 +125,7 @@ impl BrokerProcess {
         let query_id = self.next_query_id;
         self.next_query_id += 1;
         self.request(json!({"id": query_id, "session_id": session_id,
-            "method": "session.provider.mock_response",
+            "method": "session.active.provider.mock_response",
             "params": {"operation": "wait", "id": hold_id}}));
         let response = self.read_response(query_id).pop().unwrap();
         assert!(response.get("error").is_none(), "{response}");
@@ -381,7 +381,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     assert!(initialized.last().unwrap().get("error").is_none());
     let first_hold_id = broker.hold_next_prompt(&fixture_session_id);
     broker.request(
-        json!({"id":2,"session_id":fixture_session_id,"method":"session.prompt.submit","params":{"text":"first active turn"}}),
+        json!({"id":2,"session_id":fixture_session_id,"method":"session.active.prompt.submit","params":{"text":"first active turn"}}),
     );
     broker.wait_for_held_prompt(&fixture_session_id, &first_hold_id);
     broker
@@ -394,7 +394,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
         .and_then(Value::as_str)
         .unwrap();
     let second_hold_id = broker.hold_next_prompt(child);
-    broker.request(json!({"id":4,"session_id":child,"method":"session.prompt.submit","params":{"text":"second active turn"}}));
+    broker.request(json!({"id":4,"session_id":child,"method":"session.active.prompt.submit","params":{"text":"second active turn"}}));
     broker.wait_for_held_prompt(child, &second_hold_id);
     broker.request(json!({"id":5,"method":"host.shutdown","params":{}}));
     let stopped = broker.read_response(5);
@@ -419,7 +419,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
     assert!(records.iter().any(|record| record["event"] == "ipc.started"
-        && record["payload"]["method"] == "session.prompt.submit"));
+        && record["payload"]["method"] == "session.active.prompt.submit"));
     assert!(
         records
             .iter()
@@ -435,12 +435,12 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
 }
 
 #[test]
-fn reports_structured_lease_recovery_and_allows_a_new_session() {
+fn leased_session_reads_committed_history_and_resumes_after_release() {
     let _serial_guard = serial_test();
     let repository = tempfile::tempdir().unwrap();
     initialize_repository(repository.path());
     let data = tempfile::tempdir().unwrap();
-    let initialize = |id: u64, client_id: &str, action: Option<&str>| {
+    let initialize = |id: u64, client_id: &str, services_only: bool, name: Option<&str>| {
         json!({
             "id": id,
             "method": "session.initialize",
@@ -452,13 +452,14 @@ fn reports_structured_lease_recovery_and_allows_a_new_session() {
                 "model": "mock-model",
                 "effort": "low",
                 "goal_max_turns": 20,
-                "lease_conflict_action": action
+                "services_only": services_only,
+                "new_session_name": name
             }
         })
     };
 
     let mut owner = BrokerProcess::start();
-    owner.request(initialize(1, "owner", None));
+    owner.request(initialize(1, "owner", false, None));
     let owner_snapshot = owner.read_response(1);
     let owner_session_id = owner_snapshot
         .last()
@@ -467,9 +468,11 @@ fn reports_structured_lease_recovery_and_allows_a_new_session() {
         .and_then(Value::as_str)
         .unwrap()
         .to_owned();
-    owner.request(
-        json!({ "id": 2, "session_id": owner_session_id, "method": "session.prompt.submit", "params": { "text": "prime fork support" } }),
-    );
+    let hold = owner.hold_next_prompt(&owner_session_id);
+    owner.request(json!({
+        "id": 2, "session_id": owner_session_id, "method": "session.active.prompt.submit",
+        "params": { "text": "Inspect the saved opening" }
+    }));
     assert!(
         owner
             .read_response(2)
@@ -478,33 +481,75 @@ fn reports_structured_lease_recovery_and_allows_a_new_session() {
             .get("error")
             .is_none()
     );
-    // Prompt submission answers at acceptance. Native fork support follows from the native
-    // conversation that the first turn opens, so wait for that turn to finish.
-    owner.wait_for_exchanges(None, Some(&owner_session_id), |snapshot| {
-        snapshot.pointer("/0/state").and_then(Value::as_str) == Some("complete")
-    });
+    owner.wait_for_held_prompt(&owner_session_id, &hold);
 
     let mut blocked = BrokerProcess::start();
-    blocked.request(initialize(3, "blocked", None));
+    blocked.request(initialize(3, "blocked", false, None));
     let conflict = blocked.read_response(3);
     let error = conflict.last().unwrap().get("error").unwrap();
     assert_eq!(error["code"], "session_lease_conflict");
     assert_eq!(error["data"]["session_id"], owner_session_id);
-    assert_eq!(error["data"]["native_fork"], true);
+    assert_eq!(error["data"], json!({"session_id": owner_session_id}));
 
-    let mut replacement = BrokerProcess::start();
-    replacement.request(initialize(4, "replacement", Some("new")));
-    let replacement_snapshot = replacement.read_response(4);
-    let replacement_session_id = replacement_snapshot
-        .last()
-        .unwrap()
-        .pointer("/result/session/id")
-        .and_then(Value::as_str)
-        .unwrap();
-    assert_ne!(replacement_session_id, owner_session_id);
+    blocked.request(initialize(4, "blocked", true, None));
+    assert!(blocked.read_response(4).last().unwrap().get("result").is_some());
+    let resume = |id| json!({
+        "id": id, "session_id": owner_session_id, "method": "session.resume",
+        "params": {"session_id": owner_session_id}
+    });
+    blocked.request(resume(5));
+    let repeated = blocked.read_response(5).pop().unwrap();
+    assert_eq!(repeated["error"]["code"], "session_lease_conflict", "{repeated}");
+    assert_eq!(repeated["error"]["data"]["session_id"], owner_session_id);
 
-    replacement.request(json!({ "id": 5, "method": "host.shutdown", "params": {} }));
-    replacement.read_response(5);
-    owner.request(json!({ "id": 6, "method": "host.shutdown", "params": {} }));
-    owner.read_response(6);
+    let verify_unowned = |broker: &mut BrokerProcess, first_id: u64| {
+        let operations = [
+            ("session.active.input.get", json!({})),
+            ("session.active.command.apply", json!({"action":"pause"})),
+            (
+                "session.active.document",
+                json!({"operation":"open", "document":"saved", "view":"saved",
+                    "width": forge_buffer::width::WidthProfile::default()}),
+            ),
+        ];
+        for (index, (method, params)) in operations.into_iter().enumerate() {
+            let id = first_id + u64::try_from(index).unwrap();
+            broker.request(json!({
+                "id": id, "session_id": owner_session_id, "method": method, "params": params
+            }));
+            let refused = broker.read_response(id).pop().unwrap();
+            assert_eq!(refused["error"]["code"], "session_not_active", "{refused}");
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not owned by this host"),
+                "{refused}"
+            );
+        }
+    };
+    verify_unowned(&mut blocked, 6);
+
+    blocked.request(json!({
+        "id": 9, "session_id": owner_session_id, "method": "session.transcript.get",
+        "params": {"width": forge_buffer::width::WidthProfile::default()}
+    }));
+    let saved = blocked.read_response(9).pop().unwrap();
+    assert!(saved.get("result").is_some(), "{saved}");
+    assert!(saved.to_string().contains("Inspect the saved opening"), "{saved}");
+    owner.wait_for_held_prompt(&owner_session_id, &hold);
+
+    owner.request(json!({ "id": 10, "method": "host.shutdown", "params": {} }));
+    owner.read_response(10);
+    verify_unowned(&mut blocked, 11);
+    blocked.request(resume(14));
+    let resumed = blocked.read_response(14).pop().unwrap();
+    assert_eq!(resumed["result"]["session"]["id"], owner_session_id, "{resumed}");
+
+    blocked.request(initialize(15, "blocked", false, Some("")));
+    let replacement = blocked.read_response(15).pop().unwrap();
+    assert_ne!(replacement["result"]["session"]["id"], owner_session_id);
+    assert_eq!(replacement["result"]["session"]["name"], "");
+    blocked.request(json!({ "id": 16, "method": "host.shutdown", "params": {} }));
+    blocked.read_response(16);
 }

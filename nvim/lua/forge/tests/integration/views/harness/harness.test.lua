@@ -375,8 +375,8 @@ end
 T["editor_prompt_captures_visual_text_and_active_session_before_input"] = function()
   local session = require("forge.session")
   local requests = mock_client.respond({
-    ["session.input.get"] = { revision = 0, messages = {}, suspended = false },
-    ["session.input.apply"] = { revision = 1, suspended = false },
+    ["session.active.input.get"] = { revision = 0, messages = {}, suspended = false },
+    ["session.active.input.apply"] = { revision = 1, suspended = false },
   })
   require("plugins.forge")[1].config(nil, {})
   local source = temp.file(".lua", { "local naïve = true", "return naïve" })
@@ -412,7 +412,7 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
   wait_until(function() return requests[3] end, "editor prompt did not submit")
   local submitted = requests[3].spec
   eq(submitted.session_id, "active")
-  eq(submitted.method, "session.input.apply")
+  eq(submitted.method, "session.active.input.apply")
   local message = submitted.params.action.message
   eq(message.intent, "auto")
   eq(message.purpose, { kind = "user" })
@@ -429,13 +429,13 @@ T["editor_and_agent_prompts_share_prompt_setup"] = function()
   local prompts = require("forge.shared.prompt")
   local model = { id = "different", label = "Different", reasoning = { "low", "high" } }
   local requests = mock_client.respond({
-    ["session.input.get"] = { revision = 0, messages = {}, suspended = false },
-    ["session.input.apply"] = { revision = 1, suspended = false },
-    ["session.provider.skill.list"] = function(spec, callback)
+    ["session.active.input.get"] = { revision = 0, messages = {}, suspended = false },
+    ["session.active.input.apply"] = { revision = 1, suspended = false },
+    ["session.active.provider.skill.list"] = function(spec, callback)
       callback({ { name = spec.session_id .. "-skill", enabled = true } })
     end,
-    ["session.agent.model.list"] = { models = { model }, capability = { model_selection = true } },
-    ["session.configure"] = {},
+    ["session.active.agent.model.list"] = { models = { model }, capability = { model_selection = true } },
+    ["session.active.configure"] = {},
   })
   require("plugins.forge")[1].config(nil, {})
   local first_workspace, second_workspace = temp.directory("editor-destination"), temp.directory("child-destination")
@@ -471,7 +471,7 @@ T["editor_and_agent_prompts_share_prompt_setup"] = function()
     require("forge.shared.view_command_set").dispatch(owner.commands, "effort_up", {})
   end
   effort_up(editor)
-  local configured = vim.iter(requests):find(function(request) return request.spec.method == "session.configure" end).spec
+  local configured = vim.iter(requests):find(function(request) return request.spec.method == "session.active.configure" end).spec
   eq({ configured.session_id, configured.params.effort }, { "editor", "high" })
   local function attach_image(owner)
     vim.api.nvim_paste(image, false, -1)
@@ -482,11 +482,11 @@ T["editor_and_agent_prompts_share_prompt_setup"] = function()
   keymap.feed("<C-s>")
   wait_until(function()
     return vim.iter(requests):any(function(request)
-      return request.spec.method == "session.input.apply" and request.spec.params.action.message ~= nil
+      return request.spec.method == "session.active.input.apply" and request.spec.params.action.message ~= nil
     end)
   end, "editor draft did not reach Harness")
   local sent = vim.iter(requests):find(function(request)
-    return request.spec.method == "session.input.apply" and request.spec.params.action.message ~= nil
+    return request.spec.method == "session.active.input.apply" and request.spec.params.action.message ~= nil
   end).spec
   eq({ sent.session_id, sent.params.action.message.attachments }, { "editor", { image } })
 
@@ -566,7 +566,7 @@ T["editor_prompts_create_an_active_timeline_and_show_its_live_status"] = functio
       name = "read_file", title = title, semantics = { kind = "other" }, arguments = vim.empty_dict(),
     } })
   end
-  local function mock(params) return request("session.provider.mock_response", params) end
+  local function mock(params) return request("session.active.provider.mock_response", params) end
   mock({ operation = "script", script = { steps = {
     { kind = "message", content = { reasoning = "summary" }, text = "Reading scope" },
     announce("first", "Read options"),
@@ -632,7 +632,7 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   local url = "https://example.com/reference?q=rust#types"
   local absolute = path:gsub(" ", "%%20")
   if vim.fn.has("win32") == 1 then absolute = "/" .. absolute end
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "unclassified_message_start", item = "excerpt",
       text = "[Rust reference](" .. url .. ") and [`source`](source.rs#L2).\n\n" ..
         "[Absolute file](" .. absolute .. ":2).\n\n" ..
@@ -643,12 +643,12 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
     { kind = "message_delta", item = "excerpt", text = "\n\n```rust source%20excerpt.rs#L2-L2\n    different();\n```" },
     { kind = "message_completion", item = "excerpt", content = "response" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Show references" })
-  request("session.provider.mock_response", { operation = "wait", id = "inside-fence" })
+  request("session.active.prompt.submit", { text = "Show references" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "inside-fence" })
   wait_until(function() return buffer.find_row(state.transcript_buf, "run();") end, "the open fence did not stream")
   eq(buffer.find_row(state.transcript_buf, "fn example() {"), nil)
-  request("session.provider.mock_response", { operation = "release", id = "inside-fence" })
-  request("session.provider.mock_response", { operation = "wait", id = "closed-fence" })
+  request("session.active.provider.mock_response", { operation = "release", id = "inside-fence" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "closed-fence" })
   wait_until(function() return buffer.find_row(state.transcript_buf, "fn example() {") end,
     "the closed fence did not acquire context during streaming", { errors = diagnostics,
       context = function() return buffer.text(state.transcript_buf) end })
@@ -661,7 +661,7 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
       and not buffer.find_row(state.transcript_buf, "fn example() {") then lost_context = true end
     return result
   end)
-  request("session.provider.mock_response", { operation = "release", id = "closed-fence" })
+  request("session.active.provider.mock_response", { operation = "release", id = "closed-fence" })
   wait_until(function()
     return buffer.find_row(state.transcript_buf, "Rust reference") and state.status.kind == "idle"
   end, "Harness did not render the mock response")
@@ -836,14 +836,14 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   local next_cursor = "9007199254740994"
   eq(#requests, 0)
   history.record({ text = draft, attachments = { newer } })
-  eq(requests[1].spec, { session_id = "recall-session", method = "session.prompt.history.record",
+  eq(requests[1].spec, { session_id = "recall-session", method = "session.active.prompt.history.record",
     params = { text = draft, attachments = { newer } } })
   history.previous()
   history.previous()
   eq(#requests, 1)
   eq(buffer.text(state.composer_buf), "")
   requests[1].callback({ recorded = true })
-  eq(requests[2].spec, { session_id = "recall-session", method = "session.prompt.history.recall", params = {} })
+  eq(requests[2].spec, { method = "session.prompt.history.recall", params = {} })
   requests[2].callback({ entry = { cursor = newest_cursor, draft = { text = draft, attachments = { newer } } } })
   eq(attachment.capture(state.composer_buf), recalled(newer))
   eq(requests[3].spec.params, { before = newest_cursor })
@@ -993,7 +993,7 @@ T["exchange_keeps_one_response_across_empty_yields"] = function()
   wait_until(function() return initialized or failure end, "Harness did not initialize")
   eq(failure, nil)
   session_id = initialized.session.id
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "message", content = "response", text = "Initial progress" },
     { kind = "barrier", id = "first-answer" },
     { kind = "message", content = "response", text = "Completed work" },
@@ -1001,9 +1001,9 @@ T["exchange_keeps_one_response_across_empty_yields"] = function()
     { kind = "message", content = "response", text = "" },
     { kind = "barrier", id = "last-answer" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Complete the work" })
-  request("session.provider.mock_response", { operation = "wait", id = "first-answer" })
-  local document = request("session.document", { operation = "open", document = "response", view = "response-view",
+  request("session.active.prompt.submit", { text = "Complete the work" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "first-answer" })
+  local document = request("session.active.document", { operation = "open", document = "response", view = "response-view",
     width = { columns = 120, tabstop = 4 } }).transcript
   local function marked_text(snapshot, capture, marker)
     local result = {}
@@ -1021,14 +1021,14 @@ T["exchange_keeps_one_response_across_empty_yields"] = function()
     return marked_text(snapshot, "ForgeHarnessResponse", "●")
   end
   wait_until(function()
-    document = request("session.document", { operation = "snapshot", document = "response" })
+    document = request("session.active.document", { operation = "snapshot", document = "response" })
     return #responses(document) > 0
   end, "first response did not reach the document")
   eq(responses(document), { "Initial progress" })
-  request("session.provider.mock_response", { operation = "release", id = "first-answer" })
-  request("session.provider.mock_response", { operation = "wait", id = "last-answer" })
+  request("session.active.provider.mock_response", { operation = "release", id = "first-answer" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "last-answer" })
   wait_until(function()
-    document = request("session.document", { operation = "snapshot", document = "response" })
+    document = request("session.active.document", { operation = "snapshot", document = "response" })
     return vim.tbl_contains(marked_text(document, "ForgeHarnessCommentary", "○"), "Collected the remaining output")
   end, "replacement response did not reach the document")
   eq(responses(document), { "Completed work" })
@@ -1040,20 +1040,20 @@ T["exchange_keeps_one_response_across_empty_yields"] = function()
     if text:find("Completed work", 1, true) then final_answer = index end
   end
   eq(late_commentary < final_answer, true)
-  request("session.provider.mock_response", { operation = "release", id = "last-answer" })
-  wait_until(function() return request("session.state.get").status.kind == "idle" end, "exchange did not settle")
-  eq(responses(request("session.document", { operation = "snapshot", document = "response" })), { "Completed work" })
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "release", id = "last-answer" })
+  wait_until(function() return request("session.active.state.get").status.kind == "idle" end, "exchange did not settle")
+  eq(responses(request("session.active.document", { operation = "snapshot", document = "response" })), { "Completed work" })
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "message", content = "response", text = "Answered the question" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Answer a separate question" })
+  request("session.active.prompt.submit", { text = "Answer a separate question" })
   wait_until(function()
-    local snapshot = request("session.document", { operation = "snapshot", document = "response" })
+    local snapshot = request("session.active.document", { operation = "snapshot", document = "response" })
     return vim.tbl_contains(responses(snapshot), "Answered the question")
-      and request("session.state.get").status.kind == "idle"
+      and request("session.active.state.get").status.kind == "idle"
   end, "the separate exchange did not settle with its answer")
-  request("session.document", { operation = "close", document = "response" })
-  document = request("session.document", { operation = "open", document = "reopened-response", view = "reopened-view",
+  request("session.active.document", { operation = "close", document = "response" })
+  document = request("session.active.document", { operation = "open", document = "reopened-response", view = "reopened-view",
     width = { columns = 120, tabstop = 4 } }).transcript
   eq(responses(document), { "Completed work", "Answered the question" })
   eq(host.stop(), true)
@@ -1098,22 +1098,22 @@ T["check_completion_with_gitlink"] = function()
     eq(failure, nil)
     return result
   end
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "tool_call", name = "check_run", arguments = { check = "fixture", operation = "run", select = { type = "all" } } },
     { kind = "barrier", id = "check-requested" },
     { kind = "message", content = "response", text = "Check requested" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Run the check in this repository" })
-  request("session.provider.mock_response", { operation = "wait", id = "check-requested" })
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.prompt.submit", { text = "Run the check in this repository" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "check-requested" })
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "barrier", id = "results-delivered" },
     { kind = "message", content = "response", text = "The repository check passed" },
   }, terminal = "completed" } })
-  request("session.provider.mock_response", { operation = "release", id = "check-requested" })
-  local delivered = request("session.provider.mock_response", { operation = "wait", id = "results-delivered" })
+  request("session.active.provider.mock_response", { operation = "release", id = "check-requested" })
+  local delivered = request("session.active.provider.mock_response", { operation = "wait", id = "results-delivered" })
   eq(delivered.prompt:find('state="passed"', 1, true) ~= nil, true)
   local function message_marker(text)
-    local document = request("session.document", { operation = "snapshot", document = state.presentation.transcript.document })
+    local document = request("session.active.document", { operation = "snapshot", document = state.presentation.transcript.document })
     for _, block in ipairs(document.block) do
       if table.concat(block.text, "\n"):find(text, 1, true) then
         return block.metadata.layout.marker.capture
@@ -1121,10 +1121,10 @@ T["check_completion_with_gitlink"] = function()
     end
   end
   eq(message_marker("Check requested"), "ForgeHarnessCommentary")
-  local history = request("session.check.list", {}).history
+  local history = request("session.active.check.list", {}).history
   eq(#history, 1)
   eq(history[1].state, "passed")
-  request("session.provider.mock_response", { operation = "release", id = "results-delivered" })
+  request("session.active.provider.mock_response", { operation = "release", id = "results-delivered" })
   wait_until(function()
     return not require("forge.views.harness.activity").busy(state)
       and message_marker("The repository check passed") == "ForgeHarnessResponse"
@@ -1156,7 +1156,7 @@ T["live_tool_groups_stay_folded_until_opened"] = function()
     eq(failure, nil)
     return result
   end
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "message", content = "commentary", text = "Inspecting the configured checks" },
     { kind = "tool_call", name = "check_definition_list", arguments = {} },
     { kind = "barrier", id = "tools-visible" },
@@ -1172,8 +1172,8 @@ T["live_tool_groups_stay_folded_until_opened"] = function()
     { kind = "barrier", id = "tool-complete" },
     { kind = "message", content = "response", text = "Inspection complete" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Inspect checks" })
-  request("session.provider.mock_response", { operation = "wait", id = "tools-visible" })
+  request("session.active.prompt.submit", { text = "Inspect checks" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "tools-visible" })
   local function tool_group()
     local transcript = state.presentation.transcript
     for index = 0, transcript.sequence:count() - 1 do
@@ -1188,23 +1188,23 @@ T["live_tool_groups_stay_folded_until_opened"] = function()
   wait_until(function() return tool_group().display == "full" end, "explicit expansion did not open live tools")
   state.presentation.set_section(tool_group().id, false, false)
   wait_until(function() return tool_group().display == "heading" end, "explicit collapse did not close live tools")
-  request("session.provider.mock_response", { operation = "release", id = "tools-visible" })
-  request("session.provider.mock_response", { operation = "wait", id = "tools-updated" })
+  request("session.active.provider.mock_response", { operation = "release", id = "tools-visible" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "tools-updated" })
   wait_until(function() return buffer.text(state.transcript_buf):find("Tools · 2/2", 1, true) ~= nil end,
     "updated tool count did not arrive")
   eq(tool_group().display, "heading")
-  request("session.provider.mock_response", { operation = "release", id = "tools-updated" })
+  request("session.active.provider.mock_response", { operation = "release", id = "tools-updated" })
   for _, stage in ipairs({
     { id = "tool-announced", count = "2/3" },
     { id = "tool-running", count = "2/3" },
     { id = "tool-complete", count = "3/3" },
   }) do
-    request("session.provider.mock_response", { operation = "wait", id = stage.id })
+    request("session.active.provider.mock_response", { operation = "wait", id = stage.id })
     wait_until(function() return buffer.text(state.transcript_buf):find("Tools · " .. stage.count, 1, true) ~= nil end,
       "native tool stage did not arrive")
     local text = buffer.text(state.transcript_buf)
     eq(text:find("Tools · " .. stage.count .. " · %d+%.?%d*[smhd]") ~= nil, true)
-    request("session.provider.mock_response", { operation = "release", id = stage.id })
+    request("session.active.provider.mock_response", { operation = "release", id = stage.id })
   end
   wait_until(function() return not require("forge.views.harness.activity").busy(state) end, "inspection did not settle")
   eq(host.stop(), true)
@@ -1272,14 +1272,14 @@ T["skill_marker_aligns_with_commentary"] = function()
     eq(failure, nil)
     return result
   end
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "message", content = "commentary", text = "Inspecting instructions" },
     { kind = "file_read", path = skill_path },
     { kind = "barrier", id = "skill-visible" },
     { kind = "message", content = "response", text = "Inspection complete" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Inspect instructions" })
-  request("session.provider.mock_response", { operation = "wait", id = "skill-visible" })
+  request("session.active.prompt.submit", { text = "Inspect instructions" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "skill-visible" })
   local skill_entry, commentary_entry, tool_entry
   wait_until(function()
     local transcript = state.presentation.transcript
@@ -1308,7 +1308,7 @@ T["skill_marker_aligns_with_commentary"] = function()
   end, "Enter did not open the recorded skill path", { timeout_ms = 1200 })
   keymap.invoke(",")
   eq(vim.api.nvim_get_current_buf(), state.transcript_buf)
-  request("session.provider.mock_response", { operation = "release", id = "skill-visible" })
+  request("session.active.provider.mock_response", { operation = "release", id = "skill-visible" })
   eq(host.stop(), true)
 end
 
@@ -1336,7 +1336,7 @@ T["status_thought_survives_empty_summary"] = function()
     local status = state.presentation.status_view
     return table.concat(status and status.content and status.content.lines or {}, "\n")
   end
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "message", content = { reasoning = "summary" }, text = "Inspecting the current implementation" },
     { kind = "barrier", id = "first-thought" },
     { kind = "message", content = { reasoning = "summary" }, text = "" },
@@ -1347,21 +1347,21 @@ T["status_thought_survives_empty_summary"] = function()
     { kind = "barrier", id = "next-thought" },
     { kind = "message", content = "response", text = "Done" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Inspect the preview" })
-  request("session.provider.mock_response", { operation = "wait", id = "first-thought" })
+  request("session.active.prompt.submit", { text = "Inspect the preview" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "first-thought" })
   wait_until(function() return status_text():find("Inspecting the current implementation", 1, true) ~= nil end,
     "first thought did not render")
-  request("session.provider.mock_response", { operation = "release", id = "first-thought" })
-  request("session.provider.mock_response", { operation = "wait", id = "empty-thought" })
+  request("session.active.provider.mock_response", { operation = "release", id = "first-thought" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "empty-thought" })
   wait_until(function() return buffer.text(state.transcript_buf):find("Checking the next step", 1, true) ~= nil end,
     "empty summaries did not reach the editor")
   eq(status_text():find("Inspecting the current implementation", 1, true) ~= nil, true)
-  request("session.provider.mock_response", { operation = "release", id = "empty-thought" })
-  request("session.provider.mock_response", { operation = "wait", id = "next-thought" })
+  request("session.active.provider.mock_response", { operation = "release", id = "empty-thought" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "next-thought" })
   wait_until(function() return status_text():find("Verifying the replacement", 1, true) ~= nil end,
     "next thought did not replace the previous preview")
   eq(status_text():find("Inspecting the current implementation", 1, true), nil)
-  request("session.provider.mock_response", { operation = "release", id = "next-thought" })
+  request("session.active.provider.mock_response", { operation = "release", id = "next-thought" })
   wait_until(function()
     return not require("forge.views.harness.activity").busy(state)
       and status_text():find("Verifying the replacement", 1, true) == nil
@@ -1491,7 +1491,7 @@ T["rejected_tool_expands_reason_with_orange_marker"] = function()
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
     "Harness did not start", { timeout_ms = 4000 })
   local completed, failure
-  client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = {
+  client.request({ session_id = state.session.id, method = "session.active.provider.mock_response", params = {
     operation = "script", script = {
       steps = { { kind = "tool_call", name = "check_definition_edit", arguments = { operation = "inspect-rejection" } } },
       terminal = "completed",
@@ -1574,8 +1574,8 @@ T["approval_timeout_shows_original_request"] = function()
     eq(failure, nil)
     return result
   end
-  call("session.check.editing.set", { enabled = true })
-  call("session.provider.mock_response", { operation = "script", script = {
+  call("session.active.check.editing.set", { enabled = true })
+  call("session.active.provider.mock_response", { operation = "script", script = {
     steps = { { kind = "tool_call", name = "check_definition_edit", arguments = { operation = "inspect-timeout" } } },
     terminal = "completed",
   } })
@@ -1916,7 +1916,7 @@ wait_until(function() return field("approval_timeout").value.value == "13m" end,
 local selected = request("settings.get", {})
 assert(selected.desired.approval_timeout.amount == 13)
 assert(selected.desired.access.sandbox and not state.session.access.sandbox)
-assert(request("session.task.get", {}) == nil, "configuration started a task")
+assert(request("session.active.task.get", {}) == nil, "configuration started a task")
 picker.close(false)
 require("forge.views.harness.workspace").release(state)
 assert(state.presentation.close())
@@ -1970,8 +1970,8 @@ T["status_shows_concurrent_checks_and_a_waiting_fix"] = function()
     eq(failure, nil)
     return result
   end
-  request("session.configure", { shell = "nushell" })
-  local catalog = request("session.check.list", {})
+  request("session.active.configure", { shell = "nushell" })
+  local catalog = request("session.active.check.list", {})
   eq(type(catalog.error) == "string" and catalog.error or nil, nil)
   eq(#catalog.definitions, 3)
   local steps = {}
@@ -1980,8 +1980,8 @@ T["status_shows_concurrent_checks_and_a_waiting_fix"] = function()
       arguments = { check = selected[1], operation = selected[2], select = { type = "all" } } }
   end
   steps[#steps + 1] = { kind = "message", content = "commentary", text = "The formatter is queued." }
-  request("session.provider.mock_response", { operation = "script", script = { steps = steps, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Start the checks and then queue the fix." })
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = steps, terminal = "completed" } })
+  request("session.active.prompt.submit", { text = "Start the checks and then queue the fix." })
   local function status_rows()
     local content = state.presentation.status_view.content
     return table.concat(content and content.lines or {}, "\n")
@@ -1994,18 +1994,18 @@ T["status_shows_concurrent_checks_and_a_waiting_fix"] = function()
       and rows:find("waiting%-fix[^\n]* · queued")
   end, "Status must show both running checks and the queued fix",
     { timeout_ms = 2000, errors = diagnostics, context = function()
-      return status_rows() .. "\n" .. vim.inspect(request("session.check.list", {}).history)
+      return status_rows() .. "\n" .. vim.inspect(request("session.active.check.list", {}).history)
         .. "\n" .. buffer.text(state.transcript_buf)
     end })
   wait_until(function()
     return buffer.text(state.transcript_buf):find("The formatter is queued.", 1, true)
   end, "check_run kept the model waiting for the formatter to start", { errors = diagnostics })
   local queued_run
-  for _, run in ipairs(request("session.check.list", {}).history) do
+  for _, run in ipairs(request("session.active.check.list", {}).history) do
     if run.state == "pending" then queued_run = run end
   end
   eq(type(queued_run and queued_run.id), "string")
-  eq(request("session.check.status", { run_id = queued_run.id }).state, "pending")
+  eq(request("session.active.check.status", { run_id = queued_run.id }).state, "pending")
 end
 
 -- requires-forge-host
@@ -2057,16 +2057,16 @@ require("forge").setup({ diff_logging = false, harness_logging = false,
   harness = { provider = "mock", providers = { mock = { command = { "mock" }, selectable = true } } } })
 require("forge.views.harness").open()
 wait_until(function() return state.session ~= nil end, "startup timed out", { timeout_ms = 4000 })
-request("session.configure", { shell = "nushell" })
+request("session.active.configure", { shell = "nushell" })
 -- Send alongside a running check, then interrupt it explicitly and send during cleanup.
 local run_id = start_check()
 compose("Report progress without stopping the check")
 keymap.invoke("<C-s>", { window = state.composer_win })
 wait_until(function() return rows():find("Mock response: Report progress without stopping the check", 1, true) end,
   "the provider did not answer alongside the check", { context = function()
-    return vim.inspect({ status = status_rows(), transcript = rows(), input = request("session.input.get"), errors = errors })
+    return vim.inspect({ status = status_rows(), transcript = rows(), input = request("session.active.input.get"), errors = errors })
   end })
-eq(request("session.check.status", { run_id = run_id }).state, "running")
+eq(request("session.active.check.status", { run_id = run_id }).state, "running")
 compose("")
 keymap.invoke("<C-c>", { window = state.composer_win })
 -- Submit immediately after Stop. Both shortcuts pass through the same scheduled intake.
@@ -2080,11 +2080,11 @@ wait_until(function() return settled() and rows():find(text, 1, true) end,
   "Ctrl-S did not complete its replacement", { timeout_ms = 4000, context = function()
     return vim.inspect({ operation = state.stop_request_id,
       drafts = state.input.drafts, notice = state.execution_notice, busy = require("forge.views.harness.activity").busy(state),
-      input = request("session.input.get"), queue = state.queue,
+      input = request("session.active.input.get"), queue = state.queue,
       steering = state.pending_steer, submitting = state.pending_submit, errors = errors,
       transcript = rows() })
   end })
-local stopped_run = request("session.check.status", {
+local stopped_run = request("session.active.check.status", {
   run_id = run_id, wait_for_completion = true, wait_ms = 1000,
 })
 assert(stopped_run.state == "interrupted", vim.inspect(stopped_run))
@@ -2114,7 +2114,7 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
     eq(failure, nil)
     return value
   end
-  request("session.configure", { shell = "nushell" })
+  request("session.active.configure", { shell = "nushell" })
   local run = dofile(check_tool_path).start(request, { check = "slow", operation = "run", select = { type = "all" } }).run_id
   local controller = require("forge.views.harness.controller")
   local receipt_by_id = {}
@@ -2132,15 +2132,15 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
   controller.queue_submit()
   wait_until(function() return receipt_by_id[input_by_text[queued]] ~= nil end,
     "the host did not acknowledge the queued follow-up")
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "tool_call", name = "check_cancel", arguments = { run_id = run } },
     { kind = "message", content = "response", text = "Requested cancellation" },
   }, terminal = "completed" } })
-  local hold = request("session.provider.mock_response", { operation = "hold" })
+  local hold = request("session.active.provider.mock_response", { operation = "hold" })
   local prompt = "Inspect the running check"
   buffer.set(state.composer_buf, { prompt })
   controller.steer_submit()
-  eq(request("session.provider.mock_response", { operation = "wait", id = hold.id }).prompt, prompt)
+  eq(request("session.active.provider.mock_response", { operation = "wait", id = hold.id }).prompt, prompt)
   local steer = "Stop that check"
   buffer.set(state.composer_buf, { steer })
   controller.steer_submit()
@@ -2152,12 +2152,12 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
     local text = table.concat(status and status.content and status.content.lines or {}, "\n")
     return text:find("Steering active turn", 1, true) and text:find(steer, 1, true)
   end, "provider did not acknowledge the steer")
-  eq(request("session.check.status", { run_id = run }).state, "running")
+  eq(request("session.active.check.status", { run_id = run }).state, "running")
   eq(buffer.text(state.transcript_buf):find("Mock response: " .. queued, 1, true), nil)
-  request("session.provider.mock_response", { operation = "release", id = hold.id })
+  request("session.active.provider.mock_response", { operation = "release", id = hold.id })
   wait_until(function() return buffer.text(state.transcript_buf):find("Requested cancellation", 1, true) end,
     "later turn did not answer")
-  wait_until(function() return request("session.check.status", { run_id = run }).state == "interrupted" end,
+  wait_until(function() return request("session.active.check.status", { run_id = run }).state == "interrupted" end,
     "agent cancellation did not collect the original run")
   wait_until(function() return buffer.text(state.transcript_buf):find("Mock response: " .. queued, 1, true) end,
     "queued follow-up did not run after the check")
@@ -2203,7 +2203,7 @@ do
   mock_client.respond({
     ["host.trace.status"] = { level = "none" },
     ["background.settings"] = function(spec, callback) callback({ revision = 0, settings = spec.params.defaults }) end,
-    ["session.provider.model.list"] = {},
+    ["session.active.provider.model.list"] = {},
   })
   controller.configure = function(params, completed)
     configured[#configured + 1] = { params = params, completed = completed }
@@ -2241,7 +2241,7 @@ do
   local model_response
   mock_client.respond({
     ["provider.model.pin.list"] = {},
-    ["session.provider.model.list"] = function(_, callback) model_response = callback end,
+    ["session.active.provider.model.list"] = function(_, callback) model_response = callback end,
   })
   controller.select_model()
   assert(picker._state_for_test().spec.page_list[1].empty_text == "Loading models...",
@@ -2277,7 +2277,7 @@ do
   -- The session owner's FIFO orders configuration against active work, so Lua sends each
   -- change immediately and completes it from that change's own acknowledgement.
   local configuration_request = {}
-  mock_client.respond({ ["session.configure"] = function(spec, callback)
+  mock_client.respond({ ["session.active.configure"] = function(spec, callback)
     assert(spec.session_id == state.session.id)
     configuration_request[#configuration_request + 1] = { params = spec.params, callback = callback }
   end })
@@ -2307,9 +2307,9 @@ do
   local method = request_specification.method
   local params = request_specification.params or {}
 
-    if method == "session.provider.skill.list" then
+    if method == "session.active.provider.skill.list" then
       callback({ { name = "first", enabled = true }, { name = "second", enabled = true } })
-    elseif method == "session.provider.mcp.list" then
+    elseif method == "session.active.provider.mcp.list" then
       callback({ { name = "first", enabled = true, status = "connected" },
         { name = "second", enabled = true, status = "connected" } })
     else
@@ -2388,26 +2388,26 @@ client.request = function(request_specification, callback)
 
   if method == "text.initialize" then callback({ profile = params.profile, profile_revision = 1 }) return end
   assert(session_id == "native-controller")
-  if method == "session.input.get" then
+  if method == "session.active.input.get" then
     callback({ revision = state.input and state.input.revision or 0, messages = {}, suspended = false })
     return
   end
-  if method == "session.input.apply" then submitted = params submitted_callback = callback return end
-  if method == "session.turn.cancel" then cancellation_callback = callback return end
-  if method == "session.configure" then
+  if method == "session.active.input.apply" then submitted = params submitted_callback = callback return end
+  if method == "session.active.turn.cancel" then cancellation_callback = callback return end
+  if method == "session.active.configure" then
     local requests = type(params.status_thoughts) == "boolean" and status_thought_request or configuration_request
     requests[#requests + 1] = { params = params, callback = callback }
     return
   end
-  if method == "session.command.apply" or method:match("^session%.goal%.") then
+  if method == "session.active.command.apply" or method:match("^session%.active%.goal%.") then
     goal_request[#goal_request + 1] = { method = method, params = params, callback = callback }
     return
   end
-  if method == "session.health.get" then callback({ responsive = true }) return end
-  if method == "session.state.get" then callback({ session = state.session }) return end
-  if method == "session.prompt.history.record" then vim.schedule(function() callback({}) end) return end
-  if method == "session.provider.model.list" then callback(model_source) return end
-  assert(method == "session.document")
+  if method == "session.active.health.get" then callback({ responsive = true }) return end
+  if method == "session.active.state.get" then callback({ session = state.session }) return end
+  if method == "session.active.prompt.history.record" then vim.schedule(function() callback({}) end) return end
+  if method == "session.active.provider.model.list" then callback(model_source) return end
+  assert(method == "session.active.document")
   if params.operation == "open" then
     initial[#initial + 1] = params
     vim.schedule(function() callback({ transcript = snapshot(params.document, "Native transcript"),
@@ -2499,7 +2499,7 @@ do
   end, close = function() end }
   local live_request = client.request
   client.request = function(specification, callback)
-    assert(specification.method == "session.document", "approval dialog dismissal sent a lifecycle RPC: " .. specification.method)
+    assert(specification.method == "session.active.document", "approval dialog dismissal sent a lifecycle RPC: " .. specification.method)
     return live_request(specification, callback)
   end
   state.active_elicitation = approval
@@ -2536,12 +2536,12 @@ do
   client.request = function(request_specification, callback)
   local method = request_specification.method
 
-    if method == "session.document" then return original_state_request(request_specification, callback) end
-    if method == "session.input.get" then
+    if method == "session.active.document" then return original_state_request(request_specification, callback) end
+    if method == "session.active.input.get" then
       callback({ revision = 0, messages = {}, suspended = false })
       return
     end
-    assert(method == "session.state.get")
+    assert(method == "session.active.state.get")
     callback(null_snapshot)
     synchronized = true
   end
@@ -2557,12 +2557,12 @@ do
   client.request = function(request_specification, callback)
   local method = request_specification.method
 
-    if method == "session.document" then return original_state_request(request_specification, callback) end
-    if method == "session.input.get" then
+    if method == "session.active.document" then return original_state_request(request_specification, callback) end
+    if method == "session.active.input.get" then
       callback({ revision = 0, messages = {}, suspended = false })
       return
     end
-    assert(method == "session.state.get")
+    assert(method == "session.active.state.get")
     reads[#reads + 1] = callback
   end
   receive("plan_changes_requested", {}, "native-controller")
@@ -2592,7 +2592,7 @@ do
   local method = request_specification.method
   local params = request_specification.params or {}
 
-    if method == "session.state.get" then pending_snapshot = callback return end
+    if method == "session.active.state.get" then pending_snapshot = callback return end
     return snapshot_request(request_specification, callback)
   end
   receive("state_invalidated", {}, "native-controller")
@@ -3037,7 +3037,7 @@ do
   local method = request_specification.method
   local params = request_specification.params or {}
 
-    if method == "session.state.get" then return end
+    if method == "session.active.state.get" then return end
     return child_request_for(request_specification,callback)
   end
   local child_request = {}
@@ -3045,9 +3045,9 @@ do
   local method = request_specification.method
   local params = request_specification.params or {}
 
-    if method == "session.prompt.history.record" or method == "session.state.get" then return end
+    if method == "session.active.prompt.history.record" or method == "session.active.state.get" then return end
     child_request[#child_request + 1] = { method = method, params = params }
-    if method == "session.agent.interrupt" then callback({ status = "interrupting" }) end
+    if method == "session.active.agent.interrupt" then callback({ status = "interrupting" }) end
   end
   activity_fixture.set_busy(state, true)
   state.capability.native_steer = true
@@ -3059,17 +3059,17 @@ do
   state.agent.summary = { child = { state = "running", target = { thread_id = "child-thread", turn_id = "child-turn" } } }
   buffer.set(state.composer_buf, { "" })
   controller.cancel_turn()
-  assert(child_request[1].method == "session.agent.interrupt" and child_request[1].params.target == "child")
+  assert(child_request[1].method == "session.active.agent.interrupt" and child_request[1].params.target == "child")
   assert(not state.cancel_requested, "settled child cancellation retained the parent cancellation flag")
   buffer.set(state.composer_buf, { "child instruction" })
   controller.steer_submit()
-  assert(child_request[2].method == "session.agent.message.send" and child_request[2].params.target == "child")
+  assert(child_request[2].method == "session.active.agent.message.send" and child_request[2].params.target == "child")
   state.cancel_requested = false
   child_exchange.state = "complete"
   state.agent.summary.child = { state = "complete" }
   buffer.set(state.composer_buf, { "" })
   controller.cancel_turn()
-  assert(child_request[#child_request].method == "session.agent.interrupt" and child_request[#child_request].params.target == "child",
+  assert(child_request[#child_request].method == "session.active.agent.interrupt" and child_request[#child_request].params.target == "child",
     "completed-child interruption must remain scoped to the child")
   state.agent.run[1].task_name = "parser-review"
   state.agent.run[1].created_at_ms = os.time() * 1000
@@ -3110,7 +3110,7 @@ do
   receive("provider_event", {kind="approval_requested",data=root_permission},"native-controller")
   wait_until(approval_view.is_open, "root approval did not open")
   keymap.invoke(interrupt_key)
-  assert(child_request[#child_request].method == "session.turn.cancel",
+  assert(child_request[#child_request].method == "session.active.turn.cancel",
     "root approval interruption must remain root-owned while a child is selected")
   receive("provider_event", {kind="approval_cancelled",data={request_id=root_permission.request_id}},"native-controller")
   client.request = original_plain_request
@@ -3160,7 +3160,7 @@ do
   for _, command in ipairs({ "pause", "clear" }) do
     buffer.set(state.composer_buf, { "/goal " .. command })
     controller.submit()
-    assert(goal_request[#goal_request] and goal_request[#goal_request].method == "session.goal." .. command,
+    assert(goal_request[#goal_request] and goal_request[#goal_request].method == "session.active.goal." .. command,
       "goal control was queued behind active work")
     assert(#state.queue == 1 and state.queue[1] == "keep queued work")
     assert(require("forge.views.harness.activity").busy(state), "goal control cleared the running turn state")
@@ -3272,7 +3272,7 @@ T["transcript_guide_continues_to_compaction"] = function()
     return state.ready and state.session and state.presentation and state.presentation.ready and state.input
   end, "Harness did not start")
   local configured, failure
-  require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+  require("forge.client").request({ session_id = state.session.id, method = "session.active.provider.mock_response",
     params = { operation = "script", script = { steps = {
       { kind = "message", content = "response", text = "First paragraph.\n\nLast paragraph." },
     }, terminal = "completed" } },
@@ -3523,12 +3523,12 @@ do
   local params = request_specification.params or {}
 
   callback = dofile("nvim/lua/forge/tests/support/presentation_status.lua")(params, callback)
-      if method == "session.document" and params.operation == "open" then
+      if method == "session.active.document" and params.operation == "open" then
         open_response = { document = params.document, callback = callback }
-      elseif method == "session.document" and params.operation == "background_terminals" then
+      elseif method == "session.active.document" and params.operation == "background_terminals" then
         callback({ supported = false })
-      elseif method == "session.health.get" then callback({ responsive = true })
-      elseif method == "session.input.get" then
+      elseif method == "session.active.health.get" then callback({ responsive = true })
+      elseif method == "session.active.input.get" then
         callback({ revision = 0, messages = {}, suspended = false, execution_busy = false })
       else callback({ patch = {} }) end
     end
@@ -3850,7 +3850,7 @@ local saved = 0
 local deferred, pending_save
 mock_client.respond({
   ["host.trace.status"] = { level = "none" },
-  ["session.provider.model.list"] = {},
+  ["session.active.provider.model.list"] = {},
   ["background.settings"] = function(spec, callback) callback({ revision = 0, settings = spec.params.defaults }) end,
 })
 controller.configure = function(value, completed)
@@ -4163,8 +4163,10 @@ local function mock_launcher(_, options, _)
       emit(options, { id = request.id, result = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry() })
     elseif request.method == "text.initialize" then
       emit(options, { id = request.id, result = {} })
-    elseif request.method == "session.input.get" then
+    elseif request.method == "session.active.input.get" then
       emit(options, { id = request.id, result = { revision = 0, messages = {} } })
+    elseif request.method == "session.active.state.get" then
+      emit(options, { id = request.id, result = assert(snapshot_by_id[request.session_id]) })
     elseif request.method == "session.initialize" then
       initialize_count = initialize_count + 1
       initialize_request = request
@@ -4250,13 +4252,15 @@ do
   local second_tab = session.harness.timeline_tab
   local second_composer = session.harness.composer_win
   local second = session.harness
-  local function marked_active(state)
+  local function winbar_text(state)
     return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
-      { use_winbar = true, winid = state.transcript_win, maxwidth = 300 }).str:match("%f[%a]active%f[%A]") ~= nil
+      { use_winbar = true, winid = state.transcript_win, maxwidth = 300 }).str
   end
+  local function marked_active(state) return winbar_text(state):match("%f[%a]active%f[%A]") ~= nil end
   keymap.invoke("oa", { window = second.transcript_win })
   eq(session.active_session_id(), "session-3")
-  eq({ marked_active(first), marked_active(second) }, { false, true })
+  eq({ marked_active(first), marked_active(second) }, { false, true },
+    { fail_reason = vim.inspect({ winbar_text(first), winbar_text(second) }) })
   keymap.invoke("oa", { window = second.transcript_win })
   eq(session.active_session_id(), nil)
   eq(marked_active(second), false)
@@ -4343,7 +4347,7 @@ T["stop_reads_idle_at_once_and_keeps_stopped_prompts_in_history"] = function()
   local warnings = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
   local function request(parameters)
     local completion = {}
-    client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = parameters },
+    client.request({ session_id = state.session.id, method = "session.active.provider.mock_response", params = parameters },
       function(result, failure) completion.result, completion.failure, completion.done = result, failure, true end)
     wait_until(function() return completion.done end, "Mock provider control did not finish")
     eq(completion.failure, nil)
@@ -4451,7 +4455,7 @@ client.request = function(request_specification, callback)
   local parameters = request_specification.params or {}
 
   if host.request(method, parameters, callback) then return end
-  if method == "session.state.get" then
+  if method == "session.active.state.get" then
     callback({ session = state.session, capability = state.capability,
       status = { kind = "idle" }, runtime_epoch = state.runtime_epoch })
     return
@@ -4516,14 +4520,14 @@ current = true
 controller.cancel_turn()
 assert(#state.queue == 3, "requesting cancellation must preserve queued input")
 local cancellation = controls[#controls]
-assert(cancellation.method == "session.turn.cancel" and cancellation.parameters.restore_prompt_if_no_output)
+assert(cancellation.method == "session.active.turn.cancel" and cancellation.parameters.restore_prompt_if_no_output)
 cancellation.callback({ cancel_requested = true })
 local count = #host.requests
 controller.render()
 assert(#host.requests == count and composer_text() == "newer draft", "pause drained queued input or overwrote typing")
 controller.task_transition({ action = "resume" })
 local resume = controls[#controls]
-assert(resume.method == "session.goal.resume")
+assert(resume.method == "session.active.goal.resume")
 resume.callback({ state = "completed" })
 
 compose("active-turn addition")
@@ -4556,7 +4560,7 @@ assert(host.requests[#host.requests].parameters.action.message.text == "replace 
   and host.requests[#host.requests].parameters.action.message.intent == "auto")
 compose("draft after cancellation")
 controller.cancel_turn()
-assert(controls[#controls].method == "session.turn.cancel")
+assert(controls[#controls].method == "session.active.turn.cancel")
 controls[#controls].callback({ cancel_requested = true })
 assert(composer_text() == "draft after cancellation")
 host.flush()
@@ -4607,7 +4611,7 @@ local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notificat
 local state_snapshot = dofile("nvim/lua/forge/tests/support/state.lua")
 local function request(method, params)
   -- Snapshot reads replay their publication page; see support/state.lua.
-  if method == "session.state.get" then last_snapshot = state_snapshot.get() return last_snapshot end
+  if method == "session.active.state.get" then last_snapshot = state_snapshot.get() return last_snapshot end
   local completion = {}
   client.request({ method = method, params = params or {},
     session_id = require("forge.event_contract").method_policy(method).session_context ~= "none"
@@ -4616,7 +4620,7 @@ local function request(method, params)
   end)
   wait_until(function() return completion.done end, method .. " did not finish", { timeout_ms = 4000 })
   assert(not completion.failure, tostring(completion.failure))
-  if method == "session.state.get" then last_snapshot = completion.value end
+  if method == "session.active.state.get" then last_snapshot = completion.value end
   return completion.value
 end
 
@@ -4652,11 +4656,11 @@ end
 local function prompt(steps, text)
   local reply = "Fixture reply: " .. text
   table.insert(steps, { kind = "message", content = "response", text = reply })
-  request("session.provider.mock_response", { operation = "script",
+  request("session.active.provider.mock_response", { operation = "script",
     script = { steps = steps, terminal = "completed" } })
-  request("session.prompt.submit", { text = text })
+  request("session.active.prompt.submit", { text = text })
   wait_until(function()
-    return count(reply) > 0 and request("session.state.get").status.kind == "idle"
+    return count(reply) > 0 and request("session.active.state.get").status.kind == "idle"
   end, "scripted prompt did not settle: " .. text, { timeout_ms = 4000 })
 end
 
@@ -4683,7 +4687,7 @@ local success, failure = xpcall(function()
 
   local native_identity
   wait_until(function()
-    native_identity = request("session.state.get").session.provider_session_id
+    native_identity = request("session.active.state.get").session.provider_session_id
     return type(native_identity) == "string" and native_identity ~= ""
   end, "startup did not open the native conversation", { timeout_ms = 4000 })
   eq(request("session.exchange.list"), {}, { fail_reason = "startup admitted work before the first input" })
@@ -4696,7 +4700,7 @@ local success, failure = xpcall(function()
     checklist_step({ { content = "Ship it", status = "completed" }, { content = "Verify it", status = "in_progress" },
       { content = "Document it", status = "pending" } }),
   }, "Report the checklist.")
-  local first = request("session.state.get")
+  local first = request("session.active.state.get")
   eq(first.session.provider_session_id, native_identity,
     { fail_reason = "the first input replaced the startup conversation" })
   local heading = "Provider-reported checklist · 1/3 completed · Fixture plan"
@@ -4873,7 +4877,7 @@ T["session_picker_preview_draws_the_live_timeline_guides"] = function()
   wait_until(function() return target.presentation and target.presentation.ready end,
     "Harness did not open", { errors = diagnostics })
   local configured, failure
-  client.request({ session_id = target.session.id, method = "session.provider.mock_response",
+  client.request({ session_id = target.session.id, method = "session.active.provider.mock_response",
     params = { operation = "script", script = { steps = {
       { kind = "message", content = "response",
         text = ("Earlier paragraph.\n\n"):rep(24) .. "Example\n\n```lua\nlocal preview_value = 42\n```\n\nDone." },
@@ -5134,7 +5138,7 @@ do
   -- pauses nothing.
   local function mock_response(params)
     local result, done
-    require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+    require("forge.client").request({ session_id = state.session.id, method = "session.active.provider.mock_response",
       params = params }, function(value) result, done = value, true end)
     wait_until(function() return done end, "mock response " .. params.operation, wait_options)
     return result
@@ -5241,10 +5245,10 @@ client.request = function(request, callback)
   local params = request.params or {}
   local method = request.method
   local result, failure, detail
-  if method == "session.input.get" then
+  if method == "session.active.input.get" then
     result = { revision = 0, messages = {}, suspended = true, execution_busy = false }
-  elseif method == "session.health.get" then result = { responsive = true }
-  elseif method == "session.provider.model.list" then result = {}
+  elseif method == "session.active.health.get" then result = { responsive = true }
+  elseif method == "session.active.provider.model.list" then result = {}
   elseif method == "session.list" then
     result = {}
     for _, session_id in ipairs(listed_id_list) do
@@ -5259,8 +5263,8 @@ client.request = function(request, callback)
     deleted_by_id[params.session_id] = true
     result = { deleted = params.session_id }
   elseif method == "session.resume" then result = { session = session_record(params.session_id) }
-  elseif method == "session.state.get" then result = { session = session_record(request.session_id) }
-  elseif method == "session.document" then
+  elseif method == "session.active.state.get" then result = { session = session_record(request.session_id) }
+  elseif method == "session.active.document" then
     if params.operation ~= "close" then
       document_request_by_session[request.session_id] = (document_request_by_session[request.session_id] or 0) + 1
     end
@@ -5418,7 +5422,7 @@ do
   local view_close_count = 0
   local request = client.request
   client.request = function(spec, callback)
-    if spec.session_id == "india" and spec.method == "session.document" and (spec.params or {}).operation == "close_view" then
+    if spec.session_id == "india" and spec.method == "session.active.document" and (spec.params or {}).operation == "close_view" then
       view_close_count = view_close_count + 1
     end
     return request(spec, callback)
@@ -5510,16 +5514,16 @@ T["question_answer_opens_new_exchange_once"] = function()
   wait_until(function() return initialized or failure end, "Harness did not initialize")
   eq(failure, nil)
   session_id = initialized.session.id
-  request("session.provider.mock_response", { operation = "script", script = {
+  request("session.active.provider.mock_response", { operation = "script", script = {
     steps = { { kind = "tool_call", name = "question_ask", arguments = { questions = {
       { header = "Layout", question = "Which layout?", options = {} },
       { header = "Color", question = "Which color?", options = {} },
     } } } }, terminal = "completed",
   } })
-  request("session.prompt.submit", { text = "Ask two optional questions." })
+  request("session.active.prompt.submit", { text = "Ask two optional questions." })
   local current
   wait_until(function()
-    current = request("session.state.get")
+    current = request("session.active.state.get")
     return current.status.kind == "idle" and current.questions and #current.questions.questions == 2
   end, "questions did not settle")
   local answers = {}
@@ -5527,10 +5531,10 @@ T["question_answer_opens_new_exchange_once"] = function()
     answers[#answers + 1] = { question_id = question.id, revision = question.content.revision,
       action = { kind = "answer", answer = { kind = "other", text = index == 1 and "Tabs" or "Blue" } } }
   end
-  local held = request("session.provider.mock_response", { operation = "hold" })
-  request("session.question.answer_batch", { operation_id = "answer-opener", answers = answers })
-  request("session.provider.mock_response", { operation = "wait", id = held.id })
-  local document = request("session.document", { operation = "open", document = "opener", view = "opener-view",
+  local held = request("session.active.provider.mock_response", { operation = "hold" })
+  request("session.active.question.answer_batch", { operation_id = "answer-opener", answers = answers })
+  request("session.active.provider.mock_response", { operation = "wait", id = held.id })
+  local document = request("session.active.document", { operation = "open", document = "opener", view = "opener-view",
     width = { columns = 120, tabstop = 4 } }).transcript
   local expansion_sequence = 0
   local function assert_opener(snapshot, document_id)
@@ -5538,14 +5542,14 @@ T["question_answer_opens_new_exchange_once"] = function()
       local node = block.metadata.node
       if node and node ~= vim.NIL and node.kind == "exchange" then
         expansion_sequence = expansion_sequence + 1
-        request("session.document", { operation = "node", document = document_id,
+        request("session.active.document", { operation = "node", document = document_id,
           view = document_id == "opener" and "opener-view" or "reopened-view",
           sequence = expansion_sequence, node = node.id, generation = node.generation,
           action = "set_expansion", expanded = true, rows = 100,
           width = { columns = 120, tabstop = 4 } })
       end
     end
-    snapshot = request("session.document", { operation = "snapshot", document = document_id })
+    snapshot = request("session.active.document", { operation = "snapshot", document = document_id })
     local heading, thought, count = nil, nil, 0
     for index, block in ipairs(snapshot.block) do
       for _, row in ipairs(block.text) do
@@ -5560,13 +5564,13 @@ T["question_answer_opens_new_exchange_once"] = function()
     eq(heading < thought, true)
   end
   assert_opener(document, "opener")
-  request("session.provider.mock_response", { operation = "release", id = held.id })
-  wait_until(function() return request("session.state.get").status.kind == "idle" end, "answer exchange did not settle")
-  request("session.state.get")
-  document = request("session.document", { operation = "snapshot", document = "opener" })
+  request("session.active.provider.mock_response", { operation = "release", id = held.id })
+  wait_until(function() return request("session.active.state.get").status.kind == "idle" end, "answer exchange did not settle")
+  request("session.active.state.get")
+  document = request("session.active.document", { operation = "snapshot", document = "opener" })
   assert_opener(document, "opener")
-  request("session.document", { operation = "close", document = "opener" })
-  document = request("session.document", { operation = "open", document = "reopened-opener", view = "reopened-view",
+  request("session.active.document", { operation = "close", document = "opener" })
+  document = request("session.active.document", { operation = "open", document = "reopened-opener", view = "reopened-view",
     width = { columns = 120, tabstop = 4 } }).transcript
   assert_opener(document, "reopened-opener")
   eq(host.stop(), true)
@@ -5598,16 +5602,16 @@ local function verify_answered_question_group(batched)
     if event == "exchange_complete" and event_session_id == session_id then completed = payload end
   end)
   MiniTest.finally(function() pcall(unsubscribe) end)
-  request("session.provider.mock_response", { operation = "script", script = {
+  request("session.active.provider.mock_response", { operation = "script", script = {
     steps = { { kind = "tool_call", name = "question_ask", arguments = { wait = true, questions = {
       { header = "Layout", question = "Which layout?", options = {} },
       { header = "Color", question = "Which color?", options = {} },
     } } } }, terminal = "completed",
   } })
-  request("session.prompt.submit", { text = "Ask about layout and color." })
+  request("session.active.prompt.submit", { text = "Ask about layout and color." })
   local current
   wait_until(function()
-    current = request("session.state.get")
+    current = request("session.active.state.get")
     return current.questions and #current.questions.questions == 2
   end, "MockProvider did not publish the question set")
   local decisions = {}
@@ -5616,26 +5620,26 @@ local function verify_answered_question_group(batched)
     decisions[#decisions + 1] = { question_id = question.id, revision = question.content.revision,
       action = { kind = "answer", answer = { kind = "other", text = answer } } }
     if not batched then
-      request("session.question.answer", { command = vim.tbl_extend("force", decisions[index], {
+      request("session.active.question.answer", { command = vim.tbl_extend("force", decisions[index], {
         operation_id = "answer-" .. index,
       }) })
     end
   end
-  if batched then request("session.question.answer_batch", { operation_id = "answer-batch", answers = decisions }) end
+  if batched then request("session.active.question.answer_batch", { operation_id = "answer-batch", answers = decisions }) end
   wait_until(function() return completed end, "question exchange did not complete")
   eq(completed.state, "complete")
-  local document = request("session.document", { operation = "open", document = "questions", view = "questions-view",
+  local document = request("session.active.document", { operation = "open", document = "questions", view = "questions-view",
     width = { columns = 120, tabstop = 4 } }).transcript
   for _, block in ipairs(document.block) do
     local node = block.metadata.node
     if node and node ~= vim.NIL and node.kind == "exchange" then
-      request("session.document", { operation = "node", document = "questions", view = "questions-view",
+      request("session.active.document", { operation = "node", document = "questions", view = "questions-view",
         sequence = 1, node = node.id, generation = node.generation, action = "set_expansion", expanded = true,
         rows = 100, width = { columns = 120, tabstop = 4 } })
       break
     end
   end
-  document = request("session.document", { operation = "snapshot", document = "questions" })
+  document = request("session.active.document", { operation = "snapshot", document = "questions" })
   local text = vim.json.encode(document)
   local _, headings = text:gsub("Answered %d+ questions?", "")
   eq(headings, 1)
@@ -5649,10 +5653,10 @@ local function verify_answered_question_group(batched)
     end
   end
   eq(type(answer_group), "table")
-  request("session.document", { operation = "node", document = "questions", view = "questions-view",
+  request("session.active.document", { operation = "node", document = "questions", view = "questions-view",
     sequence = 2, node = answer_group.id, generation = answer_group.generation,
     action = "set_expansion", expanded = true, rows = 100, width = { columns = 120, tabstop = 4 } })
-  document = request("session.document", { operation = "snapshot", document = "questions" })
+  document = request("session.active.document", { operation = "snapshot", document = "questions" })
   local rows = {}
   for _, block in ipairs(document.block) do
     for _, row in ipairs(block.text) do rows[#rows + 1] = row end
@@ -5809,7 +5813,7 @@ T["idle_prompt_uses_the_transcript_renderer_from_its_first_render"] = function()
 
   local function mock(params)
     local done, failure
-    client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = params },
+    client.request({ session_id = state.session.id, method = "session.active.provider.mock_response", params = params },
       function(_, error) done, failure = true, error end)
     wait_until(function() return done end, "Mock provider did not " .. params.operation, { timeout_ms = 4000 })
     eq(failure, nil)
@@ -5885,7 +5889,7 @@ T["queued_hand_off_never_reveals_the_finished_prompt"] = function()
   local controller = require("forge.views.harness.controller")
   local function mock_response(params)
     local done, failure
-    require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+    require("forge.client").request({ session_id = state.session.id, method = "session.active.provider.mock_response",
       params = params }, function(_, diagnostic) done, failure = true, diagnostic end)
     wait_until(function() return done end, "mock response " .. params.operation)
     assert(not failure, failure)
@@ -5953,7 +5957,7 @@ T["first_reply_never_drops_a_tail_row_between_revisions"] = function()
   local controller = require("forge.views.harness.controller")
   local function mock_response(params)
     local done, failure
-    require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+    require("forge.client").request({ session_id = state.session.id, method = "session.active.provider.mock_response",
       params = params }, function(_, diagnostic) done, failure = true, diagnostic end)
     wait_until(function() return done end, "mock response " .. params.operation)
     assert(not failure, failure)
@@ -6065,7 +6069,7 @@ T["completion_reveals_exchange_after_progress_folds"] = function()
     "Harness did not start")
   local function mock(params)
     local done, failure
-    require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+    require("forge.client").request({ session_id = state.session.id, method = "session.active.provider.mock_response",
       params = params }, function(_, diagnostic) done, failure = true, diagnostic end)
     wait_until(function() return done end, "mock " .. params.operation)
     eq(failure, nil)
@@ -6148,7 +6152,7 @@ T["followed_transcript_view_only_moves_forward_while_a_wrapped_paragraph_grows"]
   eq(vim.wo[state.transcript_win].smoothscroll, false)
   local function mock_response(params)
     local done, failure
-    require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+    require("forge.client").request({ session_id = state.session.id, method = "session.active.provider.mock_response",
       params = params }, function(_, diagnostic) done, failure = true, diagnostic end)
     wait_until(function() return done end, "mock response " .. params.operation)
     assert(not failure, failure)
@@ -6277,7 +6281,7 @@ T["steering_waits_for_consumption"] = function()
     eq(failure, nil)
     return result
   end
-  local function mock_response(params) return request("session.provider.mock_response", params) end
+  local function mock_response(params) return request("session.active.provider.mock_response", params) end
   -- The response starts at the hold, where the mock consumes steering, and the scripted barrier
   -- then keeps the turn live so the consumed row is visible before the response exists.
   mock_response({ operation = "script", script = { steps = {
@@ -6418,7 +6422,7 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   local next_turn = mock_provider.hold(state.session.id)
   keymap.invoke("<C-i>", { window = state.composer_win })
   local arrived, failure
-  client.request({ session_id = state.session.id, method = "session.provider.mock_response",
+  client.request({ session_id = state.session.id, method = "session.active.provider.mock_response",
     params = { operation = "wait", id = next_turn.id } }, function(value, error) arrived, failure = value, error end)
   wait_until(function() return arrived or failure end, "the provider did not receive the replacement", {
     timeout_ms = 1600, errors = diagnostics, context = function() return evidence.path end,
@@ -6482,7 +6486,7 @@ T["cancel_during_steering_restart_prevents_replacement"] = function()
     eq(failure, nil)
     return result
   end
-  local function mock(params) return rpc("session.provider.mock_response", params) end
+  local function mock(params) return rpc("session.active.provider.mock_response", params) end
   mock({ operation = "script", script = { steps = {
     { kind = "collection_barrier", id = "collect" },
     { kind = "message", content = "commentary", text = "Started the original request." },
@@ -6535,7 +6539,7 @@ T["transcript_timeout_recovers_and_ignores_late_response"] = function()
   local timers = deferred.install({ 30000, 1000 })
   local request = client.request
   local held, delayed, hold = nil, nil, true
-  mock_client.respond({ ["session.document"] = function(spec, callback)
+  mock_client.respond({ ["session.active.document"] = function(spec, callback)
     if spec.params.operation == "sync" and hold then
       hold = false
       held = callback
@@ -6635,7 +6639,7 @@ T["undo_selection_previews_the_exchange_and_restores_the_timeline"] = function()
   local first_prompt, latest_prompt = "First rollback prompt", "Latest rollback prompt"
   local response_end = "The end of the older response."
   local scripted, script_failure
-  client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = {
+  client.request({ session_id = state.session.id, method = "session.active.provider.mock_response", params = {
     operation = "script", script = { steps = { { kind = "message", content = "response",
       text = ("An earlier paragraph.\n\n"):rep(8) .. response_end } }, terminal = "completed" },
   } }, function(_, failure) scripted, script_failure = true, failure end)
@@ -6777,7 +6781,7 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   local requests = mock_client.respond({
     ["session.usage.tokens.get"] = vim.json.decode(table.concat(
       vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/session-token-spend.json"), "\n")),
-    ["session.provider.usage.get"] = {
+    ["session.active.provider.usage.get"] = {
       plan = "ChatGPT Pro",
       source = "queried",
       session_usage = { { amount = "12.4", unit = "credits", estimated = true } },
@@ -6865,7 +6869,7 @@ end
 T["usage_keeps_claude_limits_and_additional_usage_visible"] = function()
   mock_client.respond({
     ["session.usage.tokens.get"] = function() end,
-    ["session.provider.usage.get"] = {
+    ["session.active.provider.usage.get"] = {
       source = "observed",
       session_usage = { { amount = "1.2345", unit = "usd", estimated = true } },
       groups = { { windows = {
@@ -6893,7 +6897,7 @@ end
 
 T["usage_shows_antigravity_model_group_quotas"] = function()
   mock_client.respond({
-    ["session.provider.usage.get"] = {
+    ["session.active.provider.usage.get"] = {
       plan = "Pro",
       source = "queried",
       session_usage = {},
@@ -6985,9 +6989,9 @@ end
 
 T["usage_formats_copilot_credits_in_thousands"] = function()
   mock_client.respond({
-    ["session.usage.breakdown.get"] = function() end,
+    ["session.active.usage.billing.get"] = function() end,
     ["session.usage.tokens.get"] = function() end,
-    ["session.provider.usage.get"] = {
+    ["session.active.provider.usage.get"] = {
       source = "queried",
       session_usage = {
         { amount = "36.34147", unit = "ai_credits" },
@@ -7030,9 +7034,9 @@ end
 
 T["usage_compacts_unlimited_copilot_windows_without_hiding_overage"] = function()
   mock_client.respond({
-    ["session.usage.breakdown.get"] = function() end,
+    ["session.active.usage.billing.get"] = function() end,
     ["session.usage.tokens.get"] = function() end,
-    ["session.provider.usage.get"] = {
+    ["session.active.provider.usage.get"] = {
       source = "queried",
       session_usage = {},
       groups = { { windows = {
@@ -7071,10 +7075,27 @@ T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
   table.insert(report.model.rows, 1, unattributed)
   report.overview = report.model
   local requests = mock_client.respond({
-    ["session.provider.usage.get"] = { source = "queried", session_usage = {}, groups = {} },
+    ["session.active.provider.usage.get"] = { source = "queried", session_usage = {}, groups = {} },
     ["session.usage.tokens.get"] = vim.json.decode(table.concat(
       vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/session-token-spend.json"), "\n")),
-    ["session.usage.breakdown.get"] = function(spec, callback) callback(report[spec.params.view]) end,
+    ["session.usage.breakdown.get"] = function(spec, callback)
+      local stored = vim.deepcopy(report[spec.params.view])
+      for _, entry in ipairs(vim.list_extend({ stored.total, stored.main, stored.subagents }, stored.rows)) do
+        entry.credits = { complete = false }
+      end
+      stored.token_credits = nil
+      callback(stored)
+    end,
+    ["session.active.usage.billing.get"] = function(spec, callback)
+      if spec.params.view == "model" then return end
+      local invoice = vim.deepcopy(report[spec.params.view])
+      if spec.params.view == "profile" then
+        for _, row in ipairs(invoice.rows) do
+          if row.name == "explore" then row.tokens[1].count = "999000" end
+        end
+      end
+      callback(invoice)
+    end,
   })
   report.token_type.total.tokens[5].partial = true
   local state, win, buf = usage_fixture("copilot")
@@ -7094,6 +7115,10 @@ T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
   eq(requests[3].spec.params.view, "overview")
   keymap.invoke("<Right>", bindings)
   wait_until(function() return buffer.find_row(buf, "model-a") ~= nil end, "Model usage was not shown")
+  eq(requests[4].spec.method, "session.usage.breakdown.get")
+  eq(requests[5].spec.method, "session.active.usage.billing.get")
+  requests[5].callback(nil, "provider billing failed")
+  eq(buffer.find_row(buf, "model-a") ~= nil, true)
   eq(buffer.find_row(buf, "Unattributed"), nil)
   eq(vim.api.nvim_win_get_height(win), height)
   keymap.invoke("<Right>", bindings)
@@ -7114,7 +7139,7 @@ T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
   eq(vim.split(vim.trim(buffer.line(buf, input)), "%s%s+"), { "Input", "1", "0", "0", "0.01", "25.0%" })
   keymap.invoke("<Left>", bindings)
   eq(buffer.find_row(buf, "explore") ~= nil, true)
-  eq(#requests, 6)
+  eq(#requests, 9)
 end
 
 T["usage_leaves_missing_codex_measurements_blank"] = function()
@@ -7125,7 +7150,7 @@ T["usage_leaves_missing_codex_measurements_blank"] = function()
     report.token_type[scope].cache_writes = { partial = true }
   end
   mock_client.respond({
-    ["session.provider.usage.get"] = { source = "queried", session_usage = {}, groups = {} },
+    ["session.active.provider.usage.get"] = { source = "queried", session_usage = {}, groups = {} },
     ["session.usage.tokens.get"] = function() end,
     ["session.usage.breakdown.get"] = function(spec, callback) callback(report[spec.params.view]) end,
   })
@@ -7145,6 +7170,38 @@ T["usage_leaves_missing_codex_measurements_blank"] = function()
   local cache_writes = assert(buffer.find_row(buf, "Cache writes"))
   eq(vim.trim(buffer.line(buf, cache_writes)), "Cache writes")
   eq(buffer.find_row(buf, "Reasoning") ~= nil, true)
+end
+
+T["saved_usage_reads_only_committed_totals_and_breakdown"] = function()
+  require("forge.infra.config").setup({})
+  vim.o.columns, vim.o.lines = 150, 110
+  local reports = vim.json.decode(table.concat(vim.fn.readfile(
+    "nvim/lua/forge/tests/fixtures/protocol/session-usage-breakdown.json"), "\n"))
+  local requests = mock_client.respond({
+    ["session.usage.tokens.get"] = vim.json.decode(table.concat(
+      vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/session-token-spend.json"), "\n")),
+    ["session.usage.breakdown.get"] = function(spec, callback) callback(reports[spec.params.view]) end,
+  })
+  local window = vim.api.nvim_get_current_win()
+  local view = { session = { id = "saved", provider = "copilot" } }
+  local host = { window_list = { window }, control_win = window, transcript_win = window }
+  local tab = vim.api.nvim_get_current_tabpage()
+  local panel = require("forge.views.harness.provider_usage").open_saved(view, host, function()
+    return vim.api.nvim_get_current_tabpage() == tab
+  end)
+  MiniTest.finally(function() pcall(panel.close) end)
+  local picker_window, picker_buffer = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  eq(buffer.find_row(picker_buffer, "Session tokens") ~= nil, true)
+  eq(buffer.find_row(picker_buffer, "Overview"), nil)
+  keymap.invoke("<Right>", { window = picker_window, buffer = picker_buffer })
+  wait_until(function() return buffer.find_row(picker_buffer, "model-a") ~= nil end,
+    "Saved model usage was not shown", { context = function() return buffer.text(picker_buffer) end })
+  eq(buffer.find_row(picker_buffer, "Credits"), nil)
+  eq(vim.tbl_map(function(request)
+    return { request.spec.method, request.spec.session_id }
+  end, requests), { { "session.usage.tokens.get", "saved" }, { "session.usage.breakdown.get", "saved" } })
+  panel.close()
+  eq(view.provider_usage_panel, nil)
 end
 
 T["usage_ignores_late_reply_after_session_switch"] = function()

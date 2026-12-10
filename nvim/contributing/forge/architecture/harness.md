@@ -69,8 +69,8 @@ each session's state.
 
 The list also reports whether each session has an exchange, inherited history,
 or a queued prompt. The history store checks indexed ownership without reading
-exchange contents. `/sessions` uses this field to hide empty sessions in both
-scopes.
+exchange contents. Both picker scopes hide empty rows except for other local
+owners, which remain available to reopen or unload.
 
 The history store supplies `last_activity_at_ms` in `session.list`. It reads
 the latest exchange closure through the session's exchange-close index and
@@ -85,13 +85,15 @@ Archive membership uses its own key in the same settings store. Both session
 list scopes return the membership flag. The session picker filters
 on that flag when switching between unarchived and archived sessions.
 
-`/sessions`, startup recovery, and provider switching share the session picker
-layout, scopes, and commands. The picker passes the selected row, action, and
-tab destination to its selection handler. Recovery supplies a preview-only
-reason for sessions outside the starting provider or worktree. The provider
-switch supplies a row filter for its destination provider and worktree.
+`/sessions` and provider switching share the session picker. Its selection
+handler receives the selected row, action, and tab destination. The provider
+switch filters rows by destination provider and worktree. When opening Harness
+encounters a lease held by another editor, the requested tab receives the saved
+transcript. `c-r` explicitly retries the same session. A successful resume owns
+the controller at the host. If its tab closed while waiting, the session list
+still exposes the local owner and its unload action.
 
-Uppercase `S` in `/sessions` sends `session.stop` for the highlighted session.
+Uppercase `S` in `/sessions` sends `session.active.stop` for the highlighted session.
 The host closes that owner's input admission and reuses exchange shutdown to
 collect the turn, child agents, and checks. Shutdown suspends the input queue
 and keeps its saved entries. The host collects fork and provider startup work,
@@ -148,14 +150,14 @@ execution against current session state. A Plan or Goal start carries its
 request and attachment selections in the same operation that installs the
 task and schedules its entry turn. Prompt RPCs carry user content.
 
-`session.input.apply` accepts a compact action that appends a compaction
+`session.active.input.apply` accepts a compact action that appends a compaction
 entry to the live queue. The entry waits for the same delivery gates as a
 queued follow-up. Reconnecting to the same owner sees the entry at its
 current position. Queued compaction has no restart recovery record, including
 entries queued by older clients as `/compact` text. History can retain that
 spelling for composer recall.
 
-`session.provider.usage.get` reads quota and native session consumption
+`session.active.provider.usage.get` reads quota and native session consumption
 outside the exchange owner's command queue. The service releases request
 admission before waiting for the provider. The bridge pins the exact binding
 through the read and checks its identity before returning the observation.
@@ -172,13 +174,12 @@ queue. Each turn belongs to its original session. The query follows managed
 child links to include follow-ups and nested work. Input and output subtotals
 carry independent missing-measurement flags.
 
-`session.usage.breakdown.get` reads the same saved turn rows for one usage tab.
-The picker requests token totals and Copilot's `overview` breakdown on the
-first visit to By session. Other breakdowns load when their tabs first open.
-It groups by confirmed turn model or the managed session's saved profile.
-The cache hit rate pairs input and cache reads on the same calls. Billing
-reads run after releasing the history snapshot and never open child
-conversations. An unavailable provider read leaves retained tokens visible.
+`session.usage.breakdown.get` reads saved turn rows for the selected usage tab,
+grouped by confirmed model or the managed session's saved profile. The cache
+hit rate pairs input and cache reads on the same calls. The picker can show
+those measurements in either view. With a live binding, the picker requests
+native billing separately through `session.active.usage.billing.get`. An
+unavailable provider read leaves retained measurements visible.
 
 With indexed history, the session owner retains command order and progress in memory. The owner publishes progress for input or task mutations after their domain transaction commits. Provider and command diagnostics go to tracing. Recovery uses the prompt, task, and execution records committed by the relevant handler.
 
@@ -186,9 +187,9 @@ History readers order exchanges by their opening time and row ID. Native fork se
 
 When the owner retracts an exchange, it settles any outstanding native request and records the retraction on the exchange row in the same transaction as closure. Prompt references and late native receipt addresses remain available. Current history, fork selection, and native resume selection skip the retracted exchange.
 
-A mutation that times out leaves the client unsure whether it ran, so retrying it blindly can apply it twice. `forge.command` prevents this by giving each mutation an immutable identity bound to the session, host epoch, method, and arguments. Rust records the response before delivering it, so a duplicate request returns the recorded response, and a client that lost an acknowledgement can ask `session.command.status.get`.
+A mutation that times out leaves the client unsure whether it ran, so retrying it blindly can apply it twice. `forge.command` prevents this by giving each mutation an immutable identity bound to the session, host epoch, method, and arguments. Rust records the response before delivering it, so a duplicate request returns the recorded response, and a client that lost an acknowledgement can ask `session.active.command.status.get`.
 
-`session.command.apply` persists an operation ID before dispatch, and a compare-and-set claim lets each intent run once. `session.command.operation.get` can report an uncertain outcome but never replays it, and a restarted host never authorizes replay. A request rejected locally carries `not_admitted`, so the UI never reports an unknown outcome for a request that never left Neovim.
+`session.active.command.apply` persists an operation ID before dispatch, and a compare-and-set claim lets each intent run once. `session.active.command.operation.get` can report an uncertain outcome but never replays it, and a restarted host never authorizes replay. A request rejected locally carries `not_admitted`, so the UI never reports an unknown outcome for a request that never left Neovim.
 
 The live owner retains immutable request identities, FIFO order, and command progress. It uses that state to attach a duplicate waiter or return a completed result. The history writer commits command evidence before the owner exposes a new revision. Task and input transactions stage their command revision alongside domain changes and publish it after the commit succeeds. A replacement owner starts with an empty command queue. Its committed tasks, authored prompts, admitted turns, settings, and child operations supply the state the editor can recover.
 
@@ -232,7 +233,7 @@ removals, and resumes update only the live owner. Retry authorizes a new send
 attempt from the selected draft and waits for execution admission. An owner
 whose provider observation failed reports that failure to dependent commands.
 
-`forge.replica` keeps confirmed state, optimistic intents, and editor drafts apart. A reply removes only its matching intent and rebuilds the view over the newest confirmed state. Snapshots are scoped to their conversation, host generation, runtime epoch, and revision, so an older snapshot cannot replace newer state. A revision gap keeps the previous view until replacement state arrives. Failed state reads stay visible and retry after one, two, and four seconds (`controller.state_sync_retry_delays_ms`); a later successful read clears the failure and resets the sequence. A view keeps one `session.state.get` in flight per session and host generation, so an in-place session switch issues its own read, and a reply for a session the view no longer shows triggers a read of the current one. A `document_changed` patch does not discard an in-flight read, because the read's `timeline_revision` already orders it against the patch; a patch stamped with another runtime epoch or host generation is ignored.
+`forge.replica` keeps confirmed state, optimistic intents, and editor drafts apart. A reply removes only its matching intent and rebuilds the view over the newest confirmed state. Snapshots are scoped to their conversation, host generation, runtime epoch, and revision, so an older snapshot cannot replace newer state. A revision gap keeps the previous view until replacement state arrives. Failed state reads stay visible and retry after one, two, and four seconds (`controller.state_sync_retry_delays_ms`); a later successful read clears the failure and resets the sequence. A view keeps one `session.active.state.get` in flight per session and host generation, so an in-place session switch issues its own read, and a reply for a session the view no longer shows triggers a read of the current one. A `document_changed` patch does not discard an in-flight read, because the read's `timeline_revision` already orders it against the patch; a patch stamped with another runtime epoch or host generation is ignored.
 
 A validated write-only change keeps the native binding. The owner commits an idle change directly. During generation it waits for admitted tool work before collecting the root turn, and a parent that still depends on running children can finish naturally. The owner publishes the committed policy before resuming the retained exchange with its captured input. The write-scope transition and Ctrl-I both wait for the old provider turn to settle. Independent check workers keep running through the replacement. Explicit Stop can supersede replay. If the replacement fails before accepting input, the command reports that the write scope changed and the interrupted turn failed to resume.
 
@@ -678,7 +679,7 @@ History owners can borrow the writer's store through `HistoryWriter::lease`. The
 
 The reducer step runs off the runtime workers. `ForegroundRuntime::apply_update`, `finish_foreground`, and the reconnect capture take the broker with `lock_owned` and run inside `spawn_blocking`, so the step's remaining synchronous commits and its projection work never hold a worker that the transport and other sessions queue behind. `off_worker` gives the same protection to a lease or an awaited commit taken on a multi-thread runtime worker.
 
-Each live session owner holds an operating-system file lock for the controller's lifetime. The operating system releases the lock when the process exits, so recovery needs no heartbeat. Owner-checked saves stop a stale broker from overwriting its replacement. A lock collision returns structured lease metadata, and Neovim then offers Retry and Start New Session, plus Fork Session when the backend supports it. Deleting a session takes the lock and commits an intent before filesystem cleanup, and interrupted cleanup resumes at startup.
+Each live session owner holds an operating-system file lock for the controller's lifetime. The operating system releases the lock when the process exits, so recovery needs no heartbeat. Owner-checked saves stop a stale broker from overwriting its replacement. A lock collision names the saved session in a structured error. The Harness open flow reads that session's committed transcript and installs it in the requesting tab after the read succeeds. Retrying uses the same session ID, and a successful acquisition installs live panes only if the destination still belongs to the request. Deleting a session takes the lock and commits an intent before filesystem cleanup, and interrupted cleanup resumes at startup.
 
 Sessions and preferences decode at their current format versions. The version directory excludes incompatible history before domain decoding. Completed bodies live on their owning rows. Observer connections are read-only, so explicit history inspection and rollback previews can run during a provider turn.
 
@@ -794,7 +795,7 @@ in place. A review-only entry records acceptance and releases the wait without
 adding a transcript notice.
 
 Lua owns the unsent draft, and typing sends nothing to Rust. Ctrl-S and Ctrl-Q
-capture the draft and send one `session.input.apply` with the text and typed
+capture the draft and send one `session.active.input.apply` with the text and typed
 attachments. `composer_draft.take` clears the captured draft for prompt submits
 and for task commands such as `/plan` and `/goal`. A rejection restores it if
 the composer is free. Otherwise Lua keeps it available for recovery alongside
@@ -906,9 +907,9 @@ A completed turn whose actual model remains unknown can accept its first positiv
 
 The winbar displays `Session.resolved_model` when the provider has reported one and the configured model otherwise, because the user's selection is the model the provider runs. It names that model by its catalog label, and until the catalog loads it uses `Session.model_label`, the label recorded when the model was selected and kept in the provider preference's `ModelSetting.label`. An ACP catalog appears only after a binding opens, so without the saved label a new session would show the raw alias `opus` instead of "Opus 5.5". The label is presentation only: `HarnessSession::select_model` replaces it with every model change, and configuration with a catalog refreshes it because an alias can later name a newer model. A provider-reported model takes precedence only because it can name what an alias such as `default` selected, or a substitution the provider made. A started turn has no model evidence until its own `ModelResolved` arrives, so the broker keeps the previous resolved model when a turn starts and replaces it only with the new turn's resolved model; configuration that selects a different model clears it.
 
-The winbar's thinking and speed values, and its waiting `*`, come from the editor, because the session snapshot carries only applied settings. `selected_settings` in `views/harness/controller.lua` layers the changes the host has not applied over the applied session: first each `session.configure` request in the order sent, then each unsettled queued input that carries `config`, which applies at its hand-off. A model change without a thinking level takes the model's catalog default, as `HarnessBroker::build_configuration_candidate` does. A request records whether it waits: one sent while a turn runs or hands off (`activity.turn_pending`) is answered only after the stopped turn restarts on the change, and every request sent after a waiting one waits behind it. A request sent while idle does not wait, although the host takes a second or two to answer it, because `SettingsRun` fetches the provider's model list to validate the change and the owner's activity reads `working` meanwhile; the winbar shows its value at once, so a second effort key press also steps from it. The marker shows while a waiting change or queued `config` is pending and a selected value differs from the applied one. A request leaves the list when the host answers, applied or rejected, and a request from another session or an earlier host generation never counts. The thinking value names the level the provider runs: `default` sends no level (`ReasoningSelection::Default`), so `model_options.thinking` resolves it to the catalog's `default_reasoning` when that is one of the model's levels and keeps `default` otherwise, and the model picker offers and preselects the same value through `model_options.reasoning_choices`. Before this rule the picker preselected the first listed level, which no provider had been asked to use.
+The winbar's thinking and speed values, and its waiting `*`, come from the editor, because the session snapshot carries only applied settings. `selected_settings` in `views/harness/controller.lua` layers the changes the host has not applied over the applied session: first each `session.active.configure` request in the order sent, then each unsettled queued input that carries `config`, which applies at its hand-off. A model change without a thinking level takes the model's catalog default, as `HarnessBroker::build_configuration_candidate` does. A request records whether it waits: one sent while a turn runs or hands off (`activity.turn_pending`) is answered only after the stopped turn restarts on the change, and every request sent after a waiting one waits behind it. A request sent while idle does not wait, although the host takes a second or two to answer it, because `SettingsRun` fetches the provider's model list to validate the change and the owner's activity reads `working` meanwhile; the winbar shows its value at once, so a second effort key press also steps from it. The marker shows while a waiting change or queued `config` is pending and a selected value differs from the applied one. A request leaves the list when the host answers, applied or rejected, and a request from another session or an earlier host generation never counts. The thinking value names the level the provider runs: `default` sends no level (`ReasoningSelection::Default`), so `model_options.thinking` resolves it to the catalog's `default_reasoning` when that is one of the model's levels and keeps `default` otherwise, and the model picker offers and preselects the same value through `model_options.reasoning_choices`. Before this rule the picker preselected the first listed level, which no provider had been asked to use.
 
-`session.turn.cancel` and explicit task pause commit through the exchange owner.
+`session.active.turn.cancel` and explicit task pause commit through the exchange owner.
 An editor request can name the exact foreground it observed, including an idle
 observation. A queued Stop revalidates its captured invocation before retiring
 anything. An exact retry observes its original receipt. Stop can pass a command
@@ -1172,7 +1173,7 @@ Codex runs `thread/compact/start` as an ordinary turn on the compacted thread. W
 
 The `/undo` picker names the last exchange to keep. The controller sends the next current exchange as the host's first removal, so that exchange supplies the rollback availability, the file checkpoint, and the prompt to return. **Before first exchange** supplies the first current exchange as the removal boundary. Both rollback scopes use the latest exchange identity from the list to reject a selection whose history has advanced.
 
-`/undo` offers conversation-only rollback, or rollback with file restoration when a checkpoint exists. The interaction list opens during a running turn as well, and lists every current exchange, the running one and a paused goal's parked exchange included. Every request the picker sends before a rollback is confirmed is served without the execution permit: `session.exchange.list`, `session.exchange.rollback.preview`, and the status read of `session.exchange.recovery` are `BrokerObserver::query` reads, and preparation, application, and the recovery actions are owner commands. A status read that reached `HarnessBroker::dispatch_stream` instead was refused by `acquire_request_broker` with "This operation requires a settled session" whenever a turn ran, which made `/undo` fail before its list opened. Every rollback command except undoing a file restore collects active execution before it reads history (`RollbackCommand::requires_collection`), which includes preparing a files preview: the preview compares the workspace with the retained history's closing checkpoint, and a running or paused exchange has written none. Preparation once skipped that collection, so a paused goal's open exchange made every files rollback fail with "rollback authority changed; prepare again". Choosing **Conversation and files** therefore stops a running turn before the preview appears, and the scope's description says so; the preview's Cancel then says that the turn already stopped and that nothing was rolled back. **Conversation only** has no preview, so the turn stops only when the user chooses it. Rollback then rewinds the provider conversation natively and restores the reverted prompt to the composer when the user wrote it.
+`/undo` offers conversation-only rollback, or rollback with file restoration when a checkpoint exists. The interaction list opens during a running turn as well, and lists every current exchange, the running one and a paused goal's parked exchange included. Every request the picker sends before a rollback is confirmed is served without the execution permit: `session.exchange.list`, `session.active.exchange.rollback.preview`, and the status read of `session.active.exchange.recovery` are `BrokerObserver::query` reads, and preparation, application, and the recovery actions are owner commands. A status read that reached `HarnessBroker::dispatch_stream` instead was refused by `acquire_request_broker` with "This operation requires a settled session" whenever a turn ran, which made `/undo` fail before its list opened. Every rollback command except undoing a file restore collects active execution before it reads history (`RollbackCommand::requires_collection`), which includes preparing a files preview: the preview compares the workspace with the retained history's closing checkpoint, and a running or paused exchange has written none. Preparation once skipped that collection, so a paused goal's open exchange made every files rollback fail with "rollback authority changed; prepare again". Choosing **Conversation and files** therefore stops a running turn before the preview appears, and the scope's description says so; the preview's Cancel then says that the turn already stopped and that nothing was rolled back. **Conversation only** has no preview, so the turn stops only when the user chooses it. Rollback then rewinds the provider conversation natively and restores the reverted prompt to the composer when the user wrote it.
 
 The task survives a rollback that keeps its start. `rollback_keeps_task` compares the task's creation time with the retained exchanges: a retained exchange created at or after the task means its start stays, so `SessionTaskController::commit_rollback` keeps the task, and pauses it only when its status is `Running`, that is, when it would otherwise continue by itself; a task waiting for the user, such as a plan in review, stays exactly as it was. Otherwise the rollback removed the start and clears the task without recording a finish row. The same rule applied to each plan's creation time decides which plans the rollback removed: `commit_rollback` records every such plan as cancelled, so the snapshot's artifact list and the winbar count drop an accepted plan whose execution is the current task, or whose execution already completed, as they drop a plan cleared in review. Task and compaction notices owned by a rolled-back exchange leave the transcript with that exchange. The session name and derived fork marker still come from session metadata.
 

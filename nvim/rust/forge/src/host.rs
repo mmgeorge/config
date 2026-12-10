@@ -65,7 +65,7 @@ pub(crate) struct RoutedRequestEnvelope {
     #[serde(skip)]
     pub(crate) generation_lease: Option<crate::runtime::commit_message::GenerationLease>,
     #[serde(skip)]
-    pub(crate) harness_admission: Option<forge_harness::command::ExecutionPermit>,
+    pub(crate) harness_owner: Option<forge_harness::service::PreparedOwner>,
     #[serde(skip)]
     pub(crate) harness_question: Option<forge_harness::service::PreparedQuestionRequest>,
     #[serde(default)]
@@ -502,10 +502,10 @@ impl ConnectionHost {
                 method_name.as_str(),
                 "host.transport.consumed"
                     | "host.trace.status"
-                    | "session.document"
+                    | "session.active.document"
                     | "repository.status"
                     | "session.snapshot"
-                    | "session.command.status.get"
+                    | "session.active.command.status.get"
             ) && !method_name.ends_with(".get")
                 && !method_name.ends_with(".list");
             let span = tracing::info_span!(
@@ -827,6 +827,9 @@ fn handshake_response(envelope: RoutedRequestEnvelope, router: &HostRouter) -> R
 }
 
 fn request_failure_response(request_id: u64, error: &anyhow::Error) -> Response {
+    if let Some(response) = forge_harness::service::session_lease_conflict_response(request_id, error) {
+        return response;
+    }
     let code = if error.is::<forge_harness::buffer::TranscriptProjectionFailure>() {
         "invalid_state"
     } else {

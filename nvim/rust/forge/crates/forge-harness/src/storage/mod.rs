@@ -14,7 +14,8 @@ pub(crate) use event_store::pending_messages;
 pub(crate) use event_store::prepare_pending_steering;
 pub(crate) use event_store::question as event_questions;
 pub(crate) use event_store::{
-    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
+    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, SavedTranscriptTarget,
+    render_resident_compaction,
 };
 pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
 mod history_checklist;
@@ -300,9 +301,6 @@ impl SqliteStore {
             Err(fs::TryLockError::WouldBlock) => {
                 return Err(crate::session::SessionLeaseConflict {
                     session_id: session_id.to_owned(),
-                    native_fork: self
-                        .load_session(session_id)?
-                        .is_some_and(|session| session.native_fork),
                 }
                 .into());
             }

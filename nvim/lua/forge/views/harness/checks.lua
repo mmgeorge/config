@@ -335,7 +335,7 @@ function Checks.open(state, host)
       overrides.auto = overrides.auto or {}
       overrides.auto[check.id] = not automatic
     end
-    request("session.check.override", overrides, function() refresh() end)
+    request("session.active.check.override", overrides, function() refresh() end)
   end
 
   local ignore_action = {
@@ -343,7 +343,7 @@ function Checks.open(state, host)
     callback = function(context)
       local check = context.option and context.option.value
       if busy or load_error or not check or not check.explicit then return end
-      request("session.check.ignore.set", {
+      request("session.active.check.ignore.set", {
         check_id = check.id, expected_revision = catalog.revision, ignore = check.explicit.ignore ~= true,
       }, refresh, refresh)
     end,
@@ -359,7 +359,7 @@ function Checks.open(state, host)
         notifications.warn("Checks are refreshing. Try deleting again.", "Harness checks")
         return
       end
-      request("session.check.delete", params, refresh, refresh)
+      request("session.active.check.delete", params, refresh, refresh)
     end, nil, { title = "Delete project check" })
   end }
 
@@ -420,7 +420,7 @@ function Checks.open(state, host)
       on_dispose = function() closed = true if unsubscribe then unsubscribe() end end,
       on_confirm = function(result)
         local option = result.option
-        if option.id == "cancel" then request("session.turn.cancel", {}) return false end
+        if option.id == "cancel" then request("session.active.turn.cancel", {}) return false end
         local check = option.value
         if result.page.id == "checks" and check and check.explicit then
           local workspace = state.session.workspace
@@ -440,7 +440,7 @@ function Checks.open(state, host)
   end
 
   refresh = function()
-    request("session.check.list", {}, function(result)
+    request("session.active.check.list", {}, function(result)
       adopt(result)
       if picker.is_open(owner) then picker.update(build_spec()) else picker.open(build_spec()) end
     end, function(failure)

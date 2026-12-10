@@ -170,8 +170,8 @@ function M.open(options, callback)
       local operation = current.params.operation
       local code = detail and detail.code
       local read = operation == "sync" or operation == "snapshot" or operation == "open"
-      -- A deleted session never becomes readable again, so it ends the presentation instead of retrying.
-      if code == "session_not_found" and not cleanup_request(current.params) then
+      -- A closed owner requires a new open. Retrying this document could never restore it.
+      if (code == "session_not_found" or code == "session_not_active") and not cleanup_request(current.params) then
         owner.session_missing = true
         diagnostic.set(owner, "sync_failure", nil)
       end
@@ -212,7 +212,7 @@ function M.open(options, callback)
     else
       local dispatched, failure = pcall(function()
         if options.request then options.request(current.params, receive)
-        else client.request({ session_id = options.session_id, method = "session.document", params = current.params }, receive) end
+        else client.request({ session_id = options.session_id, method = "session.active.document", params = current.params }, receive) end
       end)
       if not dispatched then receive(nil, tostring(failure), { code = "invalid_state" }) end
     end

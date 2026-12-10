@@ -2,9 +2,11 @@
 
 The transport metadata comes from the shared contract. Each entry summarizes the inspected handler.
 
+`session.active.*` calls require the named session's existing local controller. Initialization, New, and Resume can acquire a controller. Catalog and saved reads use shared services. Unload can return its stopped epoch on a retry after collection.
+
 All calls inherit the [request lifecycle and failure contract](lua-client.md#requestspec-callback-progress). Method failures do not select another session or close an otherwise valid connection.
 
-## `session.agent.followup`
+## `session.active.agent.followup`
 
 Submit follow-up work to an existing agent.
 
@@ -20,7 +22,7 @@ Submit follow-up work to an existing agent.
 
 Requires nonempty `target` and `message` strings. The target resolves within this root session. Returns `{ "agent": Agent, "task": AgentTask, "status": "admitted" }` after durable admission, with `replayed: true` when the same identity and work were already admitted. The child retains its identity and receives a new task, queued if earlier work is active. Reusing an operation identity with different target or text fails. Unknown targets, invalid profiles, capacity, and persistence failures remain explicit. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
 
-## `session.agent.interrupt`
+## `session.active.agent.interrupt`
 
 Interrupt an explicitly identified agent.
 
@@ -36,7 +38,7 @@ Interrupt an explicitly identified agent.
 
 Requires nonempty `target` (string). Pass the captured `task_id` to bind the operation to the selected child task. The service rejects a stale task identity and leaves the successor running. Returns `{ "status": "interrupting", "target": target }` after recording the interruption within the selected root session. Provider cleanup can continue after acknowledgement. Committed child history remains visible. Unknown targets and cancellation failures are explicit. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
 
-## `session.agent.interrupt_all`
+## `session.active.agent.interrupt_all`
 
 Interrupt the selected session's agents.
 
@@ -52,7 +54,7 @@ Interrupt the selected session's agents.
 
 Accepts an empty parameter object. Returns `{ "status": "interrupting" }` after requesting interruption for each managed child in this root session. The primary agent and unrelated root sessions are outside that iteration. A child interruption failure stops the call and can leave earlier interruption requests already applied. The response does not establish provider cleanup completion. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
 
-## `session.agent.message.send`
+## `session.active.agent.message.send`
 
 Send a message to an existing agent.
 
@@ -68,7 +70,7 @@ Send a message to an existing agent.
 
 Requires nonempty `target` and `message` strings. Returns the saved message object with `id`, `ordinal`, `message`, `delivery`, `task_id`, and `created_at_ms`. Delivery is `steered` when an active provider accepts native steering, otherwise `queued` for an input boundary. This does not start an idle child or create a follow-up task. Repeating the same identity/text returns the saved message. Different text under that identity fails. Unknown targets and persistence failures are explicit. Provider steering rejection retains the message as queued. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
 
-## `session.agent.model.list`
+## `session.active.agent.model.list`
 
 List models usable for a child agent.
 
@@ -84,7 +86,7 @@ List models usable for a child agent.
 
 Requires `provider` (string), parsed as a supported backend kind. Returns an array of [BackendModel](runtime-schemas.md#backendmodel) for launching a child using the current session's workspace/access policy. Discovery may contact or launch that provider and has a 30-second deadline. It does not create a child agent or send a prompt. Unknown providers and discovery failures fail explicitly. It emits no request progress.
 
-## `session.agent.start`
+## `session.active.agent.start`
 
 Start an agent within the selected session.
 
@@ -100,7 +102,7 @@ Start an agent within the selected session.
 
 Requires nonempty `text` (string) and accepts optional `profile` and `access`. `access: "read"` removes write authority and `access: "write"` requires write access from both the parent and the profile. Omit `access` to use the profile setting. Unknown fields other than the transport `operation_id` fail decoding. The profile selects the child provider and model. This creates fresh child work without inheriting the parent transcript. Returns `{ "agent": Agent, "task": AgentTask, "status": "admitted" }` after durable admission. Repeating the same operation and captured work returns that result with `replayed: true`. Reusing the identity for different work fails. Admission may queue provider execution. Profile/provider resolution, capacity, persistence, and ownership failures remain explicit. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
 
-## `session.approval.resolve`
+## `session.active.approval.resolve`
 
 Resolve a pending approval.
 
@@ -116,7 +118,7 @@ Resolve a pending approval.
 
 Requires `approval_id` and `answer_list` (array of [ApprovalAnswer](runtime-schemas.md#approvalanswer), each with `item_id` and `choice_id`). Answers select choices from that pending approval's [ApprovalRequestView](runtime-schemas.md#approvalrequestview). Returns `{ "resolved": true, "approval": ... }` with the resolved view. The permission coordinator validates item/choice ownership, records permitted grants, removes the pending request, and resumes its waiting operation. Missing, expired, wrong-owner, or invalid choices fail. This can authorize the operation represented by the approval, so callers must not substitute choices from another request. Resolution is not proof that the subsequent operation completed.
 
-## `session.check.complete`
+## `session.active.check.complete`
 
 Complete the automatic-check continuation boundary.
 
@@ -132,7 +134,7 @@ Complete the automatic-check continuation boundary.
 
 No parameter fields. Reconciles automatically owned check completion with the session's task lifecycle and returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot). It starts no arbitrary caller-supplied command. Check outcomes can reserve additional task work, retain a blocked/paused execution, or retire a completed task. Required gate/configuration, storage, and cleanup failures remain explicit. The response describes settled native check state, not completion of later reserved provider work.
 
-## `session.check.editing.set`
+## `session.active.check.editing.set`
 
 Set whether check configuration editing is enabled.
 
@@ -148,7 +150,7 @@ Set whether check configuration editing is enabled.
 
 Requires `enabled` (boolean). Returns `{ "check_editing": enabled }` after saving the conversation-scoped setting and publishing it to the observer. It does not run checks, start a prompt, or cancel an active turn. Concurrent settings revision changes and persistence failures fail the request.
 
-## `session.check.list`
+## `session.active.check.list`
 
 Read the session's check catalog and current selection.
 
@@ -164,7 +166,7 @@ Read the session's check catalog and current selection.
 
 No parameter fields. Returns a catalog with `configured`, configuration `revision`, optional `snapshot`/`error`, `overrides`, `history`, optional `active_run` and `task_id`, `changed_files`, and `applicability`. It also supplies effective `automatic_checks`/`check_timing` settings and, when available, `preview`, `coverage`, and automatic-run state. The service refreshes observed workspace changes and reads saved check configuration; it does not execute the returned commands. Configuration errors remain in the catalog when a usable catalog can be returned. Storage and change-capture failures can fail the request.
 
-## `session.check.override`
+## `session.active.check.override`
 
 Change session/task check selection overrides.
 
@@ -178,9 +180,9 @@ Change session/task check selection overrides.
 
 ### Contract
 
-Accepts [CheckOverrides](runtime-schemas.md#checkoverrides): `enabled`, `auto`, and `scopes` maps, each defaulting to empty and keyed by configured check ID. Returns the updated catalog shape documented for [session.check.list](#sessionchecklist). It replaces temporary overrides for the selected task entry, or the ad hoc conversation when no entry exists. It does not rewrite project check definitions or start a run. Unknown IDs, unsupported file/case scope, an active run, or persistence failure reject the update.
+Accepts [CheckOverrides](runtime-schemas.md#checkoverrides): `enabled`, `auto`, and `scopes` maps, each defaulting to empty and keyed by configured check ID. Returns the updated catalog shape documented for [session.active.check.list](#sessionactivechecklist). It replaces temporary overrides for the selected task entry, or the ad hoc conversation when no entry exists. It does not rewrite project check definitions or start a run. Unknown IDs, unsupported file/case scope, an active run, or persistence failure reject the update.
 
-## `session.check.status`
+## `session.active.check.status`
 
 Read check-run status.
 
@@ -196,7 +198,7 @@ Read check-run status.
 
 Requires `run_id` (string). Optional `wait_for_completion` defaults to false; `wait_ms` defaults to zero, or 60000 when completion waiting is requested. Returns the owned [CheckRun](runtime-schemas.md#checkrun), including command states, output paths/preview, and recorded results. Waiting is bounded to 30 seconds for an update or 60 seconds for completion. The response can still report running when that deadline expires. Unknown runs fail instead of returning an empty success. This is read-only and does not rerun a command.
 
-## `session.command.apply`
+## `session.active.command.apply`
 
 Apply a session command through its typed owner.
 
@@ -222,7 +224,7 @@ Task commands return `id`, `state: "completed"`, their typed `outcome`, and `com
 
 The owner publishes committed session state and owns collection, preparation, and any exact input dispatch required by the command. Entry commands retain their generated input and finish at their finite dispatch boundary. Pause suspends future input admission and commits the same Stop decision for the task's ongoing work. Empty or terminal task slots remain valid when pausing ordinary chat. Stale source revisions, invalid plan identities/digests, missing artifacts, and invalid transitions fail. Pause, clear, resume, and `plan_accept` require only that the task they captured is still the session's task (`TaskCommand::validate_target`): a stop or a settled turn that advanced its revision while the command waited in the owner FIFO does not refuse them, so a `/goal clear` sent while a turn is stopping applies once the stop settles. Every other task command still requires the exact captured revision. Provider work can continue after command acknowledgement, so observe the originating session rather than treating the callback as final task completion.
 
-## `session.command.operation.get`
+## `session.active.command.operation.get`
 
 Read a command operation's outcome from the live session owner.
 
@@ -238,7 +240,7 @@ Read a command operation's outcome from the live session owner.
 
 Requires `operation_id` (string). Returns the retained operation view when the live owner recognizes it, or JSON null otherwise. New owner commands use the same immutable identity for `operation_id` and `_command.id`. Older receipts can have separate identities. The lookup emits no progress and never runs the command.
 
-## `session.command.status.get`
+## `session.active.command.status.get`
 
 Read the recorded outcome of a mutation command.
 
@@ -254,7 +256,7 @@ Read the recorded outcome of a mutation command.
 
 Requires `id` (string), the immutable command identity carried in `_command.id` or `operation_id`. An absent record returns `{ "state": "not_admitted" }`. Owner records report `queued`, `active`, `completed`, or `outcome_unknown`, with FIFO sequence and revision. Completed records include the retained outcome and original response; active records can include committed progress. Compatibility transport records can report `running`. The lookup never runs or replays the command. Lua retries the same identity only after `not_admitted`; a terminal unknown outcome releases the UI waiter and retains the original identity for inspection without automatic replay.
 
-## `session.compact`
+## `session.active.compact`
 
 Request compaction of the selected session context.
 
@@ -270,7 +272,7 @@ Request compaction of the selected session context.
 
 No parameter fields. Requires provider-native compaction support and an existing provider conversation. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) after compaction finishes, saved capability/context metadata is updated, and the compaction lifecycle record is finalized. It publishes timeline changes and `context_compacted` on success. Unsupported providers, absent conversation, provider failure, or persistence failure reject the request; failed attempts remain recorded. Compaction is provider work and must acquire execution admission, so it cannot overlap another root turn.
 
-## `session.configure`
+## `session.active.configure`
 
 Apply session configuration.
 
@@ -286,7 +288,7 @@ Apply session configuration.
 
 Accepts the fields of [session command configuration](session-command-configuration.md) directly, including model/effort/context window/service tier, access and approval policy, shell, executor policy, automatic checks, input timeouts, and tool exposure. Omitted fields retain their current value. `validate: true` validates requested model choices against provider discovery. `settings_revision` instead captures an exact saved settings revision and reconciles its desired state; superseded revisions fail. `session_policy: true` saves supported settings to session scope rather than global defaults. A sole `ask_model` field uses the provider-local [AskModel](runtime-schemas.md#askmodel) setting and returns `{ "ask_model": ... }`.
 
-Ordinary configuration returns the saved [HarnessSession](runtime-schemas.md#harnesssession) and publishes `session_configured`. Unsupported capability/model/effort/window/tier, invalid access or timeout values, concurrent settings changes, and provider reconciliation failures are explicit. Configuration can change saved global or session preferences and can require provider cleanup. Use canonical `session.command.apply` when the action must coordinate interruption/resumption of active work.
+Ordinary configuration returns the saved [HarnessSession](runtime-schemas.md#harnesssession) and publishes `session_configured`. Unsupported capability/model/effort/window/tier, invalid access or timeout values, concurrent settings changes, and provider reconciliation failures are explicit. Configuration can change saved global or session preferences and can require provider cleanup. Use canonical `session.active.command.apply` when the action must coordinate interruption/resumption of active work.
 
 ## `session.delete`
 
@@ -309,7 +311,7 @@ The two session identities have different roles:
 | Result `deleted` | Session ID string | The deleted local session. |
 | Result `provider_session_preserved` | Boolean, `true` on success | The provider's own conversation remains available. |
 
-Deletion closes an idle cached controller, releases its lease, and removes the local session and plan files. Active execution, control work, queued input, agents, or checks reject deletion. An unknown target or a conflicting lease also fails. A deletion that fails after it began stopping the target's controller evicts that controller, so the session's next request, or a retried deletion, resolves a fresh owner from storage instead of answering that the session is closing. No provider request or request-specific progress event occurs. A deleted session's open views fail document reads with `session_not_found`, which the presentation treats as terminal: it stops retrying, clears the retry notice, and reports that the session no longer exists. The caller still closes those views: on success `session_picker.lua` calls `session_navigation.session_deleted`, even after its picker closes, and discards only the late list refresh. After a lost connection, refresh the session list before deciding whether to retry because this method has no operation receipt.
+Deletion closes an idle local controller, releases its lease, and removes the saved session and plan files. Active execution, control work, queued input, agents, checks, and a conflicting lease reject deletion. If deletion fails after closing the controller, the host evicts it. The caller can retry deletion or explicitly resume the saved session. A live document whose controller has closed reports `session_not_active`, which ends its sync retries. On success the picker closes views of the deleted session. After a lost connection, refresh the session list before deciding whether to retry.
 
 For an existing caller `caller` and a distinct idle target `saved`, the complete wire exchange is:
 
@@ -323,7 +325,7 @@ For an existing caller `caller` and a distinct idle target `saved`, the complete
 
 The [picker regression](../../../lua/forge/tests/unit/views/harness/session_picker.test.lua) checks both identities, the [tab regression](../../../lua/forge/tests/integration/views/harness/harness.test.lua) checks that deletion closes another tab's view of the target, and the [built-host regression](../../../lua/forge/tests/integration/views/harness/harness.test.lua) deletes an idle cached session while another session is running and rejects deletion of the caller itself.
 
-## `session.document`
+## `session.active.document`
 
 Read or operate on a session's native presentation document.
 
@@ -345,7 +347,6 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 | --- | --- |
 | `open` | [PresentationOpen](runtime-schemas.md#presentationopen): separate status/transcript snapshots, syntax readiness, and startup timings. The indexed transcript opens with all local exchange summaries collapsed, plus live content and any applicable standalone rows. |
 | `sync` | [PresentationSync](runtime-schemas.md#presentationsync): status snapshot, syntax readiness, patches, and optional replacement snapshot. A stale replica can require the complete snapshot. |
-| `history_older` | Compatibility request that returns an ordinary `PresentationSync`. The indexed transcript already includes its collapsed history. |
 | `snapshot` | Complete [BufferSnapshot](repository-schemas.md#buffersnapshot) for the selected retained document. |
 | `open_view`, `node`, `select_agent` | Empty object after committing the local selection or expansion. An indexed transcript fold reads its addressed content and supplies all direct children through document synchronization. Nested folds load on expansion. |
 | `resize` | `{ "updated": true }` after view width and resulting projection are retained. |
@@ -376,7 +377,27 @@ List inline Status question links for the explicit session. Pass `workspace`
 and `base` to select the worktree and base commit. The result is an array of
 links in submission order, without exchange answers.
 
-## `session.status.question.save`
+## `session.transcript.get`
+
+Read the explicit session's committed transcript at the supplied `width`.
+The response carries a flattened [BufferSnapshot](repository-schemas.md#buffersnapshot),
+the saved `session`, the effective `show_transcript_guides` setting, and a
+`target` array of saved detail addresses. The host captures these rows in one
+history snapshot. An existing session can return an empty block array.
+
+## `session.transcript.detail.get`
+
+Pass the width and a `target` from the saved transcript or an earlier detail
+response. A target carries the block identity, the expected saved version,
+and the section or body address. Send a body target back unchanged so its
+captured text prefix can be rendered with the next byte range. The host checks the target's visibility and
+version in the same read transaction. A successful detail returns
+`status: "ok"`, `block_id`, replacement `block` rows, and their available
+`target` addresses. A removed or changed target returns `status: "missing"`
+or `status: "changed"` with its block identity. Lua applies the replacement
+to the matching open fold or page request.
+
+## `session.active.status.question.save`
 
 Record a link after the session accepts a Status question. Pass `scope`
 (`workspace` and `base`), `path`, the raw change row `anchor`, `input_id`,
@@ -404,13 +425,12 @@ Read the current root exchange opened by an input submitted to this session.
 
 List exchanges available for review.
 
-- **Context:** Explicit existing session; coordinator handles control methods.
+- **Context:** Explicit saved session.
 - **Input:** An empty parameter object.
 - **Result and effects:** Returns the exchange-review inventory. Each row includes
   active exchange time as `elapsed_ms`. When it has a readable, completed checkpoint
   comparison, it includes `edits` with `file_count`, `additions`, and `deletions`.
-  Each row uses the durable exchange ID. Each provider turn has its own
-  durable ID and fork readiness under that exchange.
+  Each row uses the durable exchange ID.
 - **Boundary:** Listing does not roll back or resume an exchange.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/broker/mod.rs`](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
 
@@ -418,9 +438,13 @@ List exchanges available for review.
 
 ### Contract
 
-No parameter fields. Returns the selected session's saved exchange metadata as an array. A current, finished exchange that a conversation rollback cannot rewind to also carries `rollback_unavailable`, the refusal text a rollback to it would return: the provider cannot rewind at all, an earlier retained interaction ran provider turns that reported no checkpoint, or the provider rewinds only to a recorded checkpoint and nothing before the exchange recorded one. A parked exchange, which a paused task holds open with no turn running, keeps `state: "running"` and also carries `paused: true`. Empty history returns `[]`. This call does not load full tool-output bodies, resume exchanges, mutate task selection, or invoke a provider. No progress is emitted. Timeline presentation remains owned by `session.document`.
+No parameter fields. Returns the selected session's saved exchange metadata as an array. A current, finished exchange that a conversation rollback cannot rewind to also carries `rollback_unavailable`, the refusal text a rollback to it would return: the provider cannot rewind at all, an earlier retained interaction ran provider turns that reported no checkpoint, or the provider rewinds only to a recorded checkpoint and nothing before the exchange recorded one. A parked exchange, which a paused task holds open with no turn running, keeps `state: "running"` and also carries `paused: true`. Empty history returns `[]`. This call does not load full tool-output bodies, resume exchanges, mutate task selection, or invoke a provider. No progress is emitted. Timeline presentation remains owned by `session.active.document`.
 
-## `session.exchange.recovery`
+## `session.fork.turn.list`
+
+Read settled turns for the explicit source session. Each row includes the owning exchange ID, turn ID, and any `fork_unavailable` refusal. Pass the selected IDs to `session.fork`, which checks the exact boundary again when admitting the child.
+
+## `session.active.exchange.recovery`
 
 Inspect or resolve retained exchange recovery state.
 
@@ -436,7 +460,7 @@ Inspect or resolve retained exchange recovery state.
 
 Accepts `action`, defaulting to `status`. Status is a read that takes no execution permit, so it answers while a turn runs. It returns null when no restore journal exists, otherwise `{ "pending": ..., "applying": ..., "applied": ..., "files": ... }`: `pending` is true only for a restore that stopped part-way and needs recovery, and `applying` is true while a restore of this session is still running in the host. The snapshot's `restore_recovery` follows `pending`. `continue` requires an incomplete journal and settled exchange tree, resumes filesystem restoration, and returns `{ "restored": true }` after finalization. `undo` creates a reverse restore preview and returns the same preview-summary shape as rollback preparation; it does not apply that preview. Unknown actions, missing journals, changed workspace state, and I/O failures are explicit. This recovers workspace restore, not provider or GitHub mutation delivery.
 
-## `session.exchange.rollback.apply`
+## `session.active.exchange.rollback.apply`
 
 Apply a prepared rollback.
 
@@ -452,7 +476,7 @@ Apply a prepared rollback.
 
 Accepts `scope`, defaulting to `workspace`. Workspace mode requires the captured `preview_id`, revalidates workspace identity, Git HEAD, current file content, and exchange history, then applies the restore and finalizes conversation rollback. Returns `{ "restored": true }`. Conversation mode requires `exchange_id` and captured `latest_exchange_id`, changes conversation history without restoring files, and returns `{ "restored": true, "scope": "conversation" }`. Both modes collect active execution first and leave a surviving task paused. Both modes rewind the provider conversation natively; a provider without `native_conversation_rewind`, a retained exchange with provider turns that reported no checkpoint, or a provider declaring `conversation_rewind_requires_checkpoint` with no retained checkpoint, or a provider declaring `conversation_rewind_stops_at_compaction` whose retained checkpoint precedes a recorded compaction, rejects the rollback before any change, and `session.exchange.list` names the same refusal in `rollback_unavailable`. A task whose start exchange is rolled back is cleared without a finish row; a task started before the retained history ends is kept and paused. Task and compaction notices owned by a rolled-back exchange leave the transcript with that exchange. Both require settled exchange trees and no active children. A partial filesystem restore retains a journal and requires recovery before new workspace work. Stale previews, conflicts, unavailable checkpoints, and I/O failures remain errors.
 
-## `session.exchange.rollback.prepare`
+## `session.active.exchange.rollback.prepare`
 
 Capture a rollback preview for an exchange.
 
@@ -473,7 +497,7 @@ depends on a current exchange with a baseline and no closing checkpoint. A
 host that exits before committing that checkpoint leaves the workspace
 evidence incomplete.
 
-## `session.exchange.rollback.preview`
+## `session.active.exchange.rollback.preview`
 
 Read another page of a captured rollback preview.
 
@@ -515,7 +539,7 @@ turn belongs to the selected exchange in the source's visible history and that
 the provider can fork at that point. The first provider attempt and any retry
 use the same checkpoint.
 
-## `session.goal.clear`
+## `session.active.goal.clear`
 
 Apply Clear to the session task slot through the retained goal alias.
 
@@ -529,9 +553,9 @@ Apply Clear to the session task slot through the retained goal alias.
 
 ### Contract
 
-No action-specific fields. Supply optional `operation_id` for reliable recovery. This is the `action = "clear"` form of [session.command.apply](#sessioncommandapply), returning its transition receipt. It clears the selected live task through the task owner without deleting historical exchanges. Running work is collected like other task controls, and Clear closes the exchange that collection parked because no later admission will. It inherits canonical persistence, validation, and replay semantics and emits no request-progress stream.
+No action-specific fields. Supply optional `operation_id` for reliable recovery. This is the `action = "clear"` form of [session.active.command.apply](#sessionactivecommandapply), returning its transition receipt. It clears the selected live task through the task owner without deleting historical exchanges. Running work is collected like other task controls, and Clear closes the exchange that collection parked because no later admission will. It inherits canonical persistence, validation, and replay semantics and emits no request-progress stream.
 
-## `session.goal.pause`
+## `session.active.goal.pause`
 
 Apply Pause to the session task slot through the retained goal alias.
 
@@ -545,9 +569,9 @@ Apply Pause to the session task slot through the retained goal alias.
 
 ### Contract
 
-No action-specific fields. Supply optional `operation_id` for reliable recovery. This is the `action = "pause"` form of [session.command.apply](#sessioncommandapply), returning its transition receipt. It pauses the live task, suspends queued input admission, and stops its current execution. A terminal task slot preserves its state. It emits the canonical session/task events and no request progress.
+No action-specific fields. Supply optional `operation_id` for reliable recovery. This is the `action = "pause"` form of [session.active.command.apply](#sessionactivecommandapply), returning its transition receipt. It pauses the live task, suspends queued input admission, and stops its current execution. A terminal task slot preserves its state. It emits the canonical session/task events and no request progress.
 
-## `session.goal.resume`
+## `session.active.goal.resume`
 
 Resume the session task through the retained goal alias.
 
@@ -561,9 +585,9 @@ Resume the session task through the retained goal alias.
 
 ### Contract
 
-Accepts [ResumeRequest](native-schemas.md#resumerequest): optional `message` (`text` alias), `lifecycle`, and `continuation`, plus optional stable `operation_id`. This is the `action = "resume"` form of [session.command.apply](#sessioncommandapply). It validates the current paused/recoverable task, commits its resumed state, and lets the input coordinator deliver eligible work. The receipt precedes completion of provider work. It emits no request progress and does not silently select another task or session.
+Accepts [ResumeRequest](native-schemas.md#resumerequest): optional `message` (`text` alias), `lifecycle`, and `continuation`, plus optional stable `operation_id`. This is the `action = "resume"` form of [session.active.command.apply](#sessionactivecommandapply). It validates the current paused/recoverable task, commits its resumed state, and lets the input coordinator deliver eligible work. The receipt precedes completion of provider work. It emits no request progress and does not silently select another task or session.
 
-## `session.goal.set`
+## `session.active.goal.set`
 
 Install a Goal task through the shared command boundary.
 
@@ -577,9 +601,9 @@ Install a Goal task through the shared command boundary.
 
 ### Contract
 
-Requires nonblank `text` (string); `objective` is accepted when text is absent. Optional `operation_id` is a stable mutation identity, and optional `display_text` controls presentation. This is the `action = "goal"` form of [session.command.apply](#sessioncommandapply) and inherits its receipt, persistence, event ordering, and recovery contract. It selects the session-level task and queues its start prompt. During active work the owning command first collects that work, so the running provider turn ends as interrupted before the task commits, and the start prompt then begins a new exchange. When idle it begins a new exchange through input delivery. It emits no request-progress stream.
+Requires nonblank `text` (string); `objective` is accepted when text is absent. Optional `operation_id` is a stable mutation identity, and optional `display_text` controls presentation. This is the `action = "goal"` form of [session.active.command.apply](#sessionactivecommandapply) and inherits its receipt, persistence, event ordering, and recovery contract. It selects the session-level task and queues its start prompt. During active work the owning command first collects that work, so the running provider turn ends as interrupted before the task commits, and the start prompt then begins a new exchange. When idle it begins a new exchange through input delivery. It emits no request-progress stream.
 
-## `session.health.get`
+## `session.active.health.get`
 
 Check whether the selected session coordinator is responsive.
 
@@ -600,7 +624,7 @@ No parameter fields. Returns `{ "session_id": "…", "responsive": true }` after
 Initialize the shared runtime and explicitly create or resume the requested session.
 
 - **Context:** Session lifecycle or explicit existing session.
-- **Input:** Storage/configuration paths, workspace, client_id, backend launch configuration, model/effort options, and explicit session/create/lease choices.
+- **Input:** Storage and configuration paths, workspace, client ID, provider launch configuration, model and effort options, and optional session ID or new-session name.
 - **Result and effects:** Returns the initial session snapshot, including session.id.
 - **Boundary:** The cleanup must distinguish runtime readiness from implicit default-session creation.
 - **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
@@ -611,11 +635,11 @@ Initialize the shared runtime and explicitly create or resume the requested sess
 
 ### Contract
 
-Accepts [InitializeRequest](runtime-schemas.md#initializerequest): required `data_root`, `workspace`, `client_id`, and backend launch descriptor; optional stored session ID, new-session name, configuration/permission paths, background identity, provider launch map, and lease-conflict action. `model` defaults to `default`, `effort` to `medium`, and `goal_max_turns` to 20. The outer session envelope is forbidden because initialization establishes ownership. The additional boolean `services_only` defaults to false.
+Accepts [InitializeRequest](runtime-schemas.md#initializerequest) with `data_root`, `workspace`, `client_id`, and a provider launch descriptor. Optional fields include a saved session ID, new-session name, configuration and permission paths, background identity, and provider launch map. `model` defaults to `default`, `effort` to `medium`, and `goal_max_turns` to 20. The method uses its parameters to establish ownership and takes no envelope session ID. The additional boolean `services_only` defaults to false.
 
 Normal initialization returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) for the created/resumed session, including its stable ID and runtime epoch. Services-only initialization returns `initialized: true` and optional startup timing without selecting or creating a session. Repeating services initialization requires the same workspace/data root. Normal initialization after services-only initialization keeps the existing registry and every controller in it: selecting a session that registry already owns, explicitly or as the default latest session, adopts its live controller rather than reporting a lease conflict with the host's own lock. Runtime mismatch, provider/configuration failure, and session lease conflicts are explicit. Initialization does not run a user prompt and does not wait for the provider's model list: after the response, the host checks the session's inherited model, thinking, context, and speed against the catalog in the background, publishes `session_configured` when it corrects a value the catalog does not offer, and publishes a `provider_event` error when the saved model is missing from the catalog. A configuration committed before the catalog answers wins over the late correction. Do not use the old host-handshake name for this operation.
 
-## `session.input.apply`
+## `session.active.input.apply`
 
 Apply an input or queue lifecycle operation.
 
@@ -661,7 +685,7 @@ Within one live owner, reusing an operation ID with identical data returns its r
 
 Submit attachments as an ordered array of source path strings. Paths relative to the owning workspace resolve at admission. The provider reads the current file at handoff. A missing or unreadable source leaves the draft available for correction in the live queue.
 
-## `session.input.get`
+## `session.active.input.get`
 
 Read the authoritative composer/input state.
 
@@ -677,7 +701,7 @@ Read the authoritative composer/input state.
 
 No parameter fields. Returns [InputSnapshot](runtime-schemas.md#inputsnapshot) plus boolean `execution_busy`. An empty `messages` array means no queued input. `revision` orders queue snapshots, while `control_revision` and `control_operation_id` identify suspend/resume control. No provider invocation or mutation occurs. Subscription updates can follow immediately, so apply this snapshot only to its captured session and merge by revision.
 
-## `session.input.operation.get`
+## `session.active.input.operation.get`
 
 Read the outcome of an identified input operation.
 
@@ -693,7 +717,7 @@ Read the outcome of an identified input operation.
 
 Requires `id` (string), the original input operation identity. Returns [InputUpdate](runtime-schemas.md#inputupdate) or JSON null when the current queue owner has no such operation. A found update includes the current snapshot so an editor can reconnect to the same owner after losing a response.
 
-## `session.input.timeout.configure`
+## `session.active.input.timeout.configure`
 
 Update session input/approval timeout policy.
 
@@ -743,7 +767,7 @@ Accepts `params.session_id` (the target conversation ID) and `params.pinned`
 (boolean). Returns `{"pinned": true}` or `{"pinned": false}` after saving the
 preference. Unknown targets and internal conversations fail.
 
-## `session.lsp.analyze`
+## `session.active.lsp.analyze`
 
 Perform the authorized semantic analysis supported by the LSP service.
 
@@ -761,7 +785,7 @@ Requires `id` (pending editor-request string), `path` (source path string), and 
 
 Completion returns `declarations` and boolean `complete`. Each declaration includes name, kind, signature, visibility, line/column, start/end lines, parent/depth, and precise range start/end positions. Structural analysis supports Rust, TypeScript, TSX, JavaScript, and Lua. Authorization runs before analysis. Missing or wrong-session requests, revoked scope, malformed upload offsets, unsupported language, and syntax-worker failures are explicit. The analysis has a ten-second worker deadline and periodically rechecks request cancellation. It reads submitted source without writing files, invoking a provider, or emitting request progress.
 
-## `session.lsp.authorize`
+## `session.active.lsp.authorize`
 
 Authorize a language-server query for the selected workspace/session.
 
@@ -777,7 +801,7 @@ Authorize a language-server query for the selected workspace/session.
 
 Requires `id` (string) for a pending editor LSP request and `paths` (array of path strings). Returns an object mapping each supplied path to a boolean authorization result. Relative paths resolve within the captured request workspace. The service evaluates the request's retained read policy before the editor reads source bytes. Denial of one path returns false for that path; missing/expired request, wrong session, cancelled scope, or changed LSP configuration fails the call. No provider prompt, write, or request progress occurs. Approval applies only to this active request scope.
 
-## `session.lsp.respond`
+## `session.active.lsp.respond`
 
 Return a language-server result requested by the Rust host.
 
@@ -811,7 +835,7 @@ Accepts optional `name`, `source_session_id`, and `provider`. When both source a
 
 Pass `wait_for_provider: true` to wait for provider readiness and receive an open failure in the request. On success, the host returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) and publishes `session_created` with the new identity. Use the returned `session.id` for subsequent requests. Unknown providers, missing sources, and storage or lease failures fail the request.
 
-## `session.permission.set`
+## `session.active.permission.set`
 
 Apply the selected session's permission/access change.
 
@@ -825,9 +849,9 @@ Apply the selected session's permission/access change.
 
 ### Contract
 
-Accepts `change` ([PermissionChange](native-schemas.md#permissionchange)), optional `resume` (false by default), and a stable `operation_id` for reconciliation. It routes through the canonical `permission` action of [session.command.apply](#sessioncommandapply), returning that action's durable receipt. Omission generates an identity from the session and transport request ID, which cannot identify a later retry using a new request ID. The permission change is captured before admission, applied to this session, and optionally reserves resumed work. Invalid modes/paths, stale operation identity, or persistence failures are explicit. A completed receipt proves the state transition, not completion of any resumed provider work.
+Accepts `change` ([PermissionChange](native-schemas.md#permissionchange)), optional `resume` (false by default), and a stable `operation_id` for reconciliation. It routes through the canonical `permission` action of [session.active.command.apply](#sessionactivecommandapply), returning that action's durable receipt. Omission generates an identity from the session and transport request ID, which cannot identify a later retry using a new request ID. The permission change is captured before admission, applied to this session, and optionally reserves resumed work. Invalid modes/paths, stale operation identity, or persistence failures are explicit. A completed receipt proves the state transition, not completion of any resumed provider work.
 
-## `session.plan.accept`
+## `session.active.plan.accept`
 
 Install Implement from the reviewed Plan artifact.
 
@@ -841,7 +865,7 @@ Install Implement from the reviewed Plan artifact.
 
 ### Contract
 
-Accepts [ExecuteSelection](native-schemas.md#executeselection), including optional captured `plan_id`, `digest`, `saved_source_digest`, approval mode, executor/compaction controls, and comment. The special plan ID `last` is normalized to omitted selection. Supply a stable `operation_id` for retries. This is the `action = "execute"` form of [session.command.apply](#sessioncommandapply), defaulting to a snapshot response with `command_result`.
+Accepts [ExecuteSelection](native-schemas.md#executeselection), including optional captured `plan_id`, `digest`, `saved_source_digest`, approval mode, executor/compaction controls, and comment. The special plan ID `last` is normalized to omitted selection. Supply a stable `operation_id` for retries. This is the `action = "execute"` form of [session.active.command.apply](#sessionactivecommandapply), defaulting to a snapshot response with `command_result`.
 
 If planning is active, the response acknowledges the recorded decision, not an installed Implement task. The owning exchange can apply it only at normal close, after checking the reviewed revision and sources again. Stop does not start implementation. When idle, acceptance can install the task immediately. Repeating the same decision does not start execution twice. A different revision or execution choice does not reuse that decision.
 
@@ -863,7 +887,7 @@ The retired `session.plan.acceptance.begin` and `session.plan.acceptance.cancel`
 methods, and `begin_acceptance` / `complete_acceptance` task actions, are
 unsupported. Historical acceptance events and receipts remain readable.
 
-## `session.plan.cancel`
+## `session.active.plan.cancel`
 
 Cancel the owned Plan workflow or its independent revision review.
 
@@ -877,9 +901,9 @@ Cancel the owned Plan workflow or its independent revision review.
 
 ### Contract
 
-Accepts [PlanReviewRequest](native-schemas.md#planreviewrequest) and optional stable `operation_id`. This is `action = "cancel_plan"` in [session.command.apply](#sessioncommandapply), defaulting to a snapshot response. It cancels the identified planning lifecycle while retaining its historical records. It inherits atomic state/receipt persistence and duplicate-ID recovery. Mismatched current plan or review identity fails rather than cancelling another plan.
+Accepts [PlanReviewRequest](native-schemas.md#planreviewrequest) and optional stable `operation_id`. This is `action = "cancel_plan"` in [session.active.command.apply](#sessionactivecommandapply), defaulting to a snapshot response. It cancels the identified planning lifecycle while retaining its historical records. It inherits atomic state/receipt persistence and duplicate-ID recovery. Mismatched current plan or review identity fails rather than cancelling another plan.
 
-## `session.plan.changes.request`
+## `session.active.plan.changes.request`
 
 Commit requested Plan changes and any pending revision entry.
 
@@ -893,9 +917,9 @@ Commit requested Plan changes and any pending revision entry.
 
 ### Contract
 
-Accepts [PlanReviewRequest](native-schemas.md#planreviewrequest): captured plan/digests, optional comment and annotations, approval mode, and optional stable `operation_id`. This is `action = "request_changes"` in [session.command.apply](#sessioncommandapply), defaulting to a snapshot response. It validates the captured review and commits requested revision work. Provider revision runs afterward through input delivery. Stale review data, unavailable artifacts, or incompatible task state fail. Preserve the operation identity across an uncertain response.
+Accepts [PlanReviewRequest](native-schemas.md#planreviewrequest): captured plan/digests, optional comment and annotations, approval mode, and optional stable `operation_id`. This is `action = "request_changes"` in [session.active.command.apply](#sessionactivecommandapply), defaulting to a snapshot response. It validates the captured review and commits requested revision work. Provider revision runs afterward through input delivery. Stale review data, unavailable artifacts, or incompatible task state fail. Preserve the operation identity across an uncertain response.
 
-## `session.plan.check.update`
+## `session.active.plan.check.update`
 
 Update the reviewed plan's selected checks.
 
@@ -927,7 +951,7 @@ Resolve a source declaration referenced by a plan.
 
 Requires `plan_id`, `path`, and submitted `revision` (unsigned 32-bit integer). `baseline` and `document` default to false. For declarations, `path` selects the baseline or proposed source at that revision. With `document: true`, `path` selects a review section by title. Use `Overview` to read the full submitted overview Markdown. Older revisions expose their saved section titles. Returns `{ "text": ..., "path": ..., "revision": ..., "baseline": ... }`. The call is read-only and leaves the plan task's selection and execution state intact. The call fails for a wrong session, missing revision, missing design, or unknown path.
 
-## `session.plan.entity.rename`
+## `session.active.plan.entity.rename`
 
 Rename an entity in the reviewed plan model.
 
@@ -975,7 +999,7 @@ List plans available for replanning/review.
 
 No parameter fields. Returns an array of [PlanChoice](runtime-schemas.md#planchoice) for this session. Each choice identifies the plan, submitted digest if present, title, creation time, model revision count, current plan state, session name, and whether a completed execution exists. Empty results are valid. It does not select, approve, execute, or mutate a plan and emits no progress.
 
-## `session.plan.question.answer`
+## `session.active.plan.question.answer`
 
 Answer a question about a reviewed plan.
 
@@ -991,7 +1015,7 @@ Answer a question about a reviewed plan.
 
 Requires `review` ([DocumentInput](repository-schemas.md#documentinput)), `draft_source_digest`, and `draft_annotation` (captured review annotations). It first saves annotations against that source digest, then collects questions owned by the captured review. Returns `{ "annotation": [...] }` after all selected questions have been answered. The first Ask in an annotation chain claims a ready, matching standby or creates a same-provider fork immediately. An editable Plan Review keeps one standby available for new chains. Later questions in the chain resume that fork, including after reopening the review. Each question uses the provider-local Ask model selection or the current planning model. Plain comments start no provider turn. The answer session has write access disabled. Forge saves its final response on the question. Stale review/source identity, unsupported native fork, unavailable model, provider failure, or invalid answer fails. The source session does not receive a new chat exchange for these questions.
 
-## `session.plan.test.delete`
+## `session.active.plan.test.delete`
 
 Remove selected tests from the reviewed plan inventory.
 
@@ -1023,7 +1047,7 @@ Read a compact preview of a saved session's timeline.
 
 The indexed preview uses collapsed local summaries and eligible standalone rows. For a fork, the first row derives from the saved parent and identifies the source session. Preview display limits are separate from the open document, which includes all collapsed local exchanges. A missing target fails the request. The editor aligns the final row with the bottom of the area the session picker leaves uncovered.
 
-## `session.prompt.history.record`
+## `session.active.prompt.history.record`
 
 Record a prompt-history entry.
 
@@ -1039,7 +1063,13 @@ Record a prompt-history entry.
 
 Accepts [PromptDraft](runtime-schemas.md#promptdraft) with literal text and ordered attachment paths. Returns the saved prompt-history array. This writes reusable local draft history without invoking the provider.
 
-## `session.prompt.submit`
+## `session.prompt.history.recall`
+
+Read the newest authored draft across sessions. Pass the returned opaque
+cursor as `before` for the next older draft. The result carries `entry`, with
+a JSON null value at the end. The request takes no session ID.
+
+## `session.active.prompt.submit`
 
 Submit a prompt through the retained direct-prompt service.
 
@@ -1055,9 +1085,9 @@ Submit a prompt through the retained direct-prompt service.
 
 Requires nonempty `text` and accepts attachment selections in [PromptDraft](runtime-schemas.md#promptdraft). `operation_id` supplies stable identity for command normalization. User task commands such as `/goal` and `/plan` normalize to canonical session actions before provider admission; their response acknowledges the task transition, and the input coordinator delivers its pending entry separately. Ordinary text starts an exchange and returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) when that interaction settles. Paused or not-yet-entered tasks do not turn ordinary chat into task continuation.
 
-The native coordinator also accepts `queued: true` for owned queued delivery and internal prompt-admission metadata. UI callers should use [session.input.apply](#sessioninputapply) for queued text, preserving message/document identity rather than constructing that internal metadata. Provider events and document updates can precede the terminal response. Attachment, ownership, admission, provider, and finalization errors remain explicit. A response failure is not evidence that no durable input or partial provider output exists.
+The native coordinator also accepts `queued: true` for owned queued delivery and internal prompt-admission metadata. UI callers should use [session.active.input.apply](#sessionactiveinputapply) for queued text, preserving message/document identity rather than constructing that internal metadata. Provider events and document updates can precede the terminal response. Attachment, ownership, admission, provider, and finalization errors remain explicit. A response failure is not evidence that no durable input or partial provider output exists.
 
-## `session.provider.capabilities.get`
+## `session.active.provider.capabilities.get`
 
 Read the selected provider's capability manifest.
 
@@ -1073,7 +1103,7 @@ Read the selected provider's capability manifest.
 
 No parameter fields. Returns [CapabilityManifest](runtime-schemas.md#capabilitymanifest), containing backend identity/label, schema revision, optional provider version, notices, and capability entries. Each capability reports support independently of current provider availability. Discovery has a 30-second service deadline and may contact the provider. It does not run a user prompt or emit request progress. Unsupported operations must remain visible as unsupported rather than being inferred from a missing menu item.
 
-## `session.provider.mcp.list`
+## `session.active.provider.mcp.list`
 
 Read MCP configuration/capabilities in the selected provider context.
 
@@ -1089,7 +1119,7 @@ Read MCP configuration/capabilities in the selected provider context.
 
 No parameter fields. Returns an array of [McpDefinition](runtime-schemas.md#mcpdefinition), including each server's normalized state and available tool metadata. The session caches discovery under an MCP revision, which resource changes invalidate. Server configuration can appear before handshake completion. Disabled, loading, connected, authentication-required, failed, and unavailable states are distinct. It may contact the provider or its servers but does not invoke a tool, mutate configuration, or emit request progress. Apply the result only to the originating session/provider generation.
 
-## `session.provider.mock_response`
+## `session.active.provider.mock_response`
 
 Control a test provider's response barrier.
 
@@ -1105,7 +1135,7 @@ Control a test provider's response barrier.
 
 A live integration-control endpoint available only for the mock provider. `operation: "hold"` accepts optional prompt `mode` and `any_session` (false by default), then returns a new hold `id`. `wait` requires that ID and waits until a matching provider prompt arrives, returning `id`, provider `session_id`, `mode`, and full `prompt`. `release` requires an arrived hold; `cancel` can discard an armed or arrived hold. Both return `id`, `released`, and `cancelled`. IDs belong to the selected session even when matching allows any provider session. Unknown, released, cancelled, or unarrived holds fail according to the operation. These barriers affect test provider responses, not production providers. `expire_approval` takes no other field: the session's permission coordinator fires every timed approval the root session awaits through the same path its elapsed deadline takes, recording a `Timeout` resolution and retaining continuation feedback, and returns the triggered count as `expired`. It fails when no timed approval is pending, and it leaves approvals without a deadline untouched.
 
-## `session.provider.model.list`
+## `session.active.provider.model.list`
 
 List models available through the selected session's provider.
 
@@ -1121,7 +1151,7 @@ List models available through the selected session's provider.
 
 No parameter fields. Returns an array of [BackendModel](runtime-schemas.md#backendmodel), with provider-advertised reasoning/context controls and saved workspace preferences applied. Discovery may contact or launch the configured provider and has a 30-second service deadline. Resolving a default selection can emit session events before the response. No prompt or request-progress stream is produced. Catalog failure is explicit, not an empty-success fallback.
 
-## `session.provider.skill.list`
+## `session.active.provider.skill.list`
 
 Read skills available to the selected provider context.
 
@@ -1137,7 +1167,7 @@ Read skills available to the selected provider context.
 
 No parameter fields. Returns an array of [SkillDefinition](runtime-schemas.md#skilldefinition): name, description, enabled/user-invocable flags, optional resource binding/scope, path, source, and argument hint. Empty supported catalogs return `[]`. Unsupported skill discovery fails explicitly with `unsupported provider capability: skill_catalog`. The discovery deadline is 30 seconds. It may contact the selected provider but does not invoke a skill, change its enabled state, or emit request progress.
 
-## `session.question.answer_batch`
+## `session.active.question.answer_batch`
 
 Commit an ordered set of user answers or optional dismissals atomically. The owner
 returns one question snapshot only after every entry has validated and committed.
@@ -1154,7 +1184,7 @@ receive their resolved records through their existing destination.
 **Transport:** Required explicit session ID. Readiness: `runtime`. Admission:
 `ordinary`. Recovery: caller retries with the batch operation ID.
 
-## `session.question.answer`
+## `session.active.question.answer`
 
 Commit an answer or ask for clarification about a pending question.
 
@@ -1201,7 +1231,7 @@ Owner intake/observation failures retain their `question_event_queue_full`,
 observation does not prove that the answer failed to commit; retry with the same
 operation identity and payload to retrieve its receipt.
 
-## `session.question.continue`
+## `session.active.question.continue`
 
 Continue after required answers have committed.
 
@@ -1217,7 +1247,7 @@ Continue after required answers have committed.
 
 Supply a captured `target` and stable `operation_id` for a question set. The target must identify the active elicitation and all required answers must have committed. Without a question target, Continue requires an active task. A plan awaiting review uses the canonical acceptance command. The owner consumes the committed feedback and schedules the continuation through task state or, for a taskless interaction, the question system. Continuation is a separate action from saving an answer. Missing answers, stale targets, failed admission, and provider errors fail explicitly. A later turn failure leaves previously committed answers intact. [QuestionTarget](runtime-schemas.md#questiontarget)
 
-## `session.question.skip`
+## `session.active.question.skip`
 
 Skip an explicitly targeted pending question.
 
@@ -1241,7 +1271,7 @@ with an explicit `skipped` response. The target must permit skipping. It shares
 the answer route's atomic persistence, retry, publication, and error contracts;
 closing a question dialog does not invoke this route.
 
-## `session.rename`
+## `session.active.rename`
 
 Change a session's saved display name.
 
@@ -1271,9 +1301,9 @@ Open an explicitly identified saved session.
 
 ### Contract
 
-Requires the saved target `session_id` in parameters and explicit outer context for routing. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) from the target controller, resolving it from durable storage with the target's saved provider when necessary. Pass `wait_for_provider: true` to wait for provider readiness and receive an open failure in the request. Otherwise, provider startup can continue after the snapshot is returned. The request leaves unrelated controllers alone. Unknown sessions and conflicting ownership or leases fail the request. The caller adopts the returned identity and epoch only if it still owns the original UI request.
+Requires an explicit envelope context and the saved target's `session_id` in the parameters. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) from the existing controller or opens one with the saved provider. A lease conflict returns `session_lease_conflict` with the target in `data.session_id`, the same shape as session-opening initialization. The editor applies the snapshot only while the original destination still belongs to the request.
 
-## `session.state.get`
+## `session.active.state.get`
 
 Read the current session snapshot.
 
@@ -1289,7 +1319,7 @@ Read the current session snapshot.
 
 No parameter fields. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot), including the session, current task/plan, capabilities, approval/question state, runtime epoch, and monotonic snapshot/timeline revisions. The skipped native `exchange` and `timeline` fields are not part of this result. Reads current in-memory admission state without starting a provider turn or taking another session's lease. While a running turn holds the session broker, the session owner answers from committed state and the last published runtime metadata instead of waiting for the turn to finish. No request progress is emitted. Reject snapshots from an older epoch or lower revision before updating the buffer.
 
-## `session.task.get`
+## `session.active.task.get`
 
 Read the session's optional active task.
 
@@ -1321,7 +1351,7 @@ Clear the selected session's trace records.
 
 No parameter fields. Clears the selected session's trace file and returns [TraceStatus](runtime-schemas.md#tracestatus): effective enabled state, path, and whether tracing was configured. This changes diagnostic storage only, not the session transcript or other sessions' logs. Filesystem failure is explicit. Use the returned path rather than inferring it from the current directory.
 
-## `session.turn.cancel`
+## `session.active.turn.cancel`
 
 Cancel the selected session's current execution.
 
@@ -1354,7 +1384,7 @@ Resource collection continues after acknowledgement.
 The retired `session.turn.restart` method is unsupported. Configuration commands
 own any required collection and replacement dispatch through the session FIFO.
 
-## `session.turn.interrupt`
+## `session.active.turn.interrupt`
 
 Send with an explicit session ID and no action fields. The host captures the
 active root invocation and selects the pending user steers. If it finds none,
@@ -1362,7 +1392,7 @@ the command reports no work. Otherwise it interrupts the root invocation and
 continues its exchange. The result reports the interrupt outcome. The
 replacement's provider start confirms the steers it carries into that turn.
 
-## `session.turn.steer`
+## `session.active.turn.steer`
 
 Steer active execution through the coordinator.
 
@@ -1376,4 +1406,4 @@ Steer active execution through the coordinator.
 
 ### Contract
 
-Requires nonempty `text`, optional root `target`, and optional attachment input in the same shape as [session.prompt.submit](#sessionpromptsubmit). The service resolves attachments and persists a steering submission before delivering through the active parent-input boundary or provider-native steering. Returns `{ "steered": true, "delivery": "direct" }` when delivery is accepted. This is not a new completed exchange. Wrong target, missing attachment, unavailable steering, or provider rejection fails. A submitted goal/plan command should use the canonical task action rather than being treated as literal steering text.
+Requires nonempty `text`, optional root `target`, and optional attachment input in the same shape as [session.active.prompt.submit](#sessionactivepromptsubmit). The service resolves attachments and persists a steering submission before delivering through the active parent-input boundary or provider-native steering. Returns `{ "steered": true, "delivery": "direct" }` when delivery is accepted. This is not a new completed exchange. Wrong target, missing attachment, unavailable steering, or provider rejection fails. A submitted goal/plan command should use the canonical task action rather than being treated as literal steering text.

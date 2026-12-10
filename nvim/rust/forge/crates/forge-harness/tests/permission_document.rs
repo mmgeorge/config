@@ -37,7 +37,6 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
         session_id: None,
         new_session_name: None,
         goal_max_turns: 20,
-        lease_conflict_action: None,
     })
     .unwrap();
     (temporary, broker)

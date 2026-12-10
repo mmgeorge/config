@@ -69,7 +69,7 @@ function BackgroundConfiguration:load_models(on_loaded)
   self.revision = self.revision + 1
   local revision = self.revision
   local request = self.options.session_id
-    and { session_id = self.options.session_id, method = "session.agent.model.list", params = { provider = provider } }
+    and { session_id = self.options.session_id, method = "session.active.agent.model.list", params = { provider = provider } }
     or { method = "settings.get", params = { provider = provider, include_models = true } }
   client.request(request,
     function(catalog, failure)
@@ -248,7 +248,7 @@ function BackgroundConfiguration:change_provider(direction)
   self.pending = true
   self.options.changed()
   local request = self.options.session_id
-    and { session_id = self.options.session_id, method = "session.agent.model.list", params = { provider = provider } }
+    and { session_id = self.options.session_id, method = "session.active.agent.model.list", params = { provider = provider } }
     or { method = "settings.get", params = { provider = provider, include_models = true } }
   client.request(request,
     function(catalog, failure)

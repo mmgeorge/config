@@ -24,7 +24,19 @@ parameters, response bodies, and event payloads with their existing owners.
 
 The client sends `protocol_version` during initialization, and the host requires the exact current `forge_protocol::WIRE_VERSION` before feature initialization. Any other value returns `protocol_mismatch` and exits, because no alternative decoder exists. Rebuilding and restarting is the only recovery. This handshake is separate from `session.initialize`, which lazily constructs Harness.
 
-`HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
+`RuntimeMethod` enumerates Harness runtime operations. The outer router handles
+initialization and live documents. It validates the method and envelope before
+touching Harness state.
+
+Wire version 72 declares session ownership independently of the envelope's
+`session_context`. The host admits `session.active.*` against an existing local
+controller and carries that controller through command preparation and dispatch.
+Initialization, New, and Resume can acquire a lease. Shared reads route to
+storage and shared services. Session-opening initialization and explicit resume
+both encode a lease conflict as `session_lease_conflict` with `data.session_id`.
+An active request addressed to a missing or closing local controller returns
+`session_not_active`. The live transcript ends polling that document when it
+receives this error.
 
 Wire version 71 adds `session.performance.get`. A history read worker compares
 completed turns across the selected session and its subagents, the last 24 hours,
@@ -34,11 +46,11 @@ It groups by provider, model, reasoning effort, and the optional tier in
 `turn.requested_service_tier`, which the admission writer records.
 Supported provider groups add `native_timing_supported` and include `native_tps` for periods with eligible native timing samples. The editor uses these additive fields for the Health timing tabs.
 
-Wire version 63 adds `session.turn.interrupt` and removes the `staging`
-operation from `session.document`. The editor submits each composer draft via
-`session.input.apply`. The receipt wakes document sync, which can read admitted
+Wire version 63 adds `session.active.turn.interrupt` and removes the `staging`
+operation from `session.active.document`. The editor submits each composer draft via
+`session.active.input.apply`. The receipt wakes document sync, which can read admitted
 commands and committed inputs while the exchange owner handles earlier work.
-`session.document` open and sync include `can_interrupt_steering: true` when
+`session.active.document` open and sync include `can_interrupt_steering: true` when
 the root turn has pending steers available to interrupt. Lua uses that field
 for the hint. The parameterless interrupt command checks the current turn and
 its pending steers again when it runs.
@@ -48,7 +60,7 @@ in keypress order. The host records both at the same session input boundary.
 Stop can interrupt a send as soon as it reaches that boundary, with the
 provider's acknowledgment still outstanding. The owner publishes stopped
 activity immediately. After collection and any early rewind,
-`session.turn.cancel` returns ordered `restored_drafts` and their matching
+`session.active.turn.cancel` returns ordered `restored_drafts` and their matching
 `restored_draft_ids`, which let the editor remove the saved copies after
 it merges them into the composer.
 
@@ -112,7 +124,7 @@ The host projects the named session's saved timeline on a read worker and return
 
 `forge/protocol_contract.json` defines the event vocabulary, routing policy, required payload fields, and node enum spellings. Rust embeds it at compile time, and Lua loads it at runtime. Serialization rejects undeclared events and missing fields. Lua validates frames through the same contract, and unknown variants, conflicting identities, or invalid counters stop the connection. Any contract change requires a wire-version change. Provider events remain an internal typed boundary: the host resolves them to durable session/timeline records before translating them into this editor protocol. Host permission and retry events never become adapter publication authority. Wire version 46 removes the cancellation progress field from session snapshots.
 
-`session.exchange.list` with `picker = "fork"` returns settled turn options with
+`session.fork.turn.list` returns settled turn options with
 their exchange IDs, turn IDs, and any boundary refusal. Historical `session.fork`
 requests send both `exchange_id` and `turn_id`. A fork at the current head omits
 both fields.
@@ -123,20 +135,20 @@ A saved Agents row activates an `agent_exchange` action with `session_id` and
 as decimal strings so the editor preserves the full integer identity. The
 ordinary `agent` action selects the run by its ID.
 
-Wire version 64 adds `session.plan.freshness`. It reads the working review named by `plan_id`
+Wire version 64 adds `session.active.plan.freshness`. It reads the working review named by `plan_id`
 and `digest` and returns the stale `paths`. The `plan_stale` acceptance error carries the same
 path list in its error data.
 
-Wire version 65 adds `session.provider.usage.get`. The response carries the
+Wire version 65 adds `session.active.provider.usage.get`. The response carries the
 plan, account quotas and native session consumption that the selected binding
 reports. A successful null response means the binding has no usage reading.
 
-Wire version 66 adds `session.provider.context.get`. A snapshot request
+Wire version 66 adds `session.active.provider.context.get`. A snapshot request
 returns the session's window report and read evidence. A server request
 carries the snapshot's binding and MCP resource revision and returns tool
 names and any catalog size estimate for that server.
 
-Wire version 67 adds the control request `session.stop`. The request envelope
+Wire version 67 adds the control request `session.active.stop`. The request envelope
 names the target session. The response reports its ID as `stopped` and the
 retired owner's `runtime_epoch` after cleanup releases the lease.
 
@@ -145,9 +157,9 @@ output token counts under `total`, `main`, and `subagents`. Counts are decimal
 strings to preserve integer precision, and a partial measurement omits `count`
 when no subtotal is known. The provider usage response is unchanged.
 
-Wire version 69 adds `session.usage.breakdown.get`. The request selects one
-view. The reply keeps token measurements separate from native billing and
-returns any unavailable billing categories without replacing them with zero.
+The usage breakdown request selects one view. Wire version 72 splits the
+committed measurements from the live billing request. Unavailable billing
+categories remain unavailable in the picker.
 
 Irrecoverable transcript publication failures are classified as `invalid_state`. Lua then stops automatic retries, keeps the last applied transcript, and reports that reopening is required. Admission failures report `not_admitted`. A request naming a durable session that does not exist reports `session_not_found`; Lua treats it as terminal, stops retrying, and marks the view because a deleted session never becomes readable again. Other failures report `request_failed`. `forge_harness::broker::request_failure_code` owns this classification for both the host and broker responses.
 
@@ -173,7 +185,7 @@ Ordinary `document_changed` notifications use a per-session slot that merges
 revisions and preserves the newest status metadata. The 64 ms presentation
 window controls when that slot becomes ready. A document sync or an ordered
 transition can make the batch ready early. The notification carries the
-revision and optional status metadata, and `session.document` sync returns the
+revision and optional status metadata, and `session.active.document` sync returns the
 patch chain or a replacement snapshot. The hand-off notification retains its
 position among sequenced events so the next exchange keeps its established
 presentation order.

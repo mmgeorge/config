@@ -231,7 +231,7 @@ local function action(review, name)
       return
     elseif name == "rename_entity" and type(result.rename) == "table" then
       require("forge.views.plan_review.entity_rename").proposed(review, result.rename, captured, function(name, finish)
-        local queued = review.owner.submit("session.plan.entity.rename", { symbol = result.rename.symbol, name = name,
+        local queued = review.owner.submit("session.active.plan.entity.rename", { symbol = result.rename.symbol, name = name,
           expected_version = result.rename.expected_version }, function(renamed, failure)
           if failure then finish() notice(failure) return end
           local applied, update_failure = pcall(adopt_revision, review, renamed)
@@ -314,7 +314,7 @@ local function submit(review, method, params, settle)
       and current.plan.review_digest == review.plan.review_digest
       and current.plan.historical_revision == review.plan.historical_revision and current or review
     local harness = session.harness
-    local decision = method == "session.plan.accept" or method == "session.plan.changes.request"
+    local decision = method == "session.active.plan.accept" or method == "session.active.plan.changes.request"
     -- A decision starts a new exchange like a composer submission does, so it resumes following
     -- the transcript tail. Live follow is gated on composer focus, so the review hands focus
     -- straight to the composer rather than through the transcript window.
@@ -325,7 +325,7 @@ local function submit(review, method, params, settle)
     -- nothing to answer, the reviewer is told how to carry it out. Questions it raised are
     -- answered first, and the answer that completes them reports the same.
     local outcome = type(result) == "table" and type(result.outcome) == "table" and result.outcome.result
-    local recorded = method == "session.plan.accept" and type(outcome) == "table" and outcome.disposition == "awaiting_input"
+    local recorded = method == "session.active.plan.accept" and type(outcome) == "table" and outcome.disposition == "awaiting_input"
     controller.synchronize_state(recorded and function(_, sync_failure)
       if not sync_failure then require("forge.views.harness.task").report_recorded_acceptance(harness, harness.active_elicitation) end
     end or nil)
@@ -342,7 +342,7 @@ local function update_checks(review, enabled, tests, receive, test_scopes, invoc
   -- The host decodes `enabled` and `test_scopes` as maps; `vim.json` encodes an empty table as an
   -- array, so an empty map must be sent as `vim.empty_dict()`.
   local function map(value) return value and next(value) and value or vim.empty_dict() end
-  local queued = review.owner.submit("session.plan.check.update", { invocations = invocations, enabled = map(enabled), tests = tests or {}, test_scopes = map(test_scopes), expected_version = review.owner.version }, function(result, failure)
+  local queued = review.owner.submit("session.active.plan.check.update", { invocations = invocations, enabled = map(enabled), tests = tests or {}, test_scopes = map(test_scopes), expected_version = review.owner.version }, function(result, failure)
     local applied = false
     if failure then notice(failure) else applied = adopt_revision(review, result) end
     if receive then receive(applied) end
@@ -370,7 +370,7 @@ local function delete_tests(review)
   require("forge.infra.confirm").open(lines, function()
     if not review.owner.is_current(captured, false) then notice("Plan changed while test deletion was awaiting confirmation") return end
     if next(checks) then update_checks(review, checks, tests) return end
-    local queued = review.owner.submit("session.plan.test.delete", { tests = tests, expected_version = review.owner.version }, function(result, error)
+    local queued = review.owner.submit("session.active.plan.test.delete", { tests = tests, expected_version = review.owner.version }, function(result, error)
       if error then notice(error) return end
       return adopt_revision(review, result)
     end)
@@ -442,11 +442,11 @@ local function approve(review)
       local request = "Refresh and resubmit the plan against the current workspace."
       local comment = draft and vim.trim(draft.text) or ""
       if comment ~= "" then request = comment .. "\n\n" .. request end
-      submit(review, "session.plan.changes.request", { comment = request, attachments = draft and draft.attachments }, settle)
+      submit(review, "session.active.plan.changes.request", { comment = request, attachments = draft and draft.attachments }, settle)
     end, settle, { title = "Plan is stale" })
   end
 
-  client.request({ session_id = review.session_id, method = "session.plan.freshness",
+  client.request({ session_id = review.session_id, method = "session.active.plan.freshness",
     params = { plan_id = review.plan.id, digest = review.plan.review_digest } }, function(result, failure)
     if not is_current() or vim.api.nvim_get_current_win() ~= view.window then
       settle()
@@ -456,7 +456,7 @@ local function approve(review)
     if #result.paths > 0 then confirm_refresh(result.paths, review.approval_draft) return end
     prompt_decision(review, view, "Approval comment (optional)", is_current, function(draft)
       if not draft then settle() return end
-      submit(review, "session.plan.accept", { comment = vim.trim(draft.text), attachments = draft.attachments },
+      submit(review, "session.active.plan.accept", { comment = vim.trim(draft.text), attachments = draft.attachments },
         function(detail, failure)
           review.approval_draft = failure and draft or nil
           if detail and detail.code == "plan_stale" and type(detail.data) == "table" and vim.islist(detail.data.paths) then
@@ -491,7 +491,7 @@ local function commands(review)
   end)
   command_set.register(set, "abort_plan", function()
     if not review.plan.historical_revision and not review.approval_pending then
-      submit(review, "session.plan.cancel", {})
+      submit(review, "session.active.plan.cancel", {})
     end
   end)
   command_set.register(set, "request_changes", function()
@@ -499,7 +499,7 @@ local function commands(review)
     if not view then return end
     prompt_decision(review, view, "Request changes comment (optional)", capture_decision(review), function(draft)
       if not draft then return end
-      submit(review, "session.plan.changes.request", { comment = vim.trim(draft.text), attachments = draft.attachments },
+      submit(review, "session.active.plan.changes.request", { comment = vim.trim(draft.text), attachments = draft.attachments },
         function(_, failure) review.changes_draft = failure and draft or nil end)
     end, review.changes_draft)
   end)

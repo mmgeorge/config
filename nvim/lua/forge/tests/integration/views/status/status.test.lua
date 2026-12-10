@@ -425,9 +425,9 @@ T["effort keys target the active editor session"] = function()
   local catalog, catalog_ready, jumplist_ready, configure, configured
   local client = require("forge.client")
   stub(client, "request", function(request, callback)
-    if request.method == "session.provider.model.list" then catalog, catalog_ready = request, callback
+    if request.method == "session.active.provider.model.list" then catalog, catalog_ready = request, callback
     elseif request.method == "provider.model.jumplist.get" then jumplist_ready = callback
-    elseif request.method == "session.configure" then configure, configured = request, callback
+    elseif request.method == "session.active.configure" then configure, configured = request, callback
     else error("Unexpected request: " .. request.method) end
   end)
   local settle
@@ -1046,9 +1046,9 @@ T["diff_prompt_controls_use_captured_session"] = function()
       attachments = action.message.attachments, action = target.action }
   end)
   local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
-    ["session.provider.skill.list"] = { { name = "review", enabled = true } },
-    ["session.provider.model.list"] = { { id = "mock-model", reasoning = { "low", "high" } } },
-    ["session.configure"] = {},
+    ["session.active.provider.skill.list"] = { { name = "review", enabled = true } },
+    ["session.active.provider.model.list"] = { { id = "mock-model", reasoning = { "low", "high" } } },
+    ["session.active.configure"] = {},
   }, { unknown = "record" })
   input.attach(origin)
   local render = require("forge.status_render")
@@ -1081,9 +1081,9 @@ T["diff_prompt_controls_use_captured_session"] = function()
     attachments = { source }, action = "ask" })
   local by_method = {}
   for _, request in ipairs(requests) do by_method[request.spec.method] = request.spec end
-  MiniTest.expect.equality(by_method["session.provider.skill.list"].session_id, "origin")
-  MiniTest.expect.equality(by_method["session.configure"].session_id, "origin")
-  MiniTest.expect.equality(by_method["session.configure"].params.effort, "high")
+  MiniTest.expect.equality(by_method["session.active.provider.skill.list"].session_id, "origin")
+  MiniTest.expect.equality(by_method["session.active.configure"].session_id, "origin")
+  MiniTest.expect.equality(by_method["session.active.configure"].params.effort, "high")
 end
 
 T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
@@ -1265,7 +1265,7 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
     MiniTest.expect.equality(failure, nil)
     return result
   end
-  local function mock(params) return request("session.provider.mock_response", params) end
+  local function mock(params) return request("session.active.provider.mock_response", params) end
   mock({ operation = "script", script = { steps = {
     { kind = "message", content = { reasoning = "summary" }, text = "**Inspecting the selected change**" },
     { kind = "tool_event", id = "inspect", event = { kind = "announced",
@@ -2659,6 +2659,7 @@ end
 
 T["diff_controls"] = function()
   vim.o.columns = 160
+  require("forge.infra.config").setup({ about_auto_generate = false })
   local root = vim.fn.getcwd()
   local status = require("forge.status")
   local render = require("forge.status_render")

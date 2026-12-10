@@ -15,11 +15,8 @@ local active = nil
 local stopping = {}
 
 ---@class ForgeHarnessSessionPickerOptions
----@field leased_id? string Session known to be controlled by another editor.
----@field native_fork? boolean Whether startup reported native fork support.
 ---@field manage_sessions? boolean Whether the calling view allows stopping host sessions.
 ---@field include? fun(entry: table): boolean
----@field disabled_reason? fun(entry: table): string?
 ---@field on_select? fun(entry: table, selection: ForgeHarnessSessionSelection)
 ---@field on_cancel? fun()
 
@@ -37,9 +34,8 @@ end
 
 ---@param entry table
 ---@param scope "repo"|"all"
----@param preview_only_reason? string
 ---@return table
-local function option(entry, scope, preview_only_reason)
+local function option(entry, scope)
   local name = type(entry.name) == "string" and vim.trim(entry.name) or ""
   if name == "" then name = "[unnamed]" end
   local current_session = session.harness.session or {}
@@ -50,7 +46,6 @@ local function option(entry, scope, preview_only_reason)
     and vim.api.nvim_win_is_valid(shown_state.transcript_win) then
     label = label .. " (open, disconnected)"
   end
-  if preview_only_reason then label = label .. " (preview only)" end
   local artifact_count = entry.artifact_count or 0
   local last_activity = datetime.relative_ms(last_activity_at_ms(entry))
   local columns = { entry.pinned and "" or "", last_activity, label, entry.provider or "",
@@ -60,7 +55,6 @@ local function option(entry, scope, preview_only_reason)
     id = entry.id,
     section = entry.active and "Active" or "Inactive",
     pinned = entry.pinned,
-    disabled_reason = preview_only_reason,
     label = ("%-24s  %s"):format(last_activity, label),
     columns = columns,
     search_text = name,
@@ -161,7 +155,7 @@ local function stop_session(instance, entry)
   local session_id = entry.id
   local host_generation = client.host_get_generation()
   stopping[session_id] = true
-  client.request({ method = "session.stop", session_id = session_id }, function(result, failure)
+  client.request({ method = "session.active.stop", session_id = session_id }, function(result, failure)
     stopping[session_id] = nil
     if host_generation ~= client.host_get_generation() then return end
     if failure or not result or result.stopped ~= session_id then
@@ -218,7 +212,7 @@ local function fork_session(instance, entry, selection)
   end
   instance.fork_pending = true
   local source = session.harness
-  client.request({ session_id = entry.id, method = "session.fork", params = { session_id = entry.id } }, function(result, failure)
+  require("forge.views.harness.session_fork").create(entry.id, nil, function(result, failure)
     instance.fork_pending = false
     if failure then notifications.error(failure, "Harness fork") return end
     selection.close()
@@ -226,15 +220,13 @@ local function fork_session(instance, entry, selection)
   end)
 end
 
-local function entry_selectable(instance, entry)
-  if not entry or stopping[entry.id] then return false end
-  local reason = instance.disabled_reason(entry)
-  if reason then notifications.warn(reason, "ForgeSessions") end
-  return reason == nil
+local function fork_supported(entry)
+  local descriptor = client.provider_map()[entry.provider]
+  return not (descriptor and descriptor.capability and descriptor.capability.native_fork == false)
 end
 
 local function dispatch_selection(instance, entry, action, open_mode)
-  if action == "fork" and instance.native_fork == false then
+  if action == "fork" and not fork_supported(entry) then
     notifications.warn("This provider does not support session fork.", "ForgeSessions")
     return
   end
@@ -247,13 +239,13 @@ end
 ---@param entry table
 ---@param open_mode "current"|"tab"
 local function select_session(instance, entry, open_mode)
-  if not entry_selectable(instance, entry) then return end
-  if not entry.active and entry.id ~= instance.leased_id then
+  if not entry or stopping[entry.id] then return end
+  if not entry.active then
     return dispatch_selection(instance, entry, "resume", open_mode)
   end
   picker.close(false)
   local choices = {}
-  if instance.native_fork ~= false then choices[1] = { value = "fork", label = "Fork session" } end
+  if fork_supported(entry) then choices[1] = { value = "fork", label = "Fork session" } end
   choices[#choices + 1] = { value = "retry", label = "Retry session" }
   picker.open({ owner = "active-session", host = instance.host,
     page_list = { { id = "active", title = "Session in Use", subtitle = entry.name, option_list = choices } },
@@ -311,7 +303,7 @@ build_spec = function(instance)
     { id = "fork", key = "f", desc = "Fork selected session",
       callback = function(context)
         local entry = context.option and context.option.value
-        if entry_selectable(instance, entry) then dispatch_selection(instance, entry, "fork", "tab") end
+        if entry and not stopping[entry.id] then dispatch_selection(instance, entry, "fork", "tab") end
       end },
     { id = "toggle-pin", key = "p", label = "pin", desc = "Pin or unpin selected session", show_hint = "after_help",
       callback = function(context) toggle_pin(instance, context) end },
@@ -346,7 +338,7 @@ build_spec = function(instance)
         for _, entry in ipairs(entry_list) do
           if (entry.active == true) == is_active and (entry.pinned == true) == is_pinned
             and (entry.archived == true) == instance.show_archived then
-            option_list[#option_list + 1] = option(entry, scope, instance.disabled_reason(entry))
+            option_list[#option_list + 1] = option(entry, scope)
           end
         end
       end
@@ -441,8 +433,8 @@ load_session_list = function(instance, refresh_only)
       return
     end
     local entry_list = vim.tbl_filter(function(entry)
-      if entry.id == instance.leased_id then entry.active = true end
-      return not instance.deleting[entry.id] and entry.has_conversation ~= false and instance.include(entry)
+      local manageable = entry.active and entry.id ~= instance.owner_session_id
+      return not instance.deleting[entry.id] and (manageable or entry.has_conversation ~= false) and instance.include(entry)
     end, result or {})
     local index_by_entry = {}
     for index, entry in ipairs(entry_list) do index_by_entry[entry] = index end
@@ -500,12 +492,9 @@ function SessionPicker.open(host, options)
     archiving = {},
     list_generation = 0,
     preview_generation = 0,
-    native_fork = options.native_fork,
     manage_sessions = options.manage_sessions,
-    leased_id = options.leased_id,
     workspace = (session.harness.session and session.harness.session.workspace) or vim.fn.getcwd(),
     include = options.include or function() return true end,
-    disabled_reason = options.disabled_reason or function() return nil end,
     on_cancel = options.on_cancel,
     -- The picker returns focus to the composer in this mode, and a chosen session's composer
     -- takes it over.

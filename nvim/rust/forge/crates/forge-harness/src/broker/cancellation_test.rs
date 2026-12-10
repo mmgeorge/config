@@ -107,7 +107,7 @@ async fn prepared_foreground_collection_prevents_native_submission() -> Result<(
     let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
         Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"Prepared before cancellation"}),
         },
         publication,
@@ -186,7 +186,7 @@ async fn failed_owner_collection_releases_a_collected_admission() -> Result<()> 
     let mut dispatch = broker.begin_foreground_dispatch(
         Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"Admitted before the failed stop"}),
         },
         publication,
@@ -228,7 +228,7 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
     let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
         Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"Settled before the stop announced itself"}),
         },
         publication,

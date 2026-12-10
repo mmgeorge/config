@@ -31,7 +31,7 @@ local M = {}
 ---@field open_source fun(path: string)
 ---@field fold fun(view: ForgeContextView, row: ForgeContextRow)
 
-local snapshot_method = "session.provider.context.get"
+local snapshot_method = "session.active.provider.context.get"
 local provider_label = { claude = "Claude Code", codex = "Codex", copilot = "Copilot", antigravity = "Antigravity" }
 local category_evidence = { deferred = "Deferred", reserved = "Reserved", free = "Free", unknown = "Unknown inclusion" }
 local entry_evidence = { attributed = "In context", loaded = "Loaded", deferred = "Deferred", listing_included = "Listing included" }

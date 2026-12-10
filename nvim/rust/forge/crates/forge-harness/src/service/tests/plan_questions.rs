@@ -84,7 +84,7 @@ impl PlanSession {
     async fn prompt(&self, id: u64, text: &str) -> Result<()> {
         self.dispatch(
             id,
-            "session.prompt.submit",
+            "session.active.prompt.submit",
             json!({"operation_id":format!("prompt-{id}"),"text":text}),
         )
         .await
@@ -93,7 +93,7 @@ impl PlanSession {
     async fn start_plan(&self, id: u64) -> Result<()> {
         self.dispatch(
             id,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"operation_id":format!("plan-{id}"),"action":"plan","text":"Add a loyalty points field"}),
         )
         .await
@@ -427,7 +427,7 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
         })
         .await?;
     reopened
-        .dispatch(4, "session.goal.resume", json!({"operation_id":"resume-4"}))
+        .dispatch(4, "session.active.goal.resume", json!({"operation_id":"resume-4"}))
         .await?;
     reopened.plan_in_review().await?;
     reopened.close().await
@@ -447,7 +447,7 @@ async fn plan_cancel_while_a_question_waits_reports_no_lost_question() -> Result
     session.start_plan(2).await?;
     session.question_waits().await?;
     session
-        .dispatch(3, "session.goal.clear", json!({"operation_id":"clear-3"}))
+        .dispatch(3, "session.active.goal.clear", json!({"operation_id":"clear-3"}))
         .await?;
     session
         .until("the cleared plan", |session| {
@@ -531,7 +531,7 @@ async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
     session
         .dispatch(
             3,
-            "session.input.apply",
+            "session.active.input.apply",
             json!({"id":"queued-slash-text","action":{"kind":"submit","message":{
                 "id":"queued-slash-text","text":queued,"intent":"queue","attachments":[]
             }}}),

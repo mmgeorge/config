@@ -2,33 +2,33 @@ local M = {}
 
 -- This table describes caller intent only. Rust captures source revisions and owns every transition.
 local routes = {
-  cancel_exchange = { default = "session.turn.cancel" },
+  cancel_exchange = { default = "session.active.turn.cancel" },
   configure_session = {
-    settings = "session.configure", permission = "session.permission.set",
-    check_preferences = "session.check.override", input_timeouts = "session.input.timeout.configure",
-    check_editing = "session.check.editing.set",
-    tui_test = "session.tui_test.toggle",
+    settings = "session.active.configure", permission = "session.active.permission.set",
+    check_preferences = "session.active.check.override", input_timeouts = "session.active.input.timeout.configure",
+    check_editing = "session.active.check.editing.set",
+    tui_test = "session.active.tui_test.toggle",
   },
-  compact_context = { default = "session.compact" },
+  compact_context = { default = "session.active.compact" },
   task = {
-    start_goal = "session.goal.set", pause = "session.goal.pause", resume = "session.goal.resume",
-    clear = "session.goal.clear", execute_plan = "session.plan.accept",
-    request_plan_changes = "session.plan.changes.request", cancel_plan = "session.plan.cancel",
-    rename_entity = "session.plan.entity.rename", delete_tests = "session.plan.test.delete",
-    update_checks = "session.plan.check.update",
-    start_plan = "session.command.apply", attach_plan = "session.command.apply",
-    fork_plan = "session.command.apply", replan = "session.command.apply", set_auto_accept = "session.command.apply",
+    start_goal = "session.active.goal.set", pause = "session.active.goal.pause", resume = "session.active.goal.resume",
+    clear = "session.active.goal.clear", execute_plan = "session.active.plan.accept",
+    request_plan_changes = "session.active.plan.changes.request", cancel_plan = "session.active.plan.cancel",
+    rename_entity = "session.active.plan.entity.rename", delete_tests = "session.active.plan.test.delete",
+    update_checks = "session.active.plan.check.update",
+    start_plan = "session.active.command.apply", attach_plan = "session.active.command.apply",
+    fork_plan = "session.active.command.apply", replan = "session.active.command.apply", set_auto_accept = "session.active.command.apply",
   },
-  continue_workflow = { default = "session.question.continue" },
+  continue_workflow = { default = "session.active.question.continue" },
   agent = {
-    start = "session.agent.start", message = "session.agent.message.send", followup = "session.agent.followup",
-    interrupt = "session.agent.interrupt", interrupt_all = "session.agent.interrupt_all",
+    start = "session.active.agent.start", message = "session.active.agent.message.send", followup = "session.active.agent.followup",
+    interrupt = "session.active.agent.interrupt", interrupt_all = "session.active.agent.interrupt_all",
   },
   rollback = {
-    prepare = "session.exchange.rollback.prepare", apply = "session.exchange.rollback.apply",
-    resume_restore = "session.exchange.recovery", prepare_undo_restore = "session.exchange.recovery",
+    prepare = "session.active.exchange.rollback.prepare", apply = "session.active.exchange.rollback.apply",
+    resume_restore = "session.active.exchange.recovery", prepare_undo_restore = "session.active.exchange.recovery",
   },
-  input = { default = "session.input.apply", steer = "session.turn.steer", submit = "session.prompt.submit" },
+  input = { default = "session.active.input.apply", steer = "session.active.turn.steer", submit = "session.active.prompt.submit" },
 }
 
 local task_actions = {
@@ -42,7 +42,7 @@ local action_names = {
 local aliases = {}
 for family, actions in pairs(routes) do
   for action, method in pairs(actions) do
-    if method ~= "session.command.apply" and method ~= "session.exchange.recovery" then
+    if method ~= "session.active.command.apply" and method ~= "session.active.exchange.recovery" then
       aliases[method] = { command = family, action = action ~= "default" and action or nil }
     end
   end
@@ -65,7 +65,7 @@ function M.from_request(spec)
   if spec.params ~= nil and type(spec.params) ~= "table" then return end
   local alias = aliases[spec.method]
   local params = spec.params or {}
-  if spec.method == "session.command.apply" then
+  if spec.method == "session.active.command.apply" then
     local action = task_actions[params.action]
     if action then alias = { command = "task", action = action }
     elseif params.action == "continue" then alias = { command = "continue_workflow" }
@@ -75,7 +75,7 @@ function M.from_request(spec)
     elseif params.action == "cancel" or params.action == "stop" then alias = { command = "cancel_exchange" }
     elseif params.action == "undo" then alias = { command = "rollback", action = "apply" }
     end
-  elseif spec.method == "session.exchange.recovery" then
+  elseif spec.method == "session.active.exchange.recovery" then
     if params.action == "continue" then alias = { command = "rollback", action = "resume_restore" }
     elseif params.action == "undo" then alias = { command = "rollback", action = "prepare_undo_restore" }
     end
@@ -97,8 +97,8 @@ function M.to_request(spec)
   assert(method, "Unknown command action: " .. tostring(command.action))
   assert(command.request == nil or type(command.request) == "table", "Command request must be an object")
   local params = vim.deepcopy(command.request or {})
-  if method == "session.command.apply" then params.action = assert(action_names[command.action]) end
-  if method == "session.exchange.recovery" then params.action = command.action == "resume_restore" and "continue" or "undo" end
+  if method == "session.active.command.apply" then params.action = assert(action_names[command.action]) end
+  if method == "session.active.exchange.recovery" then params.action = command.action == "resume_restore" and "continue" or "undo" end
   return { session_id = spec.session_id, method = method, params = params }
 end
 

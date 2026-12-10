@@ -118,7 +118,7 @@ impl BrokerObserver {
                     let trace = crate::plan::edit_trace::PlanEditTrace::new(
                         Arc::clone(&self.trace),
                         &self.session_id,
-                        "session.plan.entity.rename",
+                        "session.active.plan.entity.rename",
                         &json!({"operation_id": operation_id, "plan_id": plan.id,
                             "expected_version": document.version}),
                     );
@@ -1804,7 +1804,7 @@ mod tests {
             .clone()
             .context("review digest missing")?;
         broker.dispatch_session_command(
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":digest,"approval_mode":"ask","plan_compact":false}),
         )?;
         broker.ensure_execution_baseline().await?;
@@ -1925,7 +1925,7 @@ mod tests {
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         broker.dispatch_session_command(
-            "session.goal.set",
+            "session.active.goal.set",
             json!({"objective":"Complete with protected evidence"}),
         )?;
         let task = broker
@@ -2197,7 +2197,7 @@ pub fn owner() {}
         let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
         assert_eq!(submitted.state, PlanState::AwaitingReview);
         broker.dispatch_session_command(
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":submitted.review_digest,"approval_mode":"ask"}),
         )?;
         let accepted = broker.store.load_plan(&plan.id)?.unwrap();
@@ -2228,7 +2228,7 @@ pub fn owner() {}
         let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
         let before = broker.task_controller.current()?.unwrap();
         broker.dispatch_session_command(
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":submitted.review_digest,"approval_mode":"ask"}),
         )?;
         assert_eq!(
@@ -2339,7 +2339,7 @@ pub fn owner() {}
             .capture_plan_review(&plan.id, submitted.review_digest.as_deref().unwrap())?;
         let line = source.rendered.navigation.anchor.first().unwrap().line;
         let (_, events) = broker.dispatch_session_command(
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({
                 "plan_id":plan.id,"digest":submitted.review_digest,"approval_mode":"ask",
                 "annotations":[{"start_line":line,"end_line":line,"body":"Clarify the owner."}]
@@ -2354,7 +2354,7 @@ pub fn owner() {}
         assert_eq!(pending.state, PlanState::Revising);
         assert!(!broker.task_controller.current()?.unwrap().auto_accept_plan);
         broker.dispatch_session_command(
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"plan_accept","enabled":true}),
         )?;
         let execution = broker.current_execution()?.unwrap();

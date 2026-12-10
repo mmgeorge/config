@@ -17,7 +17,7 @@ async fn compaction_during_a_turn_is_recorded_inside_the_turn_it_restarted() -> 
     let scenario = async {
         let command = super::super::compaction::decode_command(&Request {
             id: 40,
-            method: "session.command.apply".into(),
+            method: "session.active.command.apply".into(),
             params: json!({"operation_id":"turn-compaction","action":"compact"}),
         })?;
         fixture
@@ -99,7 +99,7 @@ async fn declined_compaction_during_a_turn_runs_the_stopped_turn_again() -> Resu
             .await?;
         let command = super::super::compaction::decode_command(&Request {
             id: 41,
-            method: "session.command.apply".into(),
+            method: "session.active.command.apply".into(),
             params: json!({"operation_id":"declined-compaction","action":"compact"}),
         })?;
         let response = fixture
@@ -234,7 +234,7 @@ async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
                 Some(session.clone()),
                 Request {
                     id,
-                    method: "session.input.apply".into(),
+                    method: "session.active.input.apply".into(),
                     params: json!({"id":name,"action":action}),
                 },
                 &sink,
@@ -378,7 +378,7 @@ async fn compaction_waiting_for_session_control_never_publishes_idle() -> Result
         let idle_before = published.lock().unwrap().len();
         let command = super::super::compaction::decode_command(&Request {
             id: 43,
-            method: "session.command.apply".into(),
+            method: "session.active.command.apply".into(),
             params: json!({"operation_id":"waiting-compaction","action":"compact"}),
         })?;
         let owner = controller.clone();

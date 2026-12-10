@@ -73,7 +73,7 @@ pub(crate) use owned_check_completion::{
 };
 mod agent_catalog;
 mod new_session;
-mod observation;
+pub(crate) mod observation;
 mod owner_control;
 pub(crate) use checkpoint_settlement::FinalCheckpointResult;
 pub(crate) use owner_control::{ChildStopTarget, ExchangeControlSelection, ExchangeControlView};
@@ -158,6 +158,7 @@ impl Clock for SystemClock {
 
 /// Represents initialization state supplied by the Neovim client.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct InitializeRequest {
     /// Selects a tool-free Background conversation when enabled.
     #[serde(default)]
@@ -185,8 +186,6 @@ pub struct InitializeRequest {
     pub new_session_name: Option<String>,
     #[serde(default = "default_goal_max_turns")]
     pub goal_max_turns: u32,
-    #[serde(default)]
-    pub lease_conflict_action: Option<String>,
 }
 
 /// Summarize each child for the agents picker from its latest task's exchange.
@@ -2479,6 +2478,8 @@ pub fn request_failure_code(error: &anyhow::Error) -> &'static str {
         "tool_timeout"
     } else if error.is::<SessionNotFound>() {
         "session_not_found"
+    } else if error.is::<crate::service::SessionOwnerUnavailable>() {
+        "session_not_active"
     } else if matches!(
         error.downcast_ref::<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>(),
         Some(crate::exchange::provider_lifecycle::ProviderLifecycleFailure::SessionUnavailable(_))
@@ -2828,8 +2829,7 @@ impl HarnessBroker {
         let permission_store = Arc::clone(&runtime.permission_store);
         let permission_coordinator = Arc::clone(&runtime.permission_coordinator);
         let requested_new_session_name = request.new_session_name.as_deref().map(str::trim);
-        let force_new_session = requested_new_session_name.is_some()
-            || request.lease_conflict_action.as_deref() == Some("new");
+        let force_new_session = requested_new_session_name.is_some();
         let selected = if let Some(session_id) =
             request.session_id.as_deref().filter(|_| !force_new_session)
         {
@@ -3739,7 +3739,7 @@ impl HarnessBroker {
             RuntimeMethod::SessionAgentStart => Box::pin(self.start_agent(params)),
             RuntimeMethod::SessionPromptSubmit => Box::pin(self.submit_prompt(params)),
             RuntimeMethod::SessionPlanAccept => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.plan.accept", params),
+                self.dispatch_session_command("session.active.plan.accept", params),
             )),
             RuntimeMethod::SessionPlanEntityRename
             | RuntimeMethod::SessionPlanTestDelete
@@ -3747,7 +3747,7 @@ impl HarnessBroker {
                 anyhow::bail!("review edits must be submitted through the task command owner")
             }),
             RuntimeMethod::SessionPlanChangesRequest => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.plan.changes.request", params),
+                self.dispatch_session_command("session.active.plan.changes.request", params),
             )),
             RuntimeMethod::SessionPlanQuestionAnswer => Box::pin(async {
                 anyhow::bail!("plan review questions must route through the session coordinator")
@@ -3785,16 +3785,16 @@ impl HarnessBroker {
                 self.continue_question().await
             }),
             RuntimeMethod::SessionGoalSet => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.goal.set", params),
+                self.dispatch_session_command("session.active.goal.set", params),
             )),
             RuntimeMethod::SessionGoalPause => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.goal.pause", json!({})),
+                self.dispatch_session_command("session.active.goal.pause", json!({})),
             )),
             RuntimeMethod::SessionGoalResume => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.goal.resume", json!({})),
+                self.dispatch_session_command("session.active.goal.resume", json!({})),
             )),
             RuntimeMethod::SessionGoalClear => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.goal.clear", json!({})),
+                self.dispatch_session_command("session.active.goal.clear", json!({})),
             )),
             RuntimeMethod::SessionExchangeRollbackPrepare => {
                 Box::pin(self.prepare_rollback(params))
@@ -3927,28 +3927,17 @@ impl HarnessBroker {
             RuntimeMethod::SessionPromptHistoryRecord => {
                 self.observer.record_prompt_history(params)
             }
-            RuntimeMethod::SessionPromptHistoryRecall => {
-                Ok((self.observer.recall_prompt_history(params)?, Vec::new()))
+            method if observation::saved::handles(method) => {
+                let value = self.observer.query(method, params)?.context("saved read is unavailable")?;
+                Ok((value, Vec::new()))
             }
             RuntimeMethod::SessionPlanCancel => {
-                self.dispatch_session_command("session.plan.cancel", params)
+                self.dispatch_session_command("session.active.plan.cancel", params)
             }
-            RuntimeMethod::SessionPlanGet => Ok((self.observer.plan(params)?, Vec::new())),
-            RuntimeMethod::SessionPlanDeclarationGet => self.observer.read_plan_declaration(params),
-            RuntimeMethod::SessionPlanList => self.observer.list_replanning_choices(),
             RuntimeMethod::SessionQuestionAnswer => self.answer_question(params),
             RuntimeMethod::SessionQuestionSkip => self.skip_question(params),
             RuntimeMethod::SessionInputTimeoutConfigure => {
                 anyhow::bail!("input timeout settings require the service coordinator")
-            }
-            RuntimeMethod::SessionExchangeList => {
-                Ok((self.observer.list_exchange_review(&params)?, Vec::new()))
-            }
-            RuntimeMethod::SessionExchangeAnswerGet => {
-                Ok((self.observer.exchange_answer(&params)?, Vec::new()))
-            }
-            RuntimeMethod::SessionStatusQuestionList => {
-                Ok((self.observer.status_question_list(params)?, Vec::new()))
             }
             RuntimeMethod::SessionStatusQuestionSave => {
                 Ok((self.observer.status_question_save(params)?, Vec::new()))
@@ -3975,7 +3964,7 @@ impl HarnessBroker {
             }
             RuntimeMethod::SessionDelete => self.observer.delete_session(params),
             RuntimeMethod::SessionStop => anyhow::bail!(
-                "session.stop must route through the process-wide session coordinator"
+                "session.active.stop must route through the process-wide session coordinator"
             ),
             RuntimeMethod::SessionFork => anyhow::bail!(
                 "session.fork must route through the process-wide session coordinator"
@@ -4130,7 +4119,7 @@ impl HarnessBroker {
             }
             "resume" | "plan" | "goal" | "execute" | "attach_plan" | "fork" | "replan"
             | "continue" => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.command.apply", action),
+                self.dispatch_session_command("session.active.command.apply", action),
             )),
             _ => Box::pin(std::future::ready(Err(anyhow::anyhow!(
                 "unknown task action"
@@ -4154,7 +4143,7 @@ impl HarnessBroker {
 
     async fn transition_pause(&mut self, clear: bool) -> Result<(Value, Vec<SessionEvent>)> {
         self.dispatch_session_command(
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":if clear { "clear" } else { "pause" }}),
         )
     }
@@ -6425,7 +6414,7 @@ impl HarnessBroker {
         let result = self
             .dispatch_local_prompt(Request {
                 id: 0,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params,
             })
             .await;
@@ -7453,7 +7442,7 @@ impl HarnessBroker {
             .current_goal()?
             .is_some_and(|goal| matches!(goal.state, GoalState::Active | GoalState::Paused))
         {
-            let (_, goal_event) = self.dispatch_session_command("session.goal.pause", json!({}))?;
+            let (_, goal_event) = self.dispatch_session_command("session.active.goal.pause", json!({}))?;
             event.extend(goal_event);
         }
         if let Some(mut exchange) = self
@@ -11953,7 +11942,7 @@ impl HarnessBroker {
             .context("active plan has no acceptance state")?;
         let approval_mode = acceptance.approval_mode()?;
         self.dispatch_session_command(
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({
                 "plan_id": plan.id,
                 "digest": acceptance.review_digest,

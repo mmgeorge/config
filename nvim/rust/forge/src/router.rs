@@ -495,7 +495,7 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
             github_routes::GithubRoute::ReviewDraftSave,
         )),
         "session.initialize" => Ok(RoutedMethod::SessionInitialize),
-        "session.document" => Ok(RoutedMethod::SessionDocument),
+        "session.active.document" => Ok(RoutedMethod::SessionDocument),
         "repository.revision.list" => Ok(RoutedMethod::RepositoryRevisionList),
         "repository.write" => Ok(RoutedMethod::RepositoryWrite),
         "repository.generation" => Ok(RoutedMethod::RepositoryGeneration),
@@ -599,23 +599,11 @@ impl HostRouter {
                 .await?;
             method = decode_method(&envelope.request.method)?;
         }
-        if let RoutedMethod::Runtime(harness_method) = method {
-            // Queued prompts wait in their request task so the input lane can still cancel work.
-            if harness_method == RuntimeMethod::SessionPromptSubmit
-                && envelope.request.params["queued"].as_bool() == Some(true)
-            {
-                return Ok(method);
-            }
-            if harness_method == RuntimeMethod::SessionCommandApply {
-                self.host
-                    .harness
-                    .prepare_task(envelope.session_id.as_deref(), &envelope.request)
-                    .await?;
-            }
-            envelope.harness_admission = self
+        if matches!(method, RoutedMethod::Runtime(_)) {
+            envelope.harness_owner = self
                 .host
                 .harness
-                .prepare(envelope.session_id.as_deref(), harness_method)
+                .prepare_owner(envelope.session_id.as_deref(), &envelope.request)
                 .await?;
         }
         Ok(method)
@@ -651,7 +639,7 @@ impl HostRouter {
                 }
             }
         }
-        let harness_admission = envelope.harness_admission;
+        let harness_owner = envelope.harness_owner;
         let harness_question = envelope.harness_question;
         let request = envelope.request;
         match method {
@@ -1390,17 +1378,18 @@ impl HostRouter {
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::SessionInitialize => {
-                let services_only = request
-                    .params
-                    .get("services_only")
+                let mut params = request.params;
+                let services_only = params
+                    .as_object_mut()
+                    .context("session.initialize requires an object")?
+                    .remove("services_only")
                     .map(|value| value.as_bool().context("services_only must be a boolean"))
                     .transpose()?
                     .unwrap_or(false);
-                let reopening = request
-                    .params
+                let reopening = params
                     .get("session_id")
                     .is_some_and(Value::is_string);
-                let initialize = serde_json::from_value(request.params)?;
+                let initialize = serde_json::from_value(params)?;
                 let response = if services_only {
                     self.host
                         .harness
@@ -1491,7 +1480,7 @@ impl HostRouter {
                         envelope.session_id,
                         request,
                         sink,
-                        harness_admission,
+                        harness_owner,
                         harness_question,
                     )
                     .await?;

@@ -15,7 +15,7 @@ def --env invoke_ok [name: string, arguments: record] {
 
 def --env run_check [name: string, operation: string, select: record] {
   let started = invoke_ok check_run {check: $name, operation: $operation, select: $select}
-  host_request session.check.status {run_id: $started.run_id, wait_for_completion: true}
+  host_request session.active.check.status {run_id: $started.run_id, wait_for_completion: true}
 }
 
 def main [] {
@@ -110,18 +110,18 @@ def main [] {
     let start = invoke_ok check_run {check: wait, operation: run, select: {type: all}}
     let ready_by = (date now) + 10sec
     loop {
-      let snapshot = host_request session.check.status {run_id: $start.run_id}
+      let snapshot = host_request session.active.check.status {run_id: $start.run_id}
       let check = $snapshot.commands | where selected == true | first
       if ($check.stdout | path exists) and ((open --raw $check.stdout) | str contains started) { break }
       if (date now) >= $ready_by { error make {msg: 'Command did not publish its readiness line'} }
       sleep 20ms
     }
     invoke_ok check_cancel {run_id: $start.run_id} | ignore
-    host_request session.check.status {run_id: $start.run_id, wait_for_completion: true} | ignore
+    host_request session.active.check.status {run_id: $start.run_id, wait_for_completion: true} | ignore
     let cancelled = invoke_ok check_detail {run_id: $start.run_id}
     assert equal $cancelled.command.outcome.type cancelled
     assert ($cancelled.text | str contains started)
-    host_request session.configure {tool_timeout: {amount: 3, unit: s}} | ignore
+    host_request session.active.configure {tool_timeout: {amount: 3, unit: s}} | ignore
     let expired = run_check wait run {type: all}
     let timed_out = invoke_ok check_detail {run_id: $expired.id}
     assert equal $timed_out.command.outcome.type timed_out

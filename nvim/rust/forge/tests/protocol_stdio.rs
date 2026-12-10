@@ -80,14 +80,14 @@ impl HostProcess {
         let initialized = self.response(2).await;
         assert!(initialized.get("error").is_none(), "{initialized}");
         let session_id = initialized["result"]["session"]["id"].as_str().unwrap();
-        self.send(json!({"id":4,"session_id":session_id,"method":"session.provider.mock_response","params":{"operation":"hold"}})).await;
+        self.send(json!({"id":4,"session_id":session_id,"method":"session.active.provider.mock_response","params":{"operation":"hold"}})).await;
         let hold = self.response(4).await;
         let hold_id = hold["result"]["id"]
             .as_str()
             .unwrap_or_else(|| panic!("mock hold was not armed: {hold}"))
             .to_owned();
-        self.send(json!({"id":3,"session_id":session_id,"method":"session.provider.mock_response","params":{"operation":"wait","id":hold_id}})).await;
-        self.send(json!({"id":5,"session_id":session_id,"method":"session.state.get","params":{}}))
+        self.send(json!({"id":3,"session_id":session_id,"method":"session.active.provider.mock_response","params":{"operation":"wait","id":hold_id}})).await;
+        self.send(json!({"id":5,"session_id":session_id,"method":"session.active.state.get","params":{}}))
             .await;
         loop {
             let message = self.read(true).await;

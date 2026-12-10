@@ -1,5 +1,5 @@
 -- Host fixtures that grant tool approvals answer each pending request once through the same
--- `session.approval.resolve` route the approval picker uses.
+-- `session.active.approval.resolve` route the approval picker uses.
 local client = require("forge.client")
 local M = {}
 
@@ -34,7 +34,7 @@ function M.answer_pending(responder, on_request)
       for _, target in ipairs(approval.targets) do
         answers[#answers + 1] = { item_id = target.target_id, choice_id = responder.choice_id }
       end
-      client.request({ method = "session.approval.resolve", session_id = assert(state.session).id,
+      client.request({ method = "session.active.approval.resolve", session_id = assert(state.session).id,
         params = { approval_id = approval.request_id, answer_list = answers } }, function(_, failure)
         if not failure then return end
         if responder.on_failure then

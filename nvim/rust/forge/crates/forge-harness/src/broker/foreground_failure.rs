@@ -2190,7 +2190,7 @@ mod tests {
         let (sink, mut stream) = publication::channel();
         let request = Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"retract me", "_prompt_admission":{"document":null,"token":17}}),
         };
         let mut dispatch = broker.begin_foreground_dispatch(request, sink)?;
@@ -2289,7 +2289,7 @@ mod tests {
             let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
                 Request {
                     id: 19,
-                    method: "session.prompt.submit".into(),
+                    method: "session.active.prompt.submit".into(),
                     params: json!({"text":prompt,"_prompt_admission":{"document":null,"token":97}}),
                 },
                 sink,

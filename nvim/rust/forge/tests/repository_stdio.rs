@@ -186,7 +186,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
         .request_for(
             session,
             3,
-            "session.provider.mock_response",
+            "session.active.provider.mock_response",
             json!({
                 "operation":"script", "script":{"steps":steps, "terminal":"completed"}
             }),
@@ -197,7 +197,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
         .request_for(
             session,
             4,
-            "session.prompt.submit",
+            "session.active.prompt.submit",
             json!({"text":"Inspect the fixtures"}),
         )
         .await;
@@ -226,13 +226,9 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
     params["session_id"] = json!(session);
     let initialized = host.request(2, "session.initialize", params).await;
     assert_eq!(initialized["result"]["session"]["id"], session);
-    let document = host.request_for(session, 3, "session.document", json!({
+    let document = host.request_for(session, 3, "session.active.document", json!({
         "operation":"open", "document":"large-thought", "view":"thought-view", "width":WidthProfile::default()
     })).await;
-    assert_eq!(
-        document["result"]["history_has_older"], false,
-        "open should include all collapsed exchanges"
-    );
     let mut snapshot: BufferSnapshot =
         serde_json::from_value(document["result"]["transcript"].clone()).unwrap();
     for (index, (kind, heading)) in [
@@ -252,7 +248,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
             })
             .unwrap_or_else(|| panic!("missing {heading} heading"));
         let request = 4 + 2 * index as u64;
-        let expanded = host.request_for(session, request, "session.document", json!({
+        let expanded = host.request_for(session, request, "session.active.document", json!({
             "operation":"node", "document":"large-thought", "view":"thought-view", "sequence":index + 1,
             "node":node.id.0, "generation":node.generation, "action":"set_expansion", "expanded":true,
             "rows":48, "width":WidthProfile::default()
@@ -262,7 +258,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
             .request_for(
                 session,
                 request + 1,
-                "session.document",
+                "session.active.document",
                 json!({
                     "operation":"snapshot", "document":"large-thought"
                 }),
@@ -293,7 +289,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
                     .filter(|node| node.kind == NodeKind::ToolGroup)
             })
             .expect("the tool group remains addressable while collapsed");
-        let changed = host.request_for(session, request, "session.document", json!({
+        let changed = host.request_for(session, request, "session.active.document", json!({
             "operation":"node", "document":"large-thought", "view":"thought-view", "sequence":sequence,
             "node":tools.id.0, "generation":tools.generation, "action":"set_expansion", "expanded":expand,
             "rows":48, "width":WidthProfile::default()
@@ -303,7 +299,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
             .request_for(
                 session,
                 request + 1,
-                "session.document",
+                "session.active.document",
                 json!({
                     "operation":"snapshot", "document":"large-thought"
                 }),
@@ -315,14 +311,10 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
             if expand { expected.as_slice() } else { &[] }
         );
     }
-    let legacy_sync = host.request_for(session, 12, "session.document", json!({
-        "operation":"history_older", "document":"large-thought", "revision":snapshot.revision
+    let sync = host.request_for(session, 12, "session.active.document", json!({
+        "operation":"sync", "document":"large-thought", "revision":snapshot.revision
     })).await;
-    assert_eq!(
-        legacy_sync["result"]["history_has_older"], false,
-        "{legacy_sync}"
-    );
-    assert_eq!(legacy_sync["result"]["patch"], json!([]));
+    assert_eq!(sync["result"]["patch"], json!([]));
     host.stop().await;
 }
 
@@ -371,7 +363,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
                 .request_for(
                     session_id,
                     request_id,
-                    "session.provider.mock_response",
+                    "session.active.provider.mock_response",
                     json!({
                         "operation":"script", "script":{
                             "steps":[{"kind":"message","content":"response","text":reply}],
@@ -386,7 +378,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
                 .request_for(
                     session_id,
                     request_id,
-                    "session.prompt.submit",
+                    "session.active.prompt.submit",
                     json!({"text":text}),
                 )
                 .await;
@@ -412,7 +404,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
             .request_for(
                 session_id,
                 request_id + 1,
-                "session.document",
+                "session.active.document",
                 open_document.clone(),
             )
             .await;
@@ -430,7 +422,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
     assert_eq!(reopened["result"]["session"]["id"], session_id);
     let opened_at = std::time::Instant::now();
     let document = host
-        .request_for(session_id, 3, "session.document", open_document)
+        .request_for(session_id, 3, "session.active.document", open_document)
         .await;
     let open_ms = opened_at.elapsed().as_secs_f64() * 1000.0;
     let open_bytes = serde_json::to_vec(&document).unwrap().len();
@@ -478,7 +470,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         .request_for(
             session_id,
             30,
-            "session.document",
+            "session.active.document",
             node_request(1, node, "set_expansion"),
         )
         .await;
@@ -490,7 +482,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
             .request_for(
                 session_id,
                 30 + sequence * 2 - 1,
-                "session.document",
+                "session.active.document",
                 json!({"operation":"snapshot", "document":"large-history"}),
             )
             .await;
@@ -521,7 +513,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
             .request_for(
                 session_id,
                 30 + sequence * 2 - 2,
-                "session.document",
+                "session.active.document",
                 node_request(sequence, node, "load_more"),
             )
             .await;
@@ -739,7 +731,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             "uninitialized",
             2,
-            "session.document",
+            "session.active.document",
             json!({
                 "operation":"snapshot", "document":"transcript"
             }),
@@ -770,7 +762,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             4,
-            "session.document",
+            "session.active.document",
             json!({
                 "operation":"open", "document":"transcript", "view":"view",
                 "width":{"columns":80,"tabstop":4}
@@ -784,7 +776,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             10,
-            "session.provider.mock_response",
+            "session.active.provider.mock_response",
             json!({"operation":"hold"}),
         )
         .await;
@@ -793,7 +785,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             5,
-            "session.prompt.submit",
+            "session.active.prompt.submit",
             json!({"text":complete_text,
                 "submission":{"document":"transcript","token":1}}),
         )
@@ -805,7 +797,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             11,
-            "session.provider.mock_response",
+            "session.active.provider.mock_response",
             json!({"operation":"wait","id":hold_id}),
         )
         .await;
@@ -814,7 +806,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             7,
-            "session.document",
+            "session.active.document",
             json!({
                 "operation":"sync","document":"transcript","revision":transcript_revision
             }),
@@ -830,7 +822,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             21,
-            "session.prompt.submit",
+            "session.active.prompt.submit",
             json!({
                 "text":"newer λ\n\ndraft", "submission":{"document":"transcript","token":2}
             }),
@@ -840,7 +832,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
     // The admission event follows the owner's acceptance on the same ordered stream as the
     // response. A later request response proves the stream has delivered it.
     let flushed = host
-        .request_for(session_id, 23, "session.state.get", json!({}))
+        .request_for(session_id, 23, "session.active.state.get", json!({}))
         .await;
     assert!(flushed.get("error").is_none(), "{flushed}");
     assert!(
@@ -856,7 +848,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             22,
-            "session.prompt.submit",
+            "session.active.prompt.submit",
             json!({"text":"duplicate",
         "submission":{"document":"transcript","token":2}}),
         )
@@ -866,7 +858,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             8,
-            "session.document",
+            "session.active.document",
             json!({
                 "operation":"close","document":"transcript"
             }),
@@ -877,7 +869,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request_for(
             session_id,
             9,
-            "session.prompt.submit",
+            "session.active.prompt.submit",
             json!({"text":"late prompt",
         "submission":{"document":"transcript","token":3}}),
         )
@@ -890,7 +882,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         "{stale}"
     );
     let state = host
-        .request_for(session_id, 10, "session.state.get", json!({}))
+        .request_for(session_id, 10, "session.active.state.get", json!({}))
         .await;
     let exchanges = host
         .request_for(session_id, 11, "session.exchange.list", json!({}))

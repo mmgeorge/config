@@ -94,6 +94,11 @@
 ---@field submit ForgeKeymap
 ---@field queue ForgeKeymap
 ---@field steer ForgeKeymap
+---@field retry_saved ForgeKeymap
+---@field collapse_saved ForgeKeymap
+---@field fork_saved ForgeKeymap
+---@field fork_saved_at ForgeKeymap
+---@field usage_saved ForgeKeymap
 ---@field cancel ForgeKeymap
 ---@field edit_queued ForgeKeymap
 ---@field next_queued ForgeKeymap
@@ -356,6 +361,11 @@ M.defaults = {
       steer = false,
       interrupt = "<C-i>",
       retry_input = "<M-r>",
+      retry_saved = "<C-r>",
+      collapse_saved = "zc",
+      fork_saved = "gF",
+      fork_saved_at = "g<C-f>",
+      usage_saved = "gU",
       cancel = "<C-c>",
       edit_queued = "<M-s>",
       next_queued = "<M-t>",

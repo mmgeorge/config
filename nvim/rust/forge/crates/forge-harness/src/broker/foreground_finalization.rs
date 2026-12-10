@@ -2723,7 +2723,7 @@ mod cancellation_tests {
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
             Request {
                 id: 1,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text":"finish"}),
             },
             publication,
@@ -2908,7 +2908,7 @@ mod cancellation_tests {
         let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
             Request {
                 id: 1,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text":"finish"}),
             },
             publication,

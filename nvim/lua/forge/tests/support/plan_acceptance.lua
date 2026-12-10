@@ -45,11 +45,11 @@ function M.answer_execution_approval(session_id, mode)
   end, 10), "Plan acceptance did not ask for execution tool approval")
   local target = { owner = pending.review.owner, id = pending.review.exchange_id or pending.review.plan_id,
     set_id = pending.elicitation.question_set.id, revision = pending.elicitation.revision }
-  local answered = request(session_id, "session.question.answer", { target = target, question_id = pending.question.id,
+  local answered = request(session_id, "session.active.question.answer", { target = target, question_id = pending.question.id,
     operation_id = require("forge.command").identity(), response = { kind = "selected", option = mode } })
   local current = answered.active_elicitation and answered.active_elicitation.elicitation
   target.revision = current and current.revision or target.revision
-  request(session_id, "session.question.continue", { target = target })
+  request(session_id, "session.active.question.continue", { target = target })
 end
 
 return M

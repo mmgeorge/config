@@ -45,10 +45,10 @@ T["plan_check_selection"] = function()
       snapshot = { document = document, revision = version - 1, block = blocks } }
   end
   mock_client.respond({
-    ["session.plan.check.update"] = function(spec, callback)
+    ["session.active.plan.check.update"] = function(spec, callback)
       pending = { params = spec.params or {}, callback = callback }
     end,
-    ["session.document"] = function(spec, callback)
+    ["session.active.document"] = function(spec, callback)
       local params = spec.params or {}
       callback(params.operation == "plan_open" and presentation(params.document) or {})
     end,

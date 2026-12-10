@@ -203,7 +203,7 @@ local function queue_ready_request(client, id)
 end
 
 local composer_input_method = {
-  ["session.input.apply"] = true, ["session.turn.cancel"] = true, ["session.turn.interrupt"] = true,
+  ["session.active.input.apply"] = true, ["session.active.turn.cancel"] = true, ["session.active.turn.interrupt"] = true,
 }
 
 -- Stop uses reserved transport capacity, but it must follow any earlier composer submission
@@ -790,7 +790,7 @@ local function host_dispatch_message(message, timing, replayed)
       message.error
     )
   else
-    if pending.method == "session.stop" and message.result then
+    if pending.method == "session.active.stop" and message.result then
       local stopped_id = message.result.stopped
       local cached = stopped_id and client.snapshot_by_id[stopped_id]
       if stopped_id and (not cached or cached.runtime_epoch == message.result.runtime_epoch) then
@@ -801,14 +801,14 @@ local function host_dispatch_message(message, timing, replayed)
         end
       end
     end
-    if pending.method == "session.prompt.history.record" then
+    if pending.method == "session.active.prompt.history.record" then
       local snapshot = pending.session_id and client.snapshot_by_id[pending.session_id]
       if snapshot and not snapshot.prompt_recall and (message.result == nil or vim.islist(message.result)) then
         snapshot.prompt_history = vim.deepcopy(message.result or {})
       end
     end
     local result_session_id = message.result and message.result.session and message.result.session.id
-    if result_session_id then
+    if result_session_id and pending.method ~= "session.transcript.get" then
       local cached = client.snapshot_by_id[result_session_id]
       local active = session.harness_by_id[result_session_id]
       local current_epoch = active and active.runtime_epoch or cached and cached.runtime_epoch
@@ -943,7 +943,6 @@ local function session_send_initialize(callback, initialize_options, startup)
     model = harness_config.model,
     effort = harness_config.effort,
     goal_max_turns = harness_config.goal_max_turns,
-    lease_conflict_action = initialize_options and initialize_options.lease_conflict_action or nil,
     session_id = initialize_options and initialize_options.session_id or nil,
     new_session_name = initialize_options and initialize_options.new_session_name or nil,
     services_only = mode == "runtime",
@@ -1240,7 +1239,7 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
     end
     if mode == "harness" then
       initialize_options = initialize_options or {}
-      if initialize_options.new_session_name ~= nil or initialize_options.lease_conflict_action == "new" then
+      if initialize_options.new_session_name ~= nil then
         M.session_create({ name = initialize_options.new_session_name }, callback)
         return
       end
@@ -1265,8 +1264,20 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
       return
     end
     client[mode .. "_initialize_callback"][#client[mode .. "_initialize_callback"] + 1] = function(result, failure, detail)
-      if failure or mode == "runtime" or not initialize_options then
+      if mode == "runtime" or not initialize_options then
         callback(result, failure, detail)
+      elseif failure then
+        local conflict = detail and detail.code == "session_lease_conflict" and detail.data
+        local conflicted_id = type(conflict) == "table" and type(conflict.session_id) == "string"
+          and conflict.session_id ~= "" and conflict.session_id
+        local target = initialize_options.session_id
+        if conflicted_id and initialize_options.new_session_name ~= nil then
+          M.session_create({ name = initialize_options.new_session_name }, callback)
+        elseif conflicted_id and target and conflicted_id ~= target then
+          M.request({ method = "session.resume", session_id = target, params = { session_id = target } }, callback)
+        else
+          callback(result, failure, detail)
+        end
       else
         M.session_initialize(callback, initialize_options, startup)
       end
@@ -1377,29 +1388,6 @@ function M.generation_request(params, callback, on_model, selection)
       if cancel_failure then notifications.error("Could not cancel Background generation: " .. cancel_failure) end
     end)
   end
-end
-
----@param action string
----@param conflict { session_id: string }
----@param callback? ForgeCallback
-function M.session_resolve_lease_conflict(action, conflict, callback)
-  callback = callback or function() end
-  if host_state().harness_ready then
-    if action == "new" then
-      M.request({ method = "session.new", params = {} }, callback)
-    elseif action == "retry" then
-      M.request({ method = "session.resume", session_id = conflict.session_id, params = { session_id = conflict.session_id } }, callback)
-    elseif action == "fork" then
-      M.request({ method = "session.fork", session_id = conflict.session_id, params = { session_id = conflict.session_id } }, callback)
-    else callback(nil, "Unknown Harness lease recovery action") end
-    return
-  end
-  local initialize_options = action ~= "retry" and { lease_conflict_action = "new" }
-    or { session_id = conflict.session_id }
-  M.session_initialize(function(result, start_error, error_detail)
-    if start_error or action ~= "fork" then callback(result, start_error, error_detail) return end
-    M.request({ method = "session.fork", session_id = conflict.session_id, params = { session_id = conflict.session_id } }, callback)
-  end, initialize_options)
 end
 
 ---@param request_state ForgeHarnessPresentationState

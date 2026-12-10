@@ -90,7 +90,7 @@ local interrupt_failure_text = {
 
 --- Name the first child an interrupt response could not interrupt, with the reason.
 ---
---- `session.agent.interrupt` and `session.agent.interrupt_all` succeed as a request and carry one
+--- `session.active.agent.interrupt` and `session.active.agent.interrupt_all` succeed as a request and carry one
 --- `{ target, result }` entry per child, whose `result` is `{ Ok = vim.NIL }` or
 --- `{ Err = { failure = <code> } }`.
 ---@param response table? Host response to an interrupt request.

@@ -75,8 +75,8 @@ function M.title(task)
 end
 
 local task_method = {
-  goal = "session.goal.set", pause = "session.goal.pause", resume = "session.goal.resume",
-  clear = "session.goal.clear", execute = "session.plan.accept",
+  goal = "session.active.goal.set", pause = "session.active.goal.pause", resume = "session.active.goal.resume",
+  clear = "session.active.goal.clear", execute = "session.active.plan.accept",
 }
 
 ---@param state table
@@ -91,8 +91,8 @@ function M.transition(state, action, refresh, settled, method)
   action = vim.deepcopy(action)
   action.operation_id = require("forge.command").identity()
   if action.action == "pause" and state.input then state.input.pause_operation_id = action.operation_id end
-  method = method or task_method[action.action] or "session.command.apply"
-  if task_method[action.action] == method or method == "session.permission.set" or method == "session.compact" then
+  method = method or task_method[action.action] or "session.active.command.apply"
+  if task_method[action.action] == method or method == "session.active.permission.set" or method == "session.active.compact" then
     action.action = nil
   end
   client.request({ session_id = session_id, method = method, params = action }, function(result, failure, detail)

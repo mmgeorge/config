@@ -69,15 +69,15 @@ T["settings"] = function()
     assert(context == "required" and session_id == "settings-session"
       or context ~= "required" and (session_id == nil or session_id == "settings-session"))
     assert(method == "host.trace.status" or method == "host.trace.configure" or method == "session.trace.clear"
-      or method == "session.configure" or method == "session.provider.model.list" or method == "session.check.editing.set"
-      or method == "session.agent.model.list")
-    if method == "session.agent.model.list" then
+      or method == "session.active.configure" or method == "session.active.provider.model.list" or method == "session.active.check.editing.set"
+      or method == "session.active.agent.model.list")
+    if method == "session.active.agent.model.list" then
       callback({ capability = { fast_mode = true }, models = {
         { id = "mock-model", reasoning = { "low", "high" }, default_reasoning = "low", service_tiers = { "fast" } },
       } })
       return
     end
-    if method == "session.provider.model.list" then
+    if method == "session.active.provider.model.list" then
       callback({
         { id = "mock-model", reasoning = { "low", "medium", "high" }, default_reasoning = "medium",
           service_tiers = { "fast", "ultrafast" }, default_context_window = "default",
@@ -86,11 +86,11 @@ T["settings"] = function()
       })
       return
     end
-    if method == "session.check.editing.set" then
+    if method == "session.active.check.editing.set" then
       callback({ check_editing = params.enabled })
       return
     end
-    if method == "session.configure" then
+    if method == "session.active.configure" then
       background_revision = background_revision + 1
       if params.ask_model then
         state.ask_model = vim.deepcopy(params.ask_model)
@@ -119,7 +119,7 @@ T["settings"] = function()
     callback({ level = log_level, path = path, rejected_record_count = rejected_record_count })
   end
   controller.configure = function(params, completed)
-    client.request({ session_id = "settings-session", method = "session.configure", params = params }, function(result)
+    client.request({ session_id = "settings-session", method = "session.active.configure", params = params }, function(result)
       state.session = result
       if params.status_thoughts ~= nil then state.status_thoughts = params.status_thoughts end
       if params.show_token_usage ~= nil then state.show_token_usage = params.show_token_usage end

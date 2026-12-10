@@ -8,8 +8,8 @@ use crate::exchange::command::{
 
 /// Recognize settings intent without excluding a separate question-model mutation path.
 pub(super) fn handles(request: &Request) -> bool {
-    request.method == "session.command.apply" && request.params["action"] == "configure"
-        || request.method == "session.configure"
+    request.method == "session.active.command.apply" && request.params["action"] == "configure"
+        || request.method == "session.active.configure"
 }
 
 /// Normalize transport metadata separately from the immutable settings patch.
@@ -23,7 +23,7 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
         Some(value) => CommandId::new(value.as_str().context("operation_id must be a string")?)?,
         None => CommandId::new(uuid::Uuid::new_v4().to_string())?,
     };
-    let patch = if request.method == "session.command.apply" {
+    let patch = if request.method == "session.active.command.apply" {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "snake_case")]
         enum Action {
@@ -74,7 +74,7 @@ pub(super) async fn apply(
             }
             Response::success(request.id, response)?
         }
-        Err(ExecuteCommandError::Failed(error)) if request.method == "session.configure" => {
+        Err(ExecuteCommandError::Failed(error)) if request.method == "session.active.configure" => {
             Response::failure(request.id, error.code(), error.to_string())
         }
         Err(ExecuteCommandError::Failed(error)) => Response::success(

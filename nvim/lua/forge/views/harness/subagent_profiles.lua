@@ -71,7 +71,7 @@ function Profiles.open(state, host, selected_name)
     local provider = effective_provider(source)
     selected_id = source.id
     pending = true
-    client.request({ session_id = session_id, method = "session.agent.model.list", params = { provider = provider } },
+    client.request({ session_id = session_id, method = "session.active.agent.model.list", params = { provider = provider } },
       function(catalog, failure)
         pending = false
         if not current() or not picker.is_open(owner) or selected_id ~= source.id or field ~= "model" then return end

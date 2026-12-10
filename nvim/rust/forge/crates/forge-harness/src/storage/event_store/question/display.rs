@@ -541,7 +541,12 @@ pub(in crate::storage::event_store) fn list(
         return Ok(Vec::new());
     }
     let sql = format!(
-        "{SELECT_QUESTION}
+        "SELECT question.id, question.asking_tool_call_id, question.exchange_id,
+                question.question_set_id, question.ordinal, question.display_at_ms,
+                question.revision, question.header, question.stream_id, question.text_end_byte,
+                question.requirement, question.allow_freeform, question.state,
+                question.resolution_source, question.selected_option_id, question.answer_message_id,
+                question.resolution_reason, NULL AS body, {QUESTION_SCOPE}
          WHERE question.exchange_id IN (SELECT value FROM json_each(?1))
             OR (question.exchange_id, question.question_set_id) IN (
                 SELECT target.exchange_id, target.question_set_id
@@ -574,7 +579,7 @@ pub(in crate::storage::event_store) fn set(
     question_set_id: &str,
 ) -> Result<Vec<SavedQuestion>> {
     let sql = format!(
-        "{SELECT_QUESTION}
+        "SELECT question.*, {QUESTION_SCOPE}
          WHERE owner.session_id = ?1 AND question.exchange_id = ?2 AND question.question_set_id = ?3
          {ORDER_QUESTION}"
     );
@@ -592,6 +597,22 @@ pub(in crate::storage::event_store) fn details(
     connection: &Connection,
     question: &SavedQuestion,
 ) -> Result<SavedQuestionDetails> {
+    read_details(connection, question, true)
+}
+
+/// Read ordered choices and discussion ranges for a saved section version.
+pub(in crate::storage::event_store) fn detail_version(
+    connection: &Connection,
+    question: &SavedQuestion,
+) -> Result<SavedQuestionDetails> {
+    read_details(connection, question, false)
+}
+
+fn read_details(
+    connection: &Connection,
+    question: &SavedQuestion,
+    include_body: bool,
+) -> Result<SavedQuestionDetails> {
     let mut options = connection.prepare_cached(
         "SELECT id, label, description, recommended
          FROM question_option WHERE question_id = ?1 ORDER BY ordinal",
@@ -606,10 +627,11 @@ pub(in crate::storage::event_store) fn details(
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut messages = connection.prepare_cached(
-        "SELECT id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id, body
+    let body = if include_body { "body" } else { "NULL" };
+    let mut messages = connection.prepare_cached(&format!(
+        "SELECT id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id, {body}
          FROM question_message WHERE question_id = ?1 ORDER BY display_at_ms, id",
-    )?;
+    ))?;
     let messages = messages
         .query_map([&question.key], |row| {
             let StateCode(kind) = row.get(3)?;
@@ -637,7 +659,8 @@ pub(super) fn record(
     id: &QuestionId,
 ) -> Result<Option<QuestionRecord>> {
     let sql = format!(
-        "{SELECT_QUESTION} WHERE owner.session_id = ?1 AND question.id = ?2 AND question.delivery IS NOT NULL"
+        "SELECT question.*, {QUESTION_SCOPE}
+         WHERE owner.session_id = ?1 AND question.id = ?2 AND question.delivery IS NOT NULL"
     );
     let mut statement = connection.prepare_cached(&sql)?;
     let mut rows = statement.query(params![session_id, stored_id(session_id, id)])?;
@@ -713,7 +736,7 @@ pub(super) fn record(
     }))
 }
 
-const SELECT_QUESTION: &str = "SELECT question.*, owner.session_id,
+const QUESTION_SCOPE: &str = "owner.session_id,
         CASE WHEN target.id IS NOT NULL
                   AND opening.session_id = owner.session_id AND opening.id <> owner.id
                   AND opening.history_disposition = 0 AND opening.retracted_at_ms IS NULL
@@ -933,7 +956,7 @@ mod tests {
                 content: &wording,
             },
         )?;
-        let first_wording = list(&transaction, &[1])?.remove(0).wording;
+        let first_wording = set(&transaction, "source", 1, "set")?.remove(0).wording;
         wording.revision = 2;
         wording.question = "Which changed files?".into();
         revise(&transaction, "source", &primary, &wording)?;

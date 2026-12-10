@@ -400,7 +400,7 @@ function M.attach(replica)
           card.input_id = input_id
           by_input[active_id .. ":" .. input_id] = card
           if not anchor.scope or not anchor.fingerprint then return end
-          client.request({ session_id = active_id, method = "session.status.question.save", params = {
+          client.request({ session_id = active_id, method = "session.active.status.question.save", params = {
             scope = anchor.scope, path = anchor.path, anchor = anchor.fingerprint, body = card.annotation.body,
             input_id = input_id, parent_id = parent and parent.input_id, context = context, excerpt = excerpt,
           } }, function(_, failure)

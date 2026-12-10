@@ -116,10 +116,10 @@ T["snapshot"] = function()
     snapshot_revision = 1, publication_cursor = 61 }
   local submitted
   mock_client.respond({
-    ["session.input.get"] = function(_, reply)
+    ["session.active.input.get"] = function(_, reply)
       reply({ revision = 62, control_revision = 7, suspended = false, messages = {} })
     end,
-    ["session.input.apply"] = function(request) submitted = request.params end,
+    ["session.active.input.apply"] = function(request) submitted = request.params end,
   })
   input_state.attach(reconnect, function() end)
   local resynchronized = { session = reconnect.session, runtime_epoch = reconnect.runtime_epoch,

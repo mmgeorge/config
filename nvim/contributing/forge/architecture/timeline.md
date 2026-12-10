@@ -24,6 +24,13 @@ follow their own delivery order.
 
 The saved timeline reader opens local exchange summaries and display rows under one SQLite snapshot. Text lives on the record that owns it. The reader batches opening and response prefixes by identity and loads expanded body pages and artifacts on demand. Saved rows sort by display timestamp, then by row kind and stable row ID. Owning IDs place questions and approval notices under their tool and plan submissions before the response in their own turn.
 
+The read-only Harness view uses the same indexed projection after a lease
+conflict. It renders the committed facts available at open, including the
+recorded state of an unfinished exchange. The buffer owns its cursor, fold
+choices, and loaded ranges. Each demand read validates the saved target within
+a short transaction and returns only that section or body. A changed target
+leaves the displayed rows available until the user retries opening.
+
 A fork starts with an empty Forge timeline. The provider copies its native conversation through the selected turn, while the child's timeline reads only the display rows committed by that child.
 
 Writers commit the facts a historical row, fold, or target needs with the observation or workflow transition that changes them. The hydration regression exercises the transcript, preview, and historical detail readers against the entity schema.
@@ -954,7 +961,7 @@ closing it clears the mark and restores the prior transcript position.
 
 Shift-Enter in `/sessions` closes the picker and resumes the chosen session in its own tab. Session navigation focuses an existing view or creates a tab for the destination. If the user moves to another tab before the reply, navigation restores that window and the selected Harness session after creating the destination.
 
-On a successful `session.stop` reply, session navigation closes the retired
+On a successful `session.active.stop` reply, session navigation closes the retired
 owner's presentation locally, since the host already closed its documents.
 It closes the session's tab and keeps its composer buffer for a later resume.
 When that tab is the editor's last one, navigation removes the Harness panes

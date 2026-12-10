@@ -39,7 +39,7 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
     };
     let spawn = request(
         1,
-        "session.agent.start",
+        "session.active.agent.start",
         json!({
             "operation_id":"child-source-spawn", "profile":"worker", "text":"Inspect",
             "attachments":["child & source.txt"], "selection":{"model":"mock-alternate"}
@@ -83,7 +83,7 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
             }),
         )
     };
-    let message = send(2, "session.agent.message.send", "child-source-message");
+    let message = send(2, "session.active.agent.message.send", "child-source-message");
     super::super::owner_commands::apply(
         &controller,
         &message,
@@ -91,7 +91,7 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
         &sink,
     )
     .await?;
-    let mut followup = send(3, "session.agent.followup", "child-source-followup");
+    let mut followup = send(3, "session.active.agent.followup", "child-source-followup");
     followup.params["selection"] = json!({"model":"mock-model"});
     super::super::owner_commands::apply(
         &controller,

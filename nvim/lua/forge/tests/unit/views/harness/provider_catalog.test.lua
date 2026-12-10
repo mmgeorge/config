@@ -30,7 +30,7 @@ T["context_catalog"] = function()
     { id = "auto", is_default = true, default_context_window = "default" },
   }
   local requests = mock_client.respond({
-    ["session.provider.model.list"] = function(_, callback) callback(vim.deepcopy(source), nil) end,
+    ["session.active.provider.model.list"] = function(_, callback) callback(vim.deepcopy(source), nil) end,
     ["provider.model.pin.list"] = {},
   })
   local state = session.harness
@@ -124,7 +124,7 @@ T["context_catalog"] = function()
   state.session.provider = "fixture_alpha"
   state.model_list, state.model_provider = nil, nil
   delivered = models()
-  assert(#requests == 4 and requests[4].spec.method == "session.provider.model.list",
+  assert(#requests == 4 and requests[4].spec.method == "session.active.provider.model.list",
     "switching sessions did not request an independent catalog")
   assert(delivered[1].context_window[1].token_limit == 400000, "session switch retained another session's limit")
 end
@@ -145,7 +145,7 @@ T["default_thinking_names_one_level_in_winbar_and_picker"] = function()
     { id = "named-default", label = "Named", reasoning = { "low", "medium", "high" }, default_reasoning = "medium" },
   }
   mock_client.respond({
-    ["session.provider.model.list"] = function(_, callback) callback(vim.deepcopy(source), nil) end,
+    ["session.active.provider.model.list"] = function(_, callback) callback(vim.deepcopy(source), nil) end,
     ["provider.model.pin.list"] = {},
   })
   local header = ""

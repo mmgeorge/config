@@ -160,7 +160,7 @@ impl RollbackScene {
         let latest = self.exchanges()?.last().context("no exchanges")?.id.clone();
         self.request(
             id,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"operation_id":format!("undo-{id}"),"action":"undo","rollback":{
                 "scope":"conversation","exchange_id":exchange_id,"latest_exchange_id":latest}}),
         )
@@ -259,7 +259,7 @@ async fn conversation_rollback_uses_late_native_stop_boundary() -> Result<()> {
             &scene
                 .request(
                     12,
-                    "session.turn.cancel",
+                    "session.active.turn.cancel",
                     json!({"operation_id":"cancel-second","restore_prompt_if_no_output":false}),
                 )
                 .await?,
@@ -316,7 +316,7 @@ async fn workspace_rollback_preview_collects_the_running_turn() -> Result<()> {
         let response = scene
             .request(
                 20,
-                "session.exchange.rollback.prepare",
+                "session.active.exchange.rollback.prepare",
                 json!({"exchange_id":first}),
             )
             .await?;
@@ -335,7 +335,7 @@ async fn workspace_rollback_preview_collects_the_running_turn() -> Result<()> {
             &scene
                 .request(
                     21,
-                    "session.exchange.rollback.apply",
+                    "session.active.exchange.rollback.apply",
                     json!({"preview_id":preview_id}),
                 )
                 .await?,
@@ -362,7 +362,7 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
         scene.held_exchange(11, "Running when undo arrives").await?;
 
         let recovery = scene
-            .request(20, "session.exchange.recovery", json!({}))
+            .request(20, "session.active.exchange.recovery", json!({}))
             .await?;
         succeeded(&recovery);
         assert_eq!(recovery["result"], Value::Null, "{recovery}");
@@ -379,7 +379,7 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
         let prepared = scene
             .request(
                 22,
-                "session.exchange.rollback.prepare",
+                "session.active.exchange.rollback.prepare",
                 json!({"exchange_id":first}),
             )
             .await?;
@@ -392,7 +392,7 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
             &scene
                 .request(
                     23,
-                    "session.exchange.rollback.apply",
+                    "session.active.exchange.rollback.apply",
                     json!({"preview_id":preview_id}),
                 )
                 .await?,
@@ -402,7 +402,7 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
             .held_exchange(30, "Running when the restore is undone")
             .await?;
         let recovery = scene
-            .request(31, "session.exchange.recovery", json!({}))
+            .request(31, "session.active.exchange.recovery", json!({}))
             .await?;
         succeeded(&recovery);
         assert_eq!(recovery["result"]["pending"], json!(false), "{recovery}");
@@ -412,7 +412,7 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
                 .await?,
         );
         let reverse = scene
-            .request(33, "session.exchange.recovery", json!({"action":"undo"}))
+            .request(33, "session.active.exchange.recovery", json!({"action":"undo"}))
             .await?;
         succeeded(&reverse);
         let reverse_id = reverse["result"]["preview_id"]
@@ -423,7 +423,7 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
             &scene
                 .request(
                     34,
-                    "session.exchange.rollback.apply",
+                    "session.active.exchange.rollback.apply",
                     json!({"preview_id":reverse_id}),
                 )
                 .await?,
@@ -445,7 +445,7 @@ async fn conversation_undo_requests_are_served_while_a_turn_runs() -> Result<()>
             .await?;
         scene.held_exchange(11, "Running when undo arrives").await?;
         let recovery = scene
-            .request(20, "session.exchange.recovery", json!({}))
+            .request(20, "session.active.exchange.recovery", json!({}))
             .await?;
         succeeded(&recovery);
         let listed = scene
@@ -494,7 +494,7 @@ async fn prepared_files_rollback(scene: &RollbackScene) -> Result<String> {
     let prepared = scene
         .request(
             20,
-            "session.exchange.rollback.prepare",
+            "session.active.exchange.rollback.prepare",
             json!({"exchange_id":second}),
         )
         .await?;
@@ -517,7 +517,7 @@ async fn a_running_restore_is_never_reported_interrupted() -> Result<()> {
         let (applied, observed) = tokio::join!(
             scene.request(
                 21,
-                "session.exchange.rollback.apply",
+                "session.active.exchange.rollback.apply",
                 json!({"preview_id":preview_id}),
             ),
             async {
@@ -541,7 +541,7 @@ async fn a_running_restore_is_never_reported_interrupted() -> Result<()> {
                     "the snapshot reported a running restore as interrupted"
                 );
                 let status = scene
-                    .request(22, "session.exchange.recovery", json!({}))
+                    .request(22, "session.active.exchange.recovery", json!({}))
                     .await?;
                 succeeded(&status);
                 assert_eq!(status["result"]["pending"], json!(false), "{status}");
@@ -557,7 +557,7 @@ async fn a_running_restore_is_never_reported_interrupted() -> Result<()> {
         succeeded(&applied?);
         assert_eq!(scene.controller.observer.snapshot()?.restore_recovery, None);
         let status = scene
-            .request(23, "session.exchange.recovery", json!({}))
+            .request(23, "session.active.exchange.recovery", json!({}))
             .await?;
         assert_eq!(
             (&status["result"]["pending"], &status["result"]["applying"]),
@@ -581,7 +581,7 @@ async fn a_restore_stopped_part_way_reports_recovery() -> Result<()> {
         let (applied, cancelled) = tokio::join!(
             scene.request(
                 21,
-                "session.exchange.rollback.apply",
+                "session.active.exchange.rollback.apply",
                 json!({"preview_id":preview_id}),
             ),
             async {
@@ -613,7 +613,7 @@ async fn a_restore_stopped_part_way_reports_recovery() -> Result<()> {
                 .is_some()
         );
         let status = scene
-            .request(22, "session.exchange.recovery", json!({}))
+            .request(22, "session.active.exchange.recovery", json!({}))
             .await?;
         assert_eq!(status["result"]["pending"], json!(true), "{status}");
         Ok(())
@@ -657,7 +657,7 @@ async fn a_rewind_failure_after_restoring_files_says_what_changed() -> Result<()
             &scene,
             scene.request(
                 21,
-                "session.exchange.rollback.apply",
+                "session.active.exchange.rollback.apply",
                 json!({"preview_id":preview_id}),
             ),
         )
@@ -666,7 +666,7 @@ async fn a_rewind_failure_after_restoring_files_says_what_changed() -> Result<()
             &scene,
             scene.request(
                 22,
-                "session.exchange.recovery",
+                "session.active.exchange.recovery",
                 json!({"action":"continue"}),
             ),
         )
@@ -696,7 +696,7 @@ async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()>
         let result = scene
             .request(
                 20,
-                "session.question.continue",
+                "session.active.question.continue",
                 json!({"operation_id":"untargeted"}),
             )
             .await;
@@ -737,7 +737,7 @@ async fn rolling_back_every_exchange_releases_the_automatic_name() -> Result<()>
             &scene
                 .request(
                     31,
-                    "session.rename",
+                    "session.active.rename",
                     json!({"session_id":scene.session_id,"name":"Chosen name"}),
                 )
                 .await?,
@@ -843,7 +843,7 @@ async fn stopping_a_goal_turn_preserves_rollback_and_the_paused_task() -> Result
             &scene
                 .request(
                     20,
-                    "session.command.apply",
+                    "session.active.command.apply",
                     json!({"operation_id":"resume-20","action":"resume"}),
                 )
                 .await?,
@@ -875,7 +875,7 @@ async fn stopping_a_goal_turn_preserves_rollback_and_the_paused_task() -> Result
             &scene
                 .request(
                     21,
-                    "session.command.apply",
+                    "session.active.command.apply",
                     json!({"operation_id":"pause-21","action":"pause"}),
                 )
                 .await?,

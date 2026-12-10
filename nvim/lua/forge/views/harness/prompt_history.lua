@@ -147,7 +147,7 @@ local function advance_recall(harness, browse)
   local last = browse.entries[#browse.entries]
   local before = last and last.cursor
   browse.pending = true
-  client.request({ session_id = browse.session_id, method = "session.prompt.history.recall", params = { before = before } },
+  client.request({ method = "session.prompt.history.recall", params = { before = before } },
     function(result, request_error)
       if not owns_recall(harness, browse) then return end
       browse.pending = false
@@ -214,7 +214,7 @@ function M.record(entry)
     table.insert(harness.prompt_history, 1, draft)
     reset_navigation(harness)
   end
-  client.request({ session_id = harness.session.id, method = "session.prompt.history.record",
+  client.request({ session_id = harness.session.id, method = "session.active.prompt.history.record",
     params = { text = draft.text, attachments = draft.attachments } }, function(result, request_error)
     if settled and not settled() then return end
     if request_error then

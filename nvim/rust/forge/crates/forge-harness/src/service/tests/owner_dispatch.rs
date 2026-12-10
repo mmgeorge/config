@@ -208,7 +208,7 @@ impl HeldDispatch {
             &self.controller,
             Request {
                 id,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":operation,"text":text}),
             },
             &self.sink,
@@ -687,7 +687,7 @@ async fn direct_input_during_dispatch_is_queued_at_once_and_sent_after_the_send(
             &fixture.controller,
             Request {
                 id: 801,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"held-second","text":"Second prompt"}),
             },
             &fixture.sink,

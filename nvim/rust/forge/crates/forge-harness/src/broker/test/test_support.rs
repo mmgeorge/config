@@ -280,7 +280,6 @@ pub(in crate::broker) fn planning_question_broker(
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(100)),
     )

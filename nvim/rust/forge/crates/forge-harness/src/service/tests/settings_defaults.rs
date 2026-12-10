@@ -336,7 +336,7 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
             Some(session_id.clone()),
             Request {
                 id: 6,
-                method: "session.provider.mcp.list".into(),
+                method: "session.active.provider.mcp.list".into(),
                 params: json!({}),
             },
             &sink,
@@ -405,7 +405,7 @@ async fn execute(
         method: method.into(),
         params,
     };
-    let command = if method == "session.configure" {
+    let command = if method == "session.active.configure" {
         super::super::native_settings::decode_command(&request)?
     } else {
         super::super::native_permission::decode_command(&request)?
@@ -515,7 +515,7 @@ async fn session_thinking_choice_stays_with_its_workspace() -> Result<()> {
         execute(
             &controller,
             &sink,
-            "session.configure",
+            "session.active.configure",
             json!({"effort":"high"}),
         )
         .await?;
@@ -569,21 +569,21 @@ async fn config_write_scope_after_yolo_shows_the_session_scope() -> Result<()> {
     let (controller, provider, sink, reader) = permissions_fixture(&root).await?;
     let scenario = async {
         let yolo = json!({"action":"permission","change":{"kind":"enable_yolo"}});
-        execute(&controller, &sink, "session.command.apply", yolo.clone()).await?;
-        execute(&controller, &sink, "session.command.apply", yolo).await?;
+        execute(&controller, &sink, "session.active.command.apply", yolo.clone()).await?;
+        execute(&controller, &sink, "session.active.command.apply", yolo).await?;
         let mut access = serde_json::to_value(controller.observer.snapshot()?.session.access)?;
         access["write_access"] = json!("workspace");
         execute(
             &controller,
             &sink,
-            "session.configure",
+            "session.active.configure",
             json!({"access": access}),
         )
         .await?;
         execute(
             &controller,
             &sink,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"permission","change":{"kind":"set_approval","mode":"ask"}}),
         )
         .await?;
@@ -617,7 +617,7 @@ async fn session_timeout_edit_stays_out_of_the_global_defaults() -> Result<()> {
         let workspace = controller.observer.snapshot()?.session.workspace;
         let request = Request {
             id: 1,
-            method: "session.input.timeout.configure".into(),
+            method: "session.active.input.timeout.configure".into(),
             params: json!({"approval_timeout":{"amount":45,"unit":"s"}}),
         };
         super::super::local_configuration::apply(&controller, &request, &sink).await?;
@@ -653,7 +653,7 @@ async fn session_timeout_edit_stays_out_of_the_global_defaults() -> Result<()> {
         execute(
             &controller,
             &sink,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"permission","change":{"kind":"set_approval","mode":"deny"}}),
         )
         .await?;
@@ -682,7 +682,7 @@ async fn subagent_limit_edit_applies_to_the_current_session() -> Result<()> {
         execute(
             &controller,
             &sink,
-            "session.configure",
+            "session.active.configure",
             json!({"subagent_limit":24}),
         )
         .await?;
@@ -712,7 +712,7 @@ async fn transcript_guides_default_on_and_accept_a_session_override() -> Result<
         execute(
             &controller,
             &sink,
-            "session.configure",
+            "session.active.configure",
             json!({"show_transcript_guides": false}),
         )
         .await?;

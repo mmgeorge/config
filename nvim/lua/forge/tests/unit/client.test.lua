@@ -55,7 +55,7 @@ T["admission_queue"] = function()
     return client.request({ method = "repository.status.document", params = params or { label = label } }, record(label))
   end
   local function control(label)
-    return client.request({ method = "session.health.get", session_id = "admission", params = { label = label } }, record(label))
+    return client.request({ method = "session.active.health.get", session_id = "admission", params = { label = label } }, record(label))
   end
   local function respond(request)
     emit({ id = request.id, result = { label = request.params.label } })
@@ -172,12 +172,12 @@ T["admission_queue"] = function()
   for index = 1, 252 do ordinary("composer-ordinary-" .. index) end
   wait_until(function() return #writes == offset + 252 end, "ordinary admission did not fill")
   local function submit(label)
-    client.request({ session_id = "admission", method = "session.input.apply", params = {
+    client.request({ session_id = "admission", method = "session.active.input.apply", params = {
       id = label, action = { kind = "submit", message = { id = label, text = label, intent = "auto" } },
     } }, record(label))
   end
   submit("before-stop")
-  client.request({ session_id = "admission", method = "session.turn.cancel", params = { operation_id = "stop" } },
+  client.request({ session_id = "admission", method = "session.active.turn.cancel", params = { operation_id = "stop" } },
     record("stop"))
   submit("after-stop")
   control("unrelated-control")
@@ -186,7 +186,7 @@ T["admission_queue"] = function()
   respond(writes[offset + 1])
   wait_until(function() return #writes >= offset + 255 end, "submit and stop did not reach transport in order")
   eq(writes[offset + 254].params.id, "before-stop")
-  eq(writes[offset + 255].method, "session.turn.cancel")
+  eq(writes[offset + 255].method, "session.active.turn.cancel")
   respond(writes[offset + 2])
   wait_until(function() return #writes >= offset + 256 end, "the submission after Stop waited for its reply")
   eq(writes[offset + 256].params.id, "after-stop")
@@ -259,13 +259,13 @@ T["callback_isolation"] = function()
   local viewing_state = session.new_harness_state()
   session.activate_harness(requesting_state)
   session.register_harness("fixture", requesting_state)
-  client.request({ session_id = "fixture", method = "session.state.get", params = {} }, function()
+  client.request({ session_id = "fixture", method = "session.active.state.get", params = {} }, function()
     assert(session.harness == requesting_state)
     error("scoped UI fixture failure")
   end)
   session.activate_harness(viewing_state)
-  wait_until(function() return sent["session.state.get"] end, "scoped request was not written")
-  emit({ id = sent["session.state.get"], result = {} })
+  wait_until(function() return sent["session.active.state.get"] end, "scoped request was not written")
+  emit({ id = sent["session.active.state.get"], result = {} })
   wait_until(function() return #diagnostic == 5 end, "scoped consumer failure was not reported")
   assert(session.harness == viewing_state, "throwing scoped consumer changed active Harness state")
   assert(client._client.ready and not client._client.draining)
@@ -380,8 +380,8 @@ T["request_contract"] = function()
   builder.ensure = function(callback) callback({ ok = true, path = "request-contract" }) end
   client._host_reset_for_test()
   client._host_set_launcher_for_test(function(_, options, exited)
-    respond = function(request, result)
-      options.stdout(nil, vim.json.encode({ id = request.id, result = result }) .. "\n")
+    respond = function(request, result, failure)
+      options.stdout(nil, vim.json.encode({ id = request.id, result = result, error = failure }) .. "\n")
     end
     return {
       write = function(_, encoded)
@@ -401,7 +401,7 @@ T["request_contract"] = function()
         elseif request.method == "host.trace.configure" then respond(request, { level = "none" })
         elseif request.method == "session.resume" then
           respond(request, { session = { id = request.session_id }, runtime_epoch = "resumed" })
-        elseif request.method == "session.stop" then
+        elseif request.method == "session.active.stop" then
           respond(request, { stopped = request.session_id, runtime_epoch = "initial" })
         elseif request.method == "host.shutdown" then vim.schedule(function() exited({ code = 0 }) end) end
       end,
@@ -417,8 +417,8 @@ T["request_contract"] = function()
   end
 
   for _, specification in ipairs({
-    {}, { method = "status" }, { method = "session.state.get" },
-    { method = "session.state.get", session_id = " " },
+    {}, { method = "status" }, { method = "session.active.state.get" },
+    { method = "session.active.state.get", session_id = " " },
     { method = "repository.revision.list", session_id = "unexpected" },
     { method = "repository.revision.list", params = { "array" } },
   }) do
@@ -440,6 +440,19 @@ T["request_contract"] = function()
   respond(last_request("permissions.document.open"), { path = "permissions.json", source = "{}" })
   wait_until(function() return shared_complete end, "shared request did not complete", { context = request_log })
 
+  local conflict_id, independent_id
+  client.session_initialize(function(_, _, detail) conflict_id = detail.data.session_id end, { session_id = "leased" })
+  client.session_initialize(function(result) independent_id = result.session.id end, { session_id = "another" })
+  wait_until(function() return initialize_request end, "leased initialization was not written", { context = request_log })
+  eq(initialize_request.params.session_id, "leased")
+  respond(initialize_request, nil, {
+    code = "session_lease_conflict", message = "Session is leased", data = { session_id = "leased" },
+  })
+  wait_until(function() return conflict_id and independent_id end, "lease conflict crossed startup targets",
+    { context = request_log })
+  eq({ conflict_id, independent_id, last_request("session.resume").session_id }, { "leased", "another", "another" })
+  initialize_request = nil
+
   local first_session, second_session
   client.session_initialize(function(result) first_session = result.session.id end, { session_id = "first" })
   client.session_initialize(function(result) second_session = result.session.id end, { session_id = "second" })
@@ -451,7 +464,7 @@ T["request_contract"] = function()
   assert(first_session == "first" and second_session == "second", "startup reused another caller's session")
 
   local stopped, reopened
-  client.request({ method = "session.stop", session_id = "first" }, function(result) stopped = result.stopped end)
+  client.request({ method = "session.active.stop", session_id = "first" }, function(result) stopped = result.stopped end)
   wait_until(function() return stopped end, "session stop did not complete", { context = request_log })
   client.session_initialize(function(result) reopened = result end)
   wait_until(function() return reopened end, "stopped initial session did not reopen", { context = request_log })
@@ -472,7 +485,7 @@ T["request_contract"] = function()
   assert(session.harness == active, "temporary rendering activation stole the selected session")
   eq(last_request("host.trace.configure").session_id, "origin")
   local order = {}
-  client.request({ method = "session.state.get", session_id = "origin" }, function(result)
+  client.request({ method = "session.active.state.get", session_id = "origin" }, function(result)
     assert(session.harness == origin and result.session.id == "origin")
     order[#order + 1] = "session"
   end)
@@ -480,10 +493,10 @@ T["request_contract"] = function()
     assert(session.harness == active)
     order[#order + 1] = "repository"
   end)
-  wait_until(function() return last_request("session.state.get") and last_request("repository.revision.list") end,
+  wait_until(function() return last_request("session.active.state.get") and last_request("repository.revision.list") end,
     "scoped and unscoped requests were not written", { context = request_log })
   respond(last_request("repository.revision.list"), {})
-  respond(last_request("session.state.get"), { session = { id = "origin" } })
+  respond(last_request("session.active.state.get"), { session = { id = "origin" } })
   wait_until(function() return #order == 2 end, "scoped and unscoped replies did not complete", { context = request_log })
   assert(order[1] == "repository" and order[2] == "session")
   assert(session.harness == active and vim.tbl_isempty(client._client.pending))
@@ -620,37 +633,6 @@ T["client"] = function()
   ---@type fun(result: table)?
   local finish_build
 
-  local original_start_harness, original_request = client.session_initialize, client.request
-  local recovery_options, recovery_method
-  client.session_initialize = function(callback, options)
-    recovery_options = options
-    callback({ initialized = true })
-  end
-  client.request = function(request_specification, callback)
-  local method = request_specification.method
-  local params = request_specification.params or {}
-
-    recovery_method = method
-    eq(params.session_id, "leased-session")
-    callback({ forked = true })
-  end
-  for _, action in ipairs({ "retry", "new", "fork" }) do
-    recovery_method = nil
-    local recovered
-    client.session_resolve_lease_conflict(action, { session_id = "leased-session" }, function(result, request_error)
-      assert(not request_error)
-      recovered = result
-    end)
-    assert(recovered)
-    if action == "retry" then
-      assert(recovery_options.session_id == "leased-session" and recovery_options.lease_conflict_action == nil,
-        "retry replaced the leased session with a new session")
-    else
-      eq(recovery_options.lease_conflict_action, "new")
-    end
-    eq(recovery_method, (action == "fork" and "session.fork" or nil))
-  end
-  client.session_initialize, client.request = original_start_harness, original_request
   builder.ensure = function(done) finish_build = done end
   client._host_set_launcher_for_test(function() launch_count = launch_count + 1 error("stopped build launched a host") end)
   local completed, rejected = 0, 0
@@ -669,7 +651,7 @@ T["client"] = function()
   assert(rejected == 5 and completed == 5, vim.inspect({ rejected = rejected, completed = completed }))
   eq(vim.tbl_count(client._client.pending), 65)
   local control_completed = 0
-  for _, method in ipairs({ "session.command.apply", "session.command.operation.get", "session.health.get" }) do
+  for _, method in ipairs({ "session.active.command.apply", "session.active.command.operation.get", "session.active.health.get" }) do
     client.request({ session_id = "admission", method = method, params = {} }, function(_, request_error)
       assert(request_error and not request_error:find("admission is full", 1, true))
       control_completed = control_completed + 1
@@ -753,7 +735,7 @@ T["client"] = function()
   end)
   local accepted = 0
   for _ = 1, 60 do
-    client.request({ session_id = "admission", method = "session.state.get", params = {} }, function(_, request_error)
+    client.request({ session_id = "admission", method = "session.active.state.get", params = {} }, function(_, request_error)
       assert(not request_error, request_error)
       accepted = accepted + 1
     end)
@@ -858,7 +840,7 @@ T["client"] = function()
   assert(not stopped, "shutdown completion must wait for the host")
   assert(not settled and client._client.pending[held_id], "drain discarded an admitted mutation")
   local rejected_drain
-  client.request({ session_id = "admission", method = "session.state.get", params = {} }, function(_, request_error) rejected_drain = request_error end)
+  client.request({ session_id = "admission", method = "session.active.state.get", params = {} }, function(_, request_error) rejected_drain = request_error end)
   eq(rejected_drain, "Forge host is draining")
   local previous_credits = credits
   output(nil, vim.json.encode({ id = held_id, result = { posted = true } }) .. "\n")
@@ -1137,7 +1119,7 @@ T["transport_failure"] = function()
           emitted(nil, vim.json.encode({ id = request.id, result = { initialized = true } }) .. "\n")
         elseif request.method == "host.trace.configure" then
           emitted(nil, vim.json.encode({ id = request.id, result = { level = "none" } }) .. "\n")
-        elseif request.method == "session.state.get" then request_id = request.id end
+        elseif request.method == "session.active.state.get" then request_id = request.id end
       end,
       kill = function() end,
     }
@@ -1148,10 +1130,10 @@ T["transport_failure"] = function()
     if event == "host_stopped" then stopped = true return end
     events[#events + 1] = { event = event, payload = payload, session_id = session_id }
   end)
-  client.request({ session_id = "session", method = "session.state.get", params = {} }, function(_, failure, detail)
+  client.request({ session_id = "session", method = "session.active.state.get", params = {} }, function(_, failure, detail)
     assert(stopped, "pending callback ran before the UI learned that the host stopped")
     assert(failure:find("unresolved request", 1, true) and detail.code == "outcome_unknown")
-    client.request({ session_id = "session", method = "session.state.get", params = {} }, function(_, retry_error)
+    client.request({ session_id = "session", method = "session.active.state.get", params = {} }, function(_, retry_error)
       assert(retry_error == "Forge host is draining", "failure callback restarted the host")
     end)
     unresolved = true
@@ -1426,7 +1408,7 @@ T["snapshot_events_arrive_before_a_consumer_can_discard_the_snapshot"] = functio
         local request = vim.json.decode(encoded)
         if request.method == "host.initialize" then
           emit({ id = request.id, result = { protocol_version = require("forge.protocol").VERSION } })
-        elseif request.method == "session.state.get" then request_id = request.id
+        elseif request.method == "session.active.state.get" then request_id = request.id
         elseif request.method == "host.shutdown" then
           vim.schedule(function() on_exit({ code = 0 }) end)
         elseif request.method == "settings.provider.get" then emit({ id = request.id, result = {} }) end
@@ -1447,7 +1429,7 @@ T["snapshot_events_arrive_before_a_consumer_can_discard_the_snapshot"] = functio
   client._client.publication_by_session["publication-fixture"] = {
     generation = client.host_get_generation(), cursor = 1, seen = {},
   }
-  client.request({ session_id = "publication-fixture", method = "session.state.get", params = {} }, function()
+  client.request({ session_id = "publication-fixture", method = "session.active.state.get", params = {} }, function()
     eq(events, { "cancelled-prompt" })
     consumed = true
   end)

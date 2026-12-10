@@ -150,11 +150,11 @@ T["controller"] = function()
 
     callback = encode_delivery(callback)
     eq(session_id, "plan-session")
-    if method == "session.plan.freshness" then callback({ paths = {} }) return end
-    if method == "session.plan.accept" or method == "session.plan.changes.request" then
+    if method == "session.active.plan.freshness" then callback({ paths = {} }) return end
+    if method == "session.active.plan.accept" or method == "session.active.plan.changes.request" then
       pending = { method = method, params = params, callback = callback } return
     end
-    eq(method, "session.document")
+    eq(method, "session.active.document")
     if params.operation == "plan_open" then
       local opened = { path = path, version = 1, public_only = public_only, saved_source_digest = "saved", snapshot = { document = params.document, revision = 0,
         block = {
@@ -348,7 +348,7 @@ T["controller"] = function()
   review = state.plan_review
   review.command_set.action_by_id.request_changes.run({})
   answer_decision("Please revise", "<C-s>")
-  assert(pending.method == "session.plan.changes.request" and pending.params.comment == "Please revise")
+  assert(pending.method == "session.active.plan.changes.request" and pending.params.comment == "Please revise")
   assert(state.plan_review == review and not review.owner.closed, "revision closed before its capture completed")
   pending.callback(nil, "revision rejected")
   assert(state.plan_review and state.plan_review.owner.attached(), "failed submission did not restore review")
@@ -368,7 +368,7 @@ T["controller"] = function()
   native.open(review.plan)
   local recovered = state.plan_review
   assert(recovered ~= review and recovered.owner.ready)
-  assert(pending ~= dispatched_before_queue and pending.method == "session.plan.accept",
+  assert(pending ~= dispatched_before_queue and pending.method == "session.active.plan.accept",
     "recovery did not dispatch the queued approval")
   assert(pending.params.review.document == recovered.owner.document)
   pending.callback({ session = { id = "plan-session" } })
@@ -389,7 +389,7 @@ T["submission_close"] = function()
     local params = request_specification.params or {}
 
     callback = encode_delivery(callback)
-    if method == "session.plan.freshness" then callback({ paths = {} }) return end
+    if method == "session.active.plan.freshness" then callback({ paths = {} }) return end
     pending[#pending + 1] = { method = method, params = params, callback = callback }
   end
   package.loaded["forge.views.harness.controller"] = {
@@ -439,7 +439,7 @@ T["submission_close"] = function()
     review.command_set.action_by_id[action].run({})
     if action ~= "abort_plan" then submit_decision("") end
     local request = pending[#pending]
-    assert(request.method == (action == "accept" and "session.plan.accept" or action == "abort_plan" and "session.plan.cancel" or "session.plan.changes.request"))
+    assert(request.method == (action == "accept" and "session.active.plan.accept" or action == "abort_plan" and "session.active.plan.cancel" or "session.active.plan.changes.request"))
     eq(request.params.draft_annotation[1].source.body, "Preserve this feedback")
     -- The host may still refuse the decision, so the review stays where the reviewer is until it
     -- answers.
@@ -529,7 +529,7 @@ T["stale preflight asks before requesting a refresh with review feedback"] = fun
   approve({})
   approve({})
   eq(#requests, 1)
-  eq(requests[1].spec, { method = "session.plan.freshness", session_id = "plan-session",
+  eq(requests[1].spec, { method = "session.active.plan.freshness", session_id = "plan-session",
     params = { plan_id = scene.review.plan.id, digest = scene.review.plan.review_digest } })
   local paths = { "src/one.rs", "src/two.rs" }
   requests[1].callback({ paths = paths })
@@ -547,7 +547,7 @@ T["stale preflight asks before requesting a refresh with review feedback"] = fun
   requests[2].callback({ paths = paths })
   keymap.invoke("y", { buffer = vim.api.nvim_get_current_buf() })
   local request = scene.host.requests[1]
-  eq(request.method, "session.plan.changes.request")
+  eq(request.method, "session.active.plan.changes.request")
   eq(request.params.comment, "Refresh and resubmit the plan against the current workspace.")
   local feedback = vim.tbl_map(function(item) return item.source.body end, request.params.draft_annotation)
   table.sort(feedback)
@@ -564,13 +564,13 @@ T["stale accept response carries the typed comment into the refresh request"] = 
   wait_until(function() return scene.host.requests[1] end, "Plan decision did not submit")
 
   local request = scene.host.requests[1]
-  eq(request.method, "session.plan.accept")
+  eq(request.method, "session.active.plan.accept")
   request.callback(nil, "Plan is stale", { code = "plan_stale", data = { paths = { "src/main.rs" } } })
   local confirmation = vim.api.nvim_get_current_buf()
   eq(vim.bo[confirmation].filetype, "ForgeConfirm")
   keymap.invoke("y", { buffer = confirmation })
   local refresh = scene.host.requests[2]
-  eq(refresh.method, "session.plan.changes.request")
+  eq(refresh.method, "session.active.plan.changes.request")
   eq(refresh.params.comment:find("Overall feedback", 1, true) ~= nil, true)
   eq(scene.notices:messages(), {})
 end
@@ -652,7 +652,7 @@ T["review effort keys follow the plan session's jumplist"] = function()
         { model = "first", effort = "high", service_tier = "default" },
         { model = "second", effort = "low", service_tier = "fast", context_window = "large" },
       })
-    elseif spec.method == "session.configure" then configure, configured = spec, callback
+    elseif spec.method == "session.active.configure" then configure, configured = spec, callback
     else return request(spec, callback, progress) end
   end)
   local settle
@@ -698,7 +698,7 @@ T["review question prompt controls configure the Ask model"] = function()
   local request = client.request
   stub(client, "request", function(spec, callback, progress)
     if spec.method == "provider.model.pin.list" then callback({}) return end
-    if spec.method == "session.configure" then
+    if spec.method == "session.active.configure" then
       eq(spec.session_id, state.session.id)
       settings[#settings + 1] = { params = spec.params, confirm = function() callback({ ask_model = spec.params.ask_model }) end }
       return
@@ -1179,7 +1179,7 @@ T["a check toggle raises no notice and does not reload the review"] = function()
   vim.api.nvim_set_current_win(review.win)
   review.command_set.action_by_id.checks.run({})
   local request = assert(scene.host.requests[1], "check toggle sent no request")
-  eq(request.method, "session.plan.check.update")
+  eq(request.method, "session.active.plan.check.update")
   controller.observe(scene.host.edit())
   scene.host.complete_request(1)
   controller.observe(scene.host.plan)
@@ -1226,7 +1226,7 @@ T["a rename shows its preview before applying and raises no notice"] = function(
   eq(confirmation.lines[1], "Rename Sample to Portion in 2 places?")
   confirmation.yes()
   local request = assert(plan_host.requests[1], "rename sent no request")
-  eq({ method = request.method, name = request.params.name }, { method = "session.plan.entity.rename", name = "Portion" })
+  eq({ method = request.method, name = request.params.name }, { method = "session.active.plan.entity.rename", name = "Portion" })
   plan_host.complete_request(1)
   controller.observe(plan_host.plan)
   eq({ review = require("forge.session").harness.plan_review, owner = review.owner, closed = owner.closed == true },

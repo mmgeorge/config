@@ -29,7 +29,7 @@ local function request(state, params, callback)
   end
   if not host_current(state) then receive(nil) return end
   local ok, failure = pcall(function()
-    local method = params.operation == "change" and "repository.walkthrough.document" or params.operation == "open_diff" and "session.document"
+    local method = params.operation == "change" and "repository.walkthrough.document" or params.operation == "open_diff" and "session.active.document"
       or (params.operation == "commit_message" or params.operation == "about_message") and "repository.status.context" or "repository.source.document"
     if runner_for_test then runner_for_test(method, params, receive)
     elseif params.operation == "open_diff" then require("forge.client").request({ session_id = state.session_id, method = method, params = params }, receive)

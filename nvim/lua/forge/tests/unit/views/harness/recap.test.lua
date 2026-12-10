@@ -12,7 +12,7 @@ T["harness_recap"] = function()
   local rendered = 0
   client.host_get_generation = function() return 1 end
   local pending = mock_client.respond({
-    ["session.document"] = function(spec)
+    ["session.active.document"] = function(spec)
       local params = spec.params or {}
       assert(spec.session_id == "session" and params.operation == "recap")
       assert(params.model == "default", "recap must preserve auto/default selection instead of replaying a provider-resolved alias")

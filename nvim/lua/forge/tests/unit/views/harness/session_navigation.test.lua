@@ -10,7 +10,7 @@ local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 ---@class NativeHostFixture
----@field queue_by_session table<string, table[]> Queued input `session.input.get` reports per session.
+---@field queue_by_session table<string, table[]> Queued input `session.active.input.get` reports per session.
 ---@field revision_by_session table<string, integer> Snapshot revision the host reports per session.
 ---@field runtime_epoch string
 ---@field epoch_by_session table<string, string> Runtime epoch of a session whose owner the host replaced.
@@ -68,17 +68,17 @@ local function native_host_fixture()
     local params = request.params or {}
     local method = request.method
     local result, failure
-    if method == "session.input.get" then
+    if method == "session.active.input.get" then
       result = { revision = 0, messages = fixture.queue_by_session[request.session_id] or {}, suspended = true,
         execution_busy = false }
-    elseif method == "session.state.get" or method == "session.resume" then
+    elseif method == "session.active.state.get" or method == "session.resume" then
       local session_id = params.session_id or request.session_id
       result = { session = { id = session_id, provider = "mock", model = "mock", approval_mode = "ask" },
         runtime_epoch = fixture.epoch_by_session[session_id] or fixture.runtime_epoch,
         snapshot_revision = fixture.revision_by_session[session_id] or 0 }
-    elseif method == "session.health.get" then result = { responsive = true }
-    elseif method == "session.provider.model.list" then result = {}
-    elseif method == "session.document" then
+    elseif method == "session.active.health.get" then result = { responsive = true }
+    elseif method == "session.active.provider.model.list" then result = {}
+    elseif method == "session.active.document" then
       -- An owner that replaced a failed one holds no document until the editor opens one, and it
       -- refuses every request for the document its predecessor held.
       if fixture.epoch_by_session[request.session_id] and params.operation ~= "open" and params.document

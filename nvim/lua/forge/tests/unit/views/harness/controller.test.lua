@@ -78,9 +78,9 @@ T["timeline_compact_uses_the_composer_command_and_keeps_the_draft"] = function()
   eq(vim.tbl_map(function(request)
     return { request.spec.session_id, request.spec.method, request.spec.params.action }
   end, requests), {
-    { "current-session", "session.compact" },
-    { "current-session", "session.prompt.history.record" },
-    { "current-session", "session.compact" },
+    { "current-session", "session.active.compact" },
+    { "current-session", "session.active.prompt.history.record" },
+    { "current-session", "session.active.compact" },
   })
 end
 
@@ -103,7 +103,7 @@ T["queued_compaction_keeps_its_fifo_slot_and_can_be_retried_and_removed"] = func
   input.under_fence(state, fence, controller.queue_submit)
 
   local queued = requests[2].spec
-  eq(queued.method, "session.input.apply")
+  eq(queued.method, "session.active.input.apply")
   eq(queued.params.control_revision, 4)
   eq(queued.params.action, { kind = "compact", id = queued.params.action.id })
   eq(type(queued.params.action.id), "string")
@@ -412,7 +412,7 @@ T["harness_child_steering"] = function()
   client.request = function(request_specification, callback)
     local method = request_specification.method
     local params = request_specification.params or {}
-    if method:match("^session%.agent%.") then
+    if method:match("^session%.active%.agent%.") then
       calls[#calls + 1] = { method = method, params = params, session_id = request_specification.session_id }
       reply = callback
     else
@@ -421,12 +421,12 @@ T["harness_child_steering"] = function()
   end
   local function main_agent_requested()
     return vim.iter(other_calls):any(function(method)
-      return method == "session.prompt.submit" or method == "session.input.apply" or method == "session.turn.steer"
+      return method == "session.active.prompt.submit" or method == "session.active.input.apply" or method == "session.active.turn.steer"
     end)
   end
   buffer.set(state.composer_buf, { "review the boundary" })
   controller.steer_submit()
-  assert(#calls == 1 and calls[1].method == "session.agent.message.send")
+  assert(#calls == 1 and calls[1].method == "session.active.agent.message.send")
   assert(calls[1].session_id == "child-steering" and calls[1].params.target == "child")
   eq(calls[1].params.message, "review the boundary")
   -- The composer empties at submission, so a second submit before the reply sends nothing.
@@ -438,7 +438,7 @@ T["harness_child_steering"] = function()
   assert(buffer.line(state.composer_buf, 1) == "review the boundary" and #state.queue == 0, "failed child steering became a new request")
   assert(not main_agent_requested(), "failed child steering fell back to the main agent")
   controller.submit()
-  assert(#calls == 2 and calls[2].method == "session.agent.followup" and calls[2].params.target == "child")
+  assert(#calls == 2 and calls[2].method == "session.active.agent.followup" and calls[2].params.target == "child")
   eq(buffer.line(state.composer_buf, 1), "")
   reply({ status = "admitted" })
   assert(buffer.line(state.composer_buf, 1) == "" and #state.queue == 0)
@@ -580,7 +580,7 @@ T["composer_admission"] = function()
   client.request = function(request, callback)
     requests[#requests + 1] = request
     assert(request.session_id == "initialized-owner", "request escaped its session owner")
-    if request.method == "session.prompt.history.record" then callback(nil) return end
+    if request.method == "session.active.prompt.history.record" then callback(nil) return end
     assert(host.request(request.method, request.params or {}, callback), request.method)
   end
   controller.task_transition = function(action)
@@ -690,17 +690,17 @@ T["continuation_sync"] = function()
     local method = request_specification.method
     local params = request_specification.params or {}
 
-    if method == "session.question.continue" then continuation = callback
-    elseif method == "session.state.get" then
+    if method == "session.active.question.continue" then continuation = callback
+    elseif method == "session.active.state.get" then
       snapshot_requests = snapshot_requests + 1
       state_reply = callback
-    elseif method == "session.command.apply" and params.action == "continue" then goal_requests = goal_requests + 1
-    elseif method == "session.prompt.submit" then submitted = params.text
-    elseif method == "session.prompt.history.record" then callback({})
-    elseif method == "session.agent.start" then continuation = callback
-    elseif method == "session.input.get" then
+    elseif method == "session.active.command.apply" and params.action == "continue" then goal_requests = goal_requests + 1
+    elseif method == "session.active.prompt.submit" then submitted = params.text
+    elseif method == "session.active.prompt.history.record" then callback({})
+    elseif method == "session.active.agent.start" then continuation = callback
+    elseif method == "session.active.input.get" then
       callback({ revision = input_revision, messages = queued, suspended = false, execution_busy = false })
-    elseif method == "session.input.apply" then
+    elseif method == "session.active.input.apply" then
       assert(params.action.kind == "submit", "unexpected input operation")
       question_requests = function()
         input_revision = input_revision + 1
@@ -914,7 +914,7 @@ T["last_acceptance_answer_on_a_paused_task_reports_the_recorded_acceptance"] = f
   plan_question.open = function(_, options) host = options end
   MiniTest.finally(function() plan_question.open = original_open end)
   mock_client.respond({
-    ["session.question.answer"] = { active_plan = { id = "plan" } },
+    ["session.active.question.answer"] = { active_plan = { id = "plan" } },
   })
   local notices = notify.capture({ min_level = vim.log.levels.INFO, notifications = true })
   local function answer_last(task_status)
@@ -951,10 +951,10 @@ T["effort_selection"] = function()
   local jumps = {}
   mock_client.respond({
     ["provider.model.jumplist.get"] = function(_, callback) callback(jumps) end,
-    ["session.state.get"] = function(_, callback)
+    ["session.active.state.get"] = function(_, callback)
       callback({ session = state.session, capability = state.capability })
     end,
-    ["session.configure"] = function(request_specification, callback)
+    ["session.active.configure"] = function(request_specification, callback)
       transition[#transition + 1] = { params = request_specification.params or {}, callback = callback }
     end,
   })
@@ -983,7 +983,7 @@ T["effort_selection"] = function()
     eq((header:find("󱐋", 1, true) ~= nil), (tier == "ultrafast"))
     assert(not header:find("unverified", 1, true) and not header:find("unsupported", 1, true), header)
   end
-  -- Settings changes go straight to the host through `session.configure`. An idle change shows its
+  -- Settings changes go straight to the host through `session.active.configure`. An idle change shows its
   -- value at once, without the waiting marker, while the host validates and applies it.
   dofile("nvim/lua/forge/tests/support/activity.lua").set_busy(state, false)
   state.session.model, state.session.resolved_model, state.session.effort = "test", "test", "medium"
@@ -1144,7 +1144,7 @@ T["task_command_clears_composer_before_reply"] = function()
   buffer.set(state.composer_buf, { "/goal Finish the port" })
   controller.submit()
   local accepted = requests[#requests]
-  eq(accepted.spec.method, "session.goal.set")
+  eq(accepted.spec.method, "session.active.goal.set")
   eq(buffer.text(state.composer_buf), "")
   accepted.callback({ state = "accepted" })
   eq(buffer.text(state.composer_buf), "")
@@ -1179,8 +1179,8 @@ T["task_slash_commands_deliver_typed_payloads_and_restore_authored_text"] = func
 
   local path = "C:/task-notes.txt"
   for _, start in ipairs({
-    { "/plan   Review this\nKeep its details", "session.command.apply", "plan", "Review this\nKeep its details" },
-    { "/goal Finish this", "session.goal.set", nil, "Finish this" },
+    { "/plan   Review this\nKeep its details", "session.active.command.apply", "plan", "Review this\nKeep its details" },
+    { "/goal Finish this", "session.active.goal.set", nil, "Finish this" },
   }) do
     buffer.set(state.composer_buf, start[1])
     attachment.restore(state.composer_buf, { path })
@@ -1199,7 +1199,7 @@ T["task_slash_commands_deliver_typed_payloads_and_restore_authored_text"] = func
   local draft = attachment.capture(state.composer_buf)
   controller.queue_submit()
   local resume = requests[3]
-  eq(resume.spec.method, "session.goal.resume")
+  eq(resume.spec.method, "session.active.goal.resume")
   eq(resume.spec.params, { message = "Review the existing work", operation_id = resume.spec.params.operation_id })
   resume.callback(nil, "The task is already active")
   eq(attachment.capture(state.composer_buf), draft)
@@ -1221,7 +1221,7 @@ T["committed_task_change_keeps_the_composer_empty_after_dispatch_failure"] = fun
   buffer.set(state.composer_buf, { "/plan Port the renderer" })
   controller.submit()
   local committed = requests[#requests]
-  eq(committed.spec.method, "session.command.apply")
+  eq(committed.spec.method, "session.active.command.apply")
   committed.callback(nil, "the task changed but its work could not be dispatched",
     { code = "task_change_committed_dispatch_failed" })
   eq(buffer.text(state.composer_buf), "")
@@ -1327,7 +1327,7 @@ T["mode_restart"] = function()
   for _, acknowledged_first in ipairs({ true, false }) do
     reset()
     controller.task_transition({ action = "permission", change = { kind = "enable_yolo" } })
-    local change = last("session.command.apply")
+    local change = last("session.active.command.apply")
     assert(change.spec.params.action == "permission" and change.spec.params.change.kind == "enable_yolo" and not change.spec.params.target)
     if acknowledged_first then change.callback({ state = "accepted", revision = 1 }) end
     assert(configured(2, "yolo"))
@@ -1335,10 +1335,10 @@ T["mode_restart"] = function()
     assert(activity.busy(state) and state.session.approval_mode == "yolo",
       "configuration acknowledgement regressed the active exchange or committed settings")
     controller.cancel_turn()
-    local cancellation = last("session.turn.cancel")
+    local cancellation = last("session.active.turn.cancel")
     assert(cancellation.spec.params.restore_prompt_if_no_output)
     controller.cancel_turn()
-    local latest_cancellation = last("session.turn.cancel")
+    local latest_cancellation = last("session.active.turn.cancel")
     eq(latest_cancellation, cancellation)
     cancellation.callback({ cancel_requested = true })
     assert(not state.stop_request_id and activity.busy(state), "cancellation reply manufactured idle activity")
@@ -1348,30 +1348,30 @@ T["mode_restart"] = function()
   reset()
   local input_state = require("forge.views.harness.input_state")
   input_state.attach(state, function() end)
-  last("session.input.get").callback({ revision = 10, control_revision = 4, suspended = false, messages = {} })
+  last("session.active.input.get").callback({ revision = 10, control_revision = 4, suspended = false, messages = {} })
   requests = mock_client.record()
   controller.cancel_turn()
-  local first_cancel = last("session.turn.cancel")
+  local first_cancel = last("session.active.turn.cancel")
   assert(state.input.control_revision == 4 and not state.input.suspended,
     "cancellation predicted authoritative input state")
   input_state.submit(state, "immediate follow-up", {}, "auto")
-  local first_submit = last("session.input.apply")
+  local first_submit = last("session.active.input.apply")
   assert(first_submit.spec.params.after_control == first_cancel.spec.params.operation_id and first_submit.spec.params.control_revision == 4,
     "immediate submit omitted its pending cancellation or predicted a control revision")
   controller.cancel_turn()
   eq(#requests, 2)
   first_cancel.callback({ cancel_requested = true })
   input_state.submit(state, "latest follow-up", {}, "auto")
-  local second_submit = last("session.input.apply")
+  local second_submit = last("session.active.input.apply")
   assert(second_submit.spec.params.after_control == first_cancel.spec.params.operation_id
     and second_submit.spec.params.control_revision == 4, "submit lost its cancellation correlation")
   assert(#requests == 3 and #failures == 0, "cancellation submission introduced polling or errors")
   state.input = nil
   reset()
   controller.task_transition({ action = "permission", change = { kind = "set_approval", mode = "ask" } })
-  local previous = last("session.command.apply")
+  local previous = last("session.active.command.apply")
   controller.task_transition({ action = "permission", change = { kind = "set_approval", mode = "ask" } })
-  local latest = last("session.command.apply")
+  local latest = last("session.active.command.apply")
   assert(previous.spec.params.operation_id ~= latest.spec.params.operation_id)
   assert(configured(3, "deny"))
   previous.callback({ state = "completed" })
@@ -1386,7 +1386,7 @@ T["mode_restart"] = function()
     vim.api.nvim_set_current_buf(composer)
     require("forge.shared.keymaps").setup_view_keymaps(composer, "harness", controller.composer_command_set())
     keymap.invoke("<S-Tab>", { mode = mode })
-    eq(last("session.command.apply").spec.params.change.kind, "toggle_write_enabled")
+    eq(last("session.active.command.apply").spec.params.change.kind, "toggle_write_enabled")
     assert(state.session.approval_mode == "ask", "Shift-Tab changed unconfirmed approval state")
     vim.api.nvim_buf_delete(composer, { force = true })
   end
@@ -1405,7 +1405,7 @@ T["indexed_admission_keeps_the_authored_draft_in_one_prompt"] = function()
   local input = require("forge.views.harness.input_state")
   local attachment = require("forge.views.harness.attachment")
   local requests = mock_client.respond({
-    ["session.input.get"] = { revision = 0, control_revision = 0, suspended = false, messages = {} },
+    ["session.active.input.get"] = { revision = 0, control_revision = 0, suspended = false, messages = {} },
   }, { unknown = "record" })
   stub(controller, "render", function() end)
   stub(controller, "refresh_winbar", function() end)
@@ -1442,7 +1442,7 @@ T["indexed_admission_keeps_the_authored_draft_in_one_prompt"] = function()
   controller.steer_submit()
   eq(requests[4].spec.params.action.message.text, "Steer")
   eq(vim.tbl_map(function(request) return request.spec.method end, requests), {
-    "session.input.get", "session.input.apply", "session.input.apply", "session.input.apply",
+    "session.active.input.get", "session.active.input.apply", "session.active.input.apply", "session.active.input.apply",
   })
   require("forge.views.harness.prompt_history").previous()
   eq(#requests, 4)
@@ -1607,8 +1607,8 @@ T["model_command_resolves_display_names_and_refuses_unknown_names_before_sending
   controller.submit()
   local configured = {}
   for _, request in ipairs(requests) do configured[#configured + 1] = { request.spec.method, request.spec.params } end
-  eq(configured, { { "session.configure", { model = "haiku" } },
-    { "session.configure", { model = "haiku", effort = "high" } } })
+  eq(configured, { { "session.active.configure", { model = "haiku" } },
+    { "session.active.configure", { model = "haiku", effort = "high" } } })
   eq(#error_list, 3)
 end
 
@@ -1729,7 +1729,7 @@ T["queue_clear_discards_waiting_and_failed_follow_ups"] = function()
   eq(#requests, 3)
   for index, id in ipairs({ "queued", "failed" }) do
     local spec = requests[index + 1].spec
-    eq(spec.method, "session.input.apply")
+    eq(spec.method, "session.active.input.apply")
     eq(spec.params.action, { kind = "remove", id = id, revision = index })
     eq(spec.params.control_revision, 4)
   end
@@ -1809,16 +1809,16 @@ T["submit_and_stop_cross_the_paste_boundary_in_keypress_order"] = function()
   local command_set = controller.command_set()
   local function press(name) view_command_set.action(command_set, name).run({}) end
   local function submissions()
-    return vim.tbl_filter(function(request) return request.spec.method == "session.input.apply" end, requests)
+    return vim.tbl_filter(function(request) return request.spec.method == "session.active.input.apply" end, requests)
   end
   buffer.set(state.composer_buf, { "typed before the interrupt" })
   press("steer")
   press("cancel")
   eq(#requests, 1)
   wait_until(function() return #requests >= 3 end, "the deferred submission and Stop were not sent")
-  eq(requests[2].spec.method, "session.input.apply")
+  eq(requests[2].spec.method, "session.active.input.apply")
   local cancellation = requests[3]
-  eq(cancellation.spec.method, "session.turn.cancel")
+  eq(cancellation.spec.method, "session.active.turn.cancel")
   local early = submissions()[1].spec.params
   eq(early.action.message.text, "typed before the interrupt")
   eq({ early.control_revision, early.after_control }, { 4, nil })
@@ -1873,7 +1873,7 @@ T["stop_prepends_restored_drafts_and_orders_their_attachment_paths"] = function(
 
   controller.cancel_turn()
   local stop = requests[#requests]
-  eq(stop.spec.method, "session.turn.cancel")
+  eq(stop.spec.method, "session.active.turn.cancel")
   buffer.set(state.composer_buf, { "typed later" })
   local current = "C:/new.txt"
   attachment.restore(state.composer_buf, { current })
@@ -1890,7 +1890,7 @@ T["stop_prepends_restored_drafts_and_orders_their_attachment_paths"] = function(
   eq(restored.text, steer .. "\n\n" .. follow_up .. "\n\n" .. "typed later")
   eq(vim.api.nvim_win_get_cursor(0), { 5, 5 })
   eq(restored.attachments, { carried, current })
-  eq(requests[3].spec.method, "session.input.apply")
+  eq(requests[3].spec.method, "session.active.input.apply")
   eq(requests[3].spec.params.control_revision, 6)
   eq(requests[3].spec.params.action, { kind = "remove", id = "stop-copy-old", revision = 1 })
   eq(requests[4].spec.params.action, { kind = "remove", id = "stop-copy-next", revision = 2 })
@@ -1905,7 +1905,7 @@ T["steering_interrupt_uses_the_current_session_without_editor_input_ids"] = func
   controller.interrupt_turn()
 
   eq(#requests, 1)
-  eq(requests[1].spec, { session_id = "interrupt", method = "session.turn.interrupt" })
+  eq(requests[1].spec, { session_id = "interrupt", method = "session.active.turn.interrupt" })
 end
 
 -- Nothing sends a paused queue's messages until it is resumed, so every frame between the stop and
@@ -2018,7 +2018,7 @@ T["session_name"] = function()
   assert(state.session.name == "Existing name" and state.session.effort == "high" and require("forge.views.harness.activity").busy(state))
   requests[1].callback({ text = "Terminal status fixes" })
   eq(state.rename_status, "Generating session name…")
-  assert(requests[2].spec.method == "session.rename" and requests[2].spec.params.expected_name == "Existing name")
+  assert(requests[2].spec.method == "session.active.rename" and requests[2].spec.params.expected_name == "Existing name")
   requests[2].callback({ name = "Terminal status fixes", model = "stale model" })
   assert(state.session.name == "Terminal status fixes" and state.session.model == "selected")
   assert(refreshes == 2 and #errors == 0 and state.rename_status == nil)
@@ -2076,7 +2076,7 @@ T["session_name"] = function()
     buffer.set(state.composer_buf, { command .. " Explicit title" })
     controller.submit()
     eq(#requests, count + 2)
-    eq(requests[#requests].spec.method, "session.rename")
+    eq(requests[#requests].spec.method, "session.active.rename")
     eq(requests[#requests].spec.params.name, "Explicit title")
     eq(buffer.line(state.composer_buf, 1), "")
   end
@@ -2155,7 +2155,7 @@ T["submit_steering"] = function()
   controller.cancel_turn()
   local transition_count = #transitions
   local cancellation = controls[#controls]
-  assert(cancellation.request.method == "session.turn.cancel"
+  assert(cancellation.request.method == "session.active.turn.cancel"
     and cancellation.request.params.restore_prompt_if_no_output == true)
   assert(buffer.line(state.composer_buf, 1) == "Keep my unsent draft" and #host.requests == before
     and vim.deep_equal(state.queue, retained))
@@ -2186,19 +2186,19 @@ T["undo_requires_native_conversation_rewind"] = function()
   local methods = {}
   client.request = function(request_specification, callback)
     methods[#methods + 1] = request_specification.method
-    if request_specification.method == "session.exchange.recovery" then callback(vim.NIL, nil) end
+    if request_specification.method == "session.active.exchange.recovery" then callback(vim.NIL, nil) end
   end
   -- A provider without native rewind gets a notice and no rollback request.
   state.capability = { native_conversation_rewind = false }
   controller.open_undo_picker()
-  eq(methods, { "session.exchange.recovery" })
+  eq(methods, { "session.active.exchange.recovery" })
   eq(#warnings, 1)
   assert(warnings[1]:find("unsupported", 1, true), warnings[1])
   -- A rewinding provider proceeds to the interaction list.
   methods, warnings = {}, {}
   state.capability = { native_conversation_rewind = true }
   controller.open_undo_picker()
-  eq(methods, { "session.exchange.recovery", "session.exchange.list" })
+  eq(methods, { "session.active.exchange.recovery", "session.exchange.list" })
   eq(warnings, {})
 end
 
@@ -2214,7 +2214,7 @@ T["background_picker_reconciles_status_with_the_inventory_it_lists"] = function(
   picker.open = function(options) opened[#opened + 1] = options.page_list[1] end
   MiniTest.finally(function() picker.open = open end)
   local inventory = { supported = true, terminal = {} }
-  mock_client.respond({ ["session.document"] = inventory })
+  mock_client.respond({ ["session.active.document"] = inventory })
   controller.open_background_picker()
   -- The status count follows the same read the picker lists, rather than an earlier push.
   eq(adopted, { inventory })
@@ -2240,7 +2240,7 @@ T["state_sync_retry"] = function()
   stub(vim, "defer_fn", function(callback, delay) timers[#timers + 1] = { callback = callback, delay = delay } end)
   state.session = { id = "retried" }
   local function reads()
-    return vim.tbl_filter(function(request) return request.spec.method == "session.state.get" end, requests)
+    return vim.tbl_filter(function(request) return request.spec.method == "session.active.state.get" end, requests)
   end
   controller.synchronize_state()
   for attempt, delay in ipairs({ 1000, 2000, 4000 }) do
@@ -2379,11 +2379,11 @@ T["document_change_does_not_invalidate_reads"] = function()
   controller.attach()
   controller.synchronize_state()
   local read = requests[#requests]
-  eq(read.spec.method, "session.state.get")
+  eq(read.spec.method, "session.active.state.get")
   receive("document_changed", { session_id = "streaming", revision = 3 }, "streaming")
   eq(state.timeline_revision, 3)
   local function state_reads()
-    return #vim.tbl_filter(function(request) return request.spec.method == "session.state.get" end, requests)
+    return #vim.tbl_filter(function(request) return request.spec.method == "session.active.state.get" end, requests)
   end
   local count = state_reads()
   read.callback({ session = state.session, runtime_epoch = "current-epoch", timeline_revision = 3 })
@@ -2744,7 +2744,7 @@ T["rollback_respects_newer_composer_text"] = function()
   require("forge.infra.notifications").warn = function(message) warnings[#warnings + 1] = message end
   local interaction = { id = "exchange", ordinal = 1, state = "complete", disposition = "current", prompt = "Original prompt" }
   client.request = function(request_specification, callback)
-    if request_specification.method == "session.exchange.recovery" then callback(vim.NIL)
+    if request_specification.method == "session.active.exchange.recovery" then callback(vim.NIL)
     elseif request_specification.method == "session.exchange.list" then callback({ interaction }) end
   end
   local specs = {}
@@ -2795,7 +2795,7 @@ local function undo_scene(interaction, busy, earlier_exchanges)
     if history then scene.history[#scene.history + 1] = chunks[1][1] end
   end)
   client.request = function(request_specification, callback)
-    if request_specification.method == "session.exchange.recovery" then callback(vim.NIL)
+    if request_specification.method == "session.active.exchange.recovery" then callback(vim.NIL)
     elseif request_specification.method == "session.exchange.list" then
       local exchanges = vim.list_extend({}, earlier_exchanges or {})
       exchanges[#exchanges + 1] = interaction
@@ -2838,9 +2838,9 @@ T["fork_at_selects_a_turn_and_previews_its_exchange"] = function()
   local child
   stub(require("forge.views.harness.session_navigation"), "open_fork", function(result) child = result.session.id end)
   stub(require("forge.client"), "request", function(spec, callback)
-    if spec.method == "session.prompt.history.record" then return end
+    if spec.method == "session.active.prompt.history.record" then return end
     requests[#requests + 1] = spec
-    if spec.method == "session.exchange.list" then
+    if spec.method == "session.fork.turn.list" then
       callback({
         { id = "first", ordinal = 1, turn_id = "turn-1", turn_ordinal = 1, prompt = "First", elapsed_ms = 2000 },
         { id = "first", ordinal = 1, turn_id = "turn-2", turn_ordinal = 2, prompt = "First" },
@@ -2854,8 +2854,9 @@ T["fork_at_selects_a_turn_and_previews_its_exchange"] = function()
 
   buffer.set(state.composer_buf, { "/fork-at" })
   controller.submit()
-  eq(requests[1] and requests[1].method, "session.exchange.list")
-  eq(requests[1].params, { picker = "fork" })
+  eq(requests[1] and requests[1].method, "session.fork.turn.list")
+  eq(requests[1].session_id, "source")
+  eq(requests[1].params, {})
   eq(#specs, 1)
   local spec = specs[1]
   local page = spec.page_list[1]
@@ -2918,7 +2919,7 @@ T["refused_undo_keeps_its_text_in_the_composer"] = function()
   picker.open = function(spec) opened[#opened + 1] = spec end
   local recovery_failure = "This operation requires a settled session"
   client.request = function(request_specification, callback)
-    if request_specification.method == "session.exchange.recovery" then callback(nil, recovery_failure)
+    if request_specification.method == "session.active.exchange.recovery" then callback(nil, recovery_failure)
     elseif request_specification.method == "session.exchange.list" then
       callback({ { id = "exchange", ordinal = 1, state = "complete", disposition = "current", prompt = "Earlier" } })
     end
@@ -2974,7 +2975,7 @@ T["restore_preview_cancel_says_the_running_turn_already_stopped"] = function()
   local scene = undo_scene(interaction, true,
     { { id = "retained", ordinal = 1, state = "complete", disposition = "current", prompt = "Kept prompt" } })
   require("forge.client").request = function(request_specification, callback)
-    if request_specification.method == "session.exchange.rollback.prepare" then
+    if request_specification.method == "session.active.exchange.rollback.prepare" then
       eq(request_specification.params, { exchange_id = "exchange", latest_exchange_id = "exchange" })
       callback({ preview_id = "preview", files = 2, warning_count = 0, warnings = {} })
     end
@@ -2996,7 +2997,7 @@ T["restore_preview_names_one_file_in_the_singular"] = function()
     prompt = "Prompt", checkpoint_before = "checkpoint" }
   local scene = undo_scene(interaction, false)
   require("forge.client").request = function(request_specification, callback)
-    if request_specification.method == "session.exchange.rollback.prepare" then
+    if request_specification.method == "session.active.exchange.rollback.prepare" then
       callback({ preview_id = "preview", files = 1, warning_count = 0, warnings = {} })
     end
   end
@@ -3067,7 +3068,7 @@ T["undo_refuses_while_the_host_reports_a_restore_applying"] = function()
   picker.open = function(spec) opened[#opened + 1] = spec end
   client.request = function(request_specification, callback)
     methods[#methods + 1] = request_specification.method
-    if request_specification.method == "session.exchange.recovery" then
+    if request_specification.method == "session.active.exchange.recovery" then
       callback({ pending = false, applying = true, applied = 0, files = 1 })
     end
   end
@@ -3075,7 +3076,7 @@ T["undo_refuses_while_the_host_reports_a_restore_applying"] = function()
   state.capability = { native_conversation_rewind = true }
   local refused = 0
   controller.open_undo_picker(function() refused = refused + 1 end)
-  eq(methods, { "session.exchange.recovery" })
+  eq(methods, { "session.active.exchange.recovery" })
   eq(#opened, 0)
   eq(refused, 1)
   eq(warnings, { "A rollback is already in progress" })
@@ -3225,10 +3226,10 @@ T["clarification_settles_on_failed_read"] = function()
   host.ask({ question_id = "scope", text = "What does scope cover?" })
   assert(state.question_clarification, "the clarification did not suppress the question")
   local submit = requests[#requests]
-  eq(submit.spec.method, "session.input.apply")
+  eq(submit.spec.method, "session.active.input.apply")
   submit.callback({ operation_id = submit.spec.params.id, revision = 1, suspended = false, upsert = {}, removed = {} })
   local read = requests[#requests]
-  eq(read.spec.method, "session.state.get")
+  eq(read.spec.method, "session.active.state.get")
   read.callback(nil, "host stopped")
   eq(state.question_clarification, nil)
 end
@@ -3368,7 +3369,7 @@ T["document_change_awaiting_an_unheld_question_reads_state"] = function()
   local count = #requests
   receive("document_changed", { session_id = "reviewing", revision = 7, status = { kind = "awaiting_input" } }, "reviewing")
   eq(#requests, count + 1)
-  eq(requests[#requests].spec.method, "session.state.get")
+  eq(requests[#requests].spec.method, "session.active.state.get")
 end
 
 T["artifacts_command_browses_previous_plans_while_review_is_pending"] = function()
@@ -3601,7 +3602,7 @@ T["closing_a_plan_acceptance_question_leaves_it_reopenable"] = function()
   keymap.invoke("<Esc>", { buffer = picker._state_for_test().buf })
   assert(not picker.is_open(), "Esc left the question popup open")
   for _, request in ipairs(requests) do
-    assert(request.spec.method ~= "session.turn.cancel", "closing the picker interrupted the turn")
+    assert(request.spec.method ~= "session.active.turn.cancel", "closing the picker interrupted the turn")
   end
   assert(state.active_elicitation and state.active_elicitation.elicitation, "closing the picker discarded the pending question")
   vim.api.nvim_set_current_win(state.composer_win)
@@ -3611,12 +3612,12 @@ T["closing_a_plan_acceptance_question_leaves_it_reopenable"] = function()
   keymap.invoke("<Down>", { buffer = picker_buf })
   keymap.invoke("<CR>", { buffer = picker_buf })
   local answer = requests[#requests]
-  eq(answer.spec.method, "session.question.answer")
+  eq(answer.spec.method, "session.active.question.answer")
   eq(answer.spec.params.response, { kind = "selected", option = "allow" })
   eq(picker.is_open(), false)
   answer.callback({ active_elicitation = pending({ { question_id = question.id, source = "user",
     response = { kind = "selected", option = "allow" } } }) })
-  eq(requests[#requests].spec.method, "session.question.continue")
+  eq(requests[#requests].spec.method, "session.active.question.continue")
   notices:assert_none()
   state.active_elicitation = nil
   eq(controller.holds_question(state), false)

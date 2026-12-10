@@ -4010,7 +4010,7 @@ mod tests {
             revision: snapshot.revision,
             view: ViewId("view".into()),
             sequence: InputSequence(1),
-            action: "session.plan.question.answer".into(),
+            action: "session.active.plan.question.answer".into(),
             block: snapshot.block[0].id.clone(),
             position: target.range.start,
             target: Some(target.id),

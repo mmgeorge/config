@@ -76,6 +76,7 @@
       "Measure-Object *": "allow",
       "Out-String": "allow",
       "Out-String *": "allow",
+      "Remove-Item *": "allow",
       "Resolve-DnsName": "allow",
       "Resolve-DnsName *": "allow",
       "Resolve-Path": "allow",

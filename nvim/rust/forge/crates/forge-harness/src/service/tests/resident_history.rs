@@ -424,7 +424,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
             Some(fixture.session.clone()),
             forge_protocol::message::Request {
                 id: 2,
-                method: "session.command.apply".into(),
+                method: "session.active.command.apply".into(),
                 params: json!({"operation_id":"resume-resident-goal","action":"resume"}),
             },
             &fixture.sink,
@@ -471,7 +471,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
                 Some(fixture.session.clone()),
                 forge_protocol::message::Request {
                     id: 3,
-                    method: "session.input.apply".into(),
+                    method: "session.active.input.apply".into(),
                     params: json!({"id":"queued-input", "control_revision":control_revision,
                         "action":{"kind":"submit","message":{
                             "id":"queued-input","text":"Keep this queued draft","intent":"queue","attachments":[]}}}),

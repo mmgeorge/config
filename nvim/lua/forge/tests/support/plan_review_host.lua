@@ -1,13 +1,13 @@
 -- A mock plan host for PlanReview cases that need review state without the real Forge host. It
 -- answers `forge.client` for the rest of the current case: `plan_open` presents the plan lines and
 -- every annotation saved so far with its answer, `plan_save_annotations` stores the annotations,
--- each `session.plan.question.answer` request waits in `answers` until the case completes it, and
+-- each `session.active.plan.question.answer` request waits in `answers` until the case completes it, and
 -- each `plan_action` visibility toggle waits in `actions` until `complete_action` answers it the way
 -- the real host does: an input captured at an older document revision is rejected, and an
 -- accepted toggle returns a patch that advances the revision. A `rename_entity` action answers at
 -- once with `options.rename`, the host's rename proposal and its preview. Each review decision and
--- each review edit (`session.plan.accept`, `session.plan.changes.request`, `session.plan.cancel`,
--- `session.plan.check.update`, `session.plan.entity.rename`) waits in `requests` until the case
+-- each review edit (`session.active.plan.accept`, `session.active.plan.changes.request`, `session.active.plan.cancel`,
+-- `session.active.plan.check.update`, `session.active.plan.entity.rename`) waits in `requests` until the case
 -- answers its callback.
 --
 --   local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
@@ -77,7 +77,7 @@ function plan_review_host.start(options)
   end
 
   local handler = {
-    ["session.plan.freshness"] = options.freshness or { paths = {} },
+    ["session.active.plan.freshness"] = options.freshness or { paths = {} },
     ["markdown.preview"] = function(spec, callback)
       local params = spec.params
       local lines, metadata
@@ -86,7 +86,7 @@ function plan_review_host.start(options)
         text = lines or vim.split(params.source, "\n", { plain = true }), metadata = metadata or {},
       } })
     end,
-    ["session.document"] = function(spec, callback)
+    ["session.active.document"] = function(spec, callback)
       local params = spec.params or {}
       if params.operation == "plan_open" then
         host.revision = 0
@@ -121,14 +121,14 @@ function plan_review_host.start(options)
       host.saves = host.saves + 1
       callback({ saved = true })
     end,
-    ["session.plan.question.answer"] = function(spec, callback, progress)
+    ["session.active.plan.question.answer"] = function(spec, callback, progress)
       local question_id = spec.params.question_ids[1]
       host.answers[#host.answers + 1] = { question_id = question_id, callback = callback, progress = progress }
       if progress then progress({ question_id = question_id, model = state.session.model, effort = state.session.effort }) end
     end,
   }
-  for _, method in ipairs({ "session.plan.accept", "session.plan.changes.request", "session.plan.cancel",
-    "session.plan.check.update", "session.plan.entity.rename" }) do
+  for _, method in ipairs({ "session.active.plan.accept", "session.active.plan.changes.request", "session.active.plan.cancel",
+    "session.active.plan.check.update", "session.active.plan.entity.rename" }) do
     handler[method] = function(spec, callback)
       host.requests[#host.requests + 1] = { method = method, params = spec.params, callback = callback }
     end
@@ -202,7 +202,7 @@ function plan_review_host.start(options)
   function host.complete_request(index, failure)
     local pending = assert(host.requests[index], "no plan request " .. index)
     if failure then pending.callback(nil, failure) return end
-    if pending.method == "session.plan.check.update" or pending.method == "session.plan.entity.rename" then
+    if pending.method == "session.active.plan.check.update" or pending.method == "session.active.plan.entity.rename" then
       pending.callback({ plan = host.edit(), review = presentation(pending.params.review.document) })
       return
     end

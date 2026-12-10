@@ -40,8 +40,6 @@ pub struct InitializeRequest {
     pub new_session_name: Option<String>,
     #[serde(default = "default_goal_max_turns")]
     pub goal_max_turns: u32,
-    #[serde(default)]
-    pub lease_conflict_action: Option<String>,
 }
 ```
 
@@ -909,7 +907,7 @@ pub struct Capability {
 
 Source: [capability.rs](../../../rust/forge/crates/forge-provider-api/src/capability.rs).
 
-The manifest carries provider facts only. `session.provider.capabilities.get` returns the Harness-composed `CapabilityMenu` below rather than this record.
+The manifest carries provider facts only. `session.active.provider.capabilities.get` returns the Harness-composed `CapabilityMenu` below rather than this record.
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1766,7 +1764,6 @@ pub struct PresentationOpen {
     pub syntax_pending: bool,
     pub transcript: BufferSnapshot,
     pub startup_timing: std::collections::BTreeMap<&'static str, f64>,
-    pub history_has_older: Option<bool>,
 }
 ```
 
@@ -1782,11 +1779,10 @@ pub struct PresentationSync {
     pub syntax_pending: bool,
     pub patch: Vec<BufferPatch>,
     pub snapshot: Option<BufferSnapshot>,
-    pub history_has_older: Option<bool>,
 }
 ```
 
-The summary-backed indexed transcript includes all collapsed local history in its opening result. `history_has_older` remains available for compatibility with older clients. The indexed service reports no older page, and `history_older` uses the normal synchronization response.
+The opening result includes all collapsed local history. Sync catches up from the applied revision.
 
 ## OutputDelivery
 

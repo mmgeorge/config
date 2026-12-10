@@ -17,6 +17,8 @@ use crate::{
 
 use super::{
     admission::{read_id, row_id},
+    session::record::ForkState,
+    state_code::StateCode,
     turn::{TurnOwner, addressed_owner},
 };
 
@@ -61,7 +63,8 @@ impl SqliteStore {
                      WHERE child.session_type = 4
                  ), owners(id, profile, provider, native_id, forked) AS (
                      SELECT session.id, subagent.profile, provider, provider_thread_id,
-                            fork.source_turn_id IS NOT NULL OR coalesce(subagent.forked, 0)
+                            fork.source_turn_id IS NOT NULL
+                                OR coalesce(fork.state = ?3, 0) OR coalesce(subagent.forked, 0)
                      FROM member JOIN session USING (id)
                      LEFT JOIN subagent ON subagent.session_id = session.id
                      LEFT JOIN fork ON fork.session_id = session.id
@@ -75,7 +78,11 @@ impl SqliteStore {
                  WHERE turn.started_at_ms IS NOT NULL OR turn.usage_breakdown_json IS NOT NULL
                  ORDER BY exchange.id, turn.id",
             )?;
-            let mut rows = statement.query(params![root, include_model])?;
+            let mut rows = statement.query(params![
+                root,
+                include_model,
+                StateCode(ForkState::ReadyCopied)
+            ])?;
             while let Some(row) = rows.next()? {
                 let breakdown: Option<String> = row.get(6)?;
                 add(UsageTurn {

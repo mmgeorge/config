@@ -20,11 +20,11 @@ impl ConfigurationRoute {
     /// Decode external method spelling without exposing it to the owner.
     fn decode(request: &Request) -> Option<Self> {
         match request.method.as_str() {
-            "session.check.override" => Some(Self::CheckOverrides),
-            "session.check.editing.set" => Some(Self::CheckEditing),
-            "session.tui_test.toggle" => Some(Self::TuiTest),
-            "session.input.timeout.configure" => Some(Self::InputTimeouts),
-            "session.configure"
+            "session.active.check.override" => Some(Self::CheckOverrides),
+            "session.active.check.editing.set" => Some(Self::CheckEditing),
+            "session.active.tui_test.toggle" => Some(Self::TuiTest),
+            "session.active.input.timeout.configure" => Some(Self::InputTimeouts),
+            "session.active.configure"
                 if request.params.as_object().is_some_and(|fields| {
                     fields
                         .keys()

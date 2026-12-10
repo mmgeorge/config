@@ -932,7 +932,6 @@ async fn durable_operation_receipts_prevent_duplicate_child_tasks_before_and_aft
         session_id: Some(session_id),
         new_session_name: None,
         goal_max_turns: 20,
-        lease_conflict_action: None,
     })?;
     let replayed = recovered
         .start_agent(json!({"profile":"worker","text":"FIRST","operation_id":"spawn-receipt"}))
@@ -1389,7 +1388,7 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
     let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
         forge_protocol::message::Request {
             id: 9,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"Inspect the sources"}),
         },
         sink,
@@ -1553,7 +1552,6 @@ async fn resumed_parent_can_reuse_a_stopped_child() -> Result<()> {
         session_id: Some(session),
         new_session_name: None,
         goal_max_turns: 20,
-        lease_conflict_action: None,
     })?;
     run_resumed_child_assignment(&mut reopened, &first, &queued, 2).await
 }

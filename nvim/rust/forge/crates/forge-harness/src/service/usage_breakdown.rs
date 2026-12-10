@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use forge_protocol::message::{Request, Response};
 use forge_protocol::outbound::MessageSender;
 use forge_provider_api::ProviderSessionId;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::SessionController;
 use crate::session::SessionStore;
-use crate::storage::{HistoryReader, ReportedTokenAmount, TokenAmount};
+use crate::storage::{HistoryReader, ReportedTokenAmount, SqliteStore, TokenAmount};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,8 +241,27 @@ impl Breakdown {
     }
 }
 
-/// Read one breakdown without entering the prompt queue or opening child conversations.
-pub(super) async fn respond(
+/// Read committed token breakdowns without accessing the live provider binding.
+pub(super) async fn respond_saved(
+    data_root: std::path::PathBuf,
+    session_id: String,
+    request: Request,
+    sink: &MessageSender,
+) -> Result<()> {
+    let Query { view } = crate::codec::from_value(request.params)?;
+    let report = tokio::task::spawn_blocking(move || {
+        let history = HistoryReader::current(&data_root)?;
+        let usage = read_usage(&history, &session_id, view)?;
+        Ok::<_, anyhow::Error>(usage.report(view, Vec::new()))
+    })
+    .await??;
+    sink.send_response(Response::success(request.id, report)?)
+        .await?;
+    Ok(())
+}
+
+/// Read native billing and attribute it alongside committed token counts for the same view.
+pub(super) async fn respond_billing(
     controller: &SessionController,
     session_id: String,
     request: Request,
@@ -251,39 +270,26 @@ pub(super) async fn respond(
     let Query { view } = crate::codec::from_value(request.params)?;
     let provider = controller.provider_handle();
     let catalog = controller.catalog_request.read().await.clone();
+    let binding = provider.query_context(&catalog).await?;
     let data_root = controller.data_root.clone();
     let mut usage = tokio::task::spawn_blocking(move || -> Result<Breakdown> {
         let history = HistoryReader::current(&data_root)?;
-        let mut usage = Breakdown::default();
-        history.usage_turns(&session_id, matches!(view, View::Model), |turn| {
-            usage
-                .owners
-                .entry(turn.session_id.to_owned())
-                .or_insert_with(|| Owner {
-                    profile: turn.profile.clone(),
-                    copilot: turn.provider == "copilot",
-                    native_id: turn.native_id,
-                    forked: turn.forked,
-                    models: BTreeSet::new(),
-                    has_turns: true,
+        history.read_snapshot(|| {
+            let mut usage = read_usage(&history, &session_id, view)?;
+            if let Entry::Vacant(owner) = usage.owners.entry(session_id) {
+                let session = history
+                    .load_session(owner.key())?
+                    .context("usage session is missing")?;
+                let forked = history.event_session_inherited_history(owner.key())?;
+                owner.insert(Owner {
+                    copilot: session.provider == "copilot",
+                    forked,
+                    native_id: session.provider_session_id,
+                    ..Owner::default()
                 });
-            usage.add_tokens(
-                turn.session_id,
-                turn.profile.as_deref(),
-                turn.model.as_deref(),
-                turn.breakdown,
-            );
-            Ok(())
-        })?;
-        if let Entry::Vacant(owner) = usage.owners.entry(session_id)
-            && let Some(session) = history.load_session(owner.key())?
-        {
-            owner.insert(Owner {
-                copilot: session.provider == "copilot",
-                ..Owner::default()
-            });
-        }
-        Ok(usage)
+            }
+            Ok(usage)
+        })
     })
     .await??;
 
@@ -348,8 +354,11 @@ pub(super) async fn respond(
         };
         usage.add_native(view, owner, native);
     }
+    let current_catalog = controller.catalog_request.read().await.clone();
     ensure!(
-        Arc::ptr_eq(&provider, &controller.provider_handle()),
+        Arc::ptr_eq(&provider, &controller.provider_handle())
+            && catalog.provider_session_id == current_catalog.provider_session_id
+            && provider.query_context(&current_catalog).await? == binding,
         "Provider changed while reading usage"
     );
     let notices = if unavailable {
@@ -360,6 +369,31 @@ pub(super) async fn respond(
     sink.send_response(Response::success(request.id, usage.report(view, notices))?)
         .await?;
     Ok(())
+}
+
+fn read_usage(history: &SqliteStore, session_id: &str, view: View) -> Result<Breakdown> {
+    let mut usage = Breakdown::default();
+    history.usage_turns(session_id, matches!(view, View::Model), |turn| {
+        usage
+            .owners
+            .entry(turn.session_id.to_owned())
+            .or_insert_with(|| Owner {
+                profile: turn.profile.clone(),
+                copilot: turn.provider == "copilot",
+                native_id: turn.native_id,
+                forked: turn.forked,
+                models: BTreeSet::new(),
+                has_turns: true,
+            });
+        usage.add_tokens(
+            turn.session_id,
+            turn.profile.as_deref(),
+            turn.model.as_deref(),
+            turn.breakdown,
+        );
+        Ok(())
+    })?;
+    Ok(usage)
 }
 
 #[cfg(test)]

@@ -96,7 +96,7 @@ impl ReviewAnswerProgress {
             forge_protocol::message::RequestEvent {
                 request_id,
                 event:
-                    forge_protocol::contract::RequestEventName::SessionPlanQuestionAnswerProgress
+                    forge_protocol::contract::RequestEventName::SessionActivePlanQuestionAnswerProgress
                         .as_str()
                         .into(),
                 payload,

@@ -1521,6 +1521,23 @@ pub(crate) fn preview_with_intent(
     )
 }
 
+/// Project a saved section whose authored sources have already been paged.
+pub(crate) fn saved_detail(
+    entry: TranscriptEntry,
+    intent: &HashMap<String, bool>,
+) -> Result<TranscriptEntry> {
+    let quota = intent.keys().map(|id| (id.clone(), PageQuota::bytes(usize::MAX))).collect();
+    project(
+        TranscriptSource {
+            id: &entry.id,
+            block: entry.block.iter().collect(),
+        },
+        0,
+        intent,
+        &quota,
+    )
+}
+
 fn project(
     entry: TranscriptSource<'_>,
     revision: u64,

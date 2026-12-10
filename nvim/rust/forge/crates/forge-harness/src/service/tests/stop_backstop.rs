@@ -491,7 +491,7 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
                     Some(session.clone()),
                     forge_protocol::message::Request {
                         id: 3,
-                        method: "session.input.apply".into(),
+                        method: "session.active.input.apply".into(),
                         params: serde_json::json!({"id":"after-stop",
                             "control_revision":stale_control_revision,
                             "after_control":"stuck-cancel",

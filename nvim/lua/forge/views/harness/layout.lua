@@ -167,7 +167,6 @@ end
 ---@param open_mode? "current"|"tab"
 ---@return integer, integer, integer, integer, integer
 function M.open(timeline_key, open_mode)
-  local options = config.options.harness
   local placeholder_buffer
   if open_mode ~= "current" then
     vim.cmd("tabnew")
@@ -189,11 +188,21 @@ function M.open(timeline_key, open_mode)
     vim.api.nvim_buf_delete(placeholder_buffer, { force = true })
   end
   M.configure_transcript_window(transcript_win)
+  local composer_buf, composer_win = M.open_composer(transcript_win, timeline_key)
+  vim.api.nvim_set_current_win(composer_win)
+  return transcript_buf, transcript_win, composer_buf, composer_win, tabpage
+end
 
-  vim.cmd("belowright " .. tostring(options.composer_min_height) .. "split")
-  local composer_win = vim.api.nvim_get_current_win()
+---Add the composer below an existing transcript pane in its own tab.
+---@param transcript_win integer
+---@param timeline_key? string
+---@return integer composer_buf, integer composer_win
+function M.open_composer(transcript_win, timeline_key)
+  local options = config.options.harness
   local composer_buf = M.create_composer_buffer(timeline_key)
-  vim.api.nvim_win_set_buf(composer_win, composer_buf)
+  local composer_win = vim.api.nvim_open_win(composer_buf, false, {
+    split = "below", win = transcript_win, height = options.composer_min_height,
+  })
   local composer_options = vim.wo[composer_win][0]
   composer_options.wrap = true
   composer_options.linebreak = true
@@ -203,7 +212,7 @@ function M.open(timeline_key, open_mode)
   vim.api.nvim_set_option_value("smoothscroll", true, { scope = "local", win = composer_win })
   vim.wo[composer_win].winfixheight = true
   input_gutter.apply(composer_win)
-  return transcript_buf, transcript_win, composer_buf, composer_win, tabpage
+  return composer_buf, composer_win
 end
 
 ---@param timeline_key? string

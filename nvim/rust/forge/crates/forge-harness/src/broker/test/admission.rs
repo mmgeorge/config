@@ -212,7 +212,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         let result = broker
             .dispatch(Request {
                 id: 2,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text":packet.text}),
             })
             .await;

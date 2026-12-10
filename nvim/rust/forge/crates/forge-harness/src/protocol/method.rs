@@ -3,47 +3,47 @@ use serde::Deserialize;
 /// Identifies an accepted runtime operation before session state is accessed.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 pub enum RuntimeMethod {
-    #[serde(rename = "session.command.status.get")]
+    #[serde(rename = "session.active.command.status.get")]
     SessionCommandStatusGet,
-    #[serde(rename = "session.input.apply")]
+    #[serde(rename = "session.active.input.apply")]
     SessionInputApply,
-    #[serde(rename = "session.input.get")]
+    #[serde(rename = "session.active.input.get")]
     SessionInputGet,
-    #[serde(rename = "session.input.operation.get")]
+    #[serde(rename = "session.active.input.operation.get")]
     SessionInputOperationGet,
-    #[serde(rename = "session.lsp.authorize")]
+    #[serde(rename = "session.active.lsp.authorize")]
     SessionLspAuthorize,
-    #[serde(rename = "session.lsp.respond")]
+    #[serde(rename = "session.active.lsp.respond")]
     SessionLspRespond,
-    #[serde(rename = "session.lsp.analyze")]
+    #[serde(rename = "session.active.lsp.analyze")]
     SessionLspAnalyze,
-    #[serde(rename = "session.check.list")]
+    #[serde(rename = "session.active.check.list")]
     SessionCheckList,
-    #[serde(rename = "session.check.delete")]
+    #[serde(rename = "session.active.check.delete")]
     SessionCheckDelete,
-    #[serde(rename = "session.check.ignore.set")]
+    #[serde(rename = "session.active.check.ignore.set")]
     SessionCheckIgnoreSet,
-    #[serde(rename = "session.check.editing.set")]
+    #[serde(rename = "session.active.check.editing.set")]
     SessionCheckEditingSet,
-    #[serde(rename = "session.tui_test.toggle")]
+    #[serde(rename = "session.active.tui_test.toggle")]
     SessionTuiTestToggle,
-    #[serde(rename = "session.check.override")]
+    #[serde(rename = "session.active.check.override")]
     SessionCheckOverride,
-    #[serde(rename = "session.check.complete")]
+    #[serde(rename = "session.active.check.complete")]
     SessionCheckComplete,
-    #[serde(rename = "session.check.status")]
+    #[serde(rename = "session.active.check.status")]
     SessionCheckStatus,
-    #[serde(rename = "session.task.get")]
+    #[serde(rename = "session.active.task.get")]
     SessionTaskGet,
-    #[serde(rename = "session.command.apply")]
+    #[serde(rename = "session.active.command.apply")]
     SessionCommandApply,
-    #[serde(rename = "session.command.operation.get")]
+    #[serde(rename = "session.active.command.operation.get")]
     SessionCommandOperationGet,
-    #[serde(rename = "session.health.get")]
+    #[serde(rename = "session.active.health.get")]
     SessionHealthGet,
     #[serde(rename = "session.performance.get")]
     SessionPerformanceGet,
-    #[serde(rename = "session.state.get")]
+    #[serde(rename = "session.active.state.get")]
     SessionStateGet,
     #[serde(rename = "session.list")]
     SessionList,
@@ -57,20 +57,32 @@ pub enum RuntimeMethod {
     HostTraceConfigure,
     #[serde(rename = "session.trace.clear")]
     SessionTraceClear,
-    #[serde(rename = "session.provider.model.list")]
+    #[serde(rename = "session.active.provider.model.list")]
     SessionProviderModelList,
     /// Read usage for the selected session's active provider binding.
-    #[serde(rename = "session.provider.usage.get")]
+    #[serde(rename = "session.active.provider.usage.get")]
     SessionProviderUsageGet,
     /// Read retained token expenditure for the session and its managed children.
     #[serde(rename = "session.usage.tokens.get")]
     SessionUsageTokensGet,
-    /// Read one session usage breakdown.
+    /// Read live billing for the current binding.
+    #[serde(rename = "session.active.usage.billing.get")]
+    SessionUsageBillingGet,
+    /// Read committed measurements for one session and its managed children.
     #[serde(rename = "session.usage.breakdown.get")]
     SessionUsageBreakdownGet,
-    #[serde(rename = "session.provider.mock_response")]
+    /// Read committed root transcript rows.
+    #[serde(rename = "session.transcript.get")]
+    SessionTranscriptGet,
+    /// Expand one previously addressed saved transcript target.
+    #[serde(rename = "session.transcript.detail.get")]
+    SessionTranscriptDetailGet,
+    /// Read eligible native fork turns.
+    #[serde(rename = "session.fork.turn.list")]
+    SessionForkTurnList,
+    #[serde(rename = "session.active.provider.mock_response")]
     SessionProviderMockResponse,
-    #[serde(rename = "session.provider.capabilities.get")]
+    #[serde(rename = "session.active.provider.capabilities.get")]
     SessionProviderCapabilitiesGet,
     #[serde(rename = "settings.get")]
     SettingsGet,
@@ -94,17 +106,17 @@ pub enum RuntimeMethod {
     ProviderModelPinSet,
     #[serde(rename = "provider.registry.list")]
     ProviderRegistryList,
-    #[serde(rename = "session.agent.start")]
+    #[serde(rename = "session.active.agent.start")]
     SessionAgentStart,
-    #[serde(rename = "session.agent.message.send")]
+    #[serde(rename = "session.active.agent.message.send")]
     SessionAgentMessageSend,
-    #[serde(rename = "session.agent.followup")]
+    #[serde(rename = "session.active.agent.followup")]
     SessionAgentFollowup,
-    #[serde(rename = "session.agent.interrupt")]
+    #[serde(rename = "session.active.agent.interrupt")]
     SessionAgentInterrupt,
-    #[serde(rename = "session.agent.interrupt_all")]
+    #[serde(rename = "session.active.agent.interrupt_all")]
     SessionAgentInterruptAll,
-    #[serde(rename = "session.agent.model.list")]
+    #[serde(rename = "session.active.agent.model.list")]
     SessionAgentModelList,
     #[serde(rename = "agent.profile.get")]
     AgentProfileGet,
@@ -114,31 +126,31 @@ pub enum RuntimeMethod {
     PermissionsDocumentOpen,
     #[serde(rename = "permissions.document.save")]
     PermissionsDocumentSave,
-    #[serde(rename = "session.permission.set")]
+    #[serde(rename = "session.active.permission.set")]
     SessionPermissionSet,
-    #[serde(rename = "session.prompt.submit")]
+    #[serde(rename = "session.active.prompt.submit")]
     SessionPromptSubmit,
     /// Recall one authored composer draft across sessions.
     #[serde(rename = "session.prompt.history.recall")]
     SessionPromptHistoryRecall,
-    #[serde(rename = "session.prompt.history.record")]
+    #[serde(rename = "session.active.prompt.history.record")]
     SessionPromptHistoryRecord,
-    #[serde(rename = "session.plan.accept")]
+    #[serde(rename = "session.active.plan.accept")]
     SessionPlanAccept,
     /// Inspect whether a specific working review still matches the sources it applies to.
-    #[serde(rename = "session.plan.freshness")]
+    #[serde(rename = "session.active.plan.freshness")]
     SessionPlanFreshness,
-    #[serde(rename = "session.plan.entity.rename")]
+    #[serde(rename = "session.active.plan.entity.rename")]
     SessionPlanEntityRename,
-    #[serde(rename = "session.plan.test.delete")]
+    #[serde(rename = "session.active.plan.test.delete")]
     SessionPlanTestDelete,
-    #[serde(rename = "session.plan.check.update")]
+    #[serde(rename = "session.active.plan.check.update")]
     SessionPlanCheckUpdate,
-    #[serde(rename = "session.plan.changes.request")]
+    #[serde(rename = "session.active.plan.changes.request")]
     SessionPlanChangesRequest,
-    #[serde(rename = "session.plan.question.answer")]
+    #[serde(rename = "session.active.plan.question.answer")]
     SessionPlanQuestionAnswer,
-    #[serde(rename = "session.plan.cancel")]
+    #[serde(rename = "session.active.plan.cancel")]
     SessionPlanCancel,
     #[serde(rename = "session.plan.get")]
     SessionPlanGet,
@@ -146,23 +158,23 @@ pub enum RuntimeMethod {
     SessionPlanDeclarationGet,
     #[serde(rename = "session.plan.list")]
     SessionPlanList,
-    #[serde(rename = "session.question.answer")]
+    #[serde(rename = "session.active.question.answer")]
     SessionQuestionAnswer,
-    #[serde(rename = "session.question.answer_batch")]
+    #[serde(rename = "session.active.question.answer_batch")]
     SessionQuestionAnswerBatch,
-    #[serde(rename = "session.question.skip")]
+    #[serde(rename = "session.active.question.skip")]
     SessionQuestionSkip,
-    #[serde(rename = "session.question.continue")]
+    #[serde(rename = "session.active.question.continue")]
     SessionQuestionContinue,
-    #[serde(rename = "session.input.timeout.configure")]
+    #[serde(rename = "session.active.input.timeout.configure")]
     SessionInputTimeoutConfigure,
-    #[serde(rename = "session.goal.set")]
+    #[serde(rename = "session.active.goal.set")]
     SessionGoalSet,
-    #[serde(rename = "session.goal.pause")]
+    #[serde(rename = "session.active.goal.pause")]
     SessionGoalPause,
-    #[serde(rename = "session.goal.resume")]
+    #[serde(rename = "session.active.goal.resume")]
     SessionGoalResume,
-    #[serde(rename = "session.goal.clear")]
+    #[serde(rename = "session.active.goal.clear")]
     SessionGoalClear,
     #[serde(rename = "session.exchange.list")]
     SessionExchangeList,
@@ -173,15 +185,15 @@ pub enum RuntimeMethod {
     #[serde(rename = "session.status.question.list")]
     SessionStatusQuestionList,
     /// Attach an accepted session input to a diff change.
-    #[serde(rename = "session.status.question.save")]
+    #[serde(rename = "session.active.status.question.save")]
     SessionStatusQuestionSave,
-    #[serde(rename = "session.exchange.rollback.prepare")]
+    #[serde(rename = "session.active.exchange.rollback.prepare")]
     SessionExchangeRollbackPrepare,
-    #[serde(rename = "session.exchange.rollback.apply")]
+    #[serde(rename = "session.active.exchange.rollback.apply")]
     SessionExchangeRollbackApply,
-    #[serde(rename = "session.exchange.rollback.preview")]
+    #[serde(rename = "session.active.exchange.rollback.preview")]
     SessionExchangeRollbackPreview,
-    #[serde(rename = "session.exchange.recovery")]
+    #[serde(rename = "session.active.exchange.recovery")]
     SessionExchangeRecovery,
     #[serde(rename = "session.new")]
     SessionNew,
@@ -189,41 +201,41 @@ pub enum RuntimeMethod {
     SessionPreview,
     #[serde(rename = "session.resume")]
     SessionResume,
-    #[serde(rename = "session.rename")]
+    #[serde(rename = "session.active.rename")]
     SessionRename,
-    #[serde(rename = "session.configure")]
+    #[serde(rename = "session.active.configure")]
     SessionConfigure,
-    #[serde(rename = "session.compact")]
+    #[serde(rename = "session.active.compact")]
     SessionCompact,
     #[serde(rename = "session.delete")]
     SessionDelete,
     /// Unload the selected session after collecting its active work.
-    #[serde(rename = "session.stop")]
+    #[serde(rename = "session.active.stop")]
     SessionStop,
     #[serde(rename = "session.fork")]
     SessionFork,
     #[serde(rename = "host.shutdown")]
     HostShutdown,
-    #[serde(rename = "session.turn.cancel")]
+    #[serde(rename = "session.active.turn.cancel")]
     SessionTurnCancel,
-    #[serde(rename = "session.turn.interrupt")]
+    #[serde(rename = "session.active.turn.interrupt")]
     SessionTurnInterrupt,
-    #[serde(rename = "session.turn.steer")]
+    #[serde(rename = "session.active.turn.steer")]
     SessionTurnSteer,
-    #[serde(rename = "session.approval.resolve")]
+    #[serde(rename = "session.active.approval.resolve")]
     SessionApprovalResolve,
-    #[serde(rename = "session.provider.skill.list")]
+    #[serde(rename = "session.active.provider.skill.list")]
     SessionProviderSkillList,
-    #[serde(rename = "session.provider.instructions.list")]
+    #[serde(rename = "session.active.provider.instructions.list")]
     SessionProviderInstructionsList,
-    #[serde(rename = "session.provider.instructions.set")]
+    #[serde(rename = "session.active.provider.instructions.set")]
     SessionProviderInstructionsSet,
     #[serde(rename = "settings.skill.set_enabled")]
     SettingsSkillSetEnabled,
-    #[serde(rename = "session.provider.mcp.list")]
+    #[serde(rename = "session.active.provider.mcp.list")]
     SessionProviderMcpList,
     /// Inspect an active session's context and retained observation metadata.
-    #[serde(rename = "session.provider.context.get")]
+    #[serde(rename = "session.active.provider.context.get")]
     SessionProviderContextGet,
     #[serde(rename = "settings.mcp.set_enabled")]
     SettingsMcpSetEnabled,

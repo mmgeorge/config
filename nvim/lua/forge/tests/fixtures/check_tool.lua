@@ -9,17 +9,17 @@ local M = {}
 ---@return table
 function M.start(request, arguments)
   local before = {}
-  for _, run in ipairs(request("session.check.list").history or {}) do before[run.id] = true end
-  request("session.provider.mock_response", { operation = "script", script = {
+  for _, run in ipairs(request("session.active.check.list").history or {}) do before[run.id] = true end
+  request("session.active.provider.mock_response", { operation = "script", script = {
     steps = { { kind = "tool_call", name = "check_run", arguments = arguments } },
     terminal = "completed",
   } })
-  request("session.prompt.submit", { text = "Run the selected fixture checks through check_run." })
+  request("session.active.prompt.submit", { text = "Run the selected fixture checks through check_run." })
   local run_id
   local responder = approval.responder()
   assert(vim.wait(10000, function()
     approval.answer_pending(responder)
-    for _, run in ipairs(request("session.check.list").history or {}) do
+    for _, run in ipairs(request("session.active.check.list").history or {}) do
       if not before[run.id] then run_id = run.id return true end
     end
     return false

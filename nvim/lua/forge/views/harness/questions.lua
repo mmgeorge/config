@@ -77,7 +77,7 @@ local function submit(state, question, action, attachments)
       apply_answer_reply(state, result)
     end
   end
-  client.request({ session_id = session_id, method = "session.question.answer", params = {
+  client.request({ session_id = session_id, method = "session.active.question.answer", params = {
     command = { operation_id = operation, question_id = question.id, revision = question.content.revision,
       action = action, attachments = attachments },
   } }, receive)
@@ -133,7 +133,7 @@ local function stage_answer(state, question, action, attachments)
   -- keys: those typed right after the submit key reach the window and mode it returns to. A
   -- failed save keeps the drafts, and reopening the questions shows the failure beside them.
   if picker.is_open("questions") and active_state == state then picker.close(true, "user") end
-  client.request({ session_id = session_id, method = "session.question.answer_batch", params = request }, function(result, failure)
+  client.request({ session_id = session_id, method = "session.active.question.answer_batch", params = request }, function(result, failure)
     drafts.saving = false
     if failure then drafts.failure = failure end
     if not state.session or state.session.id ~= session_id or state.question_answer_state ~= drafts then return end

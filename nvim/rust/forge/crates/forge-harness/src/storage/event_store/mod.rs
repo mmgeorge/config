@@ -32,7 +32,8 @@ mod plan;
 mod projection;
 pub use projection::IndexedPlanPatch;
 pub(crate) use projection::{
-    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
+    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, SavedTranscriptTarget,
+    render_resident_compaction,
 };
 mod prompt;
 pub(crate) mod question;

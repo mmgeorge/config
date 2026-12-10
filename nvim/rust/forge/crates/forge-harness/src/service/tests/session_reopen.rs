@@ -141,7 +141,7 @@ impl FailingSession {
                 Some(self.session.clone()),
                 Request {
                     id: request_id,
-                    method: "session.input.apply".into(),
+                    method: "session.active.input.apply".into(),
                     params: json!({"id":input_id,"control_revision":control_revision,
                         "action":{"kind":"submit","message":{
                         "id":input_id,"text":input_id,"intent":intent,"attachments":[]}}}),

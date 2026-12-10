@@ -24,7 +24,7 @@ function M.request(state, render)
   local request = { loading = true, render = render }
   state.recap = request
   render()
-  client.request({ session_id = session_id, method = "session.document", params = {
+  client.request({ session_id = session_id, method = "session.active.document", params = {
     operation = "recap", model = state.session.model or "default",
   } }, function(result, failure)
     if state.recap ~= request or not state.session or state.session.id ~= session_id

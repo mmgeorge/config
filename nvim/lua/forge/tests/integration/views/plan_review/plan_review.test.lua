@@ -46,27 +46,34 @@ local function start_directory_plan(flow_lines)
     assert(not failure, tostring(failure))
     return result
   end
-  request("session.prompt.submit", { operation_id = "planning-access", text = "/yolo" })
+  request("session.active.permission.set", { operation_id = "planning-access", change = { kind = "enable_yolo" } })
   if flow_lines then
-    request("session.provider.mock_response", { operation = "script", script = { steps = {
+    request("session.active.provider.mock_response", { operation = "script", script = { steps = {
       { kind = "barrier", id = "flow-preparation" },
     }, terminal = "completed" } })
   end
-  request("session.prompt.submit", { operation_id = "planning-draft", text = "/plan Add an isolated callable" })
+  request("session.active.command.apply", {
+    operation_id = "planning-draft", action = "plan", text = "Add an isolated callable",
+  })
   if flow_lines then
-    request("session.provider.mock_response", { operation = "wait", id = "flow-preparation" })
-    local draft_id = state.session.active_task.plan.artifact.id
+    request("session.active.provider.mock_response", { operation = "wait", id = "flow-preparation" })
+    local draft_id
+    wait_until(function()
+      local task = state.session.active_task
+      draft_id = task and task.plan and task.plan.artifact and task.plan.artifact.id
+      return draft_id
+    end, "the draft identity was not published", { errors = errors })
     local directory = vim.fn.glob(vim.fs.joinpath(started.data, "**", "plan-workspaces", state.session.id, draft_id), true, true)[1]
     assert(directory, "the plan has no authoring directory")
-    request("session.provider.mock_response", { operation = "script", script = { steps = {
+    request("session.active.provider.mock_response", { operation = "script", script = { steps = {
       { kind = "file_write", path = vim.fs.joinpath(directory, "docs", "overview.md"), text = "# Review the request\n\nReview the request flow.\n" },
       { kind = "file_write", path = vim.fs.joinpath(directory, "docs", "flows.md"), text = table.concat(flow_lines, "\n") .. "\n" },
       { kind = "tool_call", name = "plan_submit", arguments = { plan_id = draft_id } },
     }, terminal = "completed" } })
-    request("session.provider.mock_response", { operation = "release", id = "flow-preparation" })
+    request("session.active.provider.mock_response", { operation = "release", id = "flow-preparation" })
     local busy = require("forge.views.harness.activity").busy
     wait_until(function() return not busy(state) end, "the draft preparation did not finish", { errors = errors })
-    request("session.prompt.submit", { operation_id = "planning-flow", text = "Submit the draft with the flow" })
+    request("session.active.prompt.submit", { operation_id = "planning-flow", text = "Submit the draft with the flow" })
   end
   local plan
   wait_until(function()
@@ -274,7 +281,7 @@ T["directory_planning"] = function()
     { fail_reason = "moving the last expanded file scrolled to its new section" })
   MiniTest.expect.equality(comments.capture(review.buf), draft)
   MiniTest.expect.equality(vim.bo[review.buf].modified, true)
-  request("session.configure", { ask_model = { model = "mock-alternate", effort = "high", service_tier = "fast" } })
+  request("session.active.configure", { ask_model = { model = "mock-alternate", effort = "high", service_tier = "fast" } })
   local progress_label = "󱐌 mock-alternate high"
   local answer = require("forge.tests.support.mock_provider").hold(state.session.id, nil, true)
   vim.cmd("write")
@@ -359,7 +366,7 @@ end
 T["review_answer_reasoning_preview"] = function()
   local fixture = start_directory_plan()
   local request, errors = fixture.request, fixture.errors
-  request("session.configure", { ask_model = { model = "mock-alternate", effort = "high", service_tier = "fast" } })
+  request("session.active.configure", { ask_model = { model = "mock-alternate", effort = "high", service_tier = "fast" } })
   local review = fixture.open_review()
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "src/change.rs")), 0 })
   keymap.invoke("<Tab>", { buffer = review.buf })
@@ -381,7 +388,7 @@ T["review_answer_reasoning_preview"] = function()
   wait_until(function() return review.owner.reply_by_id[question] end, "the first answer did not finish", { errors = errors })
 
   -- A follow-up reuses the first answer's binding, so the mock can stream its status in steps.
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "message", content = { reasoning = "summary" }, text = "**Inspecting   the\n declaration**" },
     { kind = "barrier", id = "review-first-thought" },
     { kind = "tool_event", id = "inspect", event = { kind = "announced",
@@ -397,7 +404,7 @@ T["review_answer_reasoning_preview"] = function()
   local follow_up = ask(question_body, "Who owns the follow-up?")
   local progress_label = "󱐌 mock-alternate high"
   local function barrier(operation, id)
-    request("session.provider.mock_response", { operation = operation, id = id }, answer_session)
+    request("session.active.provider.mock_response", { operation = operation, id = id }, answer_session)
   end
   for _, stage in ipairs({
     { "review-first-thought", "Inspecting the declaration" },
@@ -558,7 +565,7 @@ T["recovery"] = function()
   client.host_get_generation = function() return generation end
   client.host_is_accepting = function() return true end
   local function hold() end
-  local pending = respond({ ["session.document"] = hold, ["session.plan.changes.request"] = hold },
+  local pending = respond({ ["session.active.document"] = hold, ["session.active.plan.changes.request"] = hold },
     { wrap_callback = encode_delivery, copy_params = true })
   local native_buffer = buffer.scratch(nil, { name = temp.file("review.md") })
   vim.api.nvim_win_set_buf(0, native_buffer)
@@ -636,7 +643,7 @@ T["recovery"] = function()
   generation = 2
   replacement.owner.annotation_saving, replacement.owner.saving = true, true
   local submitted
-  replacement.owner.submit("session.plan.changes.request", { comment = "Revision requested" }, function(result, failure)
+  replacement.owner.submit("session.active.plan.changes.request", { comment = "Revision requested" }, function(result, failure)
     assert(result and not failure, failure)
     submitted = true
   end)
@@ -649,7 +656,7 @@ T["recovery"] = function()
   local reopened = vim.deepcopy(response)
   reopened.snapshot.document = pending[5].spec.params.document
   pending[5].callback(reopened)
-  assert(#pending == 6 and pending[6].spec.method == "session.plan.changes.request")
+  assert(#pending == 6 and pending[6].spec.method == "session.active.plan.changes.request")
   local recovered_submission = pending[6].spec.params
   assert(recovered_submission.review.document == submission_owner.document)
   assert(recovered_submission.review.view == submission_owner.view.id)
@@ -733,8 +740,8 @@ T["plan_test_delete"] = function()
     opened = opened + 1
     callback(presentation(params.document))
   end
-  respond({ ["session.plan.test.delete"] = hold, ["session.plan.entity.rename"] = hold,
-    ["session.document"] = document })
+  respond({ ["session.active.plan.test.delete"] = hold, ["session.active.plan.entity.rename"] = hold,
+    ["session.active.document"] = document })
   local native = require("forge.views.plan_review.native_controller")
   local function open()
     native.open({ id = "plan", state = "awaiting_review", document_version = version,
@@ -818,7 +825,7 @@ T["plan_test_delete"] = function()
     callback("ReviewedTests")
   end
   review.command_set.action_by_id.rename_entity.run({})
-  assert(pending and pending.method == "session.plan.entity.rename" and pending.params.name == "ReviewedTests")
+  assert(pending and pending.method == "session.active.plan.entity.rename" and pending.params.name == "ReviewedTests")
   local namespace = vim.api.nvim_create_namespace("ForgePlanRename")
   local function rename_marks() return vim.api.nvim_buf_get_extmarks(review.buf, namespace, 0, -1, { details = true }) end
   assert(#rename_marks() == 1 and rename_marks()[1][4].virt_text[1][1] == "ReviewedTests",
@@ -879,7 +886,7 @@ T["walkthrough fold and thread commands share the comment target"] = function()
   client.host_is_accepting = function() return true end
   local frame, code = "plan:walkthrough:1", "plan:declaration"
   local body = "Explain setup"
-  local pending = respond({ ["session.document"] = function() end })
+  local pending = respond({ ["session.active.document"] = function() end })
   require("forge.views.plan_review.native_controller").open({ id = "plan", state = "awaiting_review",
     working_path = temp.file("walkthrough-review.md"), review_digest = "canonical" })
   local review = harness.plan_review
@@ -1094,12 +1101,12 @@ T["review_prompt_targets_ask_and_planner"] = function()
   local client = require("forge.client")
   local plan_request = client.request
   local requests = mock_client.respond({
-    ["session.document"] = plan_request,
+    ["session.active.document"] = plan_request,
     ["markdown.preview"] = plan_request,
-    ["session.plan.question.answer"] = plan_request,
-    ["session.plan.changes.request"] = plan_request,
-    ["session.provider.skill.list"] = { { name = "review", enabled = true } },
-    ["session.configure"] = function(spec, reply) reply({ ask_model = spec.params.ask_model }) end,
+    ["session.active.plan.question.answer"] = plan_request,
+    ["session.active.plan.changes.request"] = plan_request,
+    ["session.active.provider.skill.list"] = { { name = "review", enabled = true } },
+    ["session.active.configure"] = function(spec, reply) reply({ ask_model = spec.params.ask_model }) end,
   }, { unknown = "record" })
   local review = plan_host.open()
   local prompt = require("forge.shared.prompt")
@@ -1147,7 +1154,7 @@ T["review_prompt_targets_ask_and_planner"] = function()
   MiniTest.expect.equality(plan_host.requests[1].params.comment, "$review Please revise.")
   MiniTest.expect.equality(plan_host.requests[1].params.attachments, { source })
   MiniTest.expect.equality(plan_host.requests[1].params.draft_annotation[3].attachments, { source })
-  local configurations = vim.iter(requests):filter(function(request) return request.spec.method == "session.configure" end)
+  local configurations = vim.iter(requests):filter(function(request) return request.spec.method == "session.active.configure" end)
     :map(function(request) return { request.spec.session_id, request.spec.params } end):totable()
   MiniTest.expect.equality(configurations, {
     { state.session.id, { ask_model = { model = "mock-model", effort = "low" } } },
@@ -1528,12 +1535,12 @@ T["accepted_plan_completes_in_implement"] = function()
   local function complete()
     return { kind = "tool_call", name = "plan_complete", arguments = { summary = "Implemented the requested declaration." } }
   end
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     complete(),
     { kind = "barrier", id = "repair-implement" },
     complete(),
   }, terminal = "completed" } })
-  request("session.plan.accept", {
+  request("session.active.plan.accept", {
     plan_id = plan.id, digest = plan.review_digest, plan_compact = false,
   })
   local picker = require("forge.views.picker")
@@ -1542,14 +1549,14 @@ T["accepted_plan_completes_in_implement"] = function()
   local approval_picker = picker._state_for_test()
   keymap.invoke("<CR>", { buffer = approval_picker.buf })
   MiniTest.expect.equality(picker.is_open("plan_question"), false)
-  request("session.provider.mock_response", { operation = "wait", id = "repair-implement" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "repair-implement" })
   wait_until(function()
     local task = state.session.active_task
     return task and task.kind == "implement"
   end, "accepted task did not enter Implement", { errors = fixture.errors })
   vim.fn.mkdir(vim.fs.dirname(source), "p")
   vim.fn.writefile({ "pub fn requested_change() {}", "fn private_helper() {}" }, source)
-  request("session.provider.mock_response", { operation = "release", id = "repair-implement" })
+  request("session.active.provider.mock_response", { operation = "release", id = "repair-implement" })
   wait_until(function()
     return buffer.find_row(state.transcript_buf, "Plan complete")
   end, "conforming plan did not complete", { errors = fixture.errors })

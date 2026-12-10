@@ -56,7 +56,7 @@ local client = require("forge.client")
 local owner_session_id = owner.session.id
 vim.schedule(function()
   client.request({
-    method = "session.state.get",
+    method = "session.active.state.get",
     session_id = owner_session_id,
   }, function(snapshot, failure)
     if failure then
@@ -71,13 +71,13 @@ end)
 
 When the target has a registered Harness presentation, the callback runs in that presentation's context and then restores the previous active presentation. Unregistered targets still retain the explicit wire ID. The transport never substitutes the active presentation's ID.
 
-The composer uses `session.input.apply` to submit ordinary prompts and
+The composer uses `session.active.input.apply` to submit ordinary prompts and
 queued operations. A queued model change carries `action.message.config`
 with any prompt that should run under those settings. Queued compaction uses
 an action with `kind = "compact"` and its queue entry `id`. The request
 envelope carries a separate operation identity and the observed queue
 control revision. On `input_received`, the editor
-refreshes `session.document` with the usual `sync` operation. Lua retains the
+refreshes `session.active.document` with the usual `sync` operation. Lua retains the
 captured draft on intake failure and restores it when the composer is free.
 
 ### Creation and discovery
@@ -98,7 +98,7 @@ client.session_create({ name = "Investigation" }, function(snapshot, failure)
     vim.notify(failure, vim.log.levels.ERROR)
     return
   end
-  client.request({ method = "session.state.get", session_id = snapshot.session.id }, vim.print)
+  client.request({ method = "session.active.state.get", session_id = snapshot.session.id }, vim.print)
 end)
 ```
 
@@ -119,24 +119,24 @@ surface closes or changes context. A preview needs only the host connection.
 
 `generation_request` consumes `repository.generation.progress` and translates model/status events into `on_model` calls. A direct request can use its third argument to receive the same method-owned progress payload. Request progress is correlated by request ID. Session and document events use separate subscriptions below.
 
-There is no transport-wide cancel handle. Cancellation uses a documented operation such as `session.turn.cancel` or a generation operation's cancel action. Cancellation is itself asynchronous. A request that reports cancellation can still have committed effects documented by its service.
+There is no transport-wide cancel handle. Cancellation uses a documented operation such as `session.active.turn.cancel` or a generation operation's cancel action. Cancellation is itself asynchronous. A request that reports cancellation can still have committed effects documented by its service.
 
-When `session.turn.cancel` returns drafts, `restored_drafts` holds
+When `session.active.turn.cancel` returns drafts, `restored_drafts` holds
 ordered text and attachments. The matching `restored_draft_ids` hold the
 identities and revisions of the host's recovery copies. The editor prepends
 the drafts to the current composer and removes those copies through
-`session.input.apply` after the merge succeeds. An editor that disconnects
+`session.active.input.apply` after the merge succeeds. An editor that disconnects
 before the merge can still recover the saved drafts from the queue.
 When Stop interrupts active work, the owner publishes stopped activity
 immediately. The draft reply follows provider collection and any early
 conversation rewind. The opening draft comes first if Stop retracts it or
 successfully rewinds its exchange.
 
-`session.turn.interrupt` takes the session ID. Rust identifies earlier steers in command intake, queued steers, and steers waiting for a provider echo. The owner interrupts the root turn active when collection starts if any selected steers remain pending. The replacement carries steers still awaiting consumption after collection. The reply reports the command outcome. The status and timeline update through the session document publications.
+`session.active.turn.interrupt` takes the session ID. Rust identifies earlier steers in command intake, queued steers, and steers waiting for a provider echo. The owner interrupts the root turn active when collection starts if any selected steers remain pending. The replacement carries steers still awaiting consumption after collection. The reply reports the command outcome. The status and timeline update through the session document publications.
 
 ### Mutation outcomes
 
-Methods with `session_command` recovery and an explicit session ID preserve one command identity across reconciliation. The client checks `session.command.status.get` after an uncertain result. It replays only when the coordinator reports `not_admitted`. A host-generation change reports `outcome_unknown` and does not replay the command into the new host.
+Methods with `session_command` recovery and an explicit session ID preserve one command identity across reconciliation. The client checks `session.active.command.status.get` after an uncertain result. It replays only when the coordinator reports `not_admitted`. A host-generation change reports `outcome_unknown` and does not replay the command into the new host.
 
 Repository, GitHub, and shared-service mutations retain their own operation identities and recovery contracts. A transport request ID is not a durable operation ID. Callers must not interpret connection loss as proof that a mutation failed to commit.
 
@@ -164,7 +164,7 @@ Return the effective provider map without I/O: the host's `provider.registry.lis
 
 ### `session_initialize(callback, options, startup)`
 
-Ensure the runtime and requested initial-session workflow. `callback` is optional. `options` is optional and accepts `services_only`, `session_id`, `new_session_name`, or `lease_conflict_action = "new"`. `startup` is an optional timing observer used by the Harness view.
+Ensure the runtime and requested initial-session workflow. `callback` is optional. `options` accepts `services_only`, `session_id`, and `new_session_name`. `startup` is an optional timing observer used by the Harness view.
 
 `services_only = true` returns `{ initialized = true }` without a session. Otherwise the callback receives a session snapshot. An explicit `session_id` resumes that ID, including when another session is already initialized. An explicit new-session choice creates a new session. Concurrent callers retain their own choices. No explicit-target failure selects another session.
 
@@ -175,10 +175,6 @@ The first interactive initialization with no options uses the configured initial
 ### `session_create(options, callback)`
 
 Create a persisted session and return its snapshot asynchronously. Optional `options.name` names the session. Optional `options.source_session_id` selects inherited context, including the source provider. Omission does not read the active session. Set `options.provider` to open a fresh chat with a specific provider. Set `options.wait_for_provider = true` to delay the callback until the provider opens or returns a failure. The host persists the session before waiting for that result. Read the new identity from `result.session.id`.
-
-### `session_resolve_lease_conflict(action, conflict, callback)`
-
-Resolve an initial-session lease conflict. `action` is `retry`, `new`, or `fork`, and `conflict.session_id` identifies the conflicted session. `retry` retains that target. `new` creates another session. `fork` forks the explicit target after startup. The optional callback receives the resulting snapshot or error.
 
 ## Event subscriptions
 

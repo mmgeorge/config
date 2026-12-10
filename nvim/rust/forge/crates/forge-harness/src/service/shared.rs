@@ -1,4 +1,5 @@
 use super::*;
+use crate::broker::observation::saved;
 use forge_provider_api::capability::CapabilityId;
 
 /// Describe saved history together with its live ownership in this host.
@@ -10,7 +11,7 @@ struct SessionListEntry {
 }
 
 pub(super) fn handles(method: RuntimeMethod) -> bool {
-    matches!(
+    saved::handles(method) || matches!(
         method,
         RuntimeMethod::SettingsGet
             | RuntimeMethod::SettingsProviderGet
@@ -33,6 +34,7 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
             | RuntimeMethod::PermissionsDocumentSave
             | RuntimeMethod::SessionList
             | RuntimeMethod::SessionPerformanceGet
+            | RuntimeMethod::SessionUsageBreakdownGet
             | RuntimeMethod::SessionPinSet
             | RuntimeMethod::SessionArchiveSet
             | RuntimeMethod::SessionNew
@@ -46,6 +48,26 @@ pub(super) async fn dispatch(
     message_sink: &MessageSender,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
+    if saved::handles(method) {
+        let root = PathBuf::from(&registry.initialize.data_root);
+        let workspace = match registry.runtime.workspace_kind() {
+            crate::workspace::WorkspaceKind::Git(path)
+            | crate::workspace::WorkspaceKind::Untracked(path) => path.clone(),
+        };
+        let request_id = request.id;
+        let result = tokio::task::spawn_blocking(move || {
+            saved::read(&root, Some(&workspace), session_id.as_deref(), method, request.params)
+        })
+        .await??;
+        message_sink.send_response(Response::success(request_id, result)?).await?;
+        return Ok(());
+    }
+    if method == RuntimeMethod::SessionUsageBreakdownGet {
+        let session_id = session_id.context("usage breakdown requires a session")?;
+        registry.saved_root(&session_id)?;
+        let root = PathBuf::from(&registry.initialize.data_root);
+        return usage_breakdown::respond_saved(root, session_id, request, message_sink).await;
+    }
     if let Some(id) = &session_id {
         ensure!(
             crate::storage::HistoryReader::current(
@@ -200,7 +222,7 @@ async fn settings(
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
     let controller = match &session_id {
-        Some(id) => Some(registry.resolve(id).await?),
+        Some(id) => Some(registry.owner(id).await?),
         None => None,
     };
     let workspace = if let Some(controller) = &controller {
@@ -458,7 +480,7 @@ async fn settings(
     if let Some(controller) = controller {
         let request = Request {
             id: request.id,
-            method: "session.command.apply".into(),
+            method: "session.active.command.apply".into(),
             params: json!({"operation_id":operation_id,"action":"configure","config":{"settings_revision":mutation.revision,"setting_fields":mutation.field}}),
         };
         native_settings::apply(&controller, &request, message_sink).await?;
@@ -781,7 +803,6 @@ pub(super) async fn create_session(
         initialize.provider = launch;
     }
     initialize.session_id = None;
-    initialize.lease_conflict_action = Some("new".into());
     initialize.new_session_name = Some(
         request
             .params

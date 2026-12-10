@@ -99,10 +99,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         if name.is_empty() {
             return Err("method names must be nonempty".into());
         }
+        let ownership = if name.starts_with("session.active.") {
+            if policy.session_context != method_policy::SessionContext::Required {
+                return Err(format!("owner method requires a session ID: {name}").into());
+            }
+            method_policy::Ownership::Required
+        } else if matches!(name.as_str(), "session.initialize" | "session.resume" | "session.new") {
+            method_policy::Ownership::Acquire
+        } else {
+            method_policy::Ownership::None
+        };
+        if policy.ownership != ownership {
+            return Err(format!("method ownership disagrees with its namespace: {name}").into());
+        }
         writeln!(
             generated,
-            "({name:?}, crate::method_policy::MethodPolicy {{ session_context: crate::method_policy::SessionContext::{:?}, readiness: crate::method_policy::Readiness::{:?}, admission: crate::method_policy::Admission::{:?}, recovery: crate::method_policy::Recovery::{:?} }}),",
-            policy.session_context, policy.readiness, policy.admission, policy.recovery
+            "({name:?}, crate::method_policy::MethodPolicy {{ session_context: crate::method_policy::SessionContext::{:?}, ownership: crate::method_policy::Ownership::{:?}, readiness: crate::method_policy::Readiness::{:?}, admission: crate::method_policy::Admission::{:?}, recovery: crate::method_policy::Recovery::{:?} }}),",
+            policy.session_context, policy.ownership, policy.readiness, policy.admission, policy.recovery
         )?;
     }
     writeln!(generated, "];")?;

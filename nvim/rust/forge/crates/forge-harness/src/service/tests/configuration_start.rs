@@ -62,7 +62,7 @@ async fn model_catalog_failure_does_not_fence_session_configuration() -> Result<
 
     let request = Request {
         id: 1,
-        method: "session.configure".into(),
+        method: "session.active.configure".into(),
         params: json!({"model":"fixture-model","effort":"high","session_policy":true}),
     };
     let result = controller
@@ -211,7 +211,7 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
             &controller,
             Request {
                 id: 1,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"held-start","text":"First prompt"}),
             },
             &sink,
@@ -223,7 +223,7 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
             .context("the provider never accepted the first input")?;
         let command = super::super::native_settings::decode_command(&Request {
             id: 2,
-            method: "session.configure".into(),
+            method: "session.active.configure".into(),
             params: json!({"effort":"high"}),
         })?;
         let configuring = {
@@ -246,7 +246,7 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
         if stop {
             let request = Request {
                 id: 3,
-                method: "session.turn.cancel".into(),
+                method: "session.active.turn.cancel".into(),
                 params: json!({"operation_id":"held-start-stop","restore_prompt_if_no_output":true}),
             };
             tokio::time::timeout(

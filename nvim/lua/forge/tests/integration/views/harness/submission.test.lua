@@ -75,7 +75,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       wait_until(function() return finished end, method .. " timed out", { timeout_ms = 4000 })
       -- Native initialization can still own preparation. Only its explicit pre-dispatch
       -- rejection permits retry; uncertain delivery must reach the assertions below.
-      if method ~= "session.prompt.submit" or not detail or detail.code ~= "not_admitted" then break end
+      if method ~= "session.active.prompt.submit" or not detail or detail.code ~= "not_admitted" then break end
       vim.wait(20, function() return false end, 10)
     until vim.uv.hrtime() >= deadline
     if not expected_failure then assert(not failure, method .. ": " .. tostring(failure)) end
@@ -98,14 +98,14 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     require("forge.views.harness").open()
     wait_until(function() return state.ready and state.session end, "Harness did not start",
       { timeout_ms = 4000, context = function() return table.concat(errors, " | ") end })
-    request("session.configure", { access = { sandbox = false, write_access = "workspace", writable_directory = {} } })
-    request("session.permission.set", { change = { kind = "enable_yolo" } })
-    request("session.prompt.submit", { text = "FIRST_SUBMISSION_MARKER" }, lost)
+    request("session.active.configure", { access = { sandbox = false, write_access = "workspace", writable_directory = {} } })
+    request("session.active.permission.set", { change = { kind = "enable_yolo" } })
+    request("session.active.prompt.submit", { text = "FIRST_SUBMISSION_MARKER" }, lost)
     local first = settle(1)
     assert(first.state == (lost and "failed" or "complete"), vim.inspect(first))
     if lost then
-      local first_snapshot = assert(request("session.input.get"))
-      local queued = assert(request("session.input.apply", {
+      local first_snapshot = assert(request("session.active.input.get"))
+      local queued = assert(request("session.active.input.apply", {
         id = "queue-second-submission",
         control_revision = first_snapshot.control_revision,
         action = { kind = "submit", message = {
@@ -115,7 +115,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       assert(queued.error == nil or queued.error == vim.NIL, vim.inspect(queued))
       local snapshot
       wait_until(function()
-        local current = assert(request("session.input.get"))
+        local current = assert(request("session.active.input.get"))
         snapshot = current
         local first_input, second_input
         for _, message in ipairs(current.messages) do
@@ -137,7 +137,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       end, "status hid the failed input blocking delivery", { context = function() return buffer.text(status) end })
       assert(not buffer.text(status):find("FIRST_SUBMISSION_MARKER", 1, true), "status repeated the transcript prompt")
     else
-      request("session.prompt.submit", { text = "SECOND_SUBMISSION_MARKER" })
+      request("session.active.prompt.submit", { text = "SECOND_SUBMISSION_MARKER" })
       local second = settle(2)
       assert(second.state == "complete", vim.inspect(second))
       local native = vim.fn.readfile(sent)

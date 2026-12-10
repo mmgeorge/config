@@ -91,7 +91,7 @@ impl ReviewFixture {
     async fn start_plan(&self, id: u64, text: &str) -> Result<()> {
         self.dispatch(
             id,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"operation_id":format!("plan-{id}"),"action":"plan","text":text}),
         )
         .await
@@ -100,7 +100,7 @@ impl ReviewFixture {
     async fn set_plan_acceptance(&self, id: u64, enabled: bool) -> Result<()> {
         self.dispatch(
             id,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"operation_id":format!("plan-accept-{id}"),"action":"plan_accept","enabled":enabled}),
         )
         .await
@@ -109,7 +109,7 @@ impl ReviewFixture {
     async fn clear_task(&self, id: u64) -> Result<()> {
         self.dispatch(
             id,
-            "session.goal.clear",
+            "session.active.goal.clear",
             json!({"operation_id":format!("clear-{id}")}),
         )
         .await
@@ -118,7 +118,7 @@ impl ReviewFixture {
     async fn prompt(&self, id: u64, text: &str) -> Result<()> {
         self.dispatch(
             id,
-            "session.prompt.submit",
+            "session.active.prompt.submit",
             json!({"operation_id":format!("prompt-{id}"),"text":text}),
         )
         .await
@@ -288,7 +288,7 @@ impl ReviewFixture {
     async fn resume(&self, id: u64) -> Result<Value> {
         self.dispatch(
             id,
-            "session.goal.resume",
+            "session.active.goal.resume",
             json!({"operation_id":format!("resume-{id}")}),
         )
         .await?;
@@ -361,7 +361,7 @@ impl ReviewFixture {
         let plan = self.plan()?.context("planning task disappeared")?;
         self.dispatch(
             first_id,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
@@ -381,7 +381,7 @@ impl ReviewFixture {
         let plan = self.plan()?.context("planning task disappeared")?;
         self.dispatch(
             id,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest,
                    "approval_mode":"allow","plan_compact":false}),
         )
@@ -498,7 +498,7 @@ impl ReviewFixture {
             let option = question.options.first().context("question has no option")?;
             self.dispatch(
                 id,
-                "session.question.answer",
+                "session.active.question.answer",
                 json!({
                     "operation_id":format!("answer-{id}"),
                     "target":{"owner":"plan_review","id":plan.id,"set_id":questions.question_set.id,"revision":questions.revision},
@@ -522,7 +522,7 @@ impl ReviewFixture {
             .clone();
         self.dispatch(
             id,
-            "session.question.continue",
+            "session.active.question.continue",
             json!({"operation_id":format!("continue-{id}"),
                 "target":{"owner":"plan_review","id":plan.id,"set_id":questions.question_set.id,"revision":questions.revision}}),
         )
@@ -580,7 +580,7 @@ impl ReviewFixture {
             .id;
         self.dispatch(
             id,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"operation_id":format!("undo-{id}"),"action":"undo","rollback":{
                 "scope":"conversation","exchange_id":exchange_id,"latest_exchange_id":latest}}),
         )
@@ -608,7 +608,7 @@ async fn empty_change_request_is_refused_and_plan_stays_in_review() -> Result<()
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"empty-change","plan_id":plan.id,"comment":"  "}),
         )
         .await?;
@@ -643,7 +643,7 @@ async fn request_changes_sends_workspace_drift_with_review_feedback() -> Result<
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,
                 "comment":"Rename the callable","annotations":[
                     {"start_line":1,"end_line":1,"body":"Clarify the objective"}]}),
@@ -716,7 +716,7 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
     let block = &snapshot.block[0];
     let target = &block.metadata.target[0];
     let review = json!({"document":document_id,"revision":snapshot.revision,"view":view,"sequence":1,
-        "action":"session.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
+        "action":"session.active.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
     let store = &fixture.controller.plan_review;
     store.insert(document, store.admit(document_id.clone())?)?;
     let input = json!({"id":"question","kind":"question","attachments":["review-source.txt"],
@@ -730,7 +730,7 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
     fixture
         .dispatch(
             20,
-            "session.plan.question.answer",
+            "session.active.plan.question.answer",
             json!({"review":review,"question_ids":["question"]}),
         )
         .await?;
@@ -778,7 +778,7 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
             plan.generation.budget.max_consecutive_no_progress,
         ))
         .await?;
-    fixture.dispatch(21, "session.command.apply", json!({
+    fixture.dispatch(21, "session.active.command.apply", json!({
         "action":"request_changes","operation_id":"review-draft-revision","plan_id":plan.id,
         "attachments":["replacement.txt"],
         "annotations":[{"start_line":line,"end_line":line,"body":"$review-draft Revise this change",
@@ -836,7 +836,7 @@ async fn abandoned_revision_returns_to_review_and_keeps_comments() -> Result<()>
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"}),
         )
         .await?;
@@ -913,7 +913,7 @@ async fn assert_revision_starts_its_own_exchange(discussion: Option<&str>) -> Re
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"}),
         )
         .await?;
@@ -966,7 +966,7 @@ async fn automatic_acceptance_off_withdraws_legacy_pending_questions() -> Result
     fixture
         .dispatch(
             10,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
@@ -1055,7 +1055,7 @@ async fn automatic_acceptance_keeps_deny() -> Result<()> {
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"revise-before-deny","plan_id":original.id,"comment":"Rename the callable"}),
         )
         .await?;
@@ -1099,7 +1099,7 @@ async fn automatic_acceptance_keeps_deny() -> Result<()> {
     fixture
         .dispatch(
             22,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({
                 "operation_id": "deny-during-plan-handoff",
                 "action": "permission",
@@ -1163,7 +1163,7 @@ async fn automatic_acceptance_keeps_mode(mode: crate::session::ApprovalMode) -> 
     fixture
         .dispatch(
             10,
-            "session.permission.set",
+            "session.active.permission.set",
             json!({"operation_id":"set-approval","change":{"kind":"set_approval","mode":mode}}),
         )
         .await?;
@@ -1174,7 +1174,7 @@ async fn automatic_acceptance_keeps_mode(mode: crate::session::ApprovalMode) -> 
     fixture
         .dispatch(
             12,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"submit-after-enabling","plan_id":plan.id,"comment":"Rename the callable"}),
         )
         .await?;
@@ -1213,7 +1213,7 @@ async fn acceptance_reports_stale_review_paths() -> Result<()> {
     let plan = fixture.plan_in_review().await?;
     let selection = json!({"plan_id":plan.id,"digest":plan.review_digest});
     fixture
-        .dispatch(20, "session.plan.freshness", selection.clone())
+        .dispatch(20, "session.active.plan.freshness", selection.clone())
         .await?;
     let fresh = fixture.response(20).await?;
     assert_eq!(fresh["result"]["paths"], json!([]), "{fresh}");
@@ -1224,14 +1224,14 @@ async fn acceptance_reports_stale_review_paths() -> Result<()> {
         "pub fn existing() {}\n",
     )?;
     fixture
-        .dispatch(21, "session.plan.freshness", selection.clone())
+        .dispatch(21, "session.active.plan.freshness", selection.clone())
         .await?;
     let stale = fixture.response(21).await?;
     let paths = json!(["src/change.rs"]);
     assert_eq!(stale["result"]["paths"], paths, "{stale}");
 
     fixture
-        .dispatch(22, "session.plan.accept", selection)
+        .dispatch(22, "session.active.plan.accept", selection)
         .await?;
     let refused = fixture.response(22).await?;
     assert_eq!(refused["error"]["code"], "plan_stale", "{refused}");
@@ -1276,7 +1276,7 @@ async fn review_acceptance_keeps_an_explicit_pause() -> Result<()> {
     fixture
         .dispatch(
             20,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
@@ -1331,7 +1331,7 @@ async fn resume_carries_out_an_acceptance_recorded_while_paused() -> Result<()> 
     fixture
         .dispatch(
             20,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
@@ -1373,7 +1373,7 @@ async fn idle_interrupt_keeps_a_plan_in_review_waiting() -> Result<()> {
     fixture
         .dispatch(
             30,
-            "session.turn.cancel",
+            "session.active.turn.cancel",
             json!({"operation_id":"idle-cancel","restore_prompt_if_no_output":true}),
         )
         .await?;
@@ -1492,7 +1492,7 @@ async fn manual_acceptance_revises_a_saved_comment_first() -> Result<()> {
     fixture
         .dispatch(
             20,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
@@ -1579,7 +1579,7 @@ async fn automatic_acceptance_in_review_revises_a_saved_comment_first() -> Resul
     fixture
         .dispatch(
             21,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest,"approval_mode":"allow"}),
         )
         .await?;
@@ -1647,7 +1647,7 @@ async fn resume_of_a_running_task_says_why_it_was_refused() -> Result<()> {
     fixture
         .dispatch(
             20,
-            "session.goal.resume",
+            "session.active.goal.resume",
             json!({"operation_id":"resume-20"}),
         )
         .await?;
@@ -1670,7 +1670,7 @@ async fn refused_acceptance_withdraws_its_decision_and_says_why() -> Result<()> 
     fixture
         .dispatch(
             20,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
@@ -1732,7 +1732,7 @@ async fn acceptance_after_an_undone_check_toggle_creates_no_revision() -> Result
         fixture
             .dispatch(
                 id,
-                "session.plan.check.update",
+                "session.active.plan.check.update",
                 json!({"plan_id":plan.id,"digest":plan.review_digest,
                     "expected_version":plan.document_version,"invocations":invocations}),
             )
@@ -1744,7 +1744,7 @@ async fn acceptance_after_an_undone_check_toggle_creates_no_revision() -> Result
     fixture
         .dispatch(
             22,
-            "session.plan.accept",
+            "session.active.plan.accept",
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
@@ -1825,7 +1825,7 @@ async fn cancelled_plan_preserves_the_draft_for_reopening() -> Result<()> {
     fixture
         .dispatch(
             12,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"fork","plan_id":plan.id,"operation_id":"reopen-draft"}),
         )
         .await?;
@@ -1914,7 +1914,7 @@ async fn edits_a_discussion_delivered_retire_with_the_revision_it_led_to() -> Re
     fixture
         .dispatch(
             20,
-            "session.plan.check.update",
+            "session.active.plan.check.update",
             json!({"plan_id":plan.id,"digest":plan.review_digest,
                 "expected_version":plan.document_version,
                 "invocations":[{"check":"build","operation":"run","select":{"type":"all"}}]}),
@@ -1943,7 +1943,7 @@ async fn edits_a_discussion_delivered_retire_with_the_revision_it_led_to() -> Re
     fixture
         .dispatch(
             22,
-            "session.plan.changes.request",
+            "session.active.plan.changes.request",
             json!({"plan_id":plan.id,"digest":plan.review_digest,"comment":"Tighten the design."}),
         )
         .await?;
@@ -2031,7 +2031,7 @@ async fn submission_refreshes_changed_sources_before_resubmission() -> Result<()
             },
         )
         .await?;
-    fixture.dispatch(20, "session.command.apply", json!({"action":"request_changes","operation_id":"resubmit","plan_id":plan.id,"comment":"Resubmit the draft."})).await?;
+    fixture.dispatch(20, "session.active.command.apply", json!({"action":"request_changes","operation_id":"resubmit","plan_id":plan.id,"comment":"Resubmit the draft."})).await?;
     fixture
         .settled("resubmission", |fixture| {
             Ok(fixture.plan()?.is_some_and(|plan| plan.model_revision == 2))
@@ -2116,7 +2116,7 @@ async fn submission_with_an_uncaptured_package_and_wildcard_reaches_review() -> 
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes",
         "operation_id":"wildcard-revision","plan_id":plan.id,"comment":"Expose the bridge type."}),
         )
@@ -2203,7 +2203,7 @@ async fn live_transcript_shows_a_submission_before_its_turn_settles() -> Result<
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"}),
         )
         .await?;
@@ -2320,7 +2320,7 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"}),
         )
         .await?;
@@ -2338,7 +2338,7 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
     fixture
         .dispatch(
             21,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({
                 "action": "execute",
                 "operation_id": operation_id,
@@ -2359,7 +2359,7 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
         fixture
             .dispatch(
                 22,
-                "session.command.apply",
+                "session.active.command.apply",
                 json!({
                     "action": "permission",
                     "operation_id": "deny-while-review-approval-waits",
@@ -2636,7 +2636,7 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
     fixture
         .dispatch(
             20,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Name the leftover rule in the summary."}),
         )
         .await?;
@@ -2653,7 +2653,7 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
     fixture
         .dispatch(
             21,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"operation_id":"compact-revision","action":"compact"}),
         )
         .await?;
@@ -2742,7 +2742,7 @@ async fn plan_implementor_delegates_from_the_accepted_execution() -> Result<()> 
     fixture
         .dispatch(
             2,
-            "session.agent.start",
+            "session.active.agent.start",
             json!({"profile":"plan-implementor","text":"Inspect the proposed declaration."}),
         )
         .await?;
@@ -2874,7 +2874,7 @@ async fn effort_change_restarts_current_implementation_turn() -> Result<()> {
         .pop()
         .context("implementation input missing")?;
     fixture
-        .dispatch(21, "session.configure", json!({"effort":"high"}))
+        .dispatch(21, "session.active.configure", json!({"effort":"high"}))
         .await?;
     let response = fixture.response(21).await?;
     assert!(
@@ -2938,7 +2938,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
     crate::checks::ConfigSnapshot::load(fixture.root.path())?;
     let plan = fixture.plan_in_review().await?;
-    fixture.dispatch(10, "session.plan.check.update", json!({
+    fixture.dispatch(10, "session.active.plan.check.update", json!({
         "plan_id":plan.id,"digest":plan.review_digest,"expected_version":plan.document_version,
         "invocations":[{"check":"must-stay-unrun","operation":"run","select":{"type":"all"}}]
     })).await?;
@@ -3414,7 +3414,7 @@ async fn accept_amendment_in_new_exchange(paused: bool) -> Result<()> {
     fixture
         .dispatch(
             21,
-            "session.command.apply",
+            "session.active.command.apply",
             json!({"action":"execute","operation_id":"accept-amendment",
                    "plan_id":plan.id,"digest":pending.review_digest}),
         )
@@ -3615,7 +3615,7 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
     fixture
         .dispatch(
             30,
-            "session.plan.cancel",
+            "session.active.plan.cancel",
             json!({"plan_id":plan.id,"digest":pending.review_digest}),
         )
         .await?;
@@ -4370,7 +4370,7 @@ async fn review_asks_reuse_the_comment_chain_session() -> Result<()> {
         let block = &snapshot.block[0];
         let target = &block.metadata.target[0];
         let review = json!({"document":id,"revision":snapshot.revision,"view":view,"sequence":1,
-            "action":"session.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
+            "action":"session.active.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
         store.insert(document, store.admit(id.clone())?)?;
         Ok((review, saved_digest, line))
     };
@@ -4399,7 +4399,7 @@ async fn review_asks_reuse_the_comment_chain_session() -> Result<()> {
         if let Some(configuration) = configuration {
             let request = 20 + index as u64;
             fixture
-                .dispatch(request, "session.configure", configuration)
+                .dispatch(request, "session.active.configure", configuration)
                 .await?;
             let response = fixture.response(request).await?;
             assert_eq!(response["result"]["state"], "completed", "{response}");
@@ -4411,7 +4411,7 @@ async fn review_asks_reuse_the_comment_chain_session() -> Result<()> {
         annotations.push(json!({"id":name, "parent_id":parent, "kind":kind,
             "source":{"start_line":line,"end_line":line,"body":name}}));
         let request = 10 + index as u64;
-        fixture.dispatch(request, "session.plan.question.answer", json!({"review":review,
+        fixture.dispatch(request, "session.active.plan.question.answer", json!({"review":review,
             "draft_source_digest":saved_digest,"draft_annotation":annotations,"question_ids":[name]})).await?;
         let response = fixture.response(request).await?;
         annotations = serde_json::from_value(response["result"]["annotation"].clone())
@@ -4687,8 +4687,8 @@ async fn plan_tab_warms_an_idle_answer_fork() -> Result<()> {
     let block = &snapshot.block[0];
     let target = &block.metadata.target[0];
     let input = json!({"document":document,"view":view,"revision":snapshot.revision,"sequence":1,
-        "action":"session.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
-    fixture.dispatch(44,"session.plan.question.answer",json!({"review":input,
+        "action":"session.active.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
+    fixture.dispatch(44,"session.active.plan.question.answer",json!({"review":input,
         "draft_source_digest":opened["saved_source_digest"],"draft_annotation":[{"id":"first","kind":"question",
         "source":{"start_line":1,"end_line":1,"body":"Explain the objective."}}]})).await?;
     let exchanges = fixture.store()?.list_exchange(&first)?;
@@ -4714,7 +4714,7 @@ async fn plan_tab_warms_an_idle_answer_fork() -> Result<()> {
     fixture
         .dispatch(
             45,
-            "session.plan.question.answer",
+            "session.active.plan.question.answer",
             json!({"review":input,"draft_source_digest":opened["saved_source_digest"],
         "draft_annotation":annotations,"question_ids":["second"]}),
         )
@@ -4741,7 +4741,7 @@ async fn plan_tab_warms_an_idle_answer_fork() -> Result<()> {
     fixture
         .dispatch(
             46,
-            "session.plan.question.answer",
+            "session.active.plan.question.answer",
             json!({"review":input,"draft_source_digest":opened["saved_source_digest"],
         "draft_annotation":annotations,"question_ids":["followup"]}),
         )

@@ -5,12 +5,12 @@
 --   local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 --   local requests = mock_client.record()
 --   controller.submit()
---   eq(requests[1].spec.method, "session.prompt.submit")
+--   eq(requests[1].spec.method, "session.active.prompt.submit")
 --   requests[1].callback({ accepted = true })
 --
 --   mock_client.respond({
---     ["session.input.get"] = { input = { items = {} } },
---     ["session.plan.accept"] = function(spec, callback) callback(nil, "rejected") end,
+--     ["session.active.input.get"] = { input = { items = {} } },
+--     ["session.active.plan.accept"] = function(spec, callback) callback(nil, "rejected") end,
 --   })
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 

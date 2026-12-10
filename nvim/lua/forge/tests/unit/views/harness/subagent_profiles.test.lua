@@ -56,7 +56,7 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   mock_client.respond({
     ["agent.profile.get"] = snapshot,
     ["provider.model.pin.list"] = {},
-    ["session.agent.model.list"] = function(request, callback)
+    ["session.active.agent.model.list"] = function(request, callback)
       eq(request.params.provider, "copilot")
       callback({ capability = { fast_mode = true }, models = {
         { id = "fixture-model", reasoning = { "low", "high" }, default_reasoning = "low",

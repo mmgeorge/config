@@ -7,8 +7,8 @@ use crate::exchange::command::{
 
 /// Recognize caller compaction intent without exposing native cleanup or continuation stages.
 pub(super) fn handles(request: &Request) -> bool {
-    request.method == "session.compact"
-        || request.method == "session.command.apply" && request.params["action"] == "compact"
+    request.method == "session.active.compact"
+        || request.method == "session.active.command.apply" && request.params["action"] == "compact"
 }
 
 /// Decode only caller intent and idempotency metadata; lifecycle flags are rejected.
@@ -56,7 +56,7 @@ pub(super) async fn apply(
                 "id":id.as_str(),"action":"compact","state":"completed","sequence":result.sequence,"revision":result.revision,"outcome":result.outcome,
             }),
         )?,
-        Err(ExecuteCommandError::Failed(error)) if request.method == "session.compact" => {
+        Err(ExecuteCommandError::Failed(error)) if request.method == "session.active.compact" => {
             Response::failure(request.id, error.code(), error.to_string())
         }
         Err(ExecuteCommandError::Failed(error)) => Response::success(

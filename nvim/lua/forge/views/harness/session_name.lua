@@ -29,7 +29,7 @@ function M.rename(state, name, model, refresh)
   end
   local function save(value, generated)
     if not current() then return end
-    client.request({ session_id = session_id, method = "session.rename", params = {
+    client.request({ session_id = session_id, method = "session.active.rename", params = {
       session_id = session_id, name = value, expected_name = generated and previous_name or nil,
     } }, function(result, failure)
       if not current() then return end
@@ -47,7 +47,7 @@ function M.rename(state, name, model, refresh)
   name = vim.trim(name)
   if name ~= "" then save(name, false) return end
   progress("Generating session name…")
-  client.request({ session_id = session_id, method = "session.document", params = { operation = "session_name", model = model } },
+  client.request({ session_id = session_id, method = "session.active.document", params = { operation = "session_name", model = model } },
     function(result, failure)
       if not current() then return end
       if failure then

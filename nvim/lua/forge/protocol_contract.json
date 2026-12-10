@@ -1,5 +1,5 @@
 {
-  "version": 71,
+  "version": 72,
   "node": {
     "kind": [
       "exchange",
@@ -393,7 +393,7 @@
       "route": "progress",
       "required": {}
     },
-    "session.plan.question.answer.progress": {
+    "session.active.plan.question.answer.progress": {
       "route": "progress",
       "required": {
         "question_id": "string",
@@ -845,536 +845,653 @@
       "admission": "ordinary",
       "recovery": "service"
     },
-    "session.agent.followup": {
+    "session.active.agent.followup": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.agent.interrupt": {
+    "session.active.agent.interrupt": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.agent.interrupt_all": {
+    "session.active.agent.interrupt_all": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.agent.message.send": {
+    "session.active.agent.message.send": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.agent.model.list": {
+    "session.active.agent.model.list": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.agent.start": {
+    "session.active.agent.start": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.approval.resolve": {
+    "session.active.approval.resolve": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "session_command"
     },
-    "session.check.complete": {
+    "session.active.check.complete": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.check.editing.set": {
+    "session.active.check.editing.set": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.tui_test.toggle": {
+    "session.active.tui_test.toggle": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.check.list": {
+    "session.active.check.list": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.check.delete": {
+    "session.active.check.delete": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.check.ignore.set": {
+    "session.active.check.ignore.set": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.check.override": {
+    "session.active.check.override": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.check.status": {
+    "session.active.check.status": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.command.apply": {
+    "session.active.command.apply": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "session_command"
     },
-    "session.command.operation.get": {
+    "session.active.command.operation.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "none"
     },
-    "session.command.status.get": {
+    "session.active.command.status.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.compact": {
+    "session.active.compact": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.configure": {
+    "session.active.configure": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
     "session.delete": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.document": {
+    "session.active.document": {
       "session_context": "required",
+      "ownership": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.transcript.get": {
+      "session_context": "required",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.transcript.detail.get": {
+      "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.exchange.answer.get": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.status.question.list": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.status.question.save": {
+    "session.active.status.question.save": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.exchange.list": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.exchange.recovery": {
+    "session.active.exchange.recovery": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.exchange.rollback.apply": {
+    "session.active.exchange.rollback.apply": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.exchange.rollback.prepare": {
+    "session.active.exchange.rollback.prepare": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.exchange.rollback.preview": {
+    "session.active.exchange.rollback.preview": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.fork": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.goal.clear": {
+    "session.fork.turn.list": {
       "session_context": "required",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.active.goal.clear": {
+      "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.goal.pause": {
+    "session.active.goal.pause": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.goal.resume": {
+    "session.active.goal.resume": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.goal.set": {
+    "session.active.goal.set": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.health.get": {
+    "session.active.health.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "none"
     },
     "session.performance.get": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.initialize": {
       "session_context": "none",
+      "ownership": "acquire",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "none"
     },
-    "session.input.apply": {
+    "session.active.input.apply": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.input.get": {
+    "session.active.input.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.input.operation.get": {
+    "session.active.input.operation.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.input.timeout.configure": {
+    "session.active.input.timeout.configure": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
     "session.list": {
       "session_context": "none",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.pin.set": {
       "session_context": "none",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.archive.set": {
       "session_context": "none",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.lsp.analyze": {
+    "session.active.lsp.analyze": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.lsp.authorize": {
+    "session.active.lsp.authorize": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.lsp.respond": {
+    "session.active.lsp.respond": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.new": {
       "session_context": "optional",
+      "ownership": "acquire",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.permission.set": {
+    "session.active.permission.set": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.plan.accept": {
+    "session.active.plan.accept": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.plan.cancel": {
+    "session.active.plan.cancel": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.plan.changes.request": {
+    "session.active.plan.changes.request": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.plan.check.update": {
+    "session.active.plan.check.update": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
     "session.plan.declaration.get": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.plan.entity.rename": {
+    "session.active.plan.entity.rename": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.plan.freshness": {
+    "session.active.plan.freshness": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.plan.get": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.plan.list": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.plan.question.answer": {
+    "session.active.plan.question.answer": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.plan.test.delete": {
+    "session.active.plan.test.delete": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
     "session.preview": {
       "session_context": "none",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.prompt.history.recall": {
-      "session_context": "required",
+      "session_context": "none",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.prompt.history.record": {
+    "session.active.prompt.history.record": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.prompt.submit": {
+    "session.active.prompt.submit": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.provider.capabilities.get": {
+    "session.active.provider.capabilities.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.usage.get": {
+    "session.active.provider.usage.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.usage.tokens.get": {
       "session_context": "required",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.active.usage.billing.get": {
+      "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.usage.breakdown.get": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.context.get": {
+    "session.active.provider.context.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.instructions.list": {
+    "session.active.provider.instructions.list": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.instructions.set": {
+    "session.active.provider.instructions.set": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.mcp.list": {
+    "session.active.provider.mcp.list": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.mock_response": {
+    "session.active.provider.mock_response": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.model.list": {
+    "session.active.provider.model.list": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.provider.skill.list": {
+    "session.active.provider.skill.list": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.question.answer_batch": {
+    "session.active.question.answer_batch": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.question.answer": {
+    "session.active.question.answer": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.question.continue": {
+    "session.active.question.continue": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.question.skip": {
+    "session.active.question.skip": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
-    "session.rename": {
+    "session.active.rename": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
     },
     "session.resume": {
       "session_context": "required",
+      "ownership": "acquire",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.state.get": {
+    "session.active.state.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.stop": {
+    "session.active.stop": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "none"
     },
-    "session.task.get": {
+    "session.active.task.get": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
     "session.trace.clear": {
       "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.turn.cancel": {
+    "session.active.turn.cancel": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "session_command"
     },
-    "session.turn.interrupt": {
+    "session.active.turn.interrupt": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "control",
       "recovery": "session_command"
     },
-    "session.turn.steer": {
+    "session.active.turn.steer": {
       "session_context": "required",
+      "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"

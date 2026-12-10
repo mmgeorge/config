@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) mod saved;
+
 pub(crate) struct InputReadiness {
     pub session: crate::storage::admission::AdmissionSession,
     pub has_elicitation: bool,
@@ -314,86 +316,6 @@ impl BrokerObserver {
         store.delete_session_with(&session_id, || self.plan_file.delete_session(&session.id))?;
         Ok((
             json!({ "deleted": session_id, "provider_session_preserved": true }),
-            Vec::new(),
-        ))
-    }
-
-    /// Reads an immutable submitted declaration without acquiring execution ownership.
-    pub(super) fn read_plan_declaration(
-        &self,
-        params: Value,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
-        let plan_id = required_text(&params, "plan_id")?;
-        let path = required_text(&params, "path")?;
-        let revision: u32 =
-            serde_json::from_value(params.get("revision").context("missing revision")?.clone())?;
-        let baseline = params
-            .get("baseline")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let plan = store
-            .load_plan(&plan_id)?
-            .context("plan artifact not found")?;
-        anyhow::ensure!(
-            plan.session_id == self.session_id,
-            "plan belongs to another session"
-        );
-        let document =
-            self.plan_file
-                .read_submitted_document(&self.session_id, &plan_id, revision)?;
-        let design = document
-            .design
-            .context("plan has no declaration snapshot")?;
-        let text = if params
-            .get("document")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            design
-                .document
-                .sections()
-                .into_iter()
-                .find(|section| section.title == path)
-                .context("unknown plan overview section")?
-                .text
-        } else if baseline {
-            crate::plan::calls::present(
-                &path,
-                &design
-                    .baseline
-                    .get(&path)
-                    .context("declaration baseline not found")?
-                    .text,
-                design
-                    .baseline_calls
-                    .get(&path)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default(),
-            )?
-            .declaration
-            .text
-            .clone()
-        } else {
-            let parsed = design.parsed()?;
-            crate::plan::calls::present(
-                &path,
-                parsed
-                    .proposed
-                    .get(&path)
-                    .context("proposed declaration not found")?,
-                parsed
-                    .proposed_calls
-                    .get(&path)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default(),
-            )?
-            .declaration
-            .text
-            .clone()
-        };
-        Ok((
-            json!({ "text": text, "path": path, "revision": revision, "baseline": baseline }),
             Vec::new(),
         ))
     }
@@ -1120,6 +1042,9 @@ impl BrokerObserver {
 
     /// Handles session queries and independent metadata writes without a provider turn lock.
     pub(crate) fn query(&self, method: RuntimeMethod, params: Value) -> Result<Option<Value>> {
+        if saved::handles(method) {
+            return saved::read(&self.data_root, None, Some(&self.session_id), method, params).map(Some);
+        }
         let result = match method {
             RuntimeMethod::SessionStateGet => serde_json::to_value(self.client_snapshot()?)?,
             RuntimeMethod::SessionTaskGet => {
@@ -1152,57 +1077,13 @@ impl BrokerObserver {
                     Some(_) => anyhow::bail!("unknown restore recovery action"),
                 }
             }
-            RuntimeMethod::SessionPlanDeclarationGet => self.read_plan_declaration(params)?.0,
-            RuntimeMethod::SessionPlanList => self.list_replanning_choices()?.0,
-            RuntimeMethod::SessionPlanGet => self.plan(params)?,
-            RuntimeMethod::SessionExchangeList => self.list_exchange_review(&params)?,
-            RuntimeMethod::SessionExchangeAnswerGet => self.exchange_answer(&params)?,
-            RuntimeMethod::SessionStatusQuestionList => self.status_question_list(params)?,
             RuntimeMethod::SessionStatusQuestionSave => self.status_question_save(params)?,
             RuntimeMethod::SessionPromptHistoryRecord => self.record_prompt_history(params)?.0,
-            RuntimeMethod::SessionPromptHistoryRecall => self.recall_prompt_history(params)?,
             RuntimeMethod::PermissionsDocumentOpen => self.open_permission_document()?.0,
             RuntimeMethod::PermissionsDocumentSave => self.save_permission_document(params)?.0,
             _ => return Ok(None),
         };
         Ok(Some(result))
-    }
-
-    /// Reads a submitted plan without selecting or resuming its owning task.
-    pub(super) fn plan(&self, params: Value) -> Result<Value> {
-        let plan_id = required_text(&params, "plan_id")?;
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let plan = store
-            .load_plan(&plan_id)?
-            .context("plan artifact not found")?;
-        anyhow::ensure!(
-            plan.session_id == self.session_id,
-            "plan belongs to another session"
-        );
-        anyhow::ensure!(plan.review_digest.is_some(), "plan has no submitted review");
-        if let Some(revision) = params.get("revision").filter(|value| !value.is_null()) {
-            let revision: u32 = serde_json::from_value(revision.clone())?;
-            let stranded = plan.state == PlanState::Accepted
-                && !store
-                    .list_plan_execution(&self.session_id)?
-                    .iter()
-                    .any(|execution| execution.plan_id == plan.id);
-            if revision != plan.model_revision
-                || (plan.state != PlanState::AwaitingReview && !stranded)
-            {
-                let source = self.capture_plan_revision(&plan.id, revision)?;
-                let mut historical = serde_json::to_value(&plan)?;
-                historical["title"] = json!(source.document.title);
-                historical["working_path"] = json!(source.path);
-                historical["document_version"] = json!(source.document.version);
-                historical["model_revision"] = json!(revision);
-                historical["historical_revision"] = json!(revision);
-                historical["review_digest"] =
-                    json!(crate::plan::digest(&serde_json::to_vec(&source.document)?));
-                return Ok(historical);
-            }
-        }
-        Ok(serde_json::to_value(plan)?)
     }
 
     pub(super) fn list_session(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
@@ -1234,15 +1115,6 @@ impl BrokerObserver {
         Ok((serde_json::to_value(session)?, Vec::new()))
     }
 
-    /// Read inline links for one worktree and base.
-    pub(super) fn status_question_list(&self, params: Value) -> Result<Value> {
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        Ok(serde_json::to_value(store.status_question_list(
-            &self.session_id,
-            serde_json::from_value(params)?,
-        )?)?)
-    }
-
     /// Save a link in the current session.
     pub(super) fn status_question_save(&self, params: Value) -> Result<Value> {
         let store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
@@ -1252,126 +1124,6 @@ impl BrokerObserver {
             SystemClock.now_ms(),
         )?;
         Ok(json!({ "saved": true }))
-    }
-
-    /// Read the answer and progress of the exchange opened by one queued input.
-    pub(super) fn exchange_answer(&self, params: &Value) -> Result<Value> {
-        use crate::turn::{MessageDelivery, MessageKind, MessageState};
-
-        let input_id = required_text(params, "input_id")?;
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let Some(exchange) = store.load_input_exchange(&self.session_id, &input_id)? else {
-            return Ok(Value::Null);
-        };
-        let session = store
-            .load_session(&self.session_id)?
-            .context("observed session is missing")?;
-        let model = exchange
-            .turn
-            .iter()
-            .rev()
-            .find_map(|turn| turn.resolved_model())
-            .map_or(session.model.as_str(), |model| model.model_id.as_str());
-        let state = exchange.state();
-        let answer = (state == crate::exchange::ExchangeState::Complete).then(|| {
-            exchange
-                .turn
-                .iter()
-                .flat_map(|turn| turn.messages())
-                .filter(|message| {
-                    message.kind() == MessageKind::Assistant
-                        && message.delivery() == MessageDelivery::Final
-                        && message.state() == MessageState::Completed
-                        && !message.text().trim().is_empty()
-                })
-                .map(|message| message.text())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        });
-        let failure = exchange.finalization_error.clone().or_else(|| {
-            exchange
-                .turn
-                .iter()
-                .rev()
-                .find_map(|turn| turn.errors().last())
-                .map(ToString::to_string)
-        });
-        let thought = super::review_question::answer_thought(
-            &exchange.id,
-            self.status_thoughts
-                .load(Ordering::Relaxed)
-                .then(|| exchange.latest_reasoning_summary())
-                .flatten(),
-        )?;
-        Ok(json!({
-            "exchange_id": exchange.id, "state": state,
-            "model": model, "model_label": session.model_label.filter(|_| model == session.model),
-            "effort": session.effort, "service_tier": session.service_tier,
-            "thought": thought,
-            "activity": super::review_question::CommentAnswerActivity::from_exchange(&exchange),
-            "answer": answer, "failure": failure,
-        }))
-    }
-
-    /// List exchange boundaries for Undo or settled turn boundaries for Fork.
-    pub(super) fn list_exchange_review(&self, params: &Value) -> Result<Value> {
-        let fork_picker = match params.get("picker") {
-            None => false,
-            Some(picker) if picker == "fork" => true,
-            Some(_) => anyhow::bail!("unrecognized session.exchange.list picker"),
-        };
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let session = store
-            .load_session(&self.session_id)?
-            .context("observed session is missing")?;
-        let interaction_list = store.list_exchange_metadata(&session.id)?;
-        let capability = self
-            .metadata
-            .read()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?
-            .capability
-            .clone();
-        let provider = crate::exchange::rollback::RewindProvider {
-            label: &session.provider_label,
-            capability: &capability,
-            native_history: session.provider_session_id.is_some(),
-            newest_session_compaction_ms: store.newest_session_compaction(&session.id)?,
-        };
-        if fork_picker {
-            let mut choices = Vec::new();
-            for exchange in &interaction_list {
-                if exchange.disposition() != crate::exchange::HistoryDisposition::Current {
-                    continue;
-                }
-                for (index, turn) in exchange.turn.iter().enumerate() {
-                    if turn.completed_at_ms().is_none() {
-                        continue;
-                    }
-                    let turn_id = turn.provider().scope.turn_id.as_str();
-                    let unavailable =
-                        provider.fork_turn_unavailable(&interaction_list, exchange, turn);
-                    choices.push(crate::exchange::rollback::ForkTurnReview {
-                        id: &exchange.id,
-                        ordinal: exchange.ordinal,
-                        turn_id,
-                        turn_ordinal: index + 1,
-                        opening: &exchange.opening,
-                        prompt: &exchange.prompt,
-                        elapsed_ms: turn.duration_ms(),
-                        fork_unavailable: unavailable,
-                    });
-                }
-            }
-            return Ok(serde_json::to_value(choices)?);
-        }
-        Ok(serde_json::to_value(
-            crate::exchange::rollback::ExchangeRollbackReview::list(
-                SystemClock.now_ms(),
-                interaction_list,
-                &store.list_plan(&session.id)?,
-                &provider,
-            ),
-        )?)
     }
 
     /// Retain an authored draft and acknowledge it after the history transaction commits.
@@ -1384,34 +1136,6 @@ impl BrokerObserver {
         store.record_prompt_history(&self.session_id, self.input.workspace(), &draft)?;
         let result = { json!({ "recorded": true }) };
         Ok((result, Vec::new()))
-    }
-
-    /// Read the latest draft older than the supplied cursor, regardless of its owning session.
-    pub(super) fn recall_prompt_history(&self, params: Value) -> Result<Value> {
-        #[derive(serde::Deserialize)]
-        struct RecallRequest {
-            before: Option<String>,
-        }
-        let request: RecallRequest = serde_json::from_value(params)?;
-        let before = request
-            .before
-            .as_deref()
-            .map(|value| -> Result<i64> {
-                let order = value
-                    .parse::<i64>()
-                    .context("invalid prompt recall cursor")?;
-                anyhow::ensure!(
-                    order > 0 && order.to_string() == value,
-                    "invalid prompt recall cursor"
-                );
-                Ok(order)
-            })
-            .transpose()?;
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let entry = store
-            .recall_event_prompt(before)?
-            .map(|(order, draft)| json!({ "cursor": order.to_string(), "draft": draft }));
-        Ok(json!({ "entry": entry }))
     }
 
     pub(super) fn open_permission_document(&self) -> Result<(Value, Vec<SessionEvent>)> {
@@ -1433,37 +1157,6 @@ impl BrokerObserver {
             .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
             .save(&source)?;
         self.open_permission_document()
-    }
-
-    pub(super) fn list_replanning_choices(&self) -> Result<(Value, Vec<SessionEvent>)> {
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let session = store
-            .load_session(&self.session_id)?
-            .context("observed session is missing")?;
-        let mut choices = Vec::new();
-        for session in [&session] {
-            let execution = store.list_plan_execution(&session.id)?;
-            for plan in store.list_plan(&session.id)? {
-                if plan.model_revision == 0
-                    && !self.plan_file.authoring_has_draft(&session.id, &plan.id)?
-                {
-                    continue;
-                }
-                choices.push(PlanChoice {
-                    implemented: execution.iter().any(|record| {
-                        record.plan_id == plan.id && record.state == PlanExecutionState::Complete
-                    }),
-                    digest: plan.review_digest.clone(),
-                    id: plan.id,
-                    created_at_ms: plan.created_at_ms,
-                    title: plan.title,
-                    session_name: session.name.clone(),
-                    revision_count: plan.model_revision,
-                    state: plan.state,
-                });
-            }
-        }
-        Ok((serde_json::to_value(choices)?, Vec::new()))
     }
 
     pub(crate) fn capture_plan_review(
@@ -1593,18 +1286,6 @@ impl BrokerObserver {
         }
         Ok(Some(report))
     }
-}
-
-#[derive(Serialize)]
-struct PlanChoice {
-    id: String,
-    created_at_ms: i64,
-    title: String,
-    session_name: String,
-    revision_count: u32,
-    implemented: bool,
-    state: PlanState,
-    digest: Option<String>,
 }
 
 #[cfg(test)]

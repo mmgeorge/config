@@ -149,7 +149,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     let paused = controller.coordinator.submissions.suspend(true, None)?;
     controller.input_request(
         Request {
-            id: 2, method: "session.input.apply".into(), params: json!({
+            id: 2, method: "session.active.input.apply".into(), params: json!({
                 "id":"held-followup", "control_revision":paused.control_revision,
                 "action":{"kind":"submit","message":{"id":"held-followup","text":"Later","intent":"queue"}}
             }),
@@ -187,7 +187,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     let (receiving_exchange, target, reply) = if let Some(control) = control {
         let request = Request {
             id: 3,
-            method: "session.turn.cancel".into(),
+            method: "session.active.turn.cancel".into(),
             params: json!({"operation_id":"stop-with-question", "restore_prompt_if_no_output":true}),
         };
         let mut stop = std::pin::pin!(super::super::cancellation::apply(
@@ -459,7 +459,7 @@ async fn stop_discards_queued_drafts(scenario: StopDrafts) -> Result<()> {
         (3, "second", "Second queued draft"),
     ] {
         controller.input_request(
-            Request { id: index, method: "session.input.apply".into(), params: json!({
+            Request { id: index, method: "session.active.input.apply".into(), params: json!({
                 "id": id, "control_revision": paused.control_revision,
                 "action": {"kind": "submit", "message": {"id": id, "text": text, "intent": "queue"}}
             }) },
@@ -469,7 +469,7 @@ async fn stop_discards_queued_drafts(scenario: StopDrafts) -> Result<()> {
     }
     let request = Request {
         id: 4,
-        method: "session.turn.cancel".into(),
+        method: "session.active.turn.cancel".into(),
         params: json!({"operation_id": "idle-stop", "restore_prompt_if_no_output": true}),
     };
     let mut stop = std::pin::pin!(super::super::cancellation::apply(
@@ -589,7 +589,7 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
     let owner_busy = fixture.controller.broker.lock().await;
     let submit = |id, prompt: &'static str, intent| {
         fixture.controller.input_request(
-        Request { id, method: "session.input.apply".into(), params: json!({
+        Request { id, method: "session.active.input.apply".into(), params: json!({
             "id": prompt, "action": {"kind":"submit","message":{"id":prompt,"text":prompt,"intent":intent}}
         }) },
         crate::protocol::RuntimeMethod::SessionInputApply,
@@ -1129,7 +1129,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     let attachment = serde_json::to_value(&attachment)?;
     let submit = |id, prompt: &'static str, intent| {
         controller.input_request(
-        Request { id, method: "session.input.apply".into(), params: json!({
+        Request { id, method: "session.active.input.apply".into(), params: json!({
             "id":prompt, "action":{"kind":"submit","message":{"id":prompt,"text":prompt,"intent":intent,
                 "attachments": if prompt == "during interrupt" { vec![attachment.clone()] } else { Vec::new() }
             }}
@@ -1151,7 +1151,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     );
     let request = Request {
         id: 3,
-        method: "session.turn.interrupt".into(),
+        method: "session.active.turn.interrupt".into(),
         params: json!({}),
     };
     let mut interrupt = std::pin::pin!(super::super::cancellation::apply(
@@ -1221,7 +1221,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         let (stop_sink, mut stop_frames) = forge_protocol::outbound::channel();
         let request = Request {
             id: 6,
-            method: "session.turn.cancel".into(),
+            method: "session.active.turn.cancel".into(),
             params: json!({"operation_id": "replacement-stop", "restore_prompt_if_no_output": true}),
         };
         let stop = super::super::cancellation::apply(&controller, &request, &stop_sink);
@@ -1618,7 +1618,7 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
         controller.start_provider(&sink).await;
         controller.attach_input(&sink).await?;
         prompt::apply(&controller, Request {
-            id: 700, method: "session.prompt.submit".into(),
+            id: 700, method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":"first-before-acceptance","text":"First prompt"}),
         }, &sink).await?;
         preparation.recv().await
@@ -1629,7 +1629,7 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
             steering: Vec::new(),
         })).await?;
         prompt::apply(&controller, Request {
-            id: 701, method: "session.prompt.submit".into(),
+            id: 701, method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":"new-after-early-cancel","text":"New prompt after cancellation"}),
         }, &sink).await?;
         let received = tokio::time::timeout(Duration::from_secs(2), dispatches.recv())
@@ -1692,7 +1692,7 @@ async fn owner_close_preserves_shared_runtime_sibling() -> Result<()> {
         )
         .await?;
     sibling.attach_input(&fixture.sink).await?;
-    prompt::apply(&sibling, Request { id: 701, method: "session.prompt.submit".into(),
+    prompt::apply(&sibling, Request { id: 701, method: "session.active.prompt.submit".into(),
         params: json!({"operation_id":"shared-sibling-input","text":"Keep running while another session closes"}) }, &fixture.sink).await?;
     let result = async {
         script
@@ -1794,7 +1794,7 @@ pub(super) async fn submit_input(
             Some(session_id.to_owned()),
             Request {
                 id: request_id,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":input_id,"control_revision":control_revision,
                     "action":{"kind":"submit","message":{
                     "id":input_id,"text":text,"intent":"auto","attachments":[]}}}),
@@ -1886,7 +1886,7 @@ async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -
                 Some(session_id.clone()),
                 Request {
                     id: 20,
-                    method: "session.command.apply".into(),
+                    method: "session.active.command.apply".into(),
                     params: json!({"operation_id":"rewind-undo","action":"undo","rollback":{
                         "scope":"conversation","exchange_id":removed,"latest_exchange_id":removed}}),
                 },

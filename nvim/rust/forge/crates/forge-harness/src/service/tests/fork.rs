@@ -345,8 +345,8 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
             Some(fixture.session_id.clone()),
             Request {
                 id: 21,
-                method: "session.exchange.list".into(),
-                params: json!({"picker": "fork"}),
+                method: "session.fork.turn.list".into(),
+                params: json!({}),
             },
             &fixture.sink,
         ).await?;
@@ -934,7 +934,7 @@ async fn cancelling_a_forked_source_stops_its_turn_cleanly() -> Result<()> {
                 Some(source_id.clone()),
                 Request {
                     id: 40,
-                    method: "session.turn.cancel".into(),
+                    method: "session.active.turn.cancel".into(),
                     params: json!({}),
                 },
                 &fixture.sink,

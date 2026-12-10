@@ -54,8 +54,8 @@ use std::fmt;
 /// Represents an active session lease held by another Neovim client.
 #[derive(Clone, Debug)]
 pub struct SessionLeaseConflict {
+    /// Identity of the session held by the other owner.
     pub session_id: String,
-    pub native_fork: bool,
 }
 
 impl fmt::Display for SessionLeaseConflict {
@@ -268,7 +268,6 @@ impl HarnessSession {
         if owned_elsewhere {
             return Err(SessionLeaseConflict {
                 session_id: self.id.clone(),
-                native_fork: self.native_fork,
             }
             .into());
         }

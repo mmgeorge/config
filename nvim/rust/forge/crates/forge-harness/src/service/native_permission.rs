@@ -8,8 +8,8 @@ use crate::exchange::command::{
 
 /// Recognize supported compatibility routes without exposing internal restart stages.
 pub(super) fn handles(request: &Request) -> bool {
-    request.method == "session.permission.set"
-        || request.method == "session.command.apply" && request.params["action"] == "permission"
+    request.method == "session.active.permission.set"
+        || request.method == "session.active.command.apply" && request.params["action"] == "permission"
 }
 
 /// Decode execution-policy intent without accepting caller-controlled restart authority.

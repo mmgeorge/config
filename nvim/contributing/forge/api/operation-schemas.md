@@ -314,7 +314,7 @@ Select `operation = "about_message"`. The native declaration is in [StatusContex
 
 Producer: [nvim/lua/forge/source_document.lua:187](../../../../nvim/lua/forge/source_document.lua).
 
-## session.document / SessionSourceRequest / open_diff
+## session.active.document / SessionSourceRequest / open_diff
 
 Select `operation = "open_diff"`. The native declaration is in [SessionSourceRequest](../../../rust/forge/src/router.rs).
 
@@ -642,7 +642,7 @@ Select `operation = "close"`. The native declaration is in [WalkthroughRequest](
 
 Producer: [nvim/lua/forge/walkthrough.lua:11](../../../../nvim/lua/forge/walkthrough.lua).
 
-## session.document / PresentationRequest / diff_input
+## session.active.document / PresentationRequest / diff_input
 
 Select `operation = "diff_input"` for timeline diff controls. The host validates
 the captured document input and publishes its prepared patches with committed
@@ -655,7 +655,7 @@ options. Actions are `toggle_visibility` and `toggle_presentation`.
 
 Decoder: [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
-## session.document / PresentationRequest / status_action
+## session.active.document / PresentationRequest / status_action
 
 Select `operation = "status_action"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -671,7 +671,7 @@ Select `operation = "status_action"`. The native declaration is in [Presentation
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:838](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / node
+## session.active.document / PresentationRequest / node
 
 Select `operation = "node"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -682,7 +682,7 @@ Select `operation = "node"`. The native declaration is in [PresentationRequest](
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:625](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / background_terminals
+## session.active.document / PresentationRequest / background_terminals
 
 Select `operation = "background_terminals"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -692,7 +692,7 @@ Select `operation = "background_terminals"`. The native declaration is in [Prese
 
 Producer: [nvim/lua/forge/views/harness/controller.lua:1462](../../../../nvim/lua/forge/views/harness/controller.lua).
 
-## session.document / PresentationRequest / recap
+## session.active.document / PresentationRequest / recap
 
 Select `operation = "recap"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -703,7 +703,7 @@ Select `operation = "recap"`. The native declaration is in [PresentationRequest]
 
 Producer: [nvim/lua/forge/views/harness/recap.lua:28](../../../../nvim/lua/forge/views/harness/recap.lua).
 
-## session.document / PresentationRequest / session_name
+## session.active.document / PresentationRequest / session_name
 
 Select `operation = "session_name"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -714,7 +714,7 @@ Select `operation = "session_name"`. The native declaration is in [PresentationR
 
 Producer: [nvim/lua/forge/views/harness/session_name.lua:50](../../../../nvim/lua/forge/views/harness/session_name.lua).
 
-## session.document / PresentationRequest / terminate_terminal
+## session.active.document / PresentationRequest / terminate_terminal
 
 Select `operation = "terminate_terminal"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -725,7 +725,7 @@ Select `operation = "terminate_terminal"`. The native declaration is in [Present
 
 Producer: [nvim/lua/forge/views/harness/controller.lua:1475](../../../../nvim/lua/forge/views/harness/controller.lua).
 
-## session.document / PresentationRequest / highlight
+## session.active.document / PresentationRequest / highlight
 
 Select `operation = "highlight"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -736,7 +736,7 @@ Select `operation = "highlight"`. The native declaration is in [PresentationRequ
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:755](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / plan_open
+## session.active.document / PresentationRequest / plan_open
 
 Select `operation = "plan_open"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -755,7 +755,7 @@ Select `operation = "plan_open"`. The native declaration is in [PresentationRequ
 
 Producer: [nvim/lua/forge/views/plan_review/document.lua:490](../../../../nvim/lua/forge/views/plan_review/document.lua).
 
-## session.document / PresentationRequest / plan_body
+## session.active.document / PresentationRequest / plan_body
 
 A file unfold requests the complete body from the review's saved revision.
 
@@ -766,7 +766,7 @@ A file unfold requests the complete body from the review's saved revision.
 | `saved_source_digest` | `String` | Required |
 | `file` | `String` | Required file fold ID |
 
-## session.document / PresentationRequest / plan_action
+## session.active.document / PresentationRequest / plan_action
 
 Select `operation = "plan_action"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -777,7 +777,7 @@ Select `operation = "plan_action"`. The native declaration is in [PresentationRe
 
 Producer: [nvim/lua/forge/views/plan_review/document.lua:604](../../../../nvim/lua/forge/views/plan_review/document.lua).
 
-## session.document / PresentationRequest / plan_definition
+## session.active.document / PresentationRequest / plan_definition
 
 Select `operation = "plan_definition"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -790,7 +790,7 @@ Select `operation = "plan_definition"`. The native declaration is in [Presentati
 
 Producer: [nvim/lua/forge/views/plan_review/document.lua:569](../../../../nvim/lua/forge/views/plan_review/document.lua).
 
-## session.document / PresentationRequest / plan_save_annotations
+## session.active.document / PresentationRequest / plan_save_annotations
 
 Select `operation = "plan_save_annotations"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -803,7 +803,7 @@ Select `operation = "plan_save_annotations"`. The native declaration is in [Pres
 
 Producer: [nvim/lua/forge/views/plan_review/document.lua:210](../../../../nvim/lua/forge/views/plan_review/document.lua).
 
-## session.document / PresentationRequest / plan_view
+## session.active.document / PresentationRequest / plan_view
 
 Select `operation = "plan_view"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -816,7 +816,7 @@ Select `operation = "plan_view"`. The native declaration is in [PresentationRequ
 
 Producer: [nvim/lua/forge/views/plan_review/document.lua:475](../../../../nvim/lua/forge/views/plan_review/document.lua).
 
-## session.document / PresentationRequest / plan_close
+## session.active.document / PresentationRequest / plan_close
 
 Select `operation = "plan_close"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -827,7 +827,7 @@ Select `operation = "plan_close"`. The native declaration is in [PresentationReq
 
 Producer: [nvim/lua/forge/views/plan_review/document.lua:112](../../../../nvim/lua/forge/views/plan_review/document.lua).
 
-## session.document / PresentationRequest / open
+## session.active.document / PresentationRequest / open
 
 Select `operation = "open"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -840,7 +840,7 @@ Select `operation = "open"`. The native declaration is in [PresentationRequest](
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:338](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / sync
+## session.active.document / PresentationRequest / sync
 
 Select `operation = "sync"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -852,17 +852,7 @@ Select `operation = "sync"`. The native declaration is in [PresentationRequest](
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:540](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / history_older
-
-Use the applied transcript revision. The summary-backed transcript responds to this compatibility operation as an ordinary synchronization.
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"history_older"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-| `revision` | `DocumentRevision` | Required |
-
-## session.document / PresentationRequest / snapshot
+## session.active.document / PresentationRequest / snapshot
 
 Select `operation = "snapshot"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -873,7 +863,7 @@ Select `operation = "snapshot"`. The native declaration is in [PresentationReque
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:227](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / input
+## session.active.document / PresentationRequest / input
 
 Select `operation = "input"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -884,7 +874,7 @@ Select `operation = "input"`. The native declaration is in [PresentationRequest]
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:771](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / navigate_prompt
+## session.active.document / PresentationRequest / navigate_prompt
 
 Select `operation = "navigate_prompt"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -896,7 +886,7 @@ Select `operation = "navigate_prompt"`. The native declaration is in [Presentati
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:874](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / select_agent
+## session.active.document / PresentationRequest / select_agent
 
 Select `operation = "select_agent"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -909,7 +899,7 @@ Select `operation = "select_agent"`. The native declaration is in [PresentationR
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:902](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / close
+## session.active.document / PresentationRequest / close
 
 Select `operation = "close"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -920,7 +910,7 @@ Select `operation = "close"`. The native declaration is in [PresentationRequest]
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:181](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / resize
+## session.active.document / PresentationRequest / resize
 
 Select `operation = "resize"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -933,7 +923,7 @@ Select `operation = "resize"`. The native declaration is in [PresentationRequest
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:813](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / close_view
+## session.active.document / PresentationRequest / close_view
 
 Select `operation = "close_view"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -945,7 +935,7 @@ Select `operation = "close_view"`. The native declaration is in [PresentationReq
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:791](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / open_view
+## session.active.document / PresentationRequest / open_view
 
 Select `operation = "open_view"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -958,7 +948,7 @@ Select `operation = "open_view"`. The native declaration is in [PresentationRequ
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:201](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / PresentationRequest / tool_open
+## session.active.document / PresentationRequest / tool_open
 
 Select `operation = "tool_open"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -970,7 +960,7 @@ Select `operation = "tool_open"`. The native declaration is in [PresentationRequ
 
 Producer: [nvim/lua/forge/views/harness/tool_output.lua:126](../../../../nvim/lua/forge/views/harness/tool_output.lua).
 
-## session.document / PresentationRequest / tool_demand
+## session.active.document / PresentationRequest / tool_demand
 
 Select `operation = "tool_demand"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -982,7 +972,7 @@ Select `operation = "tool_demand"`. The native declaration is in [PresentationRe
 
 Producer: [nvim/lua/forge/views/harness/tool_output.lua:75](../../../../nvim/lua/forge/views/harness/tool_output.lua).
 
-## session.document / PresentationRequest / tool_export
+## session.active.document / PresentationRequest / tool_export
 
 Select `operation = "tool_export"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
 
@@ -1049,7 +1039,7 @@ Select `kind = "pull"`. These fields belong to `action` inside the writer prepar
 
 Producer: [nvim/lua/forge/views/status/status_context.lua:146](../../../../nvim/lua/forge/views/status/status_context.lua).
 
-## session.document / NodeAction / set_expansion
+## session.active.document / NodeAction / set_expansion
 
 Select `action = "set_expansion"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-harness/src/buffer/nodes.rs).
 
@@ -1060,7 +1050,7 @@ Select `action = "set_expansion"`. These fields extend the `node` operation and 
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:627](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / NodeAction / load_more
+## session.active.document / NodeAction / load_more
 
 Select `action = "load_more"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-harness/src/buffer/nodes.rs).
 
@@ -1070,7 +1060,7 @@ Select `action = "load_more"`. These fields extend the `node` operation and its 
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:627](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
-## session.document / NodeAction / retry_loading
+## session.active.document / NodeAction / retry_loading
 
 Select `action = "retry_loading"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-harness/src/buffer/nodes.rs).
 

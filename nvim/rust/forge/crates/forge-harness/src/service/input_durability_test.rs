@@ -12,7 +12,7 @@ async fn submit_warns_about_missing_attachment_and_keeps_available_input() -> Re
         .input_request(
             Request {
                 id: 1,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":"attach","action":{"kind":"submit","message":{
                     "id":"draft","text":"Retain the text","intent":"queue","attachments":[missing,retained]
                 }}}),
@@ -50,7 +50,7 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
     let (sink, mut output) = forge_protocol::outbound::channel();
     let submit = |request, operation| Request {
         id: request,
-        method: "session.input.apply".into(),
+        method: "session.active.input.apply".into(),
         params: json!({"id":operation,"action":{"kind":"submit","message":{
             "id":"original-prompt","text":"Retain this draft","intent":"queue"
         }}}),
@@ -65,7 +65,7 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
     let revision = controller.coordinator.submissions.snapshot()?.messages[0].revision;
     let remove = |request, operation| Request {
         id: request,
-        method: "session.input.apply".into(),
+        method: "session.active.input.apply".into(),
         params: json!({"id":operation,"action":{"kind":"remove","id":"original-prompt","revision":revision}}),
     };
     controller
@@ -163,7 +163,7 @@ async fn steering_claim_and_acceptance_remain_on_the_active_exchange() -> Result
     controller.attach_input(&sink).await?;
     let submit = |request, id, text| Request {
         id: request,
-        method: "session.input.apply".into(),
+        method: "session.active.input.apply".into(),
         params: json!({"id":id,"action":{"kind":"submit","message":{
             "id":id,"text":text,"intent":"auto"
         }}}),
@@ -1641,7 +1641,7 @@ async fn controller_reopens_with_recall_and_an_empty_user_queue() -> Result<()> 
     std::fs::write(&source, "retained notes")?;
     for (request_id, message_id) in [(1, "first"), (2, "second")] {
         controller.input_request(Request {
-            id: request_id, method: "session.input.apply".into(),
+            id: request_id, method: "session.active.input.apply".into(),
             params: json!({"id":format!("submit-{message_id}"), "action":{"kind":"submit","message":{
                 "id":message_id,"text":format!("draft {message_id}"),"intent":"queue",
                 "attachments":[source],"config":{"model":"mock"}
@@ -2024,7 +2024,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let initial = hold().await?;
     let request = forge_protocol::message::Request {
         id: 2,
-        method: "session.goal.set".into(),
+        method: "session.active.goal.set".into(),
         params: json!({"operation_id":"goal-budget","objective":"Review the check result"}),
     };
     assert!(super::task_state::apply(controller, session, &request, 30, &fixture.sink).await?);
@@ -2162,7 +2162,7 @@ async fn goal_disposition_and_successor_commit_at_exchange_close() -> Result<()>
         .await?;
     let request = forge_protocol::message::Request {
         id: 2,
-        method: "session.goal.set".into(),
+        method: "session.active.goal.set".into(),
         params: json!({"operation_id":"goal-close","objective":"Review the input"}),
     };
     assert!(super::task_state::apply(controller, session, &request, 30, &fixture.sink).await?);
@@ -2230,7 +2230,7 @@ async fn required_answer_releases_one_exchange_successor() -> Result<()> {
         .await?;
     let request = forge_protocol::message::Request {
         id: 2,
-        method: "session.goal.set".into(),
+        method: "session.active.goal.set".into(),
         params: json!({"operation_id":"goal-required-answer","objective":"Review the input"}),
     };
     assert!(
@@ -2580,7 +2580,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .input_request(
             forge_protocol::message::Request {
                 id: 2,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({
                     "id":"submit-steer", "action":{"kind":"submit", "message":{
                         "id":"steer", "text":"Review the output when it arrives", "intent":"auto"
@@ -3348,7 +3348,7 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
     controller.attach_input(&sink).await?;
     let submit = |request: u64, id: &str, text: &str, control_revision: u64| Request {
         id: request,
-        method: "session.input.apply".into(),
+        method: "session.active.input.apply".into(),
         params: json!({"id":format!("submit-{id}"),"control_revision":control_revision,"action":{
             "kind":"submit","message":{"id":id,"text":text,"intent":"auto"}
         }}),

@@ -1198,7 +1198,7 @@ T["navigation"] = function()
       models = { fixture_alpha = { model = "first", thinking = "low" } } }
     client.request = function(request, callback)
       if request.method == "host.trace.status" then callback({ level = "none", path = vim.fn.tempname() })
-      elseif request.method == "session.provider.model.list" then callback({
+      elseif request.method == "session.active.provider.model.list" then callback({
         { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
         { id = "second", reasoning = { "low", "high" }, default_reasoning = "low",
           context_window = { { id = "small" }, { id = "large" } }, default_context_window = "small" },
@@ -1209,13 +1209,13 @@ T["navigation"] = function()
       elseif request.method == "provider.model.pin.list" then
         eq(request.params.provider, "fixture_alpha")
         callback({ "second" })
-      elseif request.method == "session.agent.model.list" then
+      elseif request.method == "session.active.agent.model.list" then
         assert(request.params.provider == "fixture_alpha", "Background catalog ignored the saved provider")
         callback({ capability = {}, models = {
           { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
           { id = "second", reasoning = { "low", "high" }, default_reasoning = "low" },
         } })
-      elseif request.method == "session.configure" then
+      elseif request.method == "session.active.configure" then
         state.ask_model = vim.deepcopy(request.params.ask_model)
         callback({ ask_model = state.ask_model })
       else error("unexpected request: " .. request.method) end

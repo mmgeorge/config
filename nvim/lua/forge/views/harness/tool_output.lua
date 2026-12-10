@@ -43,7 +43,7 @@ function M.open(options)
       failed = function(failure) if alive() then failed("Tool output callback failed: " .. failure) end end,
     })
     local dispatched, failure = pcall(client.request,
-      { session_id = options.session_id, method = "session.document", params = params }, receive)
+      { session_id = options.session_id, method = "session.active.document", params = params }, receive)
     if not dispatched then receive(nil, tostring(failure)) end
   end
   function owner.close()

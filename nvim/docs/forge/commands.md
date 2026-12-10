@@ -470,11 +470,13 @@ When a running turn restarts, Harness keeps it in the same exchange and reuses
 its original input with the new thinking level. If the restart fails after the
 change applies, Harness reports that the settings changed but the turn did not resume.
 
-If another editor controls the session you open with `oa`, choose **Select other
-session** to open the session browser. It starts on **Workspace**. Press `Tab`
-to browse **All** sessions. During startup recovery, sessions from another
-worktree or provider are marked **preview only** and cannot be resumed or
-forked. Cancelling the selection returns to **Session in Use**.
+If another editor controls the session you open with `oa` or `:ForgeHarness`,
+Forge opens its saved transcript in a read-only tab. Press `c-r` to try opening
+that session again. If the other editor still controls it, Forge loads a fresh
+saved transcript. If it has released the session, the live transcript and
+composer open in the same tab. Use `:ForgeHarnessNew` to open a fresh session.
+Press `?` in the saved transcript for section navigation, recorded usage, and
+fork controls when the provider supports them.
 In the session list, Enter on an active session offers **Fork session** or
 **Retry session**. In Normal mode, `f` forks the highlighted session directly.
 

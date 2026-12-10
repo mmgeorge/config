@@ -98,7 +98,7 @@ T["input_state"] = function()
   local original_defer = vim.defer_fn
   vim.defer_fn = function() error("input projection installed a retry timer") end
   update(11)
-  assert(state.input.revision == 8 and requests[#requests].spec.method == "session.input.get",
+  assert(state.input.revision == 8 and requests[#requests].spec.method == "session.active.input.get",
     "a delta with a missing baseline was committed")
   local refresh = requests[#requests]
   update(12)

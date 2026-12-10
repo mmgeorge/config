@@ -25,7 +25,7 @@ end
 ---@param callback fun(failure?: string)
 function M.configure(state, selection, callback)
   local id, provider = state.session.id, state.session.provider
-  client.request({ session_id = id, method = "session.configure", params = { ask_model = selection } }, function(result, failure)
+  client.request({ session_id = id, method = "session.active.configure", params = { ask_model = selection } }, function(result, failure)
     if not state.session or state.session.id ~= id or state.session.provider ~= provider then
       callback("The source session changed while applying Ask settings")
       return

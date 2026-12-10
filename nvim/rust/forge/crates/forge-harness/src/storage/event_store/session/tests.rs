@@ -241,6 +241,20 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
 
     admission.acquire_session_lease("fork", "editor")?;
     admission.event_session_settle_fork("fork", "editor", &point, Ok("native-fork"), 4)?;
+    admission.connection.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (4, 'fork', 1, 5, 0);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
+                           started_at_ms, finished_at_ms)
+         VALUES (2, 4, 'codex', 2, 5, 6, 7);
+         UPDATE turn SET started_at_ms = 2 WHERE id = 1;",
+    )?;
+    let mut usage_owners = Vec::new();
+    admission.usage_turns("fork", false, |turn| {
+        usage_owners.push((turn.session_id.to_owned(), turn.forked));
+        Ok(())
+    })?;
+    assert_eq!(usage_owners, [("fork".to_owned(), true)]);
     let grandchild = session("grandchild", workspace);
     let error = admission
         .event_session_fork(

@@ -16,6 +16,19 @@ pub enum SessionContext {
     Required,
 }
 
+/// Session ownership required by the operation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Ownership {
+    /// The target can be addressed without a local controller.
+    #[default]
+    None,
+    /// The operation needs an existing local controller.
+    Required,
+    /// The operation can explicitly open a controller.
+    Acquire,
+}
+
 /// Minimum service initialization completed before sending an application request.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +70,9 @@ pub enum Recovery {
 pub struct MethodPolicy {
     /// Requiredness of the envelope's explicit session identity.
     pub session_context: SessionContext,
+    /// Whether the method requires or can acquire a controller.
+    #[serde(default)]
+    pub ownership: Ownership,
     /// Minimum initialized service stage.
     pub readiness: Readiness,
     /// Concurrent-request capacity category.

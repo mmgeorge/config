@@ -46,11 +46,11 @@ def --env host_tool_start [name: string, arguments: record] {
   let previous = host_request 'session.exchange.list' | each {|exchange|
     executions $exchange | each {|tool| $tool.item_id }
   } | flatten
-  host_request 'session.provider.mock_response' {operation: 'script', script: {steps: [
+  host_request 'session.active.provider.mock_response' {operation: 'script', script: {steps: [
     {kind: 'tool_call', name: $name, arguments: $arguments}
     {kind: 'message', content: 'response', text: 'adapter tool completed'}
   ], terminal: 'completed'}} | ignore
-  host_request 'session.prompt.submit' {text: $"Exercise ($name) through the real supervisor"} | ignore
+  host_request 'session.active.prompt.submit' {text: $"Exercise ($name) through the real supervisor"} | ignore
   $previous
 }
 
@@ -105,7 +105,7 @@ def --env check_start [arguments: record] {
 # Wait for this attempt's durable result, even when the active slot has already cleared.
 def --env check_wait [arguments: record] {
   let run_id = check_start $arguments
-  host_request 'session.check.status' {run_id: $run_id, wait_for_completion: true}
+  host_request 'session.active.check.status' {run_id: $run_id, wait_for_completion: true}
 }
 
 def --env discovery_ready [scratch: path, name: string = 'discovery'] {
@@ -137,7 +137,7 @@ def --env held_processes [scratch: path, run_id: string] {
   let deadline = (date now) + 30sec
   loop {
     if ($ready | path exists) { return (open $ready) }
-    let run = host_request 'session.check.status' {run_id: $run_id}
+    let run = host_request 'session.active.check.status' {run_id: $run_id}
     if $run.completed_at_ms != null {
       let command = $run.commands | where selected == true | first
       error make {msg: $"Held fixture stopped before readiness: ($command.error)"}
@@ -203,7 +203,7 @@ def --env nextest_ready [workspace: path, run_id: string] {
   let ready = $workspace | path join 'nextest-hold/target/native-ready.json'
   let deadline = (date now) + 30sec
   loop {
-    let run = host_request 'session.check.status' {run_id: $run_id}
+    let run = host_request 'session.active.check.status' {run_id: $run_id}
     let command = $run.commands | where selected == true | first
     if ($ready | path exists) and ($command.adapter_progress?.finished? | default 0) == 1 {
       let child_pid = open $ready | get pid
@@ -225,11 +225,11 @@ def --env verify_nextest_cancellation [workspace: path] {
   for ending in ['cancelled' 'deadline'] {
     let ready = $workspace | path join 'nextest-hold/target/native-ready.json'
     if ($ready | path exists) { rm $ready }
-    if $ending == 'deadline' { host_request 'session.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore }
+    if $ending == 'deadline' { host_request 'session.active.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore }
     let run_id = check_start {check: 'nextest-hold', all: true}
     let owned = nextest_ready $workspace $run_id
     if $ending == 'cancelled' { host_tool 'check_cancel' {run_id: $run_id} | ignore }
-    let run = host_request 'session.check.status' {run_id: $run_id, wait_for_completion: true}
+    let run = host_request 'session.active.check.status' {run_id: $run_id, wait_for_completion: true}
     let command = $run.commands | where selected == true | first
     assert_collected $owned
     let finished = $command.result.cases | where id == 'nextest-hold finished' | first
@@ -243,7 +243,7 @@ def --env verify_nextest_cancellation [workspace: path] {
       assert equal $command.state 'failed'
       assert ($command.error | str contains 'deadline') $command.error
     }
-    host_request 'session.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
+    host_request 'session.active.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
     let fresh = check_wait {check: 'nextest-hold', tests: {ids: ['nextest-hold finished']}}
     assert equal ($fresh.commands | where selected == true | first | get state) 'passed'
     print $"Verified native nextest ($ending), retained case result, process collection, and fresh admission"
@@ -320,7 +320,7 @@ def --env verify_nextest [workspace: path, measurements?: path] {
     let snapshot = tool_snapshot (host_tool 'check_run' {check: 'nextest-real', tests: $scenario.tests})
     assert equal $snapshot.outcome.kind 'succeeded' $snapshot.output
     let run_id = $snapshot.output | from json | get run_id
-    let run = host_request 'session.check.status' {run_id: $run_id, wait_for_completion: true}
+    let run = host_request 'session.active.check.status' {run_id: $run_id, wait_for_completion: true}
     let command = $run.commands | where selected == true | first
     assert equal $command.state $scenario.state $"nextest result: ($command.error), ($command.result | to json --raw)"
     assert equal ($command.result.cases | length) $scenario.count
@@ -342,13 +342,13 @@ def --env verify_nextest [workspace: path, measurements?: path] {
   assert (($ids | str join ' | ' | str length) > 8192)
   let snapshot = tool_snapshot (host_tool 'check_run' {check: 'nextest-large', tests: {ids: $ids}})
   assert equal $snapshot.outcome.kind 'succeeded' $snapshot.output
-  let run = host_request 'session.check.status' {run_id: ($snapshot.output | from json | get run_id), wait_for_completion: true}
+  let run = host_request 'session.active.check.status' {run_id: ($snapshot.output | from json | get run_id), wait_for_completion: true}
   let command = $run.commands | where selected == true | first
   assert equal $command.state 'passed' $"large selection: ($command.error)"
   assert equal ($command.result.cases | length) 161
   let snapshot = tool_snapshot (host_tool 'check_run' {check: 'nextest-large', tests: {ids: $static_ids}})
   assert equal $snapshot.outcome.kind 'succeeded' $snapshot.output
-  let run = host_request 'session.check.status' {run_id: ($snapshot.output | from json | get run_id), wait_for_completion: true}
+  let run = host_request 'session.active.check.status' {run_id: ($snapshot.output | from json | get run_id), wait_for_completion: true}
   let command = $run.commands | where selected == true | first
   assert equal $command.state 'configuration_error'
   assert ($command.error | str contains '8 KiB')
@@ -435,7 +435,7 @@ def main [probe_workspace?: path, probe_root?: path, --nextest-only, --measureme
         let denied = tool_snapshot (host_tool $operation $arguments)
         assert ($denied.output | str contains 'workspace check reservation')
       }
-      assert equal (host_request 'session.check.list' | get history | length) 0
+      assert equal (host_request 'session.active.check.list' | get history | length) 0
       '' | save ($env.FORGE_ADAPTER_HOST.input | path join 'eof')
       host_stopped
     } catch {|failure|
@@ -696,7 +696,7 @@ test = false
     let probe = ^$nu.current-exe --no-config-file $integration_script ($workspace | path join '.') ($scratch | path join 'independent-host') | complete
     assert equal $probe.exit_code 0 $probe.stderr
     print 'Verified independent host with a different data root cannot bypass preparation'
-    let started = host_request 'session.check.list' | get history | last
+    let started = host_request 'session.active.check.list' | get history | last
     let record_path = $started.commands.0.stdout | path dirname | path join 'record.json'
     let persisted = open $record_path | get run.commands | where selected == true | first
     assert equal $persisted.context.preparation.state 'started'
@@ -710,13 +710,13 @@ test = false
     assert ($denied.output | str contains 'workspace check reservation')
     let static = tool_snapshot (host_tool 'check_discover' {check: 'passed', mode: 'static'})
     assert equal $static.outcome.kind 'succeeded' ($static | to json)
-    assert equal (host_request 'session.check.list' | get history | length) 0
+    assert equal (host_request 'session.active.check.list' | get history | length) 0
     $env.FORGE_ADAPTER_HOST.session = $original_session
-    let preparation_run = host_request 'session.check.list' | get active_run
+    let preparation_run = host_request 'session.active.check.list' | get active_run
     host_tool 'check_cancel' {run_id: $preparation_run} | ignore
-    host_request 'session.check.status' {run_id: $preparation_run, wait_for_completion: true} | ignore
+    host_request 'session.active.check.status' {run_id: $preparation_run, wait_for_completion: true} | ignore
     assert_collected $preparation_owned
-    let interrupted = host_request 'session.check.list' | get history | where id == $preparation_run | first | get commands | where selected == true | first
+    let interrupted = host_request 'session.active.check.list' | get history | where id == $preparation_run | first | get commands | where selected == true | first
     assert equal $interrupted.context.preparation.state 'captured'
     assert equal ($interrupted.context.preparation.before.file | where path == 'preparation.txt' | length) 0
     assert equal ($interrupted.context.preparation.after.file | where path == 'preparation.txt' | length) 1
@@ -727,19 +727,19 @@ test = false
     $env.FORGE_ADAPTER_HOST.session = $original_session
     print 'Verified cross-session preparation exclusion and release after child collection'
     rm ($scratch | path join 'preparation-ready.json') ($scratch | path join 'preparation-child.json')
-    host_request 'session.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore
+    host_request 'session.active.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore
     host_tool 'check_run' {check: 'preparation-fixture', all: true} | ignore
     let timeout_owned = discovery_ready $scratch 'preparation'
-    let timeout_run = host_request 'session.check.list' | get active_run
-    host_request 'session.check.status' {run_id: $timeout_run, wait_for_completion: true} | ignore
+    let timeout_run = host_request 'session.active.check.list' | get active_run
+    host_request 'session.active.check.status' {run_id: $timeout_run, wait_for_completion: true} | ignore
     assert_collected $timeout_owned
-    let timed_out = host_request 'session.check.list' | get history | where id == $timeout_run | first | get commands | where selected == true | first
+    let timed_out = host_request 'session.active.check.list' | get history | where id == $timeout_run | first | get commands | where selected == true | first
     assert equal $timed_out.context.preparation.state 'captured'
     let before_file = $timed_out.context.preparation.before.file | where path == 'preparation.txt' | first
     let after_file = $timed_out.context.preparation.after.file | where path == 'preparation.txt' | first
     assert ($before_file.object_id != $after_file.object_id)
     assert equal $timed_out.evidence null
-    host_request 'session.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
+    host_request 'session.active.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
     print 'Verified preparation edits survive cancellation and timeout in recorded snapshots'
     for problem in ['version' 'missing-owner' 'uncollected'] {
       let template = journal_template $workspace
@@ -765,13 +765,13 @@ test = false
       assert equal $repaired.outcome.kind 'succeeded' ($repaired | to json)
       print $"Verified journal ($problem) rejects admission, preserves evidence, and permits retry after repair"
     }
-    let initial_history = host_request 'session.check.list' | get history | length
+    let initial_history = host_request 'session.active.check.list' | get history | length
     for mode in ['static' 'exact'] {
       let snapshot = tool_snapshot (host_tool 'check_discover' {check: 'passed', mode: $mode})
       assert equal $snapshot.outcome.kind 'succeeded'
       let discovered = $snapshot.output | from json
       assert equal $discovered.items.0.id 'fixture'
-      assert equal (host_request 'session.check.list' | get history | length) $initial_history
+      assert equal (host_request 'session.active.check.list' | get history | length) $initial_history
       print $"Verified ($mode) discovery without execution history"
     }
     for change in ['source' 'helper' 'configuration'] {
@@ -793,11 +793,11 @@ test = false
       print $"Verified stale ($change) discovery and child collection"
     }
     for ending in ['cancelled' 'timeout'] {
-      if $ending == 'timeout' { host_request 'session.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore }
+      if $ending == 'timeout' { host_request 'session.active.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore }
       let previous = host_tool_start 'check_discover' {check: 'discovery_hold', mode: 'exact'}
       let owned = discovery_ready $scratch
       if $ending == 'cancelled' {
-        let response = host_request 'session.turn.cancel'
+        let response = host_request 'session.active.turn.cancel'
         assert equal $response.collected true
       } else {
         let snapshot = tool_snapshot (host_tool_wait $previous)
@@ -805,7 +805,7 @@ test = false
       }
       assert_collected $owned
       rm ($scratch | path join 'discovery-ready.json') ($scratch | path join 'discovery-child.json')
-      host_request 'session.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
+      host_request 'session.active.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
       let snapshot = tool_snapshot (host_tool 'check_discover' {check: 'passed'})
       assert equal $snapshot.outcome.kind 'succeeded'
       print $"Verified discovery ($ending), collection, and fresh admission"
@@ -923,7 +923,7 @@ test = false
       print $"Verified structured ($case.name) through Harness"
     }
     for scenario in $scenarios {
-      if $scenario.name == 'timeout' { host_request 'session.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore }
+      if $scenario.name == 'timeout' { host_request 'session.active.configure' {tool_timeout: {amount: 3, unit: 's'}} | ignore }
       if $scenario.mode? == 'hold' {
         for marker in ['adapter-ready.json' 'adapter-child.json'] {
           let path = $scratch | path join $marker
@@ -938,7 +938,7 @@ test = false
         assert ($owned.child_pid in (ps | get pid)) 'Adapter child was never alive'
         if $scenario.name == 'cancelled' { host_tool 'check_cancel' {run_id: $run_id} | ignore }
       }
-      let recorded = host_request 'session.check.status' {run_id: $run_id, wait_for_completion: true}
+      let recorded = host_request 'session.active.check.status' {run_id: $run_id, wait_for_completion: true}
       $recorded | to json | save --force ($scratch | path join 'checks.json')
       let command = $recorded.commands | where selected == true | first
       assert equal $command.state $scenario.state $"Wrong state for ($scenario.name): ($command.error)"
@@ -959,7 +959,7 @@ test = false
       if $scenario.name == 'cancelled' { assert equal $command.result.cancelled true }
       print $"Verified ($scenario.name): ($command.state)"
     }
-    host_request 'session.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
+    host_request 'session.active.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
     host_tool_start 'check_discover' {check: 'discovery_hold', mode: 'exact'} | ignore
     let shutdown_owned = discovery_ready $scratch
     host_request 'host.shutdown' | ignore

@@ -142,14 +142,14 @@ async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()
     for id in [2, 3] {
         let mut request = Request {
             id,
-            method: "session.question.answer_batch".into(),
+            method: "session.active.question.answer_batch".into(),
             params: params.clone(),
         };
         let prepared = service
             .normalize_request(Some(session_id), &mut request)
             .await?;
         assert!(prepared.is_some());
-        assert_eq!(request.method, "session.question.answer");
+        assert_eq!(request.method, "session.active.question.answer");
         assert_eq!(request.params["batch"], params);
         service
             .dispatch_admitted(Some(session_id.into()), request, &sink, None, prepared)
@@ -213,7 +213,7 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
                 Some(session_id.into()),
                 Request {
                     id: request_id,
-                    method: "session.check.delete".into(),
+                    method: "session.active.check.delete".into(),
                     params: json!({"check_id":check_id, "expected_revision":expected_revision}),
                 },
                 &sink,
@@ -275,7 +275,7 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
                 Some(session_id.into()),
                 Request {
                     id: request_id,
-                    method: "session.check.ignore.set".into(),
+                    method: "session.active.check.ignore.set".into(),
                     params: json!({"check_id":"build", "expected_revision":revision, "ignore":ignore}),
                 },
                 &sink,
@@ -306,7 +306,7 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
                 Some(session_id.into()),
                 Request {
                     id: 5,
-                    method: "session.check.ignore.set".into(),
+                    method: "session.active.check.ignore.set".into(),
                     params: json!({"check_id":"build", "expected_revision":revision, "ignore":false}),
                 },
                 &sink,
@@ -404,7 +404,7 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
         .context("LSP editor identity missing")?;
     let authorization = Request {
         id: 2,
-        method: "session.lsp.authorize".into(),
+        method: "session.active.lsp.authorize".into(),
         params: json!({"id":editor_request_id,"paths":[path]}),
     };
     assert!(
@@ -424,7 +424,7 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
         &session_id,
         Request {
             id: 3,
-            method: "session.lsp.analyze".into(),
+            method: "session.active.lsp.analyze".into(),
             params: json!({"id":editor_request_id,"path":path,"source":source}),
         },
         &sink,
@@ -440,7 +440,7 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
     );
     let response = Request {
         id: 4,
-        method: "session.lsp.respond".into(),
+        method: "session.active.lsp.respond".into(),
         params: json!({"id":editor_request_id,"result":{"rows":[{"path":path,
             "line":1,"column":8,"text":"pub fn callback_source()","modified":false}],"source":"buffer"}}),
     };
@@ -740,18 +740,18 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
     let (sink, mut output) = forge_protocol::outbound::channel();
     let queries = [
         (
-            "session.prompt.history.record",
+            "session.active.prompt.history.record",
             json!({"text":"prompt recorded during execution"}),
         ),
         ("session.prompt.history.recall", json!({})),
         (
-            "session.rename",
+            "session.active.rename",
             json!({"session_id":session_id,"name":"active rename"}),
         ),
         ("session.delete", json!({"session_id":inactive.id})),
-        ("session.state.get", json!({})),
+        ("session.active.state.get", json!({})),
         ("session.plan.list", json!({})),
-        ("session.task.get", json!({})),
+        ("session.active.task.get", json!({})),
         ("session.exchange.list", json!({})),
         ("session.list", json!({"scope":"all"})),
         ("session.preview", json!({"session_id":session_id})),
@@ -774,7 +774,7 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
         // A state read reattaches the session event stream, so events may precede the response.
         let value = response_for(&mut output, 2).await.unwrap();
         assert!(value["error"].is_null(), "{method}: {value}");
-        if method == "session.state.get" {
+        if method == "session.active.state.get" {
             assert_eq!(value["result"]["session"]["name"], "active rename");
             assert_eq!(value["result"]["prompt_recall"], true);
             assert!(value["result"].get("prompt_history").is_none());
@@ -855,7 +855,7 @@ async fn context_inspection_reports_fallback_without_submitting_input() -> Resul
             Some(session_id.to_owned()),
             Request {
                 id,
-                method: "session.provider.context.get".into(),
+                method: "session.active.provider.context.get".into(),
                 params: json!({"kind":"snapshot"}),
             },
             &sink,
@@ -1108,7 +1108,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
             Some(session_id.clone()),
             Request {
                 id,
-                method: "session.provider.context.get".into(),
+                method: "session.active.provider.context.get".into(),
                 params,
             },
             &sink,
@@ -1230,7 +1230,7 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
             Some(session.into()),
             Request {
                 id: 2,
-                method: "session.prompt.history.record".into(),
+                method: "session.active.prompt.history.record".into(),
                 params: newer.clone(),
             },
             &sink,
@@ -1322,7 +1322,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     let (sink, mut output) = forge_protocol::outbound::channel();
     let input = |id, params| Request {
         id,
-        method: "session.input.apply".into(),
+        method: "session.active.input.apply".into(),
         params,
     };
     for id in [1, 2] {
@@ -1716,7 +1716,7 @@ async fn provider_usage_routes_outside_the_prompt_queue() -> Result<()> {
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.provider.usage.get".into(),
+                method: "session.active.provider.usage.get".into(),
                 params: json!({}),
             },
             &sink,
@@ -1765,7 +1765,7 @@ async fn active_cancel_collects_native_terminal_and_preserves_queued_input() -> 
     use crate::provider::mock_response::MockResponseCommand;
     // Pause is a task control and requires a selected task, so only turn cancellation collects
     // this bare root turn.
-    for (method, params) in [("session.turn.cancel", json!({}))] {
+    for (method, params) in [("session.active.turn.cancel", json!({}))] {
         let fixture = tempfile::tempdir()?;
         let service = service();
         service
@@ -2161,7 +2161,7 @@ async fn goal_continuation_hand_off_never_publishes_idle() -> Result<()> {
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.goal.set".into(),
+                method: "session.active.goal.set".into(),
                 params: json!({"operation_id":"goal-hand-off","objective":"Keep working"}),
             },
             &sink,
@@ -2631,7 +2631,7 @@ async fn reserving_the_predicted_follow_up_publishes_idle() -> Result<()> {
             Some(session_id.clone()),
             Request {
                 id: 1,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":"submit-follow-up","action":{"kind":"submit","message":{
                     "id":"follow-up","text":"Queued follow-up","intent":"queue","attachments":[]}}}),
             },
@@ -2646,7 +2646,7 @@ async fn reserving_the_predicted_follow_up_publishes_idle() -> Result<()> {
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":"reserve-follow-up","action":{"kind":"reserve",
                     "id":"follow-up","revision":revision,"reservation":"editor"}}),
             },
@@ -2926,7 +2926,7 @@ async fn input_retry_reuses_the_prompt_id_with_a_fresh_attempt() -> Result<()> {
             .input_request(
                 Request {
                     id,
-                    method: "session.input.apply".into(),
+                    method: "session.active.input.apply".into(),
                     params: params.clone(),
                 },
                 RuntimeMethod::SessionInputApply,
@@ -3026,7 +3026,7 @@ async fn input_retry_reuses_the_prompt_id_with_a_fresh_attempt() -> Result<()> {
         .input_request(
             Request {
                 id: 4,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({"id":"retry-timeout","action":{
                     "kind":"retry","id":"timeout-message","revision":failed.revision
                 }}),

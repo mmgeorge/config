@@ -63,7 +63,7 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
         Ok(())
     });
     controller.attach_input(&sink).await?;
-    service.dispatch(Some(session.clone()), Request { id: 2, method: "session.input.apply".into(),
+    service.dispatch(Some(session.clone()), Request { id: 2, method: "session.active.input.apply".into(),
         params: json!({"id":"original-owner-input","action":{"kind":"submit","message":{"id":"original-owner-input","text":"Keep this transcript through configuration","intent":"auto","attachments":[]}}}) }, &sink).await?;
     script
         .dispatch(

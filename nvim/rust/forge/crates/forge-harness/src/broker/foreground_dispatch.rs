@@ -763,7 +763,7 @@ impl HarnessBroker {
             broker.begin_foreground_dispatch_inner(
                 Request {
                     id: 0,
-                    method: "session.prompt.submit".into(),
+                    method: "session.active.prompt.submit".into(),
                     params: json!({"text":message.text}),
                 },
                 sink,
@@ -793,7 +793,7 @@ impl HarnessBroker {
     ) -> Result<TurnTransaction> {
         let request = Request {
             id: 0,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":text}),
         };
         let mut request = request;
@@ -836,7 +836,7 @@ impl HarnessBroker {
             .event_session_inherited_history(&self.session.id)?;
         let request = Request {
             id: 0,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":draft.text}),
         };
         let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
@@ -876,7 +876,7 @@ impl HarnessBroker {
         let result = (|| {
             let request = Request {
                 id: 0,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text":text.clone()}),
             };
             let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
@@ -2610,7 +2610,7 @@ impl HarnessBroker {
                 let staged = (|| {
                     let request = Request {
                         id: 0,
-                        method: "session.prompt.submit".into(),
+                        method: "session.active.prompt.submit".into(),
                         params: json!({"text":feedback.clone()}),
                     };
                     let mut owned = self.begin_foreground_dispatch(request, sink.clone())?;
@@ -2888,7 +2888,7 @@ mod tests {
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
             Request {
                 id: 1,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text":"follow up"}),
             },
             sink,
@@ -2951,7 +2951,7 @@ mod tests {
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
             Request {
                 id: 1,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text":turn.label()}),
             },
             sink,
@@ -3063,7 +3063,7 @@ mod tests {
             let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
                 Request {
                     id: 1,
-                    method: "session.prompt.submit".into(),
+                    method: "session.active.prompt.submit".into(),
                     params: json!({"text":"Revert the draft edit"}),
                 },
                 sink,
@@ -3113,7 +3113,7 @@ mod tests {
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
             Request {
                 id: 1,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text":"Remove the obsolete migration inventory."}),
             },
             sink,

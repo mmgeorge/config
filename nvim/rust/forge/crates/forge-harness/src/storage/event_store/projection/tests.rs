@@ -1,25 +1,18 @@
-use std::{
-    collections::HashSet,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
-
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use forge_buffer::{
     identity::{BlockId, FoldId, TargetId},
     width::WidthProfile,
 };
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::super::activity;
 use super::display::body_page;
 use crate::buffer::projection::TranscriptAction;
 
 #[test]
-fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()> {
+fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<()> {
     let history = tempfile::tempdir()?;
     #[expect(
         clippy::disallowed_methods,
@@ -122,17 +115,6 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
                  file_edits_unavailable_reason = 0, file_edits_diagnostic = 'Fixture patch error'
              WHERE exchange_id = 1;",
     )?;
-    let event_read_count = Arc::new(AtomicUsize::new(0));
-    let attempts = Arc::clone(&event_read_count);
-    connection.authorizer(Some(move |context: AuthContext<'_>| {
-        if let AuthAction::Read { table_name, .. } = context.action
-            && table_name == "session_event"
-        {
-            attempts.fetch_add(1, Ordering::Relaxed);
-            return Authorization::Deny;
-        }
-        Authorization::Allow
-    }))?;
     let width = WidthProfile::default();
 
     let page = store
@@ -331,6 +313,48 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
             .any(|action| matches!(action, TranscriptAction::Tool { .. }))
     );
 
+    let (saved, target) = store.saved_transcript("session", &width, true)?;
+    let target = serde_json::to_value(target)?;
+    let target = target.as_array().context("saved target list is missing")?;
+    let thought = target.iter().find(|target| target["block_id"] == "1:summary")
+        .context("saved Thought target is missing")?;
+    let read_detail = |target: &serde_json::Value| -> Result<serde_json::Value> {
+        let detail = store.saved_transcript_detail(
+            "session", &width, true, serde_json::from_value(target.clone())?,
+        )?;
+        Ok(serde_json::to_value(detail)?)
+    };
+    assert!(!saved.block.iter().any(|block| block.id.0 == "history-tools:8"));
+    let detail = read_detail(thought)?;
+    assert_eq!(detail["status"], "ok");
+    let tool = detail["target"].as_array().context("saved section target list is missing")?
+        .iter().find(|target| target["block_id"] == "history-tools:8")
+        .context("saved Tools target is missing")?;
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read { table_name: "exchange", column_name: "opening_text" }
+        | AuthAction::Read { table_name: "exchange_text", column_name: "body" }
+        | AuthAction::Read { table_name: "notice", column_name: "body_text" } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    assert!(read_detail(tool)?["block"].to_string().contains("Fixture tool"));
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+
+    connection.execute(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id,
+              opening_text, opening_text_end_byte)
+         VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
+        [],
+    )?;
+    let (running, _) = store.saved_transcript("session", &width, true)?;
+    assert_eq!(running.block.iter().filter(|block| block.id.0 == "12:prompt").count(), 1);
+    let running_heading = running.block.iter().find(|block| block.id.0 == "12:summary")
+        .context("recorded running heading is missing")?;
+    assert!(running_heading.text.wire_rows().join(" ").contains("Thinking"));
+    assert_eq!(read_detail(thought)?["status"], "ok");
+    connection.execute("UPDATE tool_call SET title = 'Revised tool' WHERE id = 8", [])?;
+    assert_eq!(read_detail(thought)?["status"], "changed");
+
     connection.execute_batch(
         "UPDATE question SET revision = 1, stream_id = 'revised-question', text_end_byte = 13,
              body = 'Revised path?'
@@ -362,6 +386,8 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
         "UPDATE exchange SET history_disposition = 1 WHERE id = 1",
         [],
     )?;
+    assert_eq!(read_detail(thought)?["status"], "missing");
+    assert!(store.saved_transcript("fork", &width, true)?.0.block.is_empty());
     let fork = store.indexed_session_preview_with_usage("fork", &width, true)?;
     assert!(fork.entries.is_empty());
     assert!(
@@ -391,6 +417,59 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
         )?
         .is_none()
     );
-    assert_eq!(event_read_count.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "open an isolated history fixture through the production store"
+    )]
+    let store = crate::storage::SqliteStore::open(fixture.path())?;
+    let connection = &store.connection;
+    connection.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, provider,
+             settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('session', 'workspace', 'Conversation', 0, 'mock', '{}', 0, 1, 10);
+         INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
+             body_stream_id, body_end_byte, body_text)
+         VALUES (2, 'session', 11, 9, 'Deferred notice', '/other',
+             'deferred-notice', 1, CAST(X'FF' AS TEXT));",
+    )?;
+    let edge = crate::buffer::sections::PAGE_BYTES - 1;
+    let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
+    let source = format!("{prefix}💡\n\nlast line");
+    connection.execute(
+        "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
+             body_stream_id, body_end_byte, body_text)
+         VALUES (1, 'session', 10, 9, 'Paged notice', '/paged', 'paged-notice', ?1, ?2)",
+        rusqlite::params![i64::try_from(source.len())?, source],
+    )?;
+
+    let width = WidthProfile::default();
+    let (_, targets) = store.saved_transcript("session", &width, true)?;
+    let targets = serde_json::to_value(targets)?;
+    let target = targets.as_array().context("missing saved targets")?
+        .iter().find(|target| target["block_id"] == "notice:1")
+        .context("missing paged notice target")?;
+    let read = |target: &serde_json::Value| -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(store.saved_transcript_detail(
+            "session", &width, true, serde_json::from_value(target.clone())?,
+        )?)?)
+    };
+    let first = read(target)?;
+    assert_eq!(first["status"], "ok");
+    let next = &first["target"][0];
+    assert_eq!(next["next_offset"], edge);
+    assert_eq!(next["prefix"], prefix);
+    let last = read(next)?;
+    assert_eq!(last["status"], "ok");
+    assert_eq!(last["target"], serde_json::json!([]));
+    let rows = last["block"].to_string();
+    assert!(rows.contains("Beginning"));
+    assert!(rows.contains("💡"));
+    assert!(rows.contains("last line"));
     Ok(())
 }

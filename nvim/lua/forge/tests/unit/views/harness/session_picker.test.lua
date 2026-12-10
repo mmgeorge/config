@@ -75,70 +75,6 @@ T["session_picker_orders_each_group_by_last_activity"] = function()
     { "active", "pinned", "recent", "new", "same", "fallback" })
 end
 
-T["lease_recovery_browses_all_sessions_without_resuming_preview_only_rows"] = function()
-  local picker = require("forge.views.picker")
-  local preview = require("forge.views.harness.session_preview")
-  local workspace = vim.fn.getcwd()
-  local leased = { id = "leased", name = "Leased", provider = "mock", workspace = workspace }
-  local compatible = { id = "compatible", name = "Compatible", provider = "mock", workspace = workspace }
-  local other_provider = { id = "provider", name = "Other provider", provider = "fixture_beta", workspace = workspace }
-  local other_worktree = { id = "worktree", name = "Other worktree", provider = "mock", workspace = workspace .. "-other" }
-  local scopes, warnings = {}, {}
-  local selected, selection_mode, previewed
-  stub(preview, "open", function() end)
-  stub(preview, "close", function() end)
-  stub(preview, "render", function(snapshot) previewed = snapshot.id end)
-  stub(require("forge.infra.notifications"), "warn", function(message) warnings[#warnings + 1] = message end)
-  mock_client.respond({
-    ["session.list"] = function(request, callback)
-      local scope = request.params.scope
-      scopes[#scopes + 1] = scope
-      local rows = { leased, compatible, other_provider,
-        { id = "empty", provider = "mock", workspace = workspace, has_conversation = false },
-        { id = "archived", provider = "mock", workspace = workspace, archived = true },
-      }
-      if scope == "all" then rows[#rows + 1] = other_worktree end
-      callback(vim.deepcopy(rows))
-    end,
-    ["session.preview"] = function(request, callback) callback({ id = request.params.session_id }) end,
-  })
-  require("forge.views.harness.session_picker").open({ transcript_win = vim.api.nvim_get_current_win() }, {
-    leased_id = leased.id,
-    disabled_reason = function(entry)
-      if entry.provider ~= "mock" or entry.workspace ~= workspace then return "Preview only" end
-    end,
-    on_select = function(entry, selection)
-      selected, selection_mode = entry.id, selection.open_mode
-      selection.close()
-    end,
-  })
-  MiniTest.finally(function() pcall(picker.close, true) end)
-  local instance = picker._state_for_test()
-  eq(scopes, { "repo" })
-  eq(instance.spec.title, "Select Session")
-  eq(instance.spec.page_navigation, "tabs")
-  eq(vim.tbl_map(function(action) return action.command or action.id end, instance.spec.page_list[1].action_list),
-    { "fork", "toggle-pin", "select", "select_tab", "archive", "delete", "show-archive" })
-  eq(#instance.spec.page_list[1].option_list, 3)
-  eq(instance.spec.page_list[1].option_list[3].value.id, other_provider.id)
-  eq(instance.spec.page_list[1].option_list[3].columns[3], "Other provider (preview only)")
-  keymap.invoke("<Tab>", { buffer = instance.buf })
-  eq(scopes, { "repo", "all" })
-  eq(instance.spec.page_list[2].option_list[4].columns[3], "Other worktree (preview only)")
-  for _ = 1, 3 do keymap.invoke("<Down>", { buffer = instance.buf }) end
-  eq(previewed, other_worktree.id)
-  keymap.invoke("<CR>", { buffer = instance.buf })
-  keymap.invoke("f", { buffer = instance.buf })
-  eq(#warnings, 2)
-  eq(selected, nil)
-  eq(picker.is_open("sessions"), true)
-  keymap.invoke("<Up>", { buffer = instance.buf })
-  keymap.invoke("<Up>", { buffer = instance.buf })
-  keymap.invoke("<S-CR>", { buffer = instance.buf })
-  eq(selected, compatible.id)
-  eq(selection_mode, "tab")
-end
-
 T["active_session_offers_fork_or_retry_and_f_targets_the_highlighted_row"] = function()
   local workspace = vim.fn.getcwd()
   local fixture = open_session_picker({ id = "current", provider = "mock", workspace = workspace }, {
@@ -183,7 +119,7 @@ T["stop_targets_only_the_highlighted_host_active_session"] = function()
   keymap.invoke("S", { buffer = instance.buf })
   keymap.invoke("S", { buffer = instance.buf })
   eq(#requests, 2)
-  eq(requests[2].spec, { method = "session.stop", session_id = "target" })
+  eq(requests[2].spec, { method = "session.active.stop", session_id = "target" })
   requests[2].callback(nil, "Owner refused")
   eq(failure:messages(), { "Owner refused" })
   eq(stopped, {})
@@ -335,11 +271,11 @@ T["session_picker"] = function()
       callback(snapshot(vim.deepcopy(find_entry(request_specification.params.session_id))))
     end,
     -- Activation reconciles through the reconnect primitive after applying the resume snapshot.
-    ["session.state.get"] = function(request_specification, callback)
+    ["session.active.state.get"] = function(request_specification, callback)
       callback(snapshot(vim.deepcopy(find_entry(request_specification.session_id))))
     end,
-    ["session.provider.model.list"] = function(_, callback) callback({}) end,
-    ["session.input.get"] = function(request_specification, callback)
+    ["session.active.provider.model.list"] = function(_, callback) callback({}) end,
+    ["session.active.input.get"] = function(request_specification, callback)
       input_host.request(request_specification.method, request_specification.params, callback)
     end,
   })
@@ -685,19 +621,20 @@ T["the picker opens with the current session highlighted"] = function()
   eq(page.option_list[page.selected_index or 1].id, "current")
 end
 
-T["session search hides empty sessions in both scopes"] = function()
+T["session search keeps other local owners visible even when empty"] = function()
   local workspace = vim.fn.getcwd()
   local fixture = open_session_picker({ id = "current", provider = "mock", workspace = workspace }, {
     { id = "current", provider = "mock", workspace = workspace, active = true, has_conversation = false },
     { id = "empty", provider = "mock", workspace = workspace, pinned = true, has_conversation = false },
+    { id = "local-owner", provider = "mock", workspace = workspace, active = true, has_conversation = false },
     { id = "conversation", provider = "mock", workspace = workspace, has_conversation = true },
   })
   local function listed(page)
     return vim.tbl_map(function(option) return option.id end, fixture.spec().page_list[page].option_list)
   end
-  eq(listed(1), { "conversation" })
+  eq(listed(1), { "local-owner", "conversation" })
   fixture.spec().on_change({ page = { id = "all" } })
-  eq(listed(2), { "conversation" })
+  eq(listed(2), { "local-owner", "conversation" })
 end
 
 T["footer_and_help_describe_session_commands"] = function()

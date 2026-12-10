@@ -625,7 +625,7 @@ function M.open(state, host, resume_state, defaults)
       elseif id == "check-editing" then
         if defaults then configure({ check_editing = not state.check_editing }) return end
         pending = true
-        client.request({ session_id = session_id, method = "session.check.editing.set",
+        client.request({ session_id = session_id, method = "session.active.check.editing.set",
           params = { enabled = not state.check_editing } }, function(result, failure)
           if not current() then return end
           pending = false

@@ -267,7 +267,7 @@ pub(super) async fn apply_continuation(
     request: &Request,
     sink: &MessageSender,
 ) -> Result<bool> {
-    if request.method != "session.question.continue" {
+    if request.method != "session.active.question.continue" {
         return Ok(false);
     }
     let mut intent: ContinuationIngress = serde_json::from_value(request.params.clone())?;
@@ -625,7 +625,7 @@ fn capture_continuation(
 fn is_plan_edit_method(method: &str) -> bool {
     matches!(
         method,
-        "session.plan.entity.rename" | "session.plan.test.delete" | "session.plan.check.update"
+        "session.active.plan.entity.rename" | "session.active.plan.test.delete" | "session.active.plan.check.update"
     )
 }
 
@@ -772,7 +772,7 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
         test_scopes,
     } = serde_json::from_value(request.params.clone())?;
     let change = match request.method.as_str() {
-        "session.plan.entity.rename" => PlanEditChange::RenameEntity {
+        "session.active.plan.entity.rename" => PlanEditChange::RenameEntity {
             target: match symbol {
                 Some(symbol) => PlanEntitySelection::Symbol(symbol),
                 None => PlanEntitySelection::AddedEntity(
@@ -781,8 +781,8 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
             },
             name: name.context("new entity name is required")?,
         },
-        "session.plan.test.delete" => PlanEditChange::DeleteTests { tests },
-        "session.plan.check.update" => PlanEditChange::UpdateChecks {
+        "session.active.plan.test.delete" => PlanEditChange::DeleteTests { tests },
+        "session.active.plan.check.update" => PlanEditChange::UpdateChecks {
             invocations,
             enabled,
             test_scopes,
@@ -823,15 +823,15 @@ pub(super) async fn normalize_review_retry(
     };
     let (method, original) = match &record.request.command {
         Command::Task(TaskCommand::ExecutePlan(selection)) => (
-            "session.plan.accept",
+            "session.active.plan.accept",
             serde_json::to_value(selection.request())?,
         ),
         Command::Task(TaskCommand::RequestPlanChanges(selection)) => (
-            "session.plan.changes.request",
+            "session.active.plan.changes.request",
             serde_json::to_value(selection.selection().request())?,
         ),
         Command::Task(TaskCommand::CancelPlan(selection)) => (
-            "session.plan.cancel",
+            "session.active.plan.cancel",
             serde_json::to_value(selection.selection().request())?,
         ),
         Command::Task(TaskCommand::EditPlan(edit)) => {
@@ -846,11 +846,11 @@ pub(super) async fn normalize_review_retry(
                             original["entity_name"] = json!(name)
                         }
                     }
-                    "session.plan.entity.rename"
+                    "session.active.plan.entity.rename"
                 }
                 PlanEditChange::DeleteTests { tests } => {
                     original["tests"] = json!(tests);
-                    "session.plan.test.delete"
+                    "session.active.plan.test.delete"
                 }
                 PlanEditChange::UpdateChecks {
                     invocations,
@@ -864,7 +864,7 @@ pub(super) async fn normalize_review_retry(
                     original["enabled"] = json!(enabled);
                     original["test_scopes"] = json!(test_scopes);
                     original["tests"] = json!(tests);
-                    "session.plan.check.update"
+                    "session.active.plan.check.update"
                 }
             };
             (method, original)

@@ -171,7 +171,7 @@ The picker saves enablement, provider, and per-provider model overrides in `sett
 
 A saved model override replaces the definition's model settings as a unit. Choices absent from the override take the selected provider or model defaults, not the definition's settings or the parent's context tier. With no override, Forge uses the definition's provider-specific model settings, falling back to the parent's settings when the provider and model match or the provider's defaults otherwise.
 
-`agent_spawn` and `session.agent.start` accept optional `access`. `read` removes writes even for a write-capable profile. `write` requires the selected profile and root to permit writes. Omission uses the selected profile's setting. `AgentProviderFactory::resolve` saves the resulting scope in the child selection.
+`agent_spawn` and `session.active.agent.start` accept optional `access`. `read` removes writes even for a write-capable profile. `write` requires the selected profile and root to permit writes. Omission uses the selected profile's setting. `AgentProviderFactory::resolve` saves the resulting scope in the child selection.
 
 Each child persists its resolved selection, so editing a definition or override does not change an existing child. Follow-up admission still requires an enabled definition with the child's saved profile name. Removed profiles, including names retired with `subagents.json`, remain visible in history but cannot accept follow-ups. `AgentProviderFactory::request` computes each dispatch's access through `agent::effective_access`: current root policy with write scope narrowed to the selection's if the selection is stricter. Approval mode narrows the same way. Read scope, directory grants, and sandboxing follow the current root.
 

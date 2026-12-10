@@ -63,6 +63,7 @@ mod question_wait_test;
 mod reconnect;
 mod review_questions;
 mod review_standby;
+mod saved_transcript;
 #[cfg(test)]
 mod session_observation_test;
 mod settings_defaults;
@@ -120,6 +121,20 @@ fn background_compaction() -> crate::session::AutoCompaction {
 
 /// Carry the validated question payload until the session owner accepts it.
 pub struct PreparedQuestionRequest(QuestionPayload);
+
+/// An existing local owner selected during request admission.
+pub struct PreparedOwner(Arc<SessionController>);
+
+/// Refuse work addressed to a missing or closing local session owner.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SessionOwnerUnavailable {
+    /// The local registry has no owner for the session.
+    #[error("Harness session is not owned by this host. Resume it before using it.")]
+    Absent,
+    /// The local owner is collecting its existing work.
+    #[error("Harness session is closing")]
+    Closing,
+}
 
 enum QuestionPayload {
     Command(crate::question::QuestionCommand),
@@ -181,7 +196,7 @@ impl HarnessService {
         let _activity = self.admit().await?;
         let registry = self.registry().await?;
         let session_id = session_id.context("an explicit session_id is required")?;
-        let controller = registry.resolve(&session_id).await?;
+        let controller = registry.owner(&session_id).await?;
         let action = controller
             .presentation
             .lock()
@@ -236,7 +251,7 @@ impl HarnessService {
         let _activity = self.admit().await?;
         let registry = self.registry().await?;
         let session_id = session_id.context("an explicit session_id is required")?;
-        let controller = registry.resolve(&session_id).await?;
+        let controller = registry.owner(&session_id).await?;
         if let Some(result) = crate::buffer::session::diff_view::update(
             controller.presentation.clone(),
             &request,
@@ -635,7 +650,7 @@ impl HarnessService {
         sink: &MessageSender,
     ) -> Result<()> {
         let registry = self.registry().await?;
-        let controller = registry.resolve(session_id).await?;
+        let controller = registry.owner(session_id).await?;
         fork_boundary::resume_waiting(&registry, &controller, sink).await?;
         controller.start_provider(sink).await;
         Ok(())
@@ -657,14 +672,33 @@ impl HarnessService {
         }
     }
 
-    /// Keep caller transport preparation free of lifecycle mutation and execution ownership.
-    pub async fn prepare(
+    /// Validate an owned request against the existing controller before preparing its work.
+    pub async fn prepare_owner(
         &self,
-        _session_id: Option<&str>,
-        _method: RuntimeMethod,
-    ) -> Result<Option<ExecutionPermit>> {
+        session_id: Option<&str>,
+        request: &Request,
+    ) -> Result<Option<PreparedOwner>> {
+        use forge_protocol::method_policy::Ownership;
+
         let _activity = self.admit().await?;
-        Ok(None)
+        let policy = forge_protocol::contract::method_policy(&request.method)
+            .context("unknown Forge method")?;
+        if policy.ownership != Ownership::Required || request.method == "session.active.stop" {
+            return Ok(None);
+        }
+        let session_id = session_id.context("an explicit session_id is required")?;
+        let controller = self.registry().await?.owner(session_id).await?;
+        if request.method == "session.active.command.apply" {
+            let mut command = request.clone();
+            if let Some(params) = command.params.as_object_mut() {
+                params.remove("_command");
+            }
+            ensure!(
+                command::handles_owner_command(&controller, &command)?,
+                "unsupported owner task action"
+            );
+        }
+        Ok(Some(PreparedOwner(controller)))
     }
 
     /// Resolve task commands before choosing provider execution admission.
@@ -682,7 +716,7 @@ impl HarnessService {
         if method == RuntimeMethod::SessionQuestionAnswerBatch {
             let batch: crate::question::QuestionBatch =
                 serde_json::from_value(std::mem::take(&mut request.params))?;
-            request.method = "session.question.answer".into();
+            request.method = "session.active.question.answer".into();
             request.params = json!({"batch": &batch});
             return Ok(Some(PreparedQuestionRequest(QuestionPayload::Batch(batch))));
         }
@@ -692,7 +726,7 @@ impl HarnessService {
         ) && let Some(command) = request.params.get("command")
         {
             let command = crate::question::QuestionCommand::deserialize(command)?;
-            request.method = "session.question.answer".into();
+            request.method = "session.active.question.answer".into();
             return Ok(Some(PreparedQuestionRequest(QuestionPayload::Command(
                 command,
             ))));
@@ -723,27 +757,7 @@ impl HarnessService {
         Ok(None)
     }
 
-    /// Persist transition ordering before the admitted request begins execution.
-    pub async fn prepare_task(&self, session_id: Option<&str>, request: &Request) -> Result<()> {
-        let _activity = self.admit().await?;
-        let registry = self.registry().await?;
-        let session_id = session_id.context("an explicit session_id is required")?;
-        let controller = registry.resolve(session_id).await?;
-        let mut request = request.clone();
-        if let Some(params) = request.params.as_object_mut() {
-            params.remove("_command");
-        }
-        // Share the owner-command alias set with the transport coordinator, so an alias such as
-        // conversation-only undo is never admitted by one boundary and rejected by the other.
-        anyhow::ensure!(
-            command::handles_owner_command(&controller, &request)?,
-            "unsupported owner task action"
-        );
-        Ok(())
-    }
-
-    /// Route an operation without transferring a host-held execution permit.
-    /// Provider-bound host requests use `dispatch_admitted` with the permit from `prepare`.
+    /// Route an operation through the same owner admission as the transport.
     pub async fn dispatch(
         &self,
         session_id: Option<String>,
@@ -754,13 +768,13 @@ impl HarnessService {
         Box::pin(self.dispatch_admitted(session_id, request, sink, None, None)).await
     }
 
-    /// Publish completion only after the admitted execution and composer capture are released.
+    /// Dispatch against the admitted controller and release execution before publishing completion.
     pub async fn dispatch_admitted(
         &self,
         session_id: Option<String>,
         mut request: Request,
         sink: &MessageSender,
-        admission: Option<ExecutionPermit>,
+        owner: Option<PreparedOwner>,
         question: Option<PreparedQuestionRequest>,
     ) -> Result<()> {
         let question = match question {
@@ -770,20 +784,26 @@ impl HarnessService {
                     .await?
             }
         };
+        let owner = match owner {
+            Some(owner) => Some(owner),
+            None => self.prepare_owner(session_id.as_deref(), &request).await?,
+        };
+        if let Some(PreparedOwner(controller)) = &owner {
+            ensure!(
+                !controller.input_stopping.load(Ordering::Acquire),
+                SessionOwnerUnavailable::Closing
+            );
+        }
         let identity = request
             .params
             .as_object_mut()
             .and_then(|params| params.remove("_command"));
-        if request.method == "session.command.status.get" {
-            let registry = self.registry().await?;
-            let session_id = session_id
-                .as_deref()
-                .context("an explicit session_id is required")?;
-            let controller = registry.resolve(session_id).await?;
+        if request.method == "session.active.command.status.get" {
+            let PreparedOwner(controller) = owner.context("command status requires a local owner")?;
             return command::respond_status(&controller, &request, sink).await;
         }
         let Some(identity) = identity else {
-            return Box::pin(self.dispatch_request(session_id, request, sink, admission, question))
+            return Box::pin(self.dispatch_request(session_id, request, sink, owner, question))
                 .await;
         };
         let identity: CommandIdentity = serde_json::from_value(identity)?;
@@ -800,11 +820,10 @@ impl HarnessService {
                 .entry("operation_id")
                 .or_insert_with(|| json!(identity.id));
         }
-        let registry = self.registry().await?;
         let owner_id = session_id
             .as_deref()
             .context("an explicit session_id is required")?;
-        let controller = registry.resolve(owner_id).await?;
+        let controller = Arc::clone(&owner.as_ref().context("command requires a local owner")?.0);
         if let Some(epoch) = &identity.runtime_epoch {
             ensure!(
                 epoch == controller.observer.runtime_epoch(),
@@ -818,7 +837,7 @@ impl HarnessService {
                 .context("command parameters must be an object")?
                 .entry("operation_id")
                 .or_insert_with(|| json!(identity.id));
-            return Box::pin(self.dispatch_request(session_id, request, sink, admission, question))
+            return Box::pin(self.dispatch_request(session_id, request, sink, owner, question))
                 .await;
         }
         let lease = match controller.coordinator.admit(&identity, &request)? {
@@ -861,7 +880,7 @@ impl HarnessService {
             Ok(())
         });
         let result =
-            Box::pin(self.dispatch_request(session_id, request, &recorded, admission, question))
+            Box::pin(self.dispatch_request(session_id, request, &recorded, owner, question))
                 .await;
         if let Err(error) = &result {
             let code = if error.is::<crate::broker::RequestNotAdmitted>() {
@@ -892,7 +911,7 @@ impl HarnessService {
         session_id: Option<String>,
         mut request: Request,
         sink: &MessageSender,
-        mut admission: Option<ExecutionPermit>,
+        owner: Option<PreparedOwner>,
         question: Option<PreparedQuestionRequest>,
     ) -> Result<()> {
         let method = RuntimeMethod::decode(&request.method)?;
@@ -937,6 +956,13 @@ impl HarnessService {
         let _activity = self.admit().await?;
         let registry = self.registry().await?;
         registry.runtime.lsp.attach(sink.clone());
+        if matches!(
+            method,
+            RuntimeMethod::SessionTranscriptGet | RuntimeMethod::SessionTranscriptDetailGet
+        ) {
+            let session_id = session_id.context("an explicit session_id is required")?;
+            return saved_transcript::respond(&registry, session_id, request, sink).await;
+        }
         if shared::handles(method) {
             return shared::dispatch(registry, session_id, request, sink).await;
         }
@@ -997,7 +1023,7 @@ impl HarnessService {
         let capture_stage = edit_trace
             .as_ref()
             .map(|trace| trace.stage("service.capture_submission"));
-        // Normalization rewrites `session.plan.accept` into the `execute` owner command,
+        // Normalization rewrites `session.active.plan.accept` into the `execute` owner command,
         // so acceptance from PlanReview is recognized by its review document. Without
         // this capture the command carries no reviewed digest and would accept
         // whichever revision is latest instead of the one the user reviewed.
@@ -1015,8 +1041,8 @@ impl HarnessService {
                     | RuntimeMethod::SessionPlanCheckUpdate
             )
         {
-            let controller = registry.resolve(&session_id).await?;
-            if !task_state::normalize_review_retry(&controller, &mut request).await? {
+            let controller = &owner.as_ref().context("plan review requires a local owner")?.0;
+            if !task_state::normalize_review_retry(controller, &mut request).await? {
                 let params = request
                     .params
                     .as_object_mut()
@@ -1072,6 +1098,7 @@ impl HarnessService {
         if let Some(stage) = capture_stage {
             stage.complete(json!({}));
         }
+        let mut admission = None;
         let result = Box::pin(route_request(
             registry,
             session_id,
@@ -1080,6 +1107,7 @@ impl HarnessService {
             sink,
             &self.syntax,
             RequestAdmission {
+                owner,
                 execution: &mut admission,
                 question,
             },
@@ -1398,8 +1426,7 @@ impl HarnessService {
         // holding its session lock. Selecting one of them adopts its live controller, because a
         // second broker would collide with this process's own lock.
         let existing = harness.clone();
-        let force_new_session = initialize.new_session_name.is_some()
-            || initialize.lease_conflict_action.as_deref() == Some("new");
+        let force_new_session = initialize.new_session_name.is_some();
         let mut adopted = match (&existing, &initialize.session_id) {
             (Some(registry), Some(session_id)) if !force_new_session => registry
                 .controller_by_id
@@ -2318,6 +2345,22 @@ impl SessionControllerRegistry {
     }
 
     /// Resolve an existing controller or resume its durable session into this process.
+    /// Select an already-open controller without running recovery or acquiring its lease.
+    async fn owner(&self, session_id: &str) -> Result<Arc<SessionController>> {
+        let controller = self
+            .controller_by_id
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or(SessionOwnerUnavailable::Absent)?;
+        ensure!(
+            !controller.input_stopping.load(Ordering::Acquire),
+            SessionOwnerUnavailable::Closing
+        );
+        Ok(controller)
+    }
+
     async fn resolve(&self, session_id: &str) -> Result<Arc<SessionController>> {
         {
             let controllers = self.controller_by_id.read().await;
@@ -2356,7 +2399,6 @@ impl SessionControllerRegistry {
         let mut initialize = self.initialize.clone();
         initialize.session_id = Some(session_id.to_owned());
         initialize.new_session_name = None;
-        initialize.lease_conflict_action = None;
         let runtime = self.runtime.clone();
         let broker = tokio::task::spawn_blocking(move || {
             HarnessBroker::initialize_with_runtime(initialize, runtime)
@@ -2954,6 +2996,7 @@ pub(crate) async fn analyze_review_side(
 }
 
 struct RequestAdmission<'request> {
+    owner: Option<PreparedOwner>,
     execution: &'request mut Option<ExecutionPermit>,
     question: Option<PreparedQuestionRequest>,
 }
@@ -2968,6 +3011,7 @@ async fn route_request(
     permits: RequestAdmission<'_>,
 ) -> Result<()> {
     let RequestAdmission {
+        owner,
         execution: admission,
         question,
     } = permits;
@@ -3063,13 +3107,13 @@ async fn route_request(
     if matches!(method, RuntimeMethod::SessionNew) {
         return shared::create_session(registry, Some(session_id), request, message_sink).await;
     }
-    let controller = registry.resolve(&session_id).await?;
+    let PreparedOwner(controller) = owner.context("request requires a local owner")?;
     if !command::handles_owner_command(&controller, &request)? {
         crate::admission::complete();
     }
     ensure!(
         !controller.input_stopping.load(Ordering::Acquire),
-        "Harness session is closing"
+        SessionOwnerUnavailable::Closing
     );
     if method == RuntimeMethod::SessionStateGet {
         drop(admission.take());
@@ -3089,25 +3133,9 @@ async fn route_request(
             .await?;
         return Ok(());
     }
-    if method == RuntimeMethod::SessionUsageBreakdownGet {
+    if method == RuntimeMethod::SessionUsageBillingGet {
         drop(admission.take());
-        return usage_breakdown::respond(&controller, session_id, request, message_sink).await;
-    }
-    if method == RuntimeMethod::SessionUsageTokensGet {
-        drop(admission.take());
-        let root = controller.data_root.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            Ok::<_, anyhow::Error>(
-                crate::storage::HistoryReader::current(&root)?
-                    .session_token_spend(&session_id)?
-                    .report(),
-            )
-        })
-        .await??;
-        message_sink
-            .send_response(Response::success(request.id, report)?)
-            .await?;
-        return Ok(());
+        return usage_breakdown::respond_billing(&controller, session_id, request, message_sink).await;
     }
     if method == RuntimeMethod::SessionProviderContextGet {
         drop(admission.take());
@@ -3813,9 +3841,7 @@ async fn delete_session(
     registry.review_standby.lock().await.close_session(&target);
     let deleted = delete_stopping_session(&registry, &target, selected.as_ref()).await;
     if let Err(error) = deleted {
-        // A stopping controller has closed its exchange owner and refuses every request, and
-        // nothing clears that state. Evict it so the next request or retried deletion resolves a
-        // fresh owner from storage; that owner can take the lease once the old one drops.
+        // Evict the closed controller so a later deletion or explicit resume can take its lease.
         if let Some(controller) = &selected {
             let mut controllers = registry.controller_by_id.write().await;
             if controllers
@@ -4149,26 +4175,20 @@ fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
     eprintln!("Forge initialization failed: {error:#}");
     tracing::error!(target: "forge::ipc", event_name = "ipc.initialize.failed",
         request_id, error = %format_args!("{error:#}"));
-    error.downcast_ref::<SessionLeaseConflict>().map_or_else(
-        || {
-            Response::failure(
-                request_id,
-                "initialize_failed",
-                crate::storage::error_message(error),
-            )
-        },
-        |conflict| {
-            Response::failure_with_data(
-                request_id,
-                "session_lease_conflict",
-                conflict.to_string(),
-                json!({
-                    "session_id": conflict.session_id,
-                    "native_fork": conflict.native_fork,
-                }),
-            )
-        },
-    )
+    session_lease_conflict_response(request_id, error).unwrap_or_else(|| {
+        Response::failure(request_id, "initialize_failed", crate::storage::error_message(error))
+    })
+}
+
+/// Encode a lease failure with the exact requested or selected session identity.
+pub fn session_lease_conflict_response(request_id: u64, error: &anyhow::Error) -> Option<Response> {
+    let conflict = error.downcast_ref::<SessionLeaseConflict>()?;
+    Some(Response::failure_with_data(
+        request_id,
+        "session_lease_conflict",
+        conflict.to_string(),
+        json!({"session_id": conflict.session_id}),
+    ))
 }
 
 #[cfg(test)]

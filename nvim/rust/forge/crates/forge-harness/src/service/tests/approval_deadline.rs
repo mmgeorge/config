@@ -310,7 +310,7 @@ async fn run_expiring_approval(
             &controller,
             Request {
                 id: 900,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"approval-deadline","text":"Run the gated command"}),
             },
             &sink,
@@ -636,7 +636,7 @@ async fn follow_up_submitted_during_an_approval_reaches_the_provider_after_it_ex
             &controller,
             Request {
                 id: 900,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"approval-follow-up","text":"Run the gated command"}),
             },
             &sink,
@@ -654,7 +654,7 @@ async fn follow_up_submitted_during_an_approval_reaches_the_provider_after_it_ex
             .input_request(
                 Request {
                     id: 901,
-                    method: "session.input.apply".into(),
+                    method: "session.active.input.apply".into(),
                     params: json!({"id":"follow-up","action":{"kind":"submit","message":{
                         "id":"follow-up","text":FOLLOW_UP,"intent":"queue","attachments":[],
                     }}}),
@@ -680,7 +680,7 @@ async fn follow_up_submitted_during_an_approval_reaches_the_provider_after_it_ex
                 &controller,
                 Request {
                     id: 902,
-                    method: "session.prompt.submit".into(),
+                    method: "session.active.prompt.submit".into(),
                     params: json!({"operation_id":"approval-final","text":final_prompt}),
                 },
                 &sink,
@@ -773,7 +773,7 @@ async fn steer_reaches_the_turn_while_a_tool_awaits_approval() -> Result<()> {
             &controller,
             Request {
                 id: 920,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"approval-steering-root","text":"Run the gated tool"}),
             },
             &sink,
@@ -791,7 +791,7 @@ async fn steer_reaches_the_turn_while_a_tool_awaits_approval() -> Result<()> {
             .input_request(
                 Request {
                     id: 921,
-                    method: "session.input.apply".into(),
+                    method: "session.active.input.apply".into(),
                     params: json!({"id":"approval-steering","action":{"kind":"submit","message":{
                         "id":"approval-steering","text":"Use a read-only approach","intent":"auto","attachments":[],
                     }}}),
@@ -908,7 +908,7 @@ async fn decide_pending_approval_by_mode(
             &controller,
             Request {
                 id: 910,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"approval-mode","text":"Run the gated tool"}),
             },
             &sink,
@@ -924,7 +924,7 @@ async fn decide_pending_approval_by_mode(
         .context("the gated tool opened no approval")??;
         let command = super::super::native_permission::decode_command(&Request {
             id: 911,
-            method: "session.command.apply".into(),
+            method: "session.active.command.apply".into(),
             params: json!({"operation_id":"mode-pending","action":"permission","change":{"kind":"set_approval","mode":mode}}),
         })?;
         controller
@@ -1057,7 +1057,7 @@ async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Re
             &controller,
             Request {
                 id: 920,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"tool-deadline","text":"Run the held command"}),
             },
             &sink,
@@ -1231,7 +1231,7 @@ async fn harness_refusal_before_any_approval_shows_its_reason_on_the_tool_row() 
             &controller,
             Request {
                 id: 930,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"shell-writer","text":"Write the notes"}),
             },
             &sink,

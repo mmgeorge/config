@@ -177,16 +177,16 @@ impl SessionCommand {
     /// Decode a task operation from its structured RPC parameters.
     pub(crate) fn parse_request(request: &Request) -> Result<Option<Self>> {
         let action = match request.method.as_str() {
-            "session.command.apply" => request.params["action"]
+            "session.active.command.apply" => request.params["action"]
                 .as_str()
                 .context("task action is required")?,
-            "session.goal.set" => "goal",
-            "session.goal.pause" => "pause",
-            "session.goal.resume" => "resume",
-            "session.goal.clear" => "clear",
-            "session.plan.accept" => "execute",
-            "session.plan.changes.request" => "request_changes",
-            "session.plan.cancel" => "cancel_plan",
+            "session.active.goal.set" => "goal",
+            "session.active.goal.pause" => "pause",
+            "session.active.goal.resume" => "resume",
+            "session.active.goal.clear" => "clear",
+            "session.active.plan.accept" => "execute",
+            "session.active.plan.changes.request" => "request_changes",
+            "session.active.plan.cancel" => "cancel_plan",
             _ => return Ok(None),
         };
         if !matches!(
@@ -227,7 +227,7 @@ impl SessionCommand {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or(
-                if request.method == "session.plan.accept"
+                if request.method == "session.active.plan.accept"
                     || matches!(action, "request_changes" | "cancel_plan")
                 {
                     CommandResponse::Snapshot
@@ -311,9 +311,9 @@ impl SessionAction {
 
     fn method(&self) -> &'static str {
         match self {
-            Self::RequestChanges { .. } => "session.plan.changes.request",
-            Self::CancelPlan { .. } => "session.plan.cancel",
-            _ => "session.command.apply",
+            Self::RequestChanges { .. } => "session.active.plan.changes.request",
+            Self::CancelPlan { .. } => "session.active.plan.cancel",
+            _ => "session.active.command.apply",
         }
     }
 
@@ -350,7 +350,7 @@ mod tests {
     fn command_operation_id_resolves_from_the_original_request() -> Result<()> {
         let mut request = Request {
             id: 1,
-            method: "session.command.apply".into(),
+            method: "session.active.command.apply".into(),
             params: json!({"action":"pause", "_command":{"id":"nested"}}),
         };
         let command = SessionCommand::parse_request(&request)?.unwrap();

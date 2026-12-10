@@ -157,7 +157,7 @@ fn logging_levels_filter_events_and_preserve_redacted_span_context() {
                 "ipc",
                 session_id = "session",
                 request_id = 17,
-                method = "session.prompt.submit"
+                method = "session.active.prompt.submit"
             );
             let _entered = span.enter();
             tracing::trace!(target: "forge::test", event_name = "trace", prompt = "private prompt", payload = ?PrivatePayload);
@@ -182,7 +182,7 @@ fn logging_levels_filter_events_and_preserve_redacted_span_context() {
         assert!(!contents.contains("private"), "{contents}");
         if let Some(record) = records.last() {
             assert_eq!(record["payload"]["request_id"], 17);
-            assert_eq!(record["payload"]["method"], "session.prompt.submit");
+            assert_eq!(record["payload"]["method"], "session.active.prompt.submit");
             assert!(
                 record["payload"]["error"]
                     .as_str()

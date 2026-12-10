@@ -17,7 +17,7 @@ local function open_transcript(document_request)
   local client = require("forge.client")
   stub(client, "host_is_accepting", function() return true end)
   mock_client.respond({
-    ["session.document"] = function(spec, reply)
+    ["session.active.document"] = function(spec, reply)
       local params = spec.params
       local result = document_request(params)
       if params.operation == "open" or params.operation == "sync" then
@@ -166,12 +166,12 @@ T["wrapped_table_stays_rendered_under_the_cursor"] = function()
   end
   local left = string.rep("Unrelated text ", 8) .. "leftmost"
   local right = "beginning " .. string.rep("selected phrase ", 8) .. "ending"
-  request("session.provider.mock_response", { operation = "script", script = { steps = {
+  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "unclassified_message_start", item = "table",
       text = "| Left | Right |\n| --- | --- |\n| " .. left .. " | " .. right .. " |" },
     { kind = "message_completion", item = "table", content = "response" },
   }, terminal = "completed" } })
-  request("session.prompt.submit", { text = "Show a table" })
+  request("session.active.prompt.submit", { text = "Show a table" })
   wait_until(function()
     local rows = vim.api.nvim_buf_get_lines(state.transcript_buf, 0, -1, false)
     return state.status.kind == "idle" and table.concat(rows, "\n"):find("ending", 1, true)

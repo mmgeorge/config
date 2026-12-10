@@ -5,12 +5,14 @@ M.version = contract.version
 
 ---@class ForgeMethodPolicy
 ---@field session_context "none"|"optional"|"required"
+---@field ownership "none"|"required"|"acquire"
 ---@field readiness "host"|"runtime"
 ---@field admission "ordinary"|"control"
 ---@field recovery "none"|"session_command"|"service"
 
 local policy_values = {
   session_context = { none = true, optional = true, required = true },
+  ownership = { none = true, required = true, acquire = true },
   readiness = { host = true, runtime = true },
   admission = { ordinary = true, control = true },
   recovery = { none = true, session_command = true, service = true },
@@ -18,9 +20,15 @@ local policy_values = {
 assert(type(contract.methods) == "table", "Forge method policy is missing")
 for name, policy in pairs(contract.methods) do
   assert(type(name) == "string" and name ~= "" and type(policy) == "table", "Invalid Forge method policy")
+  if not vim.startswith(name, "session.") and policy.ownership == nil then policy.ownership = "none" end
   for field, values in pairs(policy_values) do
     assert(values[policy[field]], "Invalid Forge method policy " .. name .. "." .. field)
   end
+  local owner_only = vim.startswith(name, "session.active.")
+  local acquire = name == "session.initialize" or name == "session.resume" or name == "session.new"
+  local ownership = owner_only and "required" or acquire and "acquire" or "none"
+  assert(policy.ownership == ownership, "Forge ownership policy disagrees with the method name: " .. name)
+  assert(not owner_only or policy.session_context == "required", "Forge owner method requires a session ID: " .. name)
   for field in pairs(policy) do assert(policy_values[field], "Unknown Forge method policy field: " .. field) end
 end
 

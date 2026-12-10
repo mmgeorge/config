@@ -87,7 +87,7 @@ function M.attach(options, callback)
       dispatch_next()
     end
     if not alive() then complete(nil) return end
-    client.request({ session_id = options.session_id, method = "session.document", params = params }, complete)
+    client.request({ session_id = options.session_id, method = "session.active.document", params = params }, complete)
   end
   dispatch_next = function()
     while queued[1] and not loading_body and not owner.closed do
@@ -216,7 +216,7 @@ function M.attach(options, callback)
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end
     for _, view in pairs(owner.views) do input.close(view) end
     buffer.close(owner.replica, { preserve_buffer = true })
-    client.request({ session_id = options.session_id, method = "session.document", params = { operation = "plan_close", document = owner.document } }, function(_, failure)
+    client.request({ session_id = options.session_id, method = "session.active.document", params = { operation = "plan_close", document = owner.document } }, function(_, failure)
       if failure and options.notice then options.notice(failure) end
     end)
     return true
@@ -338,7 +338,7 @@ function M.attach(options, callback)
             replies = { { heading = "Plan answer", status = answer_status() } } }
         end
       end
-      client.request({ session_id = options.session_id, method = "session.document", params = {
+      client.request({ session_id = options.session_id, method = "session.active.document", params = {
         operation = "plan_save_annotations", document = owner.document,
         saved_source_digest = owner.saved_source_digest, annotation = operation.capture } }, function(result, failure)
         if owner.generation ~= client.host_get_generation() or not client.host_is_accepting() then
@@ -350,7 +350,7 @@ function M.attach(options, callback)
         for _, update in ipairs(pending) do owner.pending_reply_by_id[tostring(update.id)] = update end
         comments.update(options.buffer, pending)
         for _, update in ipairs(pending) do
-          local captured, capture_failure = input.capture(owner.replica, owner.current_view(), "session.plan.question.answer")
+          local captured, capture_failure = input.capture(owner.replica, owner.current_view(), "session.active.plan.question.answer")
           local current_progress
           local function render_answer_progress()
             if not alive() or owner.pending_reply_by_id[tostring(update.id)] ~= update then return false end
@@ -389,7 +389,7 @@ function M.attach(options, callback)
             render_answer_progress()
           end
           if captured then
-            client.request({ session_id = options.session_id, method = "session.plan.question.answer",
+            client.request({ session_id = options.session_id, method = "session.active.plan.question.answer",
               params = { review = captured, question_ids = { tostring(update.id) } } }, answer_received, answer_progress)
           else answer_received(nil, capture_failure) end
         end
@@ -401,7 +401,7 @@ function M.attach(options, callback)
     if not owner.attached() then receive(nil, "Plan review is not ready") return false end
     local trace_started = perf.now()
     params = vim.deepcopy(params or {})
-    local edit = method == "session.plan.entity.rename" or method == "session.plan.test.delete" or method == "session.plan.check.update"
+    local edit = method == "session.active.plan.entity.rename" or method == "session.active.plan.test.delete" or method == "session.active.plan.check.update"
     if edit then params.operation_id = params.operation_id or ("plan-edit:" .. trace_started) end
     local capture = perf.trace("harness", "ui.plan.edit.capture", {
       operation_id = params.operation_id, method = method, document = owner.document,
@@ -413,7 +413,7 @@ function M.attach(options, callback)
     params.review, params.draft_annotation, params.draft_source_digest = captured, capture, owner.saved_source_digest
     local operation = { method = method, params = params, capture = capture, receive = receive,
       trace_started = edit and trace_started or nil }
-    if method == "session.plan.test.delete" then
+    if method == "session.active.plan.test.delete" then
       local previewed, settle = pcall(owner.preview_tests, params.tests, params.operation_id)
       if not previewed then receive(nil, tostring(settle)) return false end
       operation.receive = function(result, failure)

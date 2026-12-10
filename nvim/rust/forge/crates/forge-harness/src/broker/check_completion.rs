@@ -34,7 +34,7 @@ impl HarnessBroker {
             let mut dispatch = broker.begin_foreground_dispatch(
                 Request {
                     id: request_id,
-                    method: "session.prompt.submit".into(),
+                    method: "session.active.prompt.submit".into(),
                     params: json!({"text":label}),
                 },
                 sink,

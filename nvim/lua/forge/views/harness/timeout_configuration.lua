@@ -25,7 +25,7 @@ local function flush(configuration)
   local submitted, completion_list = configuration.pending, configuration.completion_list
   configuration.pending, configuration.completion_list = {}, {}
   configuration.in_flight = true
-  client.request({ session_id = configuration.session_id, method = "session.input.timeout.configure", params = submitted }, function(result, failure)
+  client.request({ session_id = configuration.session_id, method = "session.active.input.timeout.configure", params = submitted }, function(result, failure)
     local applied = current(configuration) and failure == nil
     if applied then
       for field in pairs(submitted) do

@@ -41,7 +41,7 @@ use super::{
     retain_indexed_summary, retained_text,
 };
 
-mod activity_render;
+pub(super) mod activity_render;
 pub(crate) use activity_render::render_resident_compaction;
 mod open;
 mod question_render;
@@ -72,6 +72,40 @@ struct TextRange<'stream> {
 }
 
 type TextPrefixBatch<'source> = HashMap<(&'source str, u64), Arc<[u8]>>;
+
+#[derive(Clone, Copy)]
+enum TextRead<'source> {
+    Preview,
+    Batch(&'source TextPrefixBatch<'source>),
+    AddressOnly,
+}
+
+impl TextRead<'_> {
+    fn read(
+        self,
+        connection: &Connection,
+        body: Body<'_>,
+        role: DocumentTextRole,
+    ) -> Result<DocumentTextBody> {
+        let byte_end = body.byte_end.context("saved text has no pinned extent")?;
+        let bytes = match self {
+            Self::Preview => return DocumentTextBody::preview(connection, body, role),
+            Self::Batch(prefixes) => Arc::clone(
+                prefixes
+                    .get(&(body.stream_id, u64::try_from(byte_end)?))
+                    .context("saved text omitted from its batch")?,
+            ),
+            Self::AddressOnly => Arc::from([]),
+        };
+        Ok(DocumentTextBody {
+            stream_id: body.stream_id.to_owned(),
+            byte_end,
+            bytes,
+            role,
+            access_label: None,
+        })
+    }
+}
 
 #[derive(Debug)]
 enum Opening {
@@ -129,8 +163,8 @@ pub(in crate::storage::event_store) struct SavedResponse {
     pub(in crate::storage::event_store) at_ms: i64,
 }
 
-#[derive(Debug)]
-struct SavedAgentResult {
+#[derive(Debug, serde::Serialize)]
+pub(super) struct SavedAgentResult {
     exchange_id: i64,
     session_id: String,
     name: String,
@@ -170,6 +204,7 @@ pub(super) struct DisplayReader<'snapshot> {
 }
 
 /// Width and permissions for projecting one viewer's saved timeline.
+#[derive(Clone, Copy)]
 pub(super) struct DisplayView<'viewer> {
     /// Session whose saved rows grant visibility of actions.
     pub(super) session_id: &'viewer str,
@@ -358,7 +393,7 @@ pub(super) fn collapsed_exchanges(
                 exchange,
                 show_token_usage,
                 ExpandedSections::default(),
-                Some(&prefixes),
+                TextRead::Batch(&prefixes),
                 session_id,
             )?;
             Ok((exchange.display_order(), entry))
@@ -563,23 +598,47 @@ pub(super) fn expanded_exchange(
     folds: &HashSet<FoldId>,
     live_checks: Option<&crate::checks::ResidentCheckRuns>,
 ) -> Result<Option<ProjectedEntry>> {
+    expanded_saved_exchange(reader, view, exchange_id, folds, live_checks, None)
+}
+
+/// Project only the requested indexed sections, including committed progress when selected.
+pub(super) fn expanded_saved_exchange(
+    reader: DisplayReader<'_>,
+    view: DisplayView<'_>,
+    exchange_id: i64,
+    folds: &HashSet<FoldId>,
+    live_checks: Option<&crate::checks::ResidentCheckRuns>,
+    detail_scope: Option<&BlockId>,
+) -> Result<Option<ProjectedEntry>> {
     let connection = reader.connection;
     let DisplayView {
         session_id,
         width,
         show_token_usage,
     } = view;
-    let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
+    let mut exchange = saved_exchange(connection, session_id, exchange_id)?;
+    if detail_scope.is_some() && exchange.is_none() {
+        exchange = open::unfinished_exchange(connection, session_id, Some(exchange_id), true)?;
+    }
+    let Some(exchange) = exchange else {
         return Ok(None);
     };
-    let sections = render_expanded_sections(&reader, &view, &exchange, folds, live_checks)?;
+    // A nested address needs the shape of Thought before it can load its own data.
+    // Only opening Thought itself displays the prefixes of its authored rows.
+    let thought_text = if detail_scope.is_some_and(|block| block.0 != format!("{exchange_id}:summary")) {
+        TextRead::AddressOnly
+    } else {
+        TextRead::Preview
+    };
+    let sections =
+        render_expanded_sections(&reader, &view, &exchange, folds, live_checks, thought_text)?;
     let mut entry = render_exchange_with_sections(
         connection,
         width,
         &exchange,
         show_token_usage,
         sections,
-        None,
+        if detail_scope.is_some() { TextRead::AddressOnly } else { TextRead::Preview },
         session_id,
     )?;
     if has_preceding_entry(connection, session_id, exchange.display_order())? {
@@ -594,6 +653,7 @@ fn render_expanded_sections(
     exchange: &SavedExchange,
     folds: &HashSet<FoldId>,
     live_checks: Option<&crate::checks::ResidentCheckRuns>,
+    thought_text: TextRead<'_>,
 ) -> Result<ExpandedSections> {
     let DisplayReader {
         connection,
@@ -663,8 +723,9 @@ fn render_expanded_sections(
         let renderer = TranscriptRenderer::new(width)?;
         let mut entries = Vec::new();
         for row in &rows {
-            let projected =
-                activity_render::render(connection, root, &exchange.session_id, &key, width, row)?;
+            let projected = activity_render::render(
+                connection, root, &exchange.session_id, &key, width, row, thought_text,
+            )?;
             let kind = if matches!(row.activity, Activity::Tool(_)) {
                 ThoughtRowKind::Tool
             } else {
@@ -1006,7 +1067,11 @@ pub(super) fn body_page(
     if !matches!(suffix, "prompt" | "start" | "origin") {
         return Ok(None);
     }
-    let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
+    let mut exchange = saved_exchange(connection, session_id, exchange_id)?;
+    if exchange.is_none() {
+        exchange = open::unfinished_exchange(connection, session_id, Some(exchange_id), true)?;
+    }
+    let Some(exchange) = exchange else {
         return Ok(None);
     };
     if let Opening::AnsweredQuestions { ref set_id, .. } = exchange.opening {
@@ -1280,7 +1345,7 @@ pub(in crate::storage::event_store) fn render_exchange(
         exchange,
         show_token_usage,
         ExpandedSections::default(),
-        None,
+        TextRead::Preview,
         &exchange.session_id,
     )
 }
@@ -1291,12 +1356,12 @@ fn render_exchange_with_sections(
     exchange: &SavedExchange,
     show_token_usage: bool,
     mut sections: ExpandedSections,
-    prefixes: Option<&TextPrefixBatch<'_>>,
+    text_read: TextRead<'_>,
     viewing_session_id: &str,
 ) -> Result<ProjectedEntry> {
     let id = exchange.id().to_string();
     let renderer = TranscriptRenderer::new(width)?;
-    let mut entry = render_opening(connection, width, &renderer, exchange, &id, prefixes)?;
+    let mut entry = render_opening(connection, width, &renderer, exchange, &id, text_read)?;
     entry.entry.id.clone_from(&id);
     let thought_expanded = sections.thought.is_some();
     entry.retain_rows([render_thought(
@@ -1376,7 +1441,7 @@ fn render_exchange_with_sections(
     }
     if let Some((response, _)) = response {
         let block_id = message_block_id(response.stream_id, || format!("{id}:response"));
-        let body = read_text(connection, &response, DocumentTextRole::Response, prefixes)?;
+        let body = read_text(connection, &response, DocumentTextRole::Response, text_read)?;
         entry.retain_rows([retained_text(body, &renderer, block_id, &id, width)?]);
     }
     for notice in after_response {
@@ -1553,7 +1618,7 @@ fn render_sections(
     Ok(rows)
 }
 
-fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedAgentResult>> {
+pub(super) fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedAgentResult>> {
     let mut statement = connection.prepare_cached(
         "SELECT child.id, child.session_id, child.state, session.name, subagent.profile,
                 subagent.model_id, subagent.service_tier, saved.exchange_elapsed_ms,
@@ -1747,13 +1812,13 @@ fn render_opening(
     renderer: &TranscriptRenderer<'_>,
     exchange: &SavedExchange,
     exchange_id: &str,
-    prefixes: Option<&TextPrefixBatch<'_>>,
+    text_read: TextRead<'_>,
 ) -> Result<ProjectedEntry> {
     let prompt_id = BlockId(format!("{exchange_id}:prompt"));
     match &exchange.opening {
         Opening::Prompt { input_id } => {
             if let Some(range) = exchange.opening_body()? {
-                let mut body = read_text(connection, &range, DocumentTextRole::Prompt, prefixes)?;
+                let mut body = read_text(connection, &range, DocumentTextRole::Prompt, text_read)?;
                 body.access_label = exchange.opening_access_label().map(str::to_owned);
                 let mut entry = retained_text(body, renderer, prompt_id, exchange_id, width)?;
                 entry.entry.block[0]
@@ -1905,28 +1970,13 @@ fn read_text(
     connection: &Connection,
     range: &TextRange<'_>,
     role: DocumentTextRole,
-    prefixes: Option<&TextPrefixBatch<'_>>,
+    text_read: TextRead<'_>,
 ) -> Result<DocumentTextBody> {
-    let byte_end = usize::try_from(range.byte_end)?;
-    if let Some(prefixes) = prefixes {
-        let bytes = Arc::clone(
-            prefixes
-                .get(&(range.stream_id, range.byte_end))
-                .context("saved text omitted from its batch")?,
-        );
-        return Ok(DocumentTextBody {
-            stream_id: range.stream_id.to_owned(),
-            byte_end,
-            bytes,
-            role,
-            access_label: None,
-        });
-    }
-    DocumentTextBody::preview(
+    text_read.read(
         connection,
         Body {
             stream_id: range.stream_id,
-            byte_end: Some(byte_end),
+            byte_end: Some(usize::try_from(range.byte_end)?),
         },
         role,
     )

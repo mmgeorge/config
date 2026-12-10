@@ -17,9 +17,8 @@ use crate::storage::event_store::activity::{
 };
 use crate::turn::ToolState;
 
-use super::super::{
-    Body, DocumentTextBody, DocumentTextRole, retain_indexed_summary, retained_text,
-};
+use super::TextRead;
+use super::super::{Body, DocumentTextRole, retain_indexed_summary, retained_text};
 
 pub(super) fn render(
     connection: &Connection,
@@ -28,6 +27,7 @@ pub(super) fn render(
     exchange_id: &str,
     width: &WidthProfile,
     row: &ActivityRow,
+    text_read: TextRead<'_>,
 ) -> Result<Vec<ProjectedEntry>> {
     let renderer = TranscriptRenderer::new(width)?;
     match &row.activity {
@@ -64,7 +64,7 @@ pub(super) fn render(
             let id = super::message_block_id(&text.body.stream_id, || {
                 format!("exchange-text:{}", row.id)
             });
-            let body = DocumentTextBody::preview(
+            let body = text_read.read(
                 connection,
                 Body {
                     stream_id: &text.body.stream_id,
@@ -82,7 +82,7 @@ pub(super) fn render(
         }
         Activity::Steer(steer) => {
             let id = BlockId(format!("steer:{}", row.id));
-            let mut body = DocumentTextBody::preview(
+            let mut body = text_read.read(
                 connection,
                 Body {
                     stream_id: &steer.body.stream_id,

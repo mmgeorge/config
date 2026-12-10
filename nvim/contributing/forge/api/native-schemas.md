@@ -26,7 +26,7 @@ presentation toggle and its client exposes only the visibility command.
 
 The native document owns both controls across all attached windows. Clients send
 `toggle_visibility` or `toggle_presentation` through the owning document input
-lifecycle. Timeline uses `session.document` with `operation = "diff_input"` and
+lifecycle. Timeline uses `session.active.document` with `operation = "diff_input"` and
 an `input: DocumentInput` payload. Status uses its existing native `input`
 operation. PR, commit, walkthrough, and saved-source documents use their owning
 review or source input operation. Lua maps visibility to `ov` and presentation
@@ -748,8 +748,6 @@ pub struct InitializeRequest {
     pub new_session_name: Option<String>,
     #[serde(default = "default_goal_max_turns")]
     pub goal_max_turns: u32,
-    #[serde(default)]
-    pub lease_conflict_action: Option<String>,
 }
 ```
 

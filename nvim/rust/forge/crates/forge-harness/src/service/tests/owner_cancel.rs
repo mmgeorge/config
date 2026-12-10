@@ -424,7 +424,7 @@ async fn slow_collection_fixture(
         &controller,
         Request {
             id: 800,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":"slow-first","text":"First prompt"}),
         },
         &sink,
@@ -564,7 +564,7 @@ impl SlowCollectionFixture {
             &self.controller,
             Request {
                 id: request_id,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":format!("prompt-{request_id}"),"text":text}),
             },
             &self.sink,
@@ -809,7 +809,7 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
         .input_request(
             Request {
                 id: 801,
-                method: "session.input.apply".into(),
+                method: "session.active.input.apply".into(),
                 params: json!({
                     "id": "stopped-opening",
                     "control_revision": revision,
@@ -848,7 +848,7 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             .snapshot()?
             .control_revision;
         fixture.controller.input_request(
-            Request { id: 803, method: "session.input.apply".into(), params: json!({
+            Request { id: 803, method: "session.active.input.apply".into(), params: json!({
                 "id": "opening-steer",
                 "control_revision": revision,
                 "action": {"kind": "submit", "message": {
@@ -908,7 +908,7 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
     let (sink, mut frames) = forge_protocol::outbound::channel();
     let request = Request {
         id: 802,
-        method: "session.turn.cancel".into(),
+        method: "session.active.turn.cancel".into(),
         params: json!({"operation_id":"opening-stop", "restore_prompt_if_no_output":true}),
     };
     let response = tokio::time::timeout(Duration::from_secs(3), async {
@@ -965,7 +965,7 @@ async fn first_prompt_stopped_while_the_provider_starts_keeps_the_later_conversa
             &fixture.controller,
             Request {
                 id: 801,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"opens-conversation","text":"Second prompt"}),
             },
             &fixture.sink,
@@ -986,7 +986,7 @@ async fn stopping_the_first_accepted_prompt_preserves_conversation_and_settings(
         slow_collection_fixture(Duration::ZERO, CollectionBoundary::ActiveAfterUserEcho).await?;
     let scenario = async {
 
-        let request = Request { id: 124, method: "session.configure".into(),
+        let request = Request { id: 124, method: "session.active.configure".into(),
             params: json!({"tool_timeout":{"amount":43,"unit":"s"},"approval_timeout":{"amount":45,"unit":"s"}}) };
         let before = fixture.controller.broker.lock().await.snapshot()?.session;
         let command = super::super::native_settings::decode_command(&request)?;
@@ -1017,7 +1017,7 @@ async fn owner_overdue_reconfiguration_preserves_stopped_clock_and_uncertain_sta
     let scenario = async {
         let command = super::super::native_permission::decode_command(&Request {
             id: 810,
-            method: "session.command.apply".into(),
+            method: "session.active.command.apply".into(),
             params: json!({"operation_id":"overdue-settings","action":"permission","change":{"kind":"toggle_write_enabled"}}),
         })?;
         let before = fixture.controller.observer.snapshot()?.session.access;
@@ -1059,7 +1059,7 @@ async fn owner_overdue_reconfiguration_preserves_stopped_clock_and_uncertain_sta
         ensure!(settled.collection.is_none(), "settled exchange retained cleanup uncertainty");
         prompt::apply(&fixture.controller, Request {
             id: 811,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":"after-settings-timeout","text":"Fresh work after cleanup"}),
         }, &fixture.sink).await?;
         ensure!(matches!(fixture.dispatches.recv().await,
@@ -1091,7 +1091,7 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
         .context("the held turn never started")??;
         let command = super::super::native_settings::decode_command(&Request {
             id: 812,
-            method: "session.configure".into(),
+            method: "session.active.configure".into(),
             params: json!({"effort":"high"}),
         })?;
         let configured = tokio::time::timeout(
@@ -1151,7 +1151,7 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
             &fixture.controller,
             Request {
                 id: 813,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"after-failed-configuration","text":"Prompt after the restart"}),
             },
             &fixture.sink,
@@ -1229,7 +1229,7 @@ async fn repeated_stop_keeps_the_committed_exchange_cancelled() -> Result<()> {
             &fixture.controller,
             Request {
                 id: 803,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"after-failed-stop","text":"Prompt after the restart"}),
             },
             &fixture.sink,
@@ -1365,7 +1365,7 @@ async fn idle_cancel_discards_a_held_follow_up() -> Result<()> {
         &controller,
         &Request {
             id: 1,
-            method: "session.turn.cancel".into(),
+            method: "session.active.turn.cancel".into(),
             params: json!({"operation_id":"idle-cancel","restore_prompt_if_no_output":true}),
         },
         &sink,
@@ -1664,7 +1664,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
         &fixture.controller,
         &Request {
             id: 2,
-            method: "session.turn.cancel".into(),
+            method: "session.active.turn.cancel".into(),
             params: json!({"operation_id":"stop-waiting-goal","foreground_id":null}),
         },
         &fixture.sink,
@@ -1746,7 +1746,7 @@ async fn idle_write_scope_skips_native_configuration() -> Result<()> {
         )?;
         let command = super::super::native_settings::decode_command(&Request {
             id: 2,
-            method: "session.configure".into(),
+            method: "session.active.configure".into(),
             params: json!({"settings_revision":revision,"setting_fields":["access"]}),
         })?;
         fixture
@@ -1766,7 +1766,7 @@ async fn idle_write_scope_skips_native_configuration() -> Result<()> {
     session.access.write_access = crate::session::WriteScope::Off;
     let mixed = super::super::native_settings::decode_command(&Request {
         id: 3,
-        method: "session.configure".into(),
+        method: "session.active.configure".into(),
         params: json!({"access":session.access}),
     })?;
     fixture
@@ -1781,7 +1781,7 @@ async fn idle_write_scope_skips_native_configuration() -> Result<()> {
 fn write_scope_command(operation_id: &str) -> Result<crate::exchange::command::CommandRequest> {
     super::super::native_permission::decode_command(&Request {
         id: 1,
-        method: "session.permission.set".into(),
+        method: "session.active.permission.set".into(),
         params: json!({"operation_id":operation_id,"change":{"kind":"toggle_write_enabled"}}),
     })
 }
@@ -2274,7 +2274,7 @@ async fn interrupted_native_compaction_leaves_no_transcript_row() -> Result<()> 
 
     let settings = super::super::native_settings::decode_command(&Request {
         id: 1,
-        method: "session.configure".into(),
+        method: "session.active.configure".into(),
         params: json!({"operation_id":"switch-during-compaction","model":"mock-alternate"}),
     })?;
     fixture
@@ -2316,7 +2316,7 @@ async fn interrupted_native_compaction_leaves_no_transcript_row() -> Result<()> 
 async fn stop_supersedes_a_settings_change_collecting_the_foreground() -> Result<()> {
     let settings = super::super::native_settings::decode_command(&Request {
         id: 1,
-        method: "session.configure".into(),
+        method: "session.active.configure".into(),
         params: json!({"operation_id":"collect-to-configure","effort":"high"}),
     })?;
     stop_during_settings_collection(settings).await
@@ -2369,7 +2369,7 @@ async fn stop_during_settings_collection(
         &fixture.controller,
         &Request {
             id: 2,
-            method: "session.turn.cancel".into(),
+            method: "session.active.turn.cancel".into(),
             params: json!({"operation_id":"stop-held-settings"}),
         },
         &fixture.sink,
@@ -2492,7 +2492,7 @@ async fn agent_tools_off_while_a_child_runs_keeps_the_exchange_running() -> Resu
     fixture.wait_until_parent_releases_turn().await?;
     let command = super::super::native_settings::decode_command(&Request {
         id: 1,
-        method: "session.configure".into(),
+        method: "session.active.configure".into(),
         params: json!({"subagent_tools":false}),
     })?;
     fixture
@@ -2534,7 +2534,7 @@ async fn reasoning_change_while_the_parent_waits_for_children_restarts_the_turn(
     fixture.wait_until_parent_releases_turn().await?;
     let command = super::super::native_settings::decode_command(&Request {
         id: 1,
-        method: "session.configure".into(),
+        method: "session.active.configure".into(),
         params: json!({"effort":"high"}),
     })?;
     fixture
@@ -2899,7 +2899,7 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
             &controller,
             Request {
                 id: 2,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"operation_id":"stopped-reply-input","text":"Answer at length"}),
             },
             &sink,

@@ -16,11 +16,14 @@ pub(crate) use display::render_resident_compaction;
 use super::content;
 
 pub(super) mod display;
+mod saved_transcript;
+pub(crate) use saved_transcript::SavedTranscriptTarget;
 mod summary_plan;
 pub use summary_plan::IndexedPlanPatch;
 
 enum HistoryView {
     Transcript,
+    Recorded,
     Preview { owned: bool },
 }
 
@@ -384,13 +387,18 @@ impl SqliteStore {
                 .into_iter()
                 .map(|(position, entry)| (position, entry, false)),
         );
-        if let HistoryView::Preview { owned } = view
+        let recorded = match view {
+            HistoryView::Transcript => None,
+            HistoryView::Recorded => Some(true),
+            HistoryView::Preview { owned } => Some(owned),
+        };
+        if let Some(recorded) = recorded
             && let Some((position, entry)) = display::unfinished_preview(
                 &self.connection,
                 session_id,
                 width,
                 show_token_usage,
-                owned,
+                recorded,
             )?
         {
             local.push((position, entry, true));

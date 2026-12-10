@@ -27,7 +27,7 @@ pub(super) enum Action {
     Send,
     /// Queue an explicit follow-up with `Ctrl-Q`.
     Queue,
-    /// Interrupt with `Ctrl-C`, as the editor sends `session.turn.cancel`.
+    /// Interrupt with `Ctrl-C`, as the editor sends `session.active.turn.cancel`.
     Stop,
     /// Resume the paused queue with the retry key.
     Resume,

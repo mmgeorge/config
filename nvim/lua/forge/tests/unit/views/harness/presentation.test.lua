@@ -269,7 +269,7 @@ T["presentation"] = function()
     end
     eq(session, "test-session")
     if host.request(method, params, callback) then return end
-    eq(method, "session.document")
+    eq(method, "session.active.document")
     if params.operation == "background_terminals" then callback({ supported = false }) return end
     requests[#requests + 1] = { method = method, params = params, callback = callback }
   end
@@ -1081,7 +1081,7 @@ T["timeline_position"] = function()
   take("close").callback({})
 end
 
--- Opens a presentation whose `session.document` requests wait in `pending` until the case answers
+-- Opens a presentation whose `session.active.document` requests wait in `pending` until the case answers
 -- them through `take`. Returns the fixture's handles.
 local function pending_presentation(fixture_options)
   fixture_options = fixture_options or {}
@@ -1150,7 +1150,7 @@ T["transcript_scroll_keeps_loaded_history"] = function()
       metadata = { target = {}, decoration = {}, editable_region = {} },
     }
   end
-  opening.callback({ transcript = transcript, history_has_older = true })
+  opening.callback({ transcript = transcript })
   wait_until(function() return fixture.owner.ready end, "transcript did not open")
   vim.api.nvim_win_set_cursor(fixture.window, { 1, 0 })
   vim.api.nvim_exec_autocmds("WinScrolled", { group = fixture.owner.group })

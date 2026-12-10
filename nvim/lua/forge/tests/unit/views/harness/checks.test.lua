@@ -20,7 +20,7 @@ local function open(config, extra, responses, live_picker)
     configured = true, revision = "fixture", snapshot = { config = config },
     overrides = { enabled = {}, auto = {}, scopes = {} }, history = {},
   }, extra or {})
-  local requests = mock_client.respond(vim.tbl_extend("force", { ["session.check.list"] = catalog }, responses or {}))
+  local requests = mock_client.respond(vim.tbl_extend("force", { ["session.active.check.list"] = catalog }, responses or {}))
   local window = vim.api.nvim_get_current_win()
   require("forge.views.harness.checks").open({ session = { id = "checks" } }, { control_win = window, window_list = { window } })
   return function() return live_picker and live_picker._state_for_test().spec or captured end, requests
@@ -36,7 +36,7 @@ T["J confirms deletion of the check under the cursor"] = function()
     remove = { action = { category = "custom", command = "remove", label = "Remove me" } },
   }
   local current, requests = open(config, nil, {
-    ["session.check.delete"] = function(_, callback)
+    ["session.active.check.delete"] = function(_, callback)
       config.remove = nil
       callback({})
     end,
@@ -52,9 +52,9 @@ T["J confirms deletion of the check under the cursor"] = function()
   eq(#requests, 1)
   keymap.invoke("J", { buffer = instance.buf })
   keymap.invoke("y", { buffer = vim.api.nvim_get_current_buf() })
-  eq(requests[2].spec, { session_id = "checks", method = "session.check.delete",
+  eq(requests[2].spec, { session_id = "checks", method = "session.active.check.delete",
     params = { check_id = "remove", expected_revision = "fixture" } })
-  eq(requests[3].spec.method, "session.check.list")
+  eq(requests[3].spec.method, "session.active.check.list")
   eq(vim.tbl_map(function(row) return row.id end, current().page_list[1].option_list), { "keep" })
 end
 
@@ -65,7 +65,7 @@ T["Space toggles whether the selected project check is ignored"] = function()
   MiniTest.finally(function() pcall(picker.close, false) end)
   local definitions = { { name = "first" }, { name = "second", ignore = true }, { name = "third", ignore = false } }
   local current, requests = open({}, { definitions = definitions }, {
-    ["session.check.ignore.set"] = function(spec, callback)
+    ["session.active.check.ignore.set"] = function(spec, callback)
       definitions[2].ignore = spec.params.ignore
       callback({})
     end,
@@ -81,9 +81,9 @@ T["Space toggles whether the selected project check is ignored"] = function()
   assert(text:find("<Tab> details", 1, true), text)
   keymap.invoke("<Down>", { buffer = buffer })
   keymap.invoke("<Space>", { buffer = buffer })
-  eq(requests[2].spec, { session_id = "checks", method = "session.check.ignore.set",
+  eq(requests[2].spec, { session_id = "checks", method = "session.active.check.ignore.set",
     params = { check_id = "second", expected_revision = "fixture", ignore = false } })
-  eq(requests[3].spec.method, "session.check.list")
+  eq(requests[3].spec.method, "session.active.check.list")
   eq(marker_list(), { "● first", "● second", "● third" })
   keymap.invoke("<Space>", { buffer = buffer })
   eq(requests[4].spec.params, { check_id = "second", expected_revision = "fixture", ignore = true })

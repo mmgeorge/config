@@ -328,6 +328,41 @@ local function columns(...)
   return { label = values[1], columns = values }
 end
 
+local function with_billing(report, billing)
+  if not report or not billing then return report end
+  local function apply_credits(row, invoice)
+    if not invoice then return row end
+    return vim.tbl_extend("force", row, { credits = invoice.credits, cache_writes = invoice.cache_writes })
+  end
+  local invoice_by_name, saved_names, rows = {}, {}, {}
+  for _, invoice in ipairs(billing.rows) do
+    -- Ambiguous display labels cannot establish which model the credits belong to.
+    invoice_by_name[invoice.name] = invoice_by_name[invoice.name] == nil and invoice or false
+  end
+  for _, row in ipairs(report.rows) do
+    saved_names[row.name] = (saved_names[row.name] or 0) + 1
+  end
+  for _, row in ipairs(report.rows) do
+    rows[#rows + 1] = apply_credits(row, saved_names[row.name] == 1 and invoice_by_name[row.name])
+  end
+  for _, invoice in ipairs(billing.rows) do
+    if not saved_names[invoice.name] and invoice_by_name[invoice.name] then
+      rows[#rows + 1] = apply_credits({
+        name = invoice.name,
+        tokens = { { partial = true }, { partial = true } },
+      }, invoice)
+    end
+  end
+  return {
+    total = apply_credits(report.total, billing.total),
+    main = apply_credits(report.main, billing.main),
+    subagents = apply_credits(report.subagents, billing.subagents),
+    rows = rows,
+    token_credits = billing.token_credits,
+    notices = vim.list_extend(vim.list_slice(report.notices), billing.notices),
+  }
+end
+
 ---@param view "model"|"profile"|"token_type"
 ---@param report ForgeUsageBreakdown?
 ---@param failure string?
@@ -550,19 +585,23 @@ function M.winbar(state)
   return { { text = table.concat(summary, " · "), group = "ForgeStatusHint" } }
 end
 
----@param state ForgeHarnessPresentationState
+---@class ForgeUsageLiveBinding
+---@field state ForgeHarnessPresentationState
+---@field refresh_winbar fun()
+
+---@param target { id: string, provider: string, provider_label?: string }
 ---@param host table
----@param refresh_winbar fun()
-function M.open(state, host, refresh_winbar)
-  local target = state.session
-  if not target then return end
-  local id, provider, epoch = target.id, target.provider, state.runtime_epoch
-  local copilot = provider == "copilot"
+---@param valid fun(): boolean
+---@param live? ForgeUsageLiveBinding
+---@param saved? ForgeSavedTranscriptView
+---@return ForgeProviderUsagePanel
+local function open_usage(target, host, valid, live, saved)
+  local id, provider = target.id, target.provider
+  local state = live and live.state
+  local copilot_billing = live ~= nil and provider == "copilot"
   local generation = client.host_get_generation()
   local function matches()
-    return state.session ~= nil and state.session.id == id and state.session.provider == provider
-      and state.runtime_epoch == epoch and client.host_get_generation() == generation
-      and not state.switching_provider and not state.initial_snapshot_pending and not state.host_error
+    return client.host_get_generation() == generation and valid()
   end
 
   next_owner = next_owner + 1
@@ -575,35 +614,46 @@ function M.open(state, host, refresh_winbar)
   end }
   local timer
   local function dispose()
-    if state.provider_usage_panel == panel then state.provider_usage_panel = nil end
+    if state and state.provider_usage_panel == panel then state.provider_usage_panel = nil end
+    if saved and saved.provider_usage_panel == panel then saved.provider_usage_panel = nil end
     if timer then timer:stop() timer:close() timer = nil end
   end
 
-  local reading = current_reading(state)
+  local reading = state and current_reading(state)
   local loading = "Refreshing usage…"
-  local status = matches() and loading or nil
+  local status = live and matches() and loading or nil
   local spend
   local token_status = matches() and "Reading session tokens…" or nil
-  local breakdowns, failures, requested = {}, {}, {}
+  local breakdowns, billing, failures, requested = {}, {}, {}, {}
   local function current()
-    return matches() and session.selected_harness() == state and picker.is_open(owner)
+    return matches() and (not state or session.selected_harness() == state) and picker.is_open(owner)
   end
   local redraw
   local function request_breakdown(view)
     if requested[view] or not current() then return end
     requested[view] = true
-    client.request({ session_id = id, method = "session.usage.breakdown.get", params = { view = view } },
-      function(result, failure)
-        if not current() then return end
-        if failure then
-          failures[view] = "Could not read usage breakdown · " .. failure:gsub("%s+", " ")
-        elseif type(result) == "table" then
-          breakdowns[view] = result
-        else
-          failures[view] = "No usage breakdown reported"
-        end
-        redraw()
-      end)
+    if view ~= "overview" then
+      client.request({ session_id = id, method = "session.usage.breakdown.get", params = { view = view } },
+        function(result, failure)
+          if not current() then return end
+          if failure then
+            failures[view] = "Could not read usage breakdown · " .. failure:gsub("%s+", " ")
+          elseif type(result) == "table" then
+            breakdowns[view] = result
+          else
+            failures[view] = "No usage breakdown reported"
+          end
+          redraw()
+        end)
+    end
+    if copilot_billing then
+      client.request({ session_id = id, method = "session.active.usage.billing.get", params = { view = view } },
+        function(result, failure)
+          if not current() or failure or type(result) ~= "table" then return end
+          billing[view] = result
+          redraw()
+        end)
+    end
   end
   local function request_session_tokens()
     if requested.session or not current() then return end
@@ -618,22 +668,37 @@ function M.open(state, host, refresh_winbar)
       end
       redraw()
     end)
-    if copilot then request_breakdown("overview") end
+    if copilot_billing then request_breakdown("overview") end
   end
   local function contents()
     local report = reading and reading.value
     local subtitle = provider_name .. (report and report.plan and (" · " .. report.plan) or "")
     local now = os.time()
-    return subtitle, {
+    local rows = {
       overview_rows(report, status, provider, now),
-      session_rows(spend, token_status, report, status, now, breakdowns.overview),
-      breakdown_rows("model", breakdowns.model, failures.model, copilot),
-      breakdown_rows("profile", breakdowns.profile, failures.profile, copilot),
-      breakdown_rows("token_type", breakdowns.token_type, failures.token_type, copilot),
+      session_rows(spend, token_status, report, status, now, billing.overview),
     }
+    for _, view in ipairs({ "model", "profile", "token_type" }) do
+      rows[#rows + 1] = breakdown_rows(view, with_billing(breakdowns[view], billing[view]), failures[view], copilot_billing)
+    end
+    return subtitle, rows
   end
   local function picker_spec(subtitle, rows)
-    local detail_subtitle = subtitle .. (copilot and " · Tokens and credits in thousands" or " · Tokens in thousands")
+    local detail_subtitle = subtitle .. (copilot_billing and " · Tokens and credits in thousands" or " · Tokens in thousands")
+    local pages = {
+      { id = "overview", title = "Overview", header_title = "Usage", subtitle = subtitle, option_list = rows[1],
+        read_only = true, wrap_column = 2, flexible_column = 2 },
+      { id = "session", title = "By session", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[2],
+        read_only = true, wrap_column = 2, flexible_column = 2, right_aligned_columns = { [4] = true } },
+      { id = "model", title = "By model", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[3],
+        read_only = true, flexible_column = 1, right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true } },
+      { id = "profile", title = "By profile", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[4],
+        read_only = true, flexible_column = 1, right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true } },
+      { id = "token_type", title = "By token type", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[5],
+        read_only = true, flexible_column = 1,
+        right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true, [6] = true } },
+    }
+    if not live then table.remove(pages, 1) end
     return {
       owner = owner,
       host = host,
@@ -641,19 +706,7 @@ function M.open(state, host, refresh_winbar)
       width_ratio = 1,
       placement = "bottom",
       page_navigation = "tabs",
-      page_list = {
-        { id = "overview", title = "Overview", header_title = "Usage", subtitle = subtitle, option_list = rows[1],
-          read_only = true, wrap_column = 2, flexible_column = 2 },
-        { id = "session", title = "By session", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[2],
-          read_only = true, wrap_column = 2, flexible_column = 2, right_aligned_columns = { [4] = true } },
-        { id = "model", title = "By model", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[3],
-          read_only = true, flexible_column = 1, right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true } },
-        { id = "profile", title = "By profile", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[4],
-          read_only = true, flexible_column = 1, right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true } },
-        { id = "token_type", title = "By token type", header_title = "Usage", subtitle = detail_subtitle, option_list = rows[5],
-          read_only = true, flexible_column = 1,
-          right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true, [6] = true } },
-      },
+      page_list = pages,
       on_change = function(context)
         local view = context.page.id
         if view == "session" then
@@ -667,13 +720,18 @@ function M.open(state, host, refresh_winbar)
   end
   local subtitle, rendered = contents()
   picker.open(picker_spec(subtitle, rendered))
-  state.provider_usage_panel = panel
-  if not matches() then return end
+  if state then state.provider_usage_panel = panel end
+  if saved then saved.provider_usage_panel = panel end
+  if not matches() then return panel end
   redraw = function()
     local title, rows = contents()
     if title == subtitle and vim.deep_equal(rows, rendered) then return end
     subtitle, rendered = title, rows
     picker.update(picker_spec(subtitle, rendered))
+  end
+  if not live or not state then
+    request_session_tokens()
+    return panel
   end
   timer = assert(vim.uv.new_timer())
   timer:start(1000, 1000, vim.schedule_wrap(function()
@@ -684,9 +742,9 @@ function M.open(state, host, refresh_winbar)
     else
       redraw()
     end
-    refresh_winbar()
+    live.refresh_winbar()
   end))
-  client.request({ session_id = id, method = "session.provider.usage.get" }, function(result, failure)
+  client.request({ session_id = id, method = "session.active.provider.usage.get" }, function(result, failure)
     if not current() then return end
     if failure then
       status = (reading and reading.value and "Stale reading · " or "") .. "Refresh failed · " .. failure:gsub("%s+", " ")
@@ -696,8 +754,31 @@ function M.open(state, host, refresh_winbar)
       status = nil
     end
     redraw()
-    refresh_winbar()
+    live.refresh_winbar()
   end)
+  return panel
+end
+
+---@param state ForgeHarnessPresentationState
+---@param host table
+---@param refresh_winbar fun()
+function M.open(state, host, refresh_winbar)
+  local target = state.session
+  if not target then return end
+  local id, provider, epoch = target.id, target.provider, state.runtime_epoch
+  open_usage(target, host, function()
+    return state.session ~= nil and state.session.id == id and state.session.provider == provider
+      and state.runtime_epoch == epoch
+      and not state.switching_provider and not state.initial_snapshot_pending and not state.host_error
+  end, { state = state, refresh_winbar = refresh_winbar })
+end
+
+---@param view ForgeSavedTranscriptView
+---@param host table
+---@param valid fun(): boolean
+---@return ForgeProviderUsagePanel
+function M.open_saved(view, host, valid)
+  return open_usage(view.session, host, valid, nil, view)
 end
 
 return M

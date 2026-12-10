@@ -1,6 +1,6 @@
 # Session command configuration
 
-`session.command.apply` carries both typed task actions and configuration actions. All require an explicit envelope `session_id`. Callers should supply a nonempty `operation_id` so a lost response can be recovered. Typed task actions generate an ID when it is omitted. Reusing an operation ID with a different action fails. The command receipt and later `task_operation` event describe admission and settlement separately. Recover the receipt through `session.command.operation.get` before retrying an uncertain mutation.
+`session.active.command.apply` carries both typed task actions and configuration actions. All require an explicit envelope `session_id`. Callers should supply a nonempty `operation_id` so a lost response can be recovered. Typed task actions generate an ID when it is omitted. Reusing an operation ID with a different action fails. The command receipt and later `task_operation` event describe admission and settlement separately. Recover the receipt through `session.active.command.operation.get` before retrying an uncertain mutation.
 
 Task actions use [SessionAction](native-schemas.md#sessionaction). The additional configuration actions below are decoded by [native_permission](../../../rust/forge/crates/forge-harness/src/service/native_permission.rs), [native_settings](../../../rust/forge/crates/forge-harness/src/service/native_settings.rs), and [compaction](../../../rust/forge/crates/forge-harness/src/service/compaction.rs) and executed by the exchange owner, which chooses the affected work, stops it, and runs the stopped turn again with `HarnessBroker::restarted_turn_input`. They do not create a task, and their decoders reject unknown fields, so a caller cannot request or suppress that restart.
 
@@ -43,7 +43,7 @@ For a permission change, the caller captures the session and uses a new durable 
 
 ```lua
 client.request({
-  method = "session.command.apply",
+  method = "session.active.command.apply",
   session_id = captured_session_id,
   params = {
     operation_id = operation_id,

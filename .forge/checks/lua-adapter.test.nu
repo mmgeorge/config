@@ -40,12 +40,16 @@ def run_adapter_tests [] {
   assert equal (open --raw $combined | lines | length) 1
 
   let positive_events = $scratch | path join "positive.jsonl"
-  let request = {version: 1, op: "run", select: {ids: ["nvim/lua/forge/tests/unit/minitest_events.test.lua"], affected: []}, events: $positive_events}
+  let positive_fixture = "nvim/lua/forge/tests/unit/minitest_events.test.lua"
+  let request = {version: 1, op: "run", select: {ids: [$positive_fixture], affected: []}, events: $positive_events}
   let positive = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter --jobs 2 | complete
   assert equal $positive.exit_code 0
   let events = open --raw $positive_events | lines | each {|line| $line | from json }
   assert equal ($events | last | get event) "complete"
-  assert equal ($events | where event == "finished" | length) 3
+  assert equal ($events | where event == "finished" | get id | sort) [
+    $"($positive_fixture)::groups_parametrized_entries_and_keeps_failure_locations"
+    $"($positive_fixture)::passing_entry_emits_one_terminal_result"
+  ]
 
   let failure_events = $scratch | path join "failure.jsonl"
   let request = {version: 1, op: "run", select: {ids: ["nvim/lua/forge/tests/fixtures/check_adapter_failure.test.lua"], affected: []}, events: $failure_events}

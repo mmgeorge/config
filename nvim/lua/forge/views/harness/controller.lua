@@ -12,6 +12,7 @@ local session = require("forge.session")
 local prompt_history = require("forge.views.harness.prompt_history")
 local provider_picker = require("forge.views.harness.provider_picker")
 local provider_usage = require("forge.views.harness.provider_usage")
+local session_fork = require("forge.views.harness.session_fork")
 local context_status = require("forge.views.harness.context_status")
 local model_picker = require("forge.views.harness.model_picker")
 local snapshot = require("forge.views.harness.snapshot")
@@ -178,7 +179,7 @@ local function cancel_exchange(state, reserved)
   end
   if state.input then state.input.pause_operation_id = operation_id end
   state.stop_request_id = operation_id
-  client.request({ session_id = session_id, method = "session.turn.cancel",
+  client.request({ session_id = session_id, method = "session.active.turn.cancel",
     params = { operation_id = operation_id, restore_prompt_if_no_output = true,
       foreground_id = foreground_id, check_run_id = check_run_id, runtime_epoch = epoch,
       terminals_visible = terminals_visible,
@@ -721,7 +722,7 @@ local function reconcile_approval_presentation(state)
   state.presented_approval_id = nil
 end
 
----Delays before the first, second, and third retry of a failed `session.state.get`. A read that
+---Delays before the first, second, and third retry of a failed `session.active.state.get`. A read that
 ---still fails after the third retry leaves its failure visible until a later read succeeds.
 M.state_sync_retry_delays_ms = { 1000, 2000, 4000 }
 
@@ -797,7 +798,7 @@ local function synchronize_state(callback, target_state)
   }
   synchronized_state.state_sync_pending = observation
   local invalidation = synchronized_state.state_invalidation or 0
-  client.request({ session_id = synchronized_session, method = "session.state.get", params = {
+  client.request({ session_id = synchronized_session, method = "session.active.state.get", params = {
     publication_cursor = synchronized_state.publication_cursor,
   } }, function(result, request_error, error_detail)
     if synchronized_state.state_sync_pending ~= observation then return end
@@ -1290,7 +1291,7 @@ function M.present_approval(reopen, target_state)
     window_list = host.window_list,
     control_win = host.control_win,
     resolve = function(approval_id, answer_list, callback)
-      client.request({ session_id = state.session.id, method = "session.approval.resolve", params = {
+      client.request({ session_id = state.session.id, method = "session.active.approval.resolve", params = {
         approval_id = approval_id,
         answer_list = answer_list,
       } }, function(_, request_error)
@@ -1403,8 +1404,8 @@ function M.present_plan_question(force)
         end,
       }
     end,
-    answer = function(params, callback) settle_question("session.question.answer", params, callback) end,
-    skip = function(params, callback) settle_question("session.question.skip", params, callback) end,
+    answer = function(params, callback) settle_question("session.active.question.answer", params, callback) end,
+    skip = function(params, callback) settle_question("session.active.question.skip", params, callback) end,
     ask = function(params)
       state.plan_question_open = false
       local authored = params.draft or { text = params.text, attachments = {} }
@@ -1433,7 +1434,7 @@ function M.present_plan_question(force)
     continue = function()
       state.plan_question_open = false
       state.execution_notice = nil
-      client.request({ session_id = session_id, method = "session.question.continue", params = { target = question_target } }, function(_, request_error, error_detail)
+      client.request({ session_id = session_id, method = "session.active.question.continue", params = { target = question_target } }, function(_, request_error, error_detail)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
         if request_error and not (error_detail and error_detail.code == "turn_cancelled") then
           notifications.error(request_error, "Planning continuation")
@@ -1573,7 +1574,7 @@ end
 function M.interrupt_turn()
   local state = harness_state()
   if not state.session or state.selected_agent_run_id or state.host_error then return end
-  client.request({ session_id = state.session.id, method = "session.turn.interrupt" }, function(_, failure)
+  client.request({ session_id = state.session.id, method = "session.active.turn.interrupt" }, function(_, failure)
     if failure then notifications.error(failure, "Harness interrupt") end
   end)
 end
@@ -1583,7 +1584,7 @@ function M.compact(completed)
     notifications.warn("The current provider does not support manual context compaction", "ForgeHarness")
     return
   end
-  M.task_transition({ action = "compact" }, nil, completed, "session.compact")
+  M.task_transition({ action = "compact" }, nil, completed, "session.active.compact")
 end
 
 
@@ -1647,47 +1648,29 @@ function M.fork_session(name, options)
     notifications.error("No active Harness session to fork", "ForgeHarness")
     return
   end
-  if state.capability.native_fork ~= true then
+  if not (state.capability and state.capability.native_fork == true) then
     restore_draft()
     notifications.warn("The current provider does not support session fork", "ForgeHarness")
     return
   end
-  local params = { session_id = active_session.id }
-  if name and name ~= "" then params.name = name end
-  if aside_prompt then params.aside = true end
-  if options then
-    params.exchange_id = options.exchange_id
-    params.turn_id = options.turn_id
-  end
-  local fork_started = perf.now()
-  client.request({ session_id = active_session.id, method = "session.fork", params = params }, function(result, request_error)
+  local id, epoch = active_session.id, state.runtime_epoch
+  local generation = client.host_get_generation()
+  session_fork.create(id, {
+    name = name ~= "" and name or nil,
+    aside = aside_prompt and true or nil,
+    exchange_id = options and options.exchange_id,
+    turn_id = options and options.turn_id,
+  }, function(result, request_error)
+    if not state.session or state.session.id ~= id or state.runtime_epoch ~= epoch
+      or client.host_get_generation() ~= generation then return end
     if request_error then
-      perf.event("harness", "harness.fork.failed", {
-        ms = perf.elapsed_ms(fork_started),
-        source_session_id = active_session.id,
-        error = tostring(request_error),
-      })
       restore_draft()
       notifications.error(request_error, "Harness fork")
       return
     end
-    local performance = result and result.fork_performance or {}
-    perf.event("harness", "harness.fork.complete", {
-      ms = perf.elapsed_ms(fork_started),
-      broker_ms = performance.total_ms,
-      source_session_id = active_session.id,
-      child_session_id = result.session and result.session.id,
-    })
-    for _, timing in ipairs(performance.timing or {}) do
-      perf.event("harness", "harness.fork.phase", {
-        phase = timing.phase,
-        ms = timing.duration_ms,
-        source_session_id = active_session.id,
-      })
-    end
     local fork_state = session_navigation.open_fork(result, state)
     if aside_prompt then
-      submit_aside_prompt(fork_state or {}, result.session and result.session.id, aside_prompt)
+      submit_aside_prompt(fork_state or {}, result and result.session and result.session.id, aside_prompt)
     end
   end)
 end
@@ -1918,7 +1901,7 @@ local function confirm_restore_preview(preview, interaction, stopped_turn, selec
   open_choice_picker(state, "Restore checkpoint", table.concat(description, "\n"), choices, function(choice)
     if not current() or choice == "cancel" or not choice then return end
     if choice == "more" then
-      client.request({ session_id = session_id, method = "session.exchange.rollback.preview", params = { preview_id = preview.preview_id, offset = preview.next_offset } }, function(page, err)
+      client.request({ session_id = session_id, method = "session.active.exchange.rollback.preview", params = { preview_id = preview.preview_id, offset = preview.next_offset } }, function(page, err)
         if not current() then return end
         if err then report_undo_failure(err) return end
         confirm_restore_preview(page, interaction, stopped_turn, selection)
@@ -1932,7 +1915,7 @@ local function confirm_restore_preview(preview, interaction, stopped_turn, selec
     render_status_hint(state)
     local composer_free = state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf)
       and require("forge.views.harness.composer_draft").observe(state.composer_buf) or function() return false end
-    client.request({ session_id = session_id, method = "session.exchange.rollback.apply", params = { preview_id = preview.preview_id } }, function(_, err)
+    client.request({ session_id = session_id, method = "session.active.exchange.rollback.apply", params = { preview_id = preview.preview_id } }, function(_, err)
       if state.restore_applying ~= operation then return end
       state.restore_applying = nil
       render_status_hint(state)
@@ -1947,7 +1930,7 @@ local function confirm_restore_preview(preview, interaction, stopped_turn, selec
       if err then
         report_undo_failure(err)
         if err:find("preview is stale", 1, true) and selection then
-          client.request({ session_id = session_id, method = "session.exchange.rollback.prepare", params = selection }, function(refreshed, failure)
+          client.request({ session_id = session_id, method = "session.active.exchange.rollback.prepare", params = selection }, function(refreshed, failure)
             if not current() then return end
             if failure then report_undo_failure(failure) return end
             confirm_restore_preview(refreshed, interaction, stopped_turn, selection)
@@ -2021,7 +2004,7 @@ local function confirm_rollback(first_removed, latest_exchange_id, retained_ordi
       or client.host_get_generation() ~= generation then return end
     if not choice or choice == "cancel" or state.restore_applying then return end
     if choice == "workspace" then
-      client.request({ session_id = session_id, method = "session.exchange.rollback.prepare", params = selection }, function(preview, err)
+      client.request({ session_id = session_id, method = "session.active.exchange.rollback.prepare", params = selection }, function(preview, err)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id
           or client.host_get_generation() ~= generation then return end
         if err then report_undo_failure(err) return end
@@ -2069,7 +2052,7 @@ end
 ---@param restore_draft? fun(): boolean
 function M.open_fork_at_picker(restore_draft)
   local state = harness_state()
-  local session_id, generation = state.session and state.session.id, client.host_get_generation()
+  local session_id = state.session and state.session.id
   if not session_id then
     if restore_draft then restore_draft() end
     return
@@ -2079,43 +2062,28 @@ function M.open_fork_at_picker(restore_draft)
     notifications.warn("The current provider does not support session fork", "ForgeHarness")
     return
   end
-  local function is_current()
-    return harness_state() == state and state.session and state.session.id == session_id
-      and client.host_get_generation() == generation
-  end
-  client.request({ session_id = session_id, method = "session.exchange.list", params = { picker = "fork" } }, function(rows, err)
-    if not is_current() then return end
-    if err then
-      if restore_draft then restore_draft() end
-      notifications.error(err, "Harness fork")
-      return
-    end
-    local exchange_picker = require("forge.views.harness.exchange_picker")
-    local options, selected = {}, nil
-    exchange_picker.append(options, rows or {}, function(exchange)
-      return {
-        value = { id = exchange.id, turn_id = exchange.turn_id },
-        suffix = " · Turn " .. exchange.turn_ordinal,
-        unavailable = exchange.fork_unavailable,
-        disabled_reason = exchange.fork_unavailable,
-      }
-    end)
-    for index = #options, 1, -1 do
-      if not options[index].disabled_reason then selected = index break end
-    end
-    open_exchange_picker(state, "Fork at", options, selected or #options, "This session has no settled turns available to fork.",
-      function(destination)
-        if not is_current() then return end
-        M.fork_session(nil, { exchange_id = destination.id, turn_id = destination.turn_id, restore_draft = restore_draft })
-      end)
-  end)
+  session_fork.pick_turn({
+    id = session_id,
+    host = function() return picker_host(state) end,
+    current = function()
+      return harness_state() == state and state.session and state.session.id == session_id
+    end,
+    preview = function()
+      return state.presentation and state.presentation.exchange_preview
+        and state.presentation.exchange_preview(state.transcript_win)
+    end,
+    refused = restore_draft,
+    choose = function(destination)
+      M.fork_session(nil, { exchange_id = destination.id, turn_id = destination.turn_id, restore_draft = restore_draft })
+    end,
+  })
 end
 
 ---Open interaction history before choosing a rollback scope.
 ---
 ---Each exchange row names the last exchange to keep. The host takes the first exchange to remove,
 ---which also supplies the file checkpoint and the prompt to return to the composer.
----@param recovery? table restore journal status from `session.exchange.recovery`
+---@param recovery? table restore journal status from `session.active.exchange.recovery`
 ---@param refused fun() puts the `/undo` command back when no list opens
 local function open_exchange_undo_picker(recovery, refused)
   local state = harness_state()
@@ -2170,7 +2138,7 @@ local function open_exchange_undo_picker(recovery, refused)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id
           or client.host_get_generation() ~= generation then return end
         if destination.undo_file_restore then
-          client.request({ session_id = session_id, method = "session.exchange.recovery", params = { action = "undo" } }, function(preview, err)
+          client.request({ session_id = session_id, method = "session.active.exchange.recovery", params = { action = "undo" } }, function(preview, err)
             if harness_state() ~= state or not state.session or state.session.id ~= session_id
               or client.host_get_generation() ~= generation then return end
             if err then report_undo_failure(err, "Harness recovery") return end
@@ -2205,7 +2173,7 @@ function M.open_undo_picker(refused)
   end
   if not state.session then refused() return end
   local session_id, generation = state.session.id, client.host_get_generation()
-  client.request({ session_id = session_id, method = "session.exchange.recovery", params = {} }, function(recovery, err)
+  client.request({ session_id = session_id, method = "session.active.exchange.recovery", params = {} }, function(recovery, err)
     if harness_state() ~= state or not state.session or state.session.id ~= session_id
       or client.host_get_generation() ~= generation then return end
     if err then report_undo_failure(err, "Harness recovery") refused() return end
@@ -2224,7 +2192,7 @@ function M.open_undo_picker(refused)
         or client.host_get_generation() ~= generation then return end
       if choice ~= "undo" and choice ~= "continue" then return end
       if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
-      client.request({ session_id = session_id, method = "session.exchange.recovery", params = { action = choice } }, function(result, failure)
+      client.request({ session_id = session_id, method = "session.active.exchange.recovery", params = { action = choice } }, function(result, failure)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id
           or client.host_get_generation() ~= generation then return end
         if failure then report_undo_failure(failure, "Harness recovery") synchronize_state() return end
@@ -2296,7 +2264,7 @@ function M.spawn_agent(profile, text, access, completed)
     attachments = draft and #draft.attachments > 0 and draft.attachments or nil,
     selection = request.selection and next(request.selection) and request.selection or nil }
   if state.presentation then state.presentation.follow_tail() end
-  client.request({ session_id = state.session.id, method = "session.agent.start", params = params }, function(result, request_error)
+  client.request({ session_id = state.session.id, method = "session.active.agent.start", params = params }, function(result, request_error)
     if request_error then notifications.error(request_error, "Harness agent") end
     if result and result.warning then notifications.warn(result.warning, "Subagent profiles") end
     synchronize_state(nil, state)
@@ -2330,7 +2298,7 @@ function M.agent_action(action, run_id, message, on_result)
   if action == "message" or action == "followup" then
     if (not text or text:match("^%s*$")) and not params.attachments then return end
   end
-  local method = action == "message" and "session.agent.message.send" or "session.agent." .. action
+  local method = action == "message" and "session.active.agent.message.send" or "session.active.agent." .. action
   -- A message typed in the composer leaves it at submission, as a root prompt does, so a second
   -- submit before the reply finds an empty composer instead of sending the message again.
   local restore_draft = function() return false end
@@ -2472,7 +2440,7 @@ function M.open_background_picker()
   local function current()
     return state.session and state.session.id == session_id and client.host_get_generation() == generation
   end
-  client.request({ session_id = session_id, method = "session.document", params = { operation = "background_terminals" } }, function(inventory, failure)
+  client.request({ session_id = session_id, method = "session.active.document", params = { operation = "background_terminals" } }, function(inventory, failure)
     if not current() then return end
     if failure then notifications.error(failure, "Select Background Terminal") return end
     -- The picker lists this live read, so the status count adopts it rather than a stale push.
@@ -2487,7 +2455,7 @@ function M.open_background_picker()
     end
     open_choice_picker(state, "Terminate Background Terminal", nil, options, function(id)
       if not current() then return end
-      client.request({ session_id = session_id, method = "session.document", params = { operation = "terminate_terminal", id = id } }, function(_, terminate_failure)
+      client.request({ session_id = session_id, method = "session.active.document", params = { operation = "terminate_terminal", id = id } }, function(_, terminate_failure)
         if not current() then return end
         if terminate_failure then notifications.error(terminate_failure, "Select Background Terminal") end
         if state.presentation and state.presentation.terminals then state.presentation.terminals.refresh() end
@@ -2581,7 +2549,7 @@ local function admit_composer_input(state)
   local host_error = state.host_error
   if host_error then
     -- Reopen the saved session on submit. The draft stays in the composer for the next submit.
-    if not require("forge.views.harness").reconnect(state) then
+    if not require("forge.views.harness").reconnect(state, true) then
       notifications.error(state.execution_notice or host_error, "ForgeHarness")
     end
     return false
@@ -2713,7 +2681,7 @@ local function dispatch_slash_command(state, parsed)
   prompt_history.record(parsed.text)
   if parsed.permission then
     set_composer_text(state.composer_buf, "")
-    M.task_transition({ action = "permission", change = parsed.permission }, nil, nil, "session.permission.set")
+    M.task_transition({ action = "permission", change = parsed.permission }, nil, nil, "session.active.permission.set")
     return
   end
   if text == "/tui" then
@@ -2745,7 +2713,7 @@ local function dispatch_slash_command(state, parsed)
   if check_editing == "on" or check_editing == "off" then
     set_composer_text(state.composer_buf, "")
     local session_id = state.session.id
-    client.request({ session_id = session_id, method = "session.check.editing.set", params = { enabled = check_editing == "on" } }, function(result, failure)
+    client.request({ session_id = session_id, method = "session.active.check.editing.set", params = { enabled = check_editing == "on" } }, function(result, failure)
       if not state.session or state.session.id ~= session_id then return end
       if failure then
         notifications.error(failure, "Harness checks")
@@ -3546,7 +3514,7 @@ configure_now = function(next_config, completed)
   state.configuration_requests = state.configuration_requests or {}
   table.insert(state.configuration_requests, request)
   M.refresh_winbar()
-  client.request({ session_id = session_id, method = "session.configure", params = vim.deepcopy(next_config) }, function(_, failure, detail)
+  client.request({ session_id = session_id, method = "session.active.configure", params = vim.deepcopy(next_config) }, function(_, failure, detail)
     for index, candidate in ipairs(state.configuration_requests or {}) do
       if candidate == request then table.remove(state.configuration_requests, index) break end
     end
@@ -3580,7 +3548,7 @@ function M.toggle_tui_test(state, completed)
   if not state.session or state.tui_test_pending then return end
   local session_id = state.session.id
   state.tui_test_pending = true
-  client.request({ session_id = session_id, method = "session.tui_test.toggle" }, function(result, failure)
+  client.request({ session_id = session_id, method = "session.active.tui_test.toggle" }, function(result, failure)
     state.tui_test_pending = nil
     if not state.session or state.session.id ~= session_id then return end
     if failure then
@@ -3633,7 +3601,7 @@ function M.activate_snapshot(result, options)
   if previous_session ~= state.session.id then state.queue, state.queue_edit = {}, nil end
   M.render()
   -- A previous host may have stopped mid-offer, leaving its outbox blocked behind an
-  -- uncertain publication. Only the `session.state.get` reconciliation clears that
+  -- uncertain publication. Only the `session.active.state.get` reconciliation clears that
   -- block, so every attach reconciles instead of waiting for an event that cannot arrive.
   synchronize_state()
   M.resolve_runtime_model()

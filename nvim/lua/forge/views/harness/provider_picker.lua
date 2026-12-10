@@ -243,7 +243,7 @@ function M.open_instructions(options)
           pending = true
           client.request({
             session_id = options.session_id,
-            method = "session.provider.instructions.set",
+            method = "session.active.provider.instructions.set",
             params = { id = source.id, excluded = not source.excluded },
           }, function(result, failure)
             if not is_current() then return end
@@ -272,7 +272,7 @@ function M.open_instructions(options)
   picker.open(spec())
   client.request({
     session_id = options.session_id,
-    method = "session.provider.instructions.list",
+    method = "session.active.provider.instructions.list",
     params = {},
   }, function(result, failure)
     if not is_current() then return end

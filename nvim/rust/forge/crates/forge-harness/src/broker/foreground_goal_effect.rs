@@ -326,7 +326,7 @@ mod tests {
         let admitted = broker
             .dispatch(Request {
                 id: 1,
-                method: "session.goal.set".into(),
+                method: "session.active.goal.set".into(),
                 params: json!({"objective":"Change the project and verify it"}),
             })
             .await;
@@ -349,7 +349,7 @@ mod tests {
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         broker.dispatch_session_command(
-            "session.goal.set",
+            "session.active.goal.set",
             json!({"objective":"Finish the source change"}),
         )?;
         let task = broker
@@ -383,7 +383,7 @@ mod tests {
                 .map(|checkpoint| &checkpoint.id),
             Some(&prior_id)
         );
-        broker.dispatch_session_command("session.goal.resume", json!({}))?;
+        broker.dispatch_session_command("session.active.goal.resume", json!({}))?;
         let turn_count = Arc::new(AtomicUsize::new(0));
         broker.provider = goal_fixture_provider(&broker, Arc::clone(&turn_count));
         std::fs::write(workspace.path().join("seed.txt"), "changed\n")?;
@@ -433,7 +433,7 @@ mod tests {
         let admitted = broker
             .dispatch(Request {
                 id: 1,
-                method: "session.goal.set".into(),
+                method: "session.active.goal.set".into(),
                 params: json!({"objective":"Fail while recording progress"}),
             })
             .await;
@@ -477,7 +477,7 @@ mod tests {
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         broker.dispatch_session_command(
-            "session.goal.set",
+            "session.active.goal.set",
             json!({"objective":"Complete while a check run collects"}),
         )?;
         let task = broker

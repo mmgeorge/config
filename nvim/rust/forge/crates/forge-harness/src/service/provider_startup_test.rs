@@ -623,7 +623,7 @@ async fn provider_startup_opens_without_a_prompt_and_first_input_reuses_binding(
         &controller,
         forge_protocol::message::Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"operation_id":"first-input","text":"Open the conversation"}),
         },
         &sink,

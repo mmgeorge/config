@@ -28,9 +28,9 @@ function M.dispatch(transport, session_id, method, params, callback, owned_comma
   local request = vim.deepcopy(params or {})
   local identity = request._command and request._command.id or request.operation_id
     or (type(request.command) == "table" and request.command.operation_id)
-    or (method == "session.input.apply" and request.id) or M.identity()
+    or (method == "session.active.input.apply" and request.id) or M.identity()
   request._command = request._command or { id = identity, runtime_epoch = state and state.runtime_epoch or nil }
-  if method == "session.question.answer" or method == "session.question.skip" then
+  if method == "session.active.question.answer" or method == "session.active.question.skip" then
     request.operation_id = identity
     sequence = sequence + 1
     request.answer_order = request.answer_order or { writer, sequence }
@@ -53,7 +53,7 @@ function M.dispatch(transport, session_id, method, params, callback, owned_comma
   reconcile = function()
     if phase == "complete" or phase == "reconciling" or not current() then return end
     phase, notice = "reconciling", false
-    transport(session_id, "session.command.status.get", { id = identity }, function(result, failure)
+    transport(session_id, "session.active.command.status.get", { id = identity }, function(result, failure)
       if phase == "complete" or not current() then return end
       if failure or not result then
         complete(nil, failure or "Command result could not be read", { code = "outcome_unknown", operation_id = identity })

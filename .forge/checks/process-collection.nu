@@ -103,7 +103,7 @@ def main [--probe: path] {
     host_request 'host.initialize' {protocol_version: 41} | ignore
     let initialized = host_request 'session.initialize' {workspace: $workspace, data_root: ($scratch | path join 'data'), client_id: 'process-collection', provider: {kind: 'mock', command: ['mock']}}
     $env.FORGE_ADAPTER_HOST.session = $initialized.session.id
-    host_request 'session.permission.set' {change: {kind: 'enable_yolo'}} | ignore
+    host_request 'session.active.permission.set' {change: {kind: 'enable_yolo'}} | ignore
     for ending in ['released' 'cancelled'] {
       let adapter_ready = $ready | path parse | update extension 'adapter' | path join
       for path in [$ready ($ready | path parse | update extension 'child' | path join) $adapter_ready $release] {
@@ -115,12 +115,12 @@ def main [--probe: path] {
       let deadline = (date now) + 30sec
       while not ($ready | path exists) {
         if (date now) >= $deadline { error make {msg: 'Child readiness timed out'} }
-        host_request 'session.check.status' {run_id: $run_id} | ignore
+        host_request 'session.active.check.status' {run_id: $run_id} | ignore
       }
       let owned = open $ready
       # The adapter writes its readiness marker after it emits its completion event.
       loop {
-        let state = host_request 'session.check.status' {run_id: $run_id}
+        let state = host_request 'session.active.check.status' {run_id: $run_id}
         let command = $state.commands | where selected == true | first
         let adapter_exited = ($adapter_ready | path exists) and (not ((open --raw $adapter_ready | into int) in (ps | get pid)))
         if not ($owned.parent_pid in (ps | get pid)) and $adapter_exited {
@@ -130,7 +130,7 @@ def main [--probe: path] {
           # a queued terminal update make an early snapshot appear protective.
           let observe_until = (date now) + 1sec
           while (date now) < $observe_until {
-            let observed = host_request 'session.check.status' {run_id: $run_id}
+            let observed = host_request 'session.active.check.status' {run_id: $run_id}
             assert equal ($observed.commands | where selected == true | first | get state) 'running' 'Child is live but the owner published completion'
           }
           break
@@ -142,7 +142,7 @@ def main [--probe: path] {
       } else {
         host_tool 'check_cancel' {run_id: $run_id} | ignore
       }
-      let terminal = host_request 'session.check.status' {run_id: $run_id, wait_for_completion: true}
+      let terminal = host_request 'session.active.check.status' {run_id: $run_id, wait_for_completion: true}
       assert equal ($terminal.commands | where selected == true | first | get state) (if $ending == 'released' { 'passed' } else { 'interrupted' })
       assert (not ($owned.child_pid in (ps | get pid))) 'Child survived terminal publication'
       print $"Verified ($ending) collection after root exit"

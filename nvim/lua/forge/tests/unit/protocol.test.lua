@@ -30,7 +30,7 @@ T["contract"] = function()
   reject({ id = -1, result = {} })
   reject({ id = 1, error = "failure" })
   reject({ id = 1, result = {}, unexpected = true })
-  local answer_progress = { request_id = 7, event = "session.plan.question.answer.progress",
+  local answer_progress = { request_id = 7, event = "session.active.plan.question.answer.progress",
     payload = { question_id = "question", model = "mock-model", effort = "high" } }
   assert(decode(answer_progress).payload.model == "mock-model")
   answer_progress.payload.effort = nil

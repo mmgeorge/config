@@ -339,7 +339,6 @@ pub(super) fn standalone_compaction(
 }
 
 /// Resolve a saved local tool only while its exchange remains visible.
-#[cfg(test)]
 pub(super) fn visible_local_tool_by_id(
     connection: &Connection,
     session_id: &str,

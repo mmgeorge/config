@@ -120,7 +120,7 @@ async fn native_ready_closes_foreground_steering_admission() -> Result<()> {
     let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
         Request {
             id: 9,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"finish"}),
         },
         sink,

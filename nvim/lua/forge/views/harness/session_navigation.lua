@@ -4,6 +4,9 @@ local client = require("forge.client")
 local layout = require("forge.views.harness.layout")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
+local session_open = require("forge.views.harness.session_open")
+local saved_navigation = require("forge.views.harness.saved_navigation")
+local saved_transcript = require("forge.views.harness.saved_transcript")
 
 local group = vim.api.nvim_create_augroup("ForgeHarnessSessionNavigation", { clear = false })
 local pending_sequence = 0
@@ -162,6 +165,42 @@ end
 local function detach_session(state)
   if state.unsubscribe then state.unsubscribe() state.unsubscribe = nil end
   release_presentation(state)
+end
+
+---Keep an existing live session's drafts while removing its panes from the tab.
+---@param state ForgeHarnessPresentationState
+---@param view ForgeSavedTranscriptView
+---@return boolean installed
+---@return string? failure
+function M.install_saved(state, view)
+  local transcript, composer = state.transcript_buf, state.composer_buf
+  local window, composer_window = state.transcript_win, state.composer_win
+  if not (transcript and composer and window and composer_window and valid_view(state)
+    and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_is_valid(composer_window)
+    and vim.api.nvim_win_get_buf(window) == transcript and vim.api.nvim_win_get_buf(composer_window) == composer) then
+    return false, "Harness panes changed while reading saved history"
+  end
+  if not release_presentation(state) then return false end
+  require("forge.views.harness.workspace").release(state)
+  if state.unsubscribe then state.unsubscribe() state.unsubscribe = nil end
+  if state.provider_usage_panel then state.provider_usage_panel.close() end
+  require("forge.views.harness.recap").clear(state)
+  layout.detach(transcript, composer)
+  for _, buffer in ipairs({ transcript, composer }) do
+    state_by_buffer[buffer] = nil
+    vim.api.nvim_clear_autocmds({ group = group, buffer = buffer })
+  end
+  state.transcript_win, state.composer_win, state.timeline_tab = nil, nil, nil
+  vim.api.nvim_set_option_value("winbar", "", { win = window, scope = "local" })
+  saved_navigation.attach(view, window)
+  vim.api.nvim_win_close(composer_window, true)
+  if not state.session then
+    for _, buffer in ipairs({ transcript, composer }) do
+      vim.api.nvim_buf_delete(buffer, { force = true })
+    end
+    state.transcript_buf, state.composer_buf = nil, nil
+  end
+  return true
 end
 
 ---Close a view whose session no longer exists, or never came to exist, together with its tab,
@@ -770,12 +809,11 @@ function M.resume(session_id, options)
       return
     end
   end
-  client.request({ session_id = session_id, method = "session.resume", params = { session_id = session_id } }, function(result, request_error)
-    if request_error then
-      if settled then settled() end
-      notifications.error(request_error, "Harness session")
-      return
-    end
+  local function failed(failure)
+    if settled then settled() end
+    notifications.error(failure, "Harness session")
+  end
+  local function live(result)
     -- The activation targets the tab where the user chose the session, and takes focus only
     -- when that tab is still the selected one.
     local activation = vim.tbl_extend("force", {}, options or {}, { source_state = source_state })
@@ -790,7 +828,38 @@ function M.resume(session_id, options)
       activation.focus = false
     end
     M.activate(result, activation)
-  end)
+  end
+  local destination_window = source_state.timeline_tab == source_tab and source_state.composer_win or source_window
+  if not (destination_window and vim.api.nvim_win_is_valid(destination_window)) then destination_window = source_window end
+  local source_id = source_state.session and source_state.session.id
+  local source_buffer = source_state.transcript_buf
+  session_open.open({
+    destination = { tab = source_tab, window = destination_window, buffer = vim.api.nvim_win_get_buf(destination_window) },
+    render_window = valid_view(source_state) and source_state.transcript_win or nil,
+    expected_id = session_id,
+    owns_destination = function()
+      return (source_state.session and source_state.session.id) == source_id
+        and source_state.transcript_buf == source_buffer
+    end,
+    live = live,
+    failed = failed,
+    saved = not (options and options.on_open) and function(result, current, settle)
+      saved_transcript.prepare(result, current, function(view, failure)
+        settle()
+        if not view then failed(assert(failure)) return end
+        if settled then settled() end
+        if options and options.open_mode == "current" and source_state.timeline_tab == source_tab then
+          local installed, install_failure = M.install_saved(source_state, view)
+          if not installed then
+            saved_transcript.release(view)
+            failed(install_failure or "Could not replace Harness with the saved transcript")
+          end
+        else
+          saved_navigation.open_tab(view, source_tab)
+        end
+      end)
+    end or nil,
+  }, false)
 end
 
 ---@param session_id string

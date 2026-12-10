@@ -126,7 +126,6 @@ fn indexed_owner_refreshes_loaded_task_notices_without_replaying_old_rows() -> R
             session_id: Some(session.clone()),
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(100)),
     )?;
@@ -1582,7 +1581,6 @@ async fn event_saturation_cancels_pending_and_completed_provider_turns() {
                 session_id: None,
                 new_session_name: None,
                 goal_max_turns: 20,
-                lease_conflict_action: None,
             },
             Box::new(FixedClock(200)),
         )
@@ -1594,7 +1592,7 @@ async fn event_saturation_cancels_pending_and_completed_provider_turns() {
         let admitted = broker
             .dispatch(Request {
                 id: 1,
-                method: "session.goal.set".into(),
+                method: "session.active.goal.set".into(),
                 params: json!({ "objective": "test bounded provider delivery" }),
             })
             .await;
@@ -1643,7 +1641,6 @@ fn burst_broker(
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(200)),
     )
@@ -1922,7 +1919,7 @@ async fn streamed_response_paragraphs_reach_the_open_transcript_while_the_turn_r
     let dispatch = broker.dispatch_stream(
         Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({ "text": "stream twelve paragraphs" }),
         },
         sink,
@@ -1986,7 +1983,7 @@ async fn burst_delivery_drains_both_queues_and_keeps_the_next_prompt_usable() {
         let dispatch = broker.dispatch_stream(
             Request {
                 id: request_id,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({ "text": "burst then final answer" }),
             },
             sink,
@@ -2939,7 +2936,7 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
     for (id, method, params) in [
         (
             1,
-            "session.rename",
+            "session.active.rename",
             json!({"session_id":target_id,"name":"invalid"}),
         ),
         (2, "session.delete", json!({"session_id":target_id})),
@@ -2965,7 +2962,7 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
     let rename = source
         .dispatch(Request {
             id: 3,
-            method: "session.rename".into(),
+            method: "session.active.rename".into(),
             params: json!({"session_id":source_id,"name":"owned rename"}),
         })
         .await;
@@ -4353,7 +4350,7 @@ async fn auto_compaction_requires_fresh_usage_and_runs_once_per_turn() -> Result
     let result = broker
         .dispatch(Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"First turn"}),
         })
         .await;
@@ -4378,7 +4375,7 @@ async fn auto_compaction_requires_fresh_usage_and_runs_once_per_turn() -> Result
     let result = broker
         .dispatch(Request {
             id: 2,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"Second turn"}),
         })
         .await;
@@ -4399,7 +4396,7 @@ async fn auto_compaction_requires_fresh_usage_and_runs_once_per_turn() -> Result
     let result = broker
         .dispatch(Request {
             id: 3,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"Third turn"}),
         })
         .await;
@@ -4459,7 +4456,6 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
         session_id: None,
         new_session_name: Some("source".into()),
         goal_max_turns: 20,
-        lease_conflict_action: None,
     };
     let mut source =
         HarnessBroker::initialize_with_clock(request.clone(), Box::new(FixedClock(100))).unwrap();
@@ -4526,7 +4522,7 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
 async fn forks_a_live_session_without_taking_its_lease() {
     let repository = repository();
     let data = tempfile::tempdir().unwrap();
-    let initialize = |client_id: &str, lease_conflict_action: Option<String>| InitializeRequest {
+    let initialize = |client_id: &str, new_session_name: Option<String>| InitializeRequest {
         background: false,
         provider_launch_by_provider: Default::default(),
         config_dir: None,
@@ -4542,9 +4538,8 @@ async fn forks_a_live_session_without_taking_its_lease() {
         model: "mock-model".into(),
         effort: "low".into(),
         session_id: None,
-        new_session_name: None,
+        new_session_name,
         goal_max_turns: 20,
-        lease_conflict_action,
     };
 
     let source_request = initialize("source-client", None);
@@ -4567,14 +4562,14 @@ async fn forks_a_live_session_without_taking_its_lease() {
     source
         .dispatch(Request {
             id: 0,
-            method: "session.permission.set".into(),
+            method: "session.active.permission.set".into(),
             params: json!({ "change":{"kind":"set_approval","mode":"ask"} }),
         })
         .await;
     let prompt = source
         .dispatch(Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({ "text": "preserve this interaction" }),
         })
         .await;
@@ -4594,10 +4589,9 @@ async fn forks_a_live_session_without_taking_its_lease() {
         .downcast_ref::<crate::session::SessionLeaseConflict>()
         .expect("structured lease conflict");
     assert_eq!(conflict.session_id, source_session_id);
-    assert!(conflict.native_fork);
 
     let fork_controller = HarnessBroker::initialize_with_clock(
-        initialize("fork-client", Some("new".into())),
+        initialize("fork-client", Some(String::new())),
         Box::new(FixedClock(110)),
     )
     .unwrap();
@@ -4742,7 +4736,7 @@ async fn assert_indexed_live_session_fork(
         let reply = broker
             .dispatch(Request {
                 id: 2,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({"text": text}),
             })
             .await;
@@ -4800,7 +4794,6 @@ async fn assert_indexed_live_session_fork(
         .downcast_ref::<crate::session::SessionLeaseConflict>()
         .context("expected a structured conflict for the live source")?;
     assert_eq!(conflict.session_id, source_id);
-    assert!(conflict.native_fork);
     Ok(())
 }
 
@@ -4837,7 +4830,6 @@ async fn session_preview_preserves_structured_history() {
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(AdvancingClock(std::sync::atomic::AtomicI64::new(100))),
     )
@@ -4858,7 +4850,7 @@ async fn session_preview_preserves_structured_history() {
         let prompt = broker
             .dispatch(Request {
                 id,
-                method: "session.prompt.submit".into(),
+                method: "session.active.prompt.submit".into(),
                 params: json!({ "text": text }),
             })
             .await;
@@ -4960,7 +4952,6 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
         session_id: None,
         new_session_name: Some(client.into()),
         goal_max_turns: 20,
-        lease_conflict_action: None,
     };
     let mut killed = HarnessBroker::initialize_with_clock(
         initialize("killed-client"),
@@ -5166,7 +5157,6 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(100)),
     )
@@ -5176,7 +5166,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     let selected = broker
         .dispatch(Request {
             id: 0,
-            method: "session.permission.set".into(),
+            method: "session.active.permission.set".into(),
             params: json!({ "change":{"kind":"enable_yolo"} }),
         })
         .await;
@@ -5184,7 +5174,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     let configured = broker
         .dispatch(Request {
             id: 1,
-            method: "session.configure".into(),
+            method: "session.active.configure".into(),
             params: json!({
                 "model": "gpt-5.6",
                 "effort": "low",
@@ -5226,7 +5216,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     broker
         .dispatch(Request {
             id: 11,
-            method: "session.configure".into(),
+            method: "session.active.configure".into(),
             params: json!({
                 "model": "gpt-5.4",
                 "effort": "high",
@@ -5237,7 +5227,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     broker
         .dispatch(Request {
             id: 12,
-            method: "session.configure".into(),
+            method: "session.active.configure".into(),
             params: json!({
                 "model": "gpt-5.6",
                 "effort": "low",
@@ -5290,7 +5280,6 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
             session_id: Some(session["id"].as_str().expect("child session id").to_owned()),
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(100)),
     )
@@ -5300,7 +5289,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     let selected = broker
         .dispatch(Request {
             id: 21,
-            method: "session.permission.set".into(),
+            method: "session.active.permission.set".into(),
             params: json!({ "change":{"kind":"set_approval","mode":"ask"} }),
         })
         .await;
@@ -5308,7 +5297,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     let renamed = broker
         .dispatch(Request {
             id: 3,
-            method: "session.rename".into(),
+            method: "session.active.rename".into(),
             params: json!({ "session_id": session["id"], "name": "  Architecture review  " }),
         })
         .await;
@@ -5358,7 +5347,6 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
             session_id: Some(resumed_session_id),
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(200)),
     )
@@ -5426,7 +5414,6 @@ async fn resumes_latest_repository_session_after_broker_restart() {
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(100)),
     )
@@ -5511,7 +5498,6 @@ async fn resumes_latest_repository_session_after_broker_restart() {
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(200)),
     )
@@ -5593,7 +5579,6 @@ async fn pauses_an_active_goal_after_a_provider_failure() {
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(200)),
     )
@@ -5602,7 +5587,7 @@ async fn pauses_an_active_goal_after_a_provider_failure() {
     let result = broker
         .dispatch(Request {
             id: 1,
-            method: "session.goal.set".into(),
+            method: "session.active.goal.set".into(),
             params: json!({ "objective": "finish the work" }),
         })
         .await;
@@ -5648,7 +5633,6 @@ async fn non_git_exchanges_save_reported_changes_without_initializing_repository
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(300)),
     )
@@ -5657,7 +5641,7 @@ async fn non_git_exchanges_save_reported_changes_without_initializing_repository
     let result = broker
         .dispatch(Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({"text":"create a module"}),
         })
         .await;
@@ -5707,7 +5691,6 @@ async fn provider_and_command_changes_use_separate_diff_sources() {
             session_id: None,
             new_session_name: None,
             goal_max_turns: 20,
-            lease_conflict_action: None,
         },
         Box::new(FixedClock(300)),
     )
@@ -5716,7 +5699,7 @@ async fn provider_and_command_changes_use_separate_diff_sources() {
     let result = broker
         .dispatch(Request {
             id: 1,
-            method: "session.prompt.submit".into(),
+            method: "session.active.prompt.submit".into(),
             params: json!({ "text": "create a nested module" }),
         })
         .await;
@@ -5872,9 +5855,9 @@ async fn broker_refuses_review_edits_outside_the_task_command_owner() -> Result<
         "provider":{"kind":"mock","command":[]},"model":"mock-model","effort":"low"
     }))?)?;
     for (id, method) in [
-        (1, "session.plan.entity.rename"),
-        (2, "session.plan.test.delete"),
-        (3, "session.plan.check.update"),
+        (1, "session.active.plan.entity.rename"),
+        (2, "session.active.plan.test.delete"),
+        (3, "session.active.plan.check.update"),
     ] {
         let result = broker
             .dispatch(Request {

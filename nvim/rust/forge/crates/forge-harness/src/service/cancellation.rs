@@ -10,8 +10,8 @@ use crate::exchange::command::{
 pub(super) fn handles(request: &Request) -> bool {
     matches!(
         request.method.as_str(),
-        "session.turn.cancel" | "session.turn.interrupt"
-    ) || request.method == "session.command.apply"
+        "session.active.turn.cancel" | "session.active.turn.interrupt"
+    ) || request.method == "session.active.command.apply"
         && matches!(request.params["action"].as_str(), Some("cancel" | "stop"))
 }
 
@@ -26,12 +26,12 @@ pub(super) async fn apply(
         Some(value) => CommandId::new(value.as_str().context("operation_id must be a string")?)?,
         None => CommandId::new(uuid::Uuid::new_v4().to_string())?,
     };
-    if request.method == "session.turn.interrupt" {
+    if request.method == "session.active.turn.interrupt" {
         return interrupt_for_steering(controller, request.id, id, messages).await;
     }
     ensure!(
         request.params.get("steering_input_ids").is_none(),
-        "use session.turn.interrupt for steering"
+        "use session.active.turn.interrupt for steering"
     );
     let input = match request.params.get("restore_prompt_if_no_output") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => CancelledInputPolicy::Retain,
@@ -382,7 +382,7 @@ mod tests {
         let (messages, mut output) = forge_protocol::outbound::channel();
         let request = Request {
             id: 1,
-            method: "session.turn.interrupt".into(),
+            method: "session.active.turn.interrupt".into(),
             params: json!({}),
         };
         apply(&controller, &request, &messages).await?;

@@ -173,7 +173,8 @@ T["reconnect_resumes_the_saved_provider_and_preserves_the_draft"] = function()
   require("forge.infra.config").options.harness.provider = "fixture_alpha"
   require("forge.views.harness.diagnostic").set(state, "host_error", "Forge host stopped",
     { category = "host", recovery = "reconnect" })
-  state.composer_buf = vim.api.nvim_create_buf(false, true)
+  state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab =
+    require("forge.views.harness.layout").open("source")
   vim.api.nvim_buf_set_lines(state.composer_buf, 0, -1, false, { "keep this draft" })
   stub(require("forge.views.harness.controller"), "render", function() end)
   stub(client, "host_stop", function() error("reconnect stopped the host") end)
@@ -195,13 +196,43 @@ T["reconnect_resumes_the_saved_provider_and_preserves_the_draft"] = function()
   eq(vim.api.nvim_buf_get_lines(state.composer_buf, 0, -1, false), { "keep this draft" })
 end
 
-T["lease_conflict_options_offer_fork_when_supported"] = function()
-  local harness = require("forge.views.harness")
-  local function values(conflict)
-    return vim.tbl_map(function(option) return option.value end, harness.lease_conflict_options(conflict))
-  end
-  eq(values({ native_fork = true }), { "new", "select", "fork", "retry" })
-  eq(values({}), { "new", "select", "retry" })
+T["cold_lease_conflict_installs_saved_history_in_the_startup_tab"] = function()
+  local mock = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
+  local requests = mock.record()
+  local client = require("forge.client")
+  local controller = require("forge.views.harness.controller")
+  local saved = require("forge.views.harness.saved_transcript")
+  local session = require("forge.session")
+  local startup
+  stub(controller, "attach", function() error("lease conflict attached the live controller") end)
+  stub(controller, "render", function() end)
+  stub(client, "session_initialize", function(callback) startup = callback end)
+  require("forge.views.harness").open()
+  local state = session.harness
+  local tab = state.timeline_tab
+  local composer = state.composer_buf
+  startup(nil, "lease conflict", { code = "session_lease_conflict", data = { session_id = "remote" } })
+  eq(requests[1].spec.method, "session.transcript.get")
+  eq(requests[1].spec.session_id, "remote")
+  eq(vim.api.nvim_buf_is_valid(composer), true)
+  requests[1].callback({
+    session = { id = "remote", name = "Remote", provider = "codex", workspace = vim.fn.getcwd() },
+    target = {},
+    block = { { id = "saved-row", text = { "committed" }, metadata = { target = {}, decoration = {}, editable_region = {} } } },
+    show_transcript_guides = true,
+  })
+  wait_until(function() return saved.in_tab(tab) end, "saved history did not replace startup panes")
+  local view = assert(saved.in_tab(tab))
+  MiniTest.finally(function() pcall(saved.release, view) end)
+  eq(vim.api.nvim_buf_get_lines(view.destination.buffer, 0, -1, false), { "committed" })
+  eq(vim.api.nvim_buf_is_valid(composer), false)
+  eq(#vim.api.nvim_tabpage_list_wins(tab), 1)
+  eq(vim.wo[view.destination.window].winbar:find("Read-only · Saved transcript (c-r try to take control)", 1, true) ~= nil, true)
+  eq(session.active_session_id(), nil)
+  eq(session.harness_by_id.remote, nil)
+  eq(#requests, 1)
 end
 
 T["replace_session_preserves_requesting_tab_and_handles_failure"] = function()
