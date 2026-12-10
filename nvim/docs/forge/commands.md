@@ -291,6 +291,8 @@ deleted from the worktree `Deleted`.
 
 ## Pull request editing
 
+Press `A` in the editable PR description to open a line below and start typing.
+
 In the PR overview and review buffers, press Backspace in Insert mode
 immediately after a completed `#` issue number or `@` mention to delete it in
 one edit. In Normal mode, `q` deletes the completion when the cursor is on its

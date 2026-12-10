@@ -1674,15 +1674,17 @@ function M.open(options)
       local region = M.editable_region(state)
       return (region == "title" or region == "reviewers") and "" or "<CR>"
     end, { buffer = state.replica.buffer, expr = true })
-    for _, key in ipairs({ "o", "O" }) do
+    for _, key in ipairs({ "o", "O", "A" }) do
       vim.keymap.set("n", key, function()
         local region = M.editable_region(state)
+        if key == "A" and region ~= "body" then return "A" end
         if region == "title" or region == "reviewers" then return "" end
+        local open = key == "A" and "o" or key
         local anchor = region and state.replica.editable.native.anchor[region]
-        if key == "o" and anchor and vim.api.nvim_win_get_cursor(0)[1] - 1 == anchor.finish.row then
+        if open == "o" and anchor and vim.api.nvim_win_get_cursor(0)[1] - 1 == anchor.finish.row then
           return "A<CR>"
         end
-        return key
+        return open
       end, { buffer = state.replica.buffer, expr = true })
     end
     vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, { group = state.group, callback = function(event)

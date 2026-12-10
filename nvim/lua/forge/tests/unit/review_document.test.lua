@@ -914,9 +914,9 @@ T["editing"] = function()
   for _, key in ipairs({ "C", "J", "R", "<CR>", "or" }) do
     assert(vim.fn.maparg(key, "n", false, true).buffer ~= 1, "native editing was overridden: " .. key)
   end
-  keys("oSecond line<Esc>")
+  keys("ASecond line<Esc>")
   assert(not state.replica.editable.fault, state.replica.editable.fault)
-  assert(vim.api.nvim_get_current_line() == "Second line", "native o did not extend the description")
+  assert(vim.api.nvim_get_current_line() == "Second line", "A did not open a new description line")
   assert(vim.deep_equal(marker_rows(), { 1, 3, 4 }), vim.inspect(marker_rows()))
   assert(vim.bo.modified)
   assert(require("forge.editable").suspend_generated_text(state.replica.editable), "local typing lost its pending capture")
@@ -1018,7 +1018,7 @@ T["editing"] = function()
   assert(vim.api.nvim_get_current_line() == retained_recovery_text, "save recovery replaced locally owned text")
   assert(vim.bo.modified and vim.deep_equal(marker_rows(), { 1 }))
   cursor(6)
-  keys("A<CR><CR><Esc>")
+  keys("$a<CR><CR><Esc>")
   local description_anchor = state.replica.editable.native.anchor.body
   local description = table.concat(vim.api.nvim_buf_get_text(state.replica.buffer,
     description_anchor.start.row, description_anchor.start.column,
@@ -1038,7 +1038,7 @@ T["editing"] = function()
   wait_until(function() return not state.saving and not state.reconciling end, "trailing-row save did not settle")
   local function completion(row, text, source)
     cursor(row)
-    keys("A " .. text .. " <Esc>")
+    keys("$a " .. text .. " <Esc>")
     local line = vim.api.nvim_get_current_line()
     vim.api.nvim_win_set_cursor(0, { row, #line - 1 })
     assert(source:enabled(), "completion source disabled in editable field")
@@ -1090,7 +1090,7 @@ T["editing"] = function()
     eq(vim.api.nvim_get_current_line(), prefix .. " ")
   end
   local body_before_typing = vim.api.nvim_get_current_line()
-  keys("A#123<BS><Esc>")
+  keys("$a#123<BS><Esc>")
   eq(vim.api.nvim_get_current_line(), body_before_typing .. "#12")
   assert(warmed_users == 1 and warmed_issues == 1, "completion performed another remote refresh")
   assert(actions == 0 and vim.deep_equal(errors, { "injected save rejection", "Review save was rejected",
@@ -1610,12 +1610,16 @@ T["PR Overview and Review share local discussions and only Review binds C"] = fu
   }, walkthrough)
   local state = fixture.state
   local buf = state.replica.buffer
+  state.repository = { hostname = "github.com", owner = "Owner", name = "Project" }
+  state.comparison = { base_commit = "base", head_commit = "head" }
+  vim.api.nvim_win_set_cursor(state.window, { assert(fixture.row("Pull request")), 0 })
+  keymap.invoke("A", { buffer = buf })
+  eq(fixture.errors, {})
+  eq(vim.api.nvim_get_current_buf(), buf)
   local session = require("forge.session")
   session.harness.session = { id = "pr-origin", provider = "mock", model = "mock-model" }
   session.harness_by_id["pr-origin"] = session.harness
   session.activate_session("pr-origin", "Mock")
-  state.repository = { hostname = "github.com", owner = "Owner", name = "Project" }
-  state.comparison = { base_commit = "base", head_commit = "head" }
   local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
   state.discussion_projection()
   eq(requests[1].spec.params, { kind = "pull_request", host = "github.com", repository = "owner/project",

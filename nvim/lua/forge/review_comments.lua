@@ -647,18 +647,14 @@ function M.ask(state, visual)
   if not view or not cards then return end
   local target = comments.input_target(state.replica.buffer)
   if not target then return end
-  local session = require("forge.session")
   local card = cards.find(target.parent)
-  local active = card and card.discussion.link.origin_session_id or session.active_session_id()
-  local harness = active and session.harness_by_id[active]
-  if not active then state.notice("Activate a Harness session before opening a discussion") return end
-  local _, _, _, selection = require("forge.shared.diff_selection").region(target.window, visual)
   local discussion = card and card.discussion
+  local scope, anchor, context, label, excerpt
   if not discussion then
-    local scope = discussion_scope(state)
+    scope = discussion_scope(state)
+    if not scope then return end
     local parent = target.parent
     local step = parent and parent.walkthrough_step and state.walkthrough.step[parent.walkthrough_step]
-    local anchor, context, label
     if step then
       anchor = { kind = "pull_request", path = step.path, side = step.side == "before" and "base" or "head",
         line = (type(step.anchor) == "number" and step.anchor or step.first) + 1,
@@ -666,11 +662,11 @@ function M.ask(state, visual)
       label = parent.heading
       context = parent.body
     end
-    local excerpt = {}
+    excerpt = {}
     for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(target.window))) do
       if not row.hidden and row.source_line >= target.first and row.source_line <= target.last then
         local native_anchor = row.target and state.inline_anchor[row.target]
-        if native_anchor and scope and native_anchor.revision == scope.head then
+        if native_anchor and native_anchor.revision == scope.head then
           anchor = anchor or discussion_anchor(native_anchor)
           local side = native_anchor.side == "left" and "base" or "head"
           if not step and native_anchor.path == anchor.path and side == anchor.side then
@@ -681,8 +677,15 @@ function M.ask(state, visual)
         end
       end
     end
-    if not anchor or not scope then state.notice("Select a PR diff line or a walkthrough card") return end
-    local source_lines = not parent and selection or excerpt
+    if not anchor then return end
+  end
+  local session = require("forge.session")
+  local active = card and card.discussion.link.origin_session_id or session.active_session_id()
+  if not active then state.notice("Activate a Harness session before opening a discussion") return end
+  local harness = session.harness_by_id[active]
+  local _, _, _, selection = require("forge.shared.diff_selection").region(target.window, visual)
+  if not discussion then
+    local source_lines = target.parent and excerpt or selection
     discussion = discussions.capture({ scope = scope, anchor = anchor,
       label = label or ("%s:%d"):format(anchor.path, anchor.line),
       context = table.concat({ anchor.path, context or "", table.concat(source_lines, "\n") }, "\n") }, active)
