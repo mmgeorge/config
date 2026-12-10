@@ -1571,6 +1571,9 @@ at that time. A missing or unreadable source fails the send with its path so you
 can correct it and retry.
 
 Forge prompts share completion for `$skill`, `@path`, and applicable slash commands.
+After a command name and space, fixed command suggestions match the text typed
+so far. For example, `/goal res` suggests `/goal resume`, and `/goal impl @`
+offers workspace paths for the goal text.
 Model, thinking, and speed controls use the destination shown by the prompt.
 Opening a picker keeps the draft available when you return.
 

@@ -65,7 +65,7 @@ T["at_completion_lists_paths_through_a_pipe_and_ranks_locally"] = function()
   stub(prompt, "workspace", function() return root end)
   stub(prompt, "capture_owner", function() return function() return true end end)
 
-  local token, items = "@.PLANS", nil
+  local token, items = "/goal impl @.PLANS", nil
   source:get_completions({ cursor = { 1, #token }, line = token, bufnr = composer, id = 1 }, function(response)
     items = response.items
   end)
@@ -79,8 +79,27 @@ T["at_completion_lists_paths_through_a_pipe_and_ranks_locally"] = function()
   errors:assert_none()
   eq(#items, 1)
   eq(items[1].label, "@.plans/")
+  eq(items[1].textEdit.range.start.character, #"/goal impl ")
   eq(items[1].kind, vim.lsp.protocol.CompletionItemKind.Folder)
   eq(process_count, 1)
+end
+
+T["slash_completion_matches_the_typed_arguments"] = function()
+  local source = require("forge.views.harness.completion.command_source").new()
+  local function labels(line)
+    local items
+    source:get_completions({ line = line, cursor = { 1, #line } }, function(result)
+      items = vim.tbl_map(function(item) return item.label end, result.items)
+    end)
+    return items
+  end
+
+  eq(labels("/goal impl @"), {})
+  eq(labels("/goal impl"), {})
+  eq(labels("/goal resume Review the draft"), {})
+  eq(labels("/goal "), { "/goal pause", "/goal resume", "/goal clear" })
+  eq(labels("/goal   res"), { "/goal resume" })
+  eq(labels("/plan accept "), { "/plan accept on", "/plan accept off" })
 end
 
 T["source_opened_from_transcript_or_composer_keeps_editor_gutter"] = function()

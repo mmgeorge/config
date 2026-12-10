@@ -173,7 +173,7 @@ function CommandSource:get_completions(context, callback)
   local cursor_column = cursor[2]
   local line = context.line or vim.api.nvim_get_current_line()
   local prefix = line:sub(1, cursor_column)
-  local command_start = prefix:find("/")
+  local command_start = prefix:match("^%s*()/")
   local items = {}
   local skill_start = skill_name_start(prefix)
   if skill_start then
@@ -329,10 +329,10 @@ function CommandSource:get_completions(context, callback)
     local model_id = selected.model or "default"
     local speed_list = model_options.speeds(model_options.find(model_list, model_id), capability)
     if command_start then
-      local parent_command = prefix:match("^%s*(/%S+)%s+")
+      local command_prefix = command_label and prefix:sub(command_start):gsub("%s+", " ")
       for _, command in ipairs(command_list) do
         if editor and not prompt.supports_command(editor, command.label) then goto continue end
-        if parent_command and command.label:sub(1, #parent_command + 1) ~= parent_command .. " " then
+        if command_prefix and command.label:sub(1, #command_prefix) ~= command_prefix then
           goto continue
         end
         if command.capability
@@ -366,9 +366,8 @@ function CommandSource:get_completions(context, callback)
         ::continue::
       end
     end
-    -- Command labels contain spaces, so typing arguments must re-query: a cached
-    -- top-level list would otherwise be fuzzy-filtered against the argument word.
-    callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = true })
+    -- Adding or deleting argument text changes which full command labels match.
+    callback({ items = items, is_incomplete_backward = true, is_incomplete_forward = true })
   end
   if command_start and capability.ultrafast_mode then
     self:request_model_list(complete_commands, editor)
