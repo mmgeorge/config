@@ -2085,7 +2085,7 @@ for the contributor workflow.
 GitHub PR and review views are opened by their integration, rather than by an
 additional standalone Forge PR command.
 
-When ForgeStatus `ogp` or `:ForgeGithubPRCreate` creates a draft, Forge uses the first
+When ForgeStatus `ogp` or `:GithubPRCreate` creates a draft, Forge uses the first
 line of the earliest commit on the branch as the title. The body starts empty unless
 the checkout contains `.forge/templates/pr.md`, in which case Forge uses that file's
 Markdown. Merge conflicts stop draft creation before Forge pushes the branch.

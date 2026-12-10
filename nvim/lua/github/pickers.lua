@@ -272,7 +272,7 @@ local function open_synced_issue_picker(cwd, repo)
   local items = issue_index.list(repo, { limit = 100 })
   if #items == 0 then
     vim.notify(
-      "No synced GitHub issues found for " .. repo .. ". Run :ForgeGithubIssueSync to refresh.",
+      "No synced GitHub issues found for " .. repo .. ". Run :GithubIssueSync to refresh.",
       vim.log.levels.INFO,
       { title = "GitHub" }
     )
@@ -300,7 +300,7 @@ end
 function M.issues(args)
   local target, err = parse_open_args(args)
   if err then
-    vim.notify("Usage: ForgeGithubIssue [owner/repo] <number>", vim.log.levels.ERROR, { title = "GitHub" })
+    vim.notify("Usage: GithubIssue [owner/repo] <number>", vim.log.levels.ERROR, { title = "GitHub" })
     return
   end
   if target then
@@ -350,7 +350,7 @@ end
 function M.prs(args)
   local target, err = parse_open_args(args)
   if err then
-    vim.notify("Usage: ForgeGithubPR [owner/repo] <number>", vim.log.levels.ERROR, { title = "GitHub" })
+    vim.notify("Usage: GithubPR [owner/repo] <number>", vim.log.levels.ERROR, { title = "GitHub" })
     return
   end
   if target then

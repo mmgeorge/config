@@ -23,7 +23,7 @@ local function notify(message, level, opts)
 
   opts = vim.tbl_extend("force", {
     id = progress.id,
-    title = "ForgeGithubPRCreate",
+    title = "GithubPRCreate",
   }, opts or {})
   vim.notify(message, level or vim.log.levels.INFO, opts)
 end
@@ -265,7 +265,7 @@ local function confirm(lines, on_yes, on_no)
     relative = "editor",
     width = width,
     height = #body,
-    title = "ForgeGithubPRCreate",
+    title = "GithubPRCreate",
     filetype = "ForgeConfirm",
   })
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, body)

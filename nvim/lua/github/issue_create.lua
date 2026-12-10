@@ -6,7 +6,7 @@ local M = {}
 ---@param message string
 ---@param level integer
 local function notify(message, level)
-  vim.notify(message, level, { title = "ForgeGithubIssueCreate" })
+  vim.notify(message, level, { title = "GithubIssueCreate" })
 end
 
 ---@param url string
