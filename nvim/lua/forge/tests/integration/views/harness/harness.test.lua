@@ -15,6 +15,18 @@ local check_tool_path = vim.fs.normalize(vim.fn.fnamemodify("nvim/lua/forge/test
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+local function stub_path_matcher()
+  stub(package.loaded, "snacks.picker.core.matcher", {
+    new = function()
+      return {
+        fuzzy = function(_, path, _, characters)
+          return vim.fn.matchfuzzypos({ path }, table.concat(characters), { matchseq = 1 })[3][1]
+        end,
+      }
+    end,
+  })
+end
+
 local function stub_file_walk(root, skip, paths)
   local search = require("forge.views.harness.completion.file_search")
   stub(search, "walk", function(index, actual_skip)
@@ -25,6 +37,50 @@ local function stub_file_walk(root, skip, paths)
     index.ready = nil
     ready(index.paths)
   end)
+end
+
+T["at_completion_lists_paths_through_a_pipe_and_ranks_locally"] = function()
+  local root = temp.directory("completion-pipe")
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  stub_path_matcher()
+  local command, options, publish
+  local process_count = 0
+  local original_executable
+  original_executable = stub(vim.fn, "executable", function(name)
+    if name == "fd" then return 1 end
+    return original_executable(name)
+  end)
+  stub(vim.fn, "jobstart", function() error("path discovery opened a terminal job") end)
+  stub(vim, "system", function(args, settings, done)
+    process_count = process_count + 1
+    command, options, publish = args, settings, done
+    return { is_closing = function() return true end }
+  end)
+
+  local source = require("forge.views.harness.completion.file_source").new({ menu_limit = 5 })
+  local composer = buffer.scratch({}, { filetype = "ForgeHarnessInput" })
+  local prompt = require("forge.shared.prompt")
+  vim.api.nvim_set_current_buf(composer)
+  stub(prompt, "get", function() return {} end)
+  stub(prompt, "workspace", function() return root end)
+  stub(prompt, "capture_owner", function() return function() return true end end)
+
+  local token, items = "@.PLANS", nil
+  source:get_completions({ cursor = { 1, #token }, line = token, bufnr = composer, id = 1 }, function(response)
+    items = response.items
+  end)
+  eq(command and command[1], "fd")
+  eq(options.cwd, root)
+  eq(options.stdout, true)
+  eq(vim.tbl_contains(command, "--print0"), true)
+  eq(vim.tbl_contains(command, "--exclude=.git/"), true)
+  publish({ code = 0, stdout = ".plans/\0.notes/\0.notes/readme.md\0", stderr = "" })
+  wait_until(function() return items end, "path completion did not publish")
+  errors:assert_none()
+  eq(#items, 1)
+  eq(items[1].label, "@.plans/")
+  eq(items[1].kind, vim.lsp.protocol.CompletionItemKind.Folder)
+  eq(process_count, 1)
 end
 
 T["source_opened_from_transcript_or_composer_keeps_editor_gutter"] = function()
@@ -46,6 +102,7 @@ end
 T["at_completion_searches_files_and_directories_without_git"] = function()
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   local root = temp.directory("completion")
+  stub_path_matcher()
   stub_file_walk(root, { ".git", "node_modules", "generated" }, { "source/", "source/empty/", "source/café menu.lua" })
   local other = temp.directory("other-completion")
   vim.fn.writefile({}, other .. "/outside-launch-root")
@@ -147,6 +204,7 @@ T["at_completion_paths_delete_as_one_edit_with_backspace_or_opt_in_binding"] = f
 end
 
 T["at_completion_pages_large_workspaces_without_losing_matches"] = function()
+  stub_path_matcher()
   local search = require("forge.views.harness.completion.file_search")
   local walks, pending = 0, nil
   stub(search, "walk", function(index)
@@ -189,6 +247,7 @@ end
 
 T["at_completion_browses_explicit_parent_paths"] = function()
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  stub_path_matcher()
   local ancestor = temp.directory("completion-ancestor")
   local root = ancestor .. "/parent/launch"
   stub_file_walk(root, { ".git", "node_modules" }, { "local-empty/" })

@@ -515,28 +515,28 @@ Type `$` anywhere in the composer to complete an enabled, user-invocable skill.
 Forge sends a `$skill` at the start of the prompt as a structured skill invocation.
 An inline `$skill` travels as prompt text.
 
-`@` uses fzf to find files and directories under the directory you started
-Neovim from, including hidden paths and empty directories. Later `:cd` commands
-and Harness session changes do not change that root. It doesn't require a Git repository or
-read `.gitignore`. The walker skips `.git` and `node_modules`. The `harness_files`
+`@` uses `fd` or `fdfind` to find files and directories in the prompt's
+workspace, including hidden paths, ignored files, and empty directories.
+It also works outside Git repositories. The walker skips `.git` and
+`node_modules` directories. The `harness_files`
 Blink provider in `nvim/lua/plugins/blink.lua` adds `target` and `dist` through
 `opts.walker_skip`. Add directory names there to exclude more trees.
 
 Bare `@` favors recent selections and open buffers. Type `@rust/skill` to fuzzy
 match the full path without regard to case, or `@src/` to favor direct children
 of directories named `src`. The menu shortens long labels, but selecting a match
-inserts its full path relative to Neovim's launch directory. Directory paths end in `/`.
+inserts its full path relative to the workspace. Directory paths end in `/`.
 
 Press Backspace in Insert mode directly after an accepted path to delete it in
 one edit, including the leading `@`. The Normal-mode equivalent is unbound by
 default. Set `keymaps.harness.delete_completed_path = "q"` to bind it to `q` in
 the composer. It acts when the cursor is on the last character of an accepted path.
 
-Start with `@../` to browse files and directories one level above Neovim's
-launch directory, or `@../../` to go up two levels. Parent browsing lists
+Start with `@../` to browse files and directories one level above the workspace,
+or `@../../` to go up two levels. Parent browsing lists
 direct children only. Select `@../sibling/`, then type `rea` to fuzzy-match
 names such as `@../sibling/README.md` inside it. Bare `@` still searches
-only beneath the launch directory.
+only beneath the workspace.
 
 Ctrl-Q queues `/model <model> [effort]` without changing the active turn, even
 when the command contains no follow-up prompt. The model change applies when its

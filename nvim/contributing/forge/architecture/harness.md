@@ -707,18 +707,16 @@ The global `A` launcher captures the editor excerpt before navigating to the
 active session. It shares the timeline's draft append path, which adds a quote
 after the existing composer text without submitting or changing attached paths. Buffer-local view mappings take precedence.
 
-Harness `@` completion walks the directory Neovim started in once per Blink
-completion context. The editor captures that directory before plugin setup,
-so changing directories or switching Harness sessions does not retarget it.
-The fzf walker needs terminal input, so a Nushell job runs it on a private PTY
-and redirects its NUL-separated paths to a temporary file. The source reads the
-snapshot on a worker and removes the file. A new query filters the snapshot
-asynchronously with fzf. Extending a query can filter its previous full match
-set instead. Only the current request publishes items, up to Blink's menu limit.
-Blink retains insertion and label rendering but honors the source order.
+Harness `@` completion walks the prompt's workspace once per Blink completion
+context. The source runs `fd` or `fdfind` asynchronously and reads NUL-separated
+paths through a stdout pipe. It gathers hidden paths and empty directories and
+prunes configured directory names. A new query scores literal path characters
+with the Snacks fuzzy matcher in scheduled slices. Extending a query can reuse
+its previous full match set. Only the current request publishes items, up to
+Blink's menu limit. Blink handles insertion and label rendering in source order.
 
 Leading `../` segments switch completion to directory browsing. The source
-ascends from the launch directory, then resolves any directory components
+ascends from the prompt's workspace, then resolves any directory components
 before the last slash. An asynchronous directory scan supplies only direct
 children, so `@../` does not walk an entire parent tree. The source reuses the
 snapshot while edits stay in the same directory and preserves the typed path
