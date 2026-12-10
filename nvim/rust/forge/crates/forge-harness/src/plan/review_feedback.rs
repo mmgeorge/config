@@ -78,36 +78,6 @@ pub(crate) fn prepare_annotations(
     super::resolve_annotations(rendered, annotations)
 }
 
-/// Extract complete selected plan lines and up to three context lines on each side.
-pub(crate) fn selected_lines(
-    rendered: &super::RenderedPlan,
-    selection: &super::PlanAnnotationInput,
-) -> Result<String> {
-    let rows = rendered.markdown.lines().collect::<Vec<_>>();
-    let start = usize::try_from(selection.start_line)?;
-    let end = usize::try_from(selection.end_line)?;
-    ensure!(
-        start > 0 && start <= end && end <= rows.len(),
-        "question selection is outside the reviewed plan"
-    );
-    let start = start - 1;
-    let mut output = format!(
-        "Selected plan lines: {}-{}\n",
-        selection.start_line, selection.end_line
-    );
-    for (heading, range) in [
-        ("Context before", start.saturating_sub(3)..start),
-        ("Selected text", start..end),
-        ("Context after", end..end.saturating_add(3).min(rows.len())),
-    ] {
-        output.push_str(&format!("\n{heading}:\n"));
-        for index in range {
-            output.push_str(&format!("{}: {}\n", index + 1, rows[index]));
-        }
-    }
-    Ok(output)
-}
-
 /// Present resolved comments beside numbered declaration diffs without exposing anchor bookkeeping.
 pub(crate) fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> Result<String> {
     let design = document

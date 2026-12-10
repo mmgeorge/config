@@ -75,6 +75,8 @@ pub enum ReviewMutation {
         pending_comment: Option<Vec<PendingReviewMember>>,
         #[serde(default)]
         comment: Vec<ReviewSubmissionComment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reply: Vec<ReviewSubmissionReply>,
     },
     ConversationEdit {
         comment_id: u64,
@@ -141,6 +143,14 @@ pub struct ReviewSubmissionComment {
     pub start_side: Option<DiffSide>,
 }
 
+/// An authored reply addressed to a comment in an existing GitHub review thread.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewSubmissionReply {
+    pub parent_comment_id: u64,
+    pub body: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PendingReviewMember {
@@ -152,6 +162,8 @@ pub struct PendingReviewMember {
     pub position: Option<u32>,
     pub line: Option<u32>,
     pub side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -292,6 +304,7 @@ impl ReviewMutationRequest {
             commit_id,
             pending_comment,
             comment,
+            reply,
             ..
         } = &self.mutation
         {
@@ -305,6 +318,10 @@ impl ReviewMutationRequest {
             ensure!(
                 pending_review_id.is_some() || member.is_empty(),
                 "invalid review submission membership"
+            );
+            ensure!(
+                pending_review_id.is_none() || reply.is_empty(),
+                "captured pending membership already owns its replies"
             );
             ensure!(
                 member.windows(2).all(|pair| pair[0].id < pair[1].id),
@@ -323,6 +340,14 @@ impl ReviewMutationRequest {
                             .is_none_or(|start| start > 0 && start <= comment.line)
                         && (comment.start_line.is_some() == comment.start_side.is_some()),
                     "invalid submitted review comment coordinate"
+                );
+            }
+            for reply in reply {
+                ensure!(
+                    reply.parent_comment_id > 0
+                        && !reply.body.trim().is_empty()
+                        && !reply.body.contains('\0'),
+                    "invalid submitted review reply"
                 );
             }
             for member in member {

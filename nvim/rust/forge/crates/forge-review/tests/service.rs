@@ -2173,6 +2173,101 @@ async fn batched_submission_captures_summary_and_inline_draft_in_one_mutation() 
     assert_eq!(comment[0].path, "src/lib.rs");
 }
 
+#[tokio::test]
+async fn batched_review_saves_replies_locally_and_submits_the_restored_draft() {
+    use forge_diff::workers::{AnalysisPool, PoolLimits};
+    use forge_github::review_api::ReviewPage;
+    use forge_github::review_mutation::ReviewMutation;
+    use forge_review::{
+        comments::{CommentAnchor, CommentSaveAction, CommentSide, DraftComment},
+        review::{ReviewCommentCommand, ReviewVerdict},
+        service::ReviewSectionKind,
+    };
+    let remote = remote();
+    *remote.comment.lock().unwrap() = Some(CommentState {
+        kind: CommentKind::PullRequestReviewComment,
+        id: "COMMENT_original".into(),
+        database_id: 501,
+        body: "Original GitHub thread".into(),
+        url: "https://github.com/owner/repo/pull/7#discussion_r501".into(),
+        viewer_did_author: false,
+    });
+    let service = ReviewService::new(github(&remote));
+    let document = service.open_pr(remote.clone(), target()).await.unwrap().document;
+    let anchor = CommentAnchor {
+        revision: "a".repeat(40),
+        path: "src/lib.rs".into(),
+        side: CommentSide::Right,
+        first_line: 3,
+        last_line: 5,
+    };
+    let parent = service.comment(&document, vec![], vec![], ReviewCommentCommand::Load {
+        target: Box::new(CommentTarget {
+            pull_request: target(),
+            kind: CommentKind::PullRequestReviewComment,
+            node_id: "COMMENT_original".into(),
+            database_id: 501,
+        }),
+        anchor: Some(anchor.clone()),
+    }).await.unwrap().snapshot;
+    service.begin_batched(&document).await.unwrap();
+    let draft_region = RegionId("draft-comment/review-reply/body".into());
+    let saved = service.comment(&document, vec![RegionEdit {
+        document: document.clone(),
+        region: draft_region.clone(),
+        base: forge_buffer::identity::RegionRevision(0),
+        sequence: EditSequence(2),
+        text: "Reply stays local until submit.".into(),
+    }], vec![DraftComment {
+        region: draft_region.clone(), anchor: Some(anchor), reply_to: Some(parent.comment),
+    }], ReviewCommentCommand::SaveDraft {
+        region: draft_region, action: CommentSaveAction::Save,
+    }).await.unwrap().snapshot;
+    assert!(saved.local_draft);
+    assert!(remote.inline_creation.lock().unwrap().is_empty());
+    assert!(remote.submission.lock().unwrap().is_empty());
+    service.close_document(&document).unwrap();
+
+    let service = ReviewService::with_analysis(github(&remote), Arc::new(AnalysisPool::new(PoolLimits {
+        workers: 1,
+        jobs: 8,
+    })));
+    let document = service.open_pr(remote.clone(), target()).await.unwrap().document;
+    let restored = service.comment(&document, vec![], vec![],
+        ReviewCommentCommand::Snapshot { comment: saved.comment },
+    ).await.unwrap().snapshot;
+    assert_eq!(restored.text, saved.text);
+    assert_eq!(restored.reply_to, Some(parent.comment));
+    assert!(restored.local_draft);
+    remote.section_page.lock().unwrap().push_back(ReviewPage {
+        records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title",
+            "state":"open", "html_url": "https://github.com/owner/repo/pull/7",
+            "base":{"sha":"a".repeat(40)}, "head":{"sha":"b".repeat(40)}})],
+        next_cursor: None,
+        complete: true,
+    });
+    service.read_section(&document, remote.recovery.path().into(), remote.clone(), ReviewSectionKind::Overview, None)
+        .await.unwrap();
+    let result = service.submit_batched(&document, vec![], vec![], ReviewVerdict::Comment).await.unwrap();
+    assert_eq!(result.outcome, "confirmed");
+    {
+        let submitted = remote.submission.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        let ReviewMutation::ReviewSubmit { reply, comment, commit_id, .. } = &submitted[0].mutation else {
+            panic!("expected a captured review submission");
+        };
+        assert!(comment.is_empty());
+        assert_eq!(reply.len(), 1);
+        assert_eq!(reply[0].parent_comment_id, 501);
+        assert_eq!(reply[0].body, saved.text);
+        assert_eq!(commit_id.as_deref(), Some("b".repeat(40).as_str()));
+    }
+    let next = service.comment(&document, vec![], vec![],
+        ReviewCommentCommand::DraftReply { parent: parent.comment },
+    ).await.unwrap().snapshot;
+    assert_ne!(next.comment, saved.comment);
+}
+
 /// Opens an editable reviewer field through the same section boundary used by the PR header.
 async fn reviewer_document(remote: &Arc<TestRemote>) -> (ReviewService, DocumentId) {
     use forge_diff::workers::{AnalysisPool, PoolLimits};

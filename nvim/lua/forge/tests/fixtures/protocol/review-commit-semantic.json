@@ -1,6 +1,10 @@
 {
   "initial": {
     "comment": [],
+    "comparison": {
+      "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
     "diff_view": {
       "presentation": "full",
       "visibility": "all"
@@ -6566,6 +6570,10 @@
       },
       "expected": {
         "comment": [],
+        "comparison": {
+          "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
         "diff_view": {
           "presentation": "semantic",
           "visibility": "all"
@@ -9987,6 +9995,10 @@
       },
       "expected": {
         "comment": [],
+        "comparison": {
+          "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
         "diff_view": {
           "presentation": "semantic",
           "visibility": "all"
@@ -13270,6 +13282,10 @@
       },
       "expected": {
         "comment": [],
+        "comparison": {
+          "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
         "diff_view": {
           "presentation": "semantic",
           "visibility": "public"
@@ -17361,6 +17377,10 @@
       },
       "expected": {
         "comment": [],
+        "comparison": {
+          "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
         "diff_view": {
           "presentation": "full",
           "visibility": "public"
@@ -22396,6 +22416,10 @@
       },
       "expected": {
         "comment": [],
+        "comparison": {
+          "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
         "diff_view": {
           "presentation": "full",
           "visibility": "all"

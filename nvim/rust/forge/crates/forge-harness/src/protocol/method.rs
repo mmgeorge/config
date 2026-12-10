@@ -148,8 +148,6 @@ pub enum RuntimeMethod {
     SessionPlanCheckUpdate,
     #[serde(rename = "session.active.plan.changes.request")]
     SessionPlanChangesRequest,
-    #[serde(rename = "session.active.plan.question.answer")]
-    SessionPlanQuestionAnswer,
     #[serde(rename = "session.active.plan.cancel")]
     SessionPlanCancel,
     #[serde(rename = "session.plan.get")]
@@ -181,12 +179,21 @@ pub enum RuntimeMethod {
     /// Read the root exchange that a queued user input opened.
     #[serde(rename = "session.exchange.answer.get")]
     SessionExchangeAnswerGet,
-    /// Read the activated session's links for one worktree and base.
-    #[serde(rename = "session.status.question.list")]
-    SessionStatusQuestionList,
-    /// Attach an accepted session input to a diff change.
-    #[serde(rename = "session.active.status.question.save")]
-    SessionStatusQuestionSave,
+    /// List inline discussion links in the supplied source comparison.
+    #[serde(rename = "thread.list")]
+    ThreadList,
+    /// Read display messages from one inline discussion fork.
+    #[serde(rename = "thread.exchange.list")]
+    ThreadExchangeList,
+    /// Render the resident status of a discussion exchange.
+    #[serde(rename = "thread.status.get")]
+    ThreadStatusGet,
+    /// Restore admitted change requests in one Status comparison.
+    #[serde(rename = "status.change.list")]
+    StatusChangeList,
+    /// Prepare or resume the read-only fork reserved for an opening input.
+    #[serde(rename = "thread.open")]
+    ThreadOpen,
     #[serde(rename = "session.active.exchange.rollback.prepare")]
     SessionExchangeRollbackPrepare,
     #[serde(rename = "session.active.exchange.rollback.apply")]

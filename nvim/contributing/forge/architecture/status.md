@@ -72,46 +72,34 @@ Status routes the shared Harness effort commands to the session activated for
 editor actions, not the last timeline viewed. The active-session statusline
 shows the preview while Harness debounces and applies the selection.
 
-Status opens the shared Plan Review comment composer on `A` or `C` with a
-blank draft and the captured file and line range in its title. `A` requests an answer without
-edits; `C` requests changes. The host chooses the fixed instruction from the
-typed action, without changing session write or approval permissions. The composer captures the diff
-excerpt and the active session at invocation. Its shared prompt controls use that
-session's workspace, skill catalog, and model settings. It submits through the
-session’s ordinary input queue. The queue retains the authored text and selected
-source paths separately from the captured diff and earlier discussion. Status derives each excerpt row's old and new coordinates from the
-published source anchors, not the displayed buffer row numbers. It groups rows
-by file and comparison and marks additions and removals. Visual character and
-block selections keep their selected text; linewise selections use source text
-without the display gutter. Forge renders the instruction through
-`<instructions>` and the evidence through `<status_diff>` in the
-[provider context](providers.md#turn-context); only the request text opens the
-timeline exchange. The card
-observes the exchange by input ID through `session.exchange.answer.get` and shows its model, progress, and response
-using the same physical comment rows as Plan Review. The editor requests Markdown previews
-for the card bodies and applies the host's byte ranges inside the frame. The host supplies
-the exchange's active clock, successful and total tool counts, and a styled thought block.
-The shared card renderer advances the clock between host updates, stops it when the exchange
-clock pauses, and clips the thought's styles with its text.
-The projection keeps frame decorations outside the selectable body text and
-resolves a follow-up to the message under the cursor. Status sends the original
-diff excerpt and that message’s chain of questions and answers to the thread’s
-session. Harness retains each exchange in its timeline. Status maps physical
-source rows back to diff positions for Git actions; card rows have no Git target.
+Status captures the active Harness session and the selected anchor when `A`
+opens the read-only discussion composer. The first send reserves a fork from that
+session and delivers the original diff excerpt once. Follow-ups go to the same
+fork regardless of the currently active session. On a bare diff, `C` queues a
+request for changes in the captured active session. On a discussion card, it
+includes the discussion through the selected message and queues in the session
+that owns the fork. Both use the destination session's ordinary permissions.
+When reopened, the card reads the original selected diff excerpt from the
+fork's opening input at confirmation.
 
-Harness stores submitted live-diff question links in the originating session's
-history database, keyed by worktree and base commit. The link holds the question
-as displayed, the captured context, and input and parent IDs. The exchange owns
-the answer; reopening Status observes that input without sending it again.
+The input journal keeps confirmed change requests in `pending_messages` while
+they wait for their own exchange. Admission moves the link into the exchange's
+opening metadata in the same transaction. Status finds queued and admitted
+requests by worktree and base and attaches them to the matching anchor. Enter
+on an admitted request opens that exchange in the originating session.
 
-The Status host fingerprints the removed and added bytes of raw hunks and
-publishes each changed row's side and offset within its hunk. Status indexes
-these identities by path as bodies arrive. Stage and unstage can move an intact
-hunk without changing its identity. A new base, a changed hunk, or an ambiguous
-match leaves the discussion in the timeline without drawing it inline. Status
-can load a matching diff without opening its fold. The shared comment renderer
-draws the card only when the exact anchor row is visible. Questions without a
-raw change anchor are not restored on reopen.
+Status queries discussion links by worktree and base when either changes. The
+shared comment projection starts restored cards collapsed and loads saved
+exchange messages only on expansion. Card rows carry no Git target. Source
+selections use the old and new line coordinates from published diff anchors,
+and keep the selected text independently of display gutters.
+
+The Status host fingerprints the removed and added bytes of each raw hunk and
+identifies changed rows by side and offset. Status indexes those identities by
+path as file bodies arrive. An intact hunk retains its card when staged or
+unstaged. A different base, rewritten hunk, or ambiguous match leaves the fork
+available in Harness history. Status can load a matching file diff while
+leaving its fold closed.
 
 ## Refresh
 
@@ -161,6 +149,12 @@ Staging an already-staged selection, or unstaging an already-unstaged selection,
 
 For Visual stage and unstage, Lua submits each selected visible body row. The
 captured body maps changed rows to a raw hunk and a line on its old or new side.
+
+Inline headers display the basename with the selected line range. The original
+range for an AI discussion lives in a small `thread-headers/` file in the
+versioned state directory. Restoring placement still uses the stored hunk
+fingerprint. A Status change request carries its display location with the
+source context of the queued or admitted request.
 Status shares the published raw-hunk and changed-row indexes with the captured
 selection. It reads block identities and target ranges directly from the
 addressed body revision.

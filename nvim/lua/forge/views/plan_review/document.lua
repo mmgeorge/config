@@ -5,8 +5,9 @@ local input = require("forge.input")
 local comments = require("forge.draft_comments")
 local perf = require("forge.infra.perf")
 local node_projection = require("forge.node_projection")
-local comment_model = require("forge.shared.comment_model")
 local diff_selection = require("forge.shared.diff_selection")
+local discussions = require("forge.shared.inline_thread")
+local discussion_cards = require("forge.shared.discussion_cards")
 
 ---@type table<string, table<string, boolean>>
 local file_fold_choices = {}
@@ -30,8 +31,6 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@field version integer
 ---@field checks {id: string, name: string, stage: string, enabled: boolean, available: boolean, reason?: string}[]
 
----@class ForgePlanAnswerProgress : ForgeCommentAnswerProgress
----@field question_id string
 
 ---@param options table
 ---@param callback fun(owner: table?, failure: string?)
@@ -41,10 +40,8 @@ function M.attach(options, callback)
   local plan_key = options.session_id .. "\0" .. options.plan.id
   local owner = { document = "plan:review:" .. vim.uv.hrtime(), generation = client.host_get_generation(), views = {}, pending_operation = {},
     public_only = false, show_tests = false, show_imports = false }
+  local cards = discussion_cards.attach(options.notice or function() end)
   local diagrams
-  local function answer_status(progress)
-    return comment_model.status(options.harness, progress)
-  end
   local function update_view_state(result)
     for _, field in ipairs({ "public_only", "show_tests", "show_imports" }) do
       if type(result[field]) == "boolean" then owner[field] = result[field] end
@@ -210,6 +207,7 @@ function M.attach(options, callback)
     end
     if not drafts_recovered and vim.api.nvim_buf_is_valid(options.buffer) and vim.bo[options.buffer].modified then return true end
     owner.closed = true
+    cards.close()
     if diagrams then diagrams.close() end
     comments.detach(options.buffer, false)
     if owner.gutter_selection then owner.gutter_selection.close() end
@@ -236,51 +234,8 @@ function M.attach(options, callback)
       elapsed_ms = perf.elapsed_ms(operation.trace_started),
     }, fields or {}))
   end
-  owner.reply_by_id = {}
-  owner.pending_reply_by_id = {}
-  ---A saved question that holds no answer and has no request in flight states why, and names
-  ---the save key that asks it again, so a lost answer is never an empty thread.
-  ---@param id string|integer
-  ---@param body string
-  ---@param reason string
-  ---@param attachments? string[]
-  local function unanswered(id, body, reason, attachments)
-    local save_key = require("forge.shared.keymaps").view_keys_for("plan_review", "save")[1]
-    local regenerate = save_key and (" · %s to regenerate"):format(save_key) or ""
-    return { id = id, replies_body = body, replies_attachments = attachments,
-      replies = { { heading = "Plan answer", body_lines = { "No answer · " .. reason .. regenerate } } } }
-  end
-  local function has_authored_input(item)
-    return vim.trim(item.source.body or "") ~= "" or #(item.attachments or {}) > 0
-  end
-  local function same_question(item, body, attachments)
-    return item.source.body == body and vim.deep_equal(item.attachments or {}, attachments or {})
-  end
-  local function show_answers(annotation)
-    local updates = {}
-    for _, item in ipairs(annotation or {}) do
-      if item.kind == "question" then
-        local id = tostring(item.id)
-        local reply = item.reply ~= vim.NIL and item.reply or nil
-        reply = reply or owner.reply_by_id[id]
-        if reply and not same_question(item, reply.question_body, reply.question_attachments) then reply = nil end
-        owner.reply_by_id[id] = reply
-        local pending = owner.pending_reply_by_id[id]
-        local duration_ms = reply and tonumber(reply.duration_ms)
-        local seconds = duration_ms and math.floor(duration_ms / 1000)
-        local heading = seconds and ("Thought for %d %s"):format(seconds, seconds == 1 and "second" or "seconds") or "Answered"
-        updates[#updates + 1] = reply and { id = item.id, replies_body = reply.question_body,
-          replies_attachments = reply.question_attachments,
-          replies = { { heading = heading, body_lines = vim.split(reply.body, "\n", { plain = true }) } } }
-          or pending and same_question(item, pending.replies_body, pending.replies_attachments) and pending
-          or has_authored_input(item) and unanswered(item.id, item.source.body, "interrupted", item.attachments)
-          or { id = item.id, replies = {} }
-      end
-    end
-    if #updates > 0 then comments.update(options.buffer, updates) end
-  end
   local function enqueue_operation(operation)
-    if owner.annotation_saving or owner.submission_pending or owner.completing then
+    if owner.saving or owner.submission_pending or owner.completing then
       table.insert(owner.pending_operation, operation)
       trace_operation(operation, "queued", { queue_count = #owner.pending_operation })
     else dispatch_operation(operation) end
@@ -291,12 +246,20 @@ function M.attach(options, callback)
     local function complete(result, failure, detail)
       trace_operation(operation, "response", { duration_ms = perf.elapsed_ms(request_started),
         status = failure and "failed" or "completed" })
-      owner.annotation_saving, owner.submission_pending = false, false
-      owner.saving = next(owner.pending_reply_by_id) ~= nil
+      owner.saving, owner.submission_pending = false, false
       if not failure and alive() then
         perf.trace("harness", "ui.plan.edit.comments_saved", {
           operation_id = operation.params and operation.params.operation_id, document = owner.document,
-        }, function() comments.saved(options.buffer, operation.capture) end)
+        }, function()
+          if operation.feedback then
+            comments.add(options.buffer, operation.feedback, false)
+            local saved = operation.capture[#operation.capture]
+            for _, pending in ipairs(owner.pending_operation) do
+              if pending.capture then table.insert(pending.capture, saved) end
+            end
+          end
+          comments.saved(options.buffer, operation.capture)
+        end)
       end
       owner.completing = true
       owner.active_edit_operation_id = operation.trace_started and operation.params.operation_id or nil
@@ -325,19 +288,15 @@ function M.attach(options, callback)
         else complete(result, failure, detail) end
       end)
     else
-      owner.annotation_saving, owner.saving = true, true
-      local pending = {}
-      for _, annotation in ipairs(operation.capture) do
-        local reply = owner.reply_by_id[tostring(annotation.id)]
-        local answering = owner.pending_reply_by_id[tostring(annotation.id)]
-        if annotation.kind == "question" and has_authored_input(annotation)
-          and (not reply or not same_question(annotation, reply.question_body, reply.question_attachments))
-          and (not answering or not same_question(annotation, answering.replies_body, answering.replies_attachments)) then
-          pending[#pending + 1] = { id = annotation.id, replies_body = annotation.source.body,
-            replies_attachments = annotation.attachments,
-            replies = { { heading = "Plan answer", status = answer_status() } } }
+      if operation.feedback then
+        if operation.source_digest ~= owner.saved_source_digest then
+          complete(nil, "The reviewed plan revision changed. Reopen feedback on the current revision.")
+          return
         end
+        operation.capture = comments.capture(options.buffer)
+        table.insert(operation.capture, comments.capture_annotation(operation.feedback))
       end
+      owner.saving = true
       client.request({ session_id = options.session_id, method = "session.active.document", params = {
         operation = "plan_save_annotations", document = owner.document,
         saved_source_digest = owner.saved_source_digest, annotation = operation.capture } }, function(result, failure)
@@ -345,55 +304,7 @@ function M.attach(options, callback)
           complete(nil, "Plan host is unavailable. The local draft remains in its buffer.")
           return
         end
-        if failure then complete(nil, failure) return end
-        if not alive() then complete(result, nil) return end
-        for _, update in ipairs(pending) do owner.pending_reply_by_id[tostring(update.id)] = update end
-        comments.update(options.buffer, pending)
-        for _, update in ipairs(pending) do
-          local captured, capture_failure = input.capture(owner.replica, owner.current_view(), "session.active.plan.question.answer")
-          local current_progress
-          local function render_answer_progress()
-            if not alive() or owner.pending_reply_by_id[tostring(update.id)] ~= update then return false end
-            local status = answer_status(current_progress)
-            if vim.deep_equal(update.replies[1].status, status) then return end
-            update.replies = { { heading = "Plan answer", status = status } }
-            comments.update(options.buffer, { update })
-          end
-          local track_clock = comment_model.track_clock(render_answer_progress)
-          local function answer_received(answer_result, answer_failure)
-            track_clock(nil)
-            local id = tostring(update.id)
-            if owner.pending_reply_by_id[id] ~= update then return end
-            owner.pending_reply_by_id[id] = nil
-            owner.saving = owner.annotation_saving or next(owner.pending_reply_by_id) ~= nil
-            if not alive() then
-              if answer_failure and owner.generation == client.host_get_generation()
-                and client.host_is_accepting() and options.notice then options.notice(answer_failure) end
-              return
-            end
-            if answer_failure then
-              local reason = vim.split(tostring(answer_failure), "\n", { plain = true })[1]
-              comments.update(options.buffer, { unanswered(update.id, update.replies_body, "failed: " .. reason,
-                update.replies_attachments) })
-              if options.notice then options.notice(answer_failure) end
-            else
-              show_answers(answer_result.annotation)
-            end
-          end
-          ---@param progress ForgePlanAnswerProgress
-          local function answer_progress(progress)
-            if not alive() or owner.pending_reply_by_id[tostring(update.id)] ~= update
-              or progress.question_id ~= tostring(update.id) then return end
-            current_progress = progress
-            track_clock(progress)
-            render_answer_progress()
-          end
-          if captured then
-            client.request({ session_id = options.session_id, method = "session.active.plan.question.answer",
-              params = { review = captured, question_ids = { tostring(update.id) } } }, answer_received, answer_progress)
-          else answer_received(nil, capture_failure) end
-        end
-        complete(result, nil)
+        complete(result, failure)
       end)
     end
   end
@@ -448,16 +359,15 @@ function M.attach(options, callback)
     local captured = options.recovery and options.recovery.annotation or opened.annotation or {}
     local baseline = {}
     for _, item in ipairs(opened.annotation or {}) do
-      baseline[#baseline + 1] = { id = tostring(item.id), kind = item.kind, parent_id = item.parent_id,
+      baseline[#baseline + 1] = { id = tostring(item.id), parent_id = item.parent_id,
         source = vim.deepcopy(item.source), attachments = vim.deepcopy(item.attachments) }
     end
     options.recovery = nil
     local annotation = {}
     for _, item in ipairs(captured) do
       annotation[#annotation + 1] = { id = item.id, source_line = item.source.start_line,
-        end_source_line = item.source.end_line, body = item.source.body, kind = item.kind, parent_id = item.parent_id,
-        diff = item.source.diff, attachments = vim.deepcopy(item.attachments),
-        heading = item.kind == "question" and "Plan question" or nil }
+        end_source_line = item.source.end_line, body = item.source.body, parent_id = item.parent_id,
+        diff = item.source.diff, thread_context = item.source.thread_context, attachments = vim.deepcopy(item.attachments) }
     end
     if not folded_thread then folded_thread = comments.folded_roots(annotation) end
     owner.comment_state = nil
@@ -510,7 +420,7 @@ function M.attach(options, callback)
       owner.projection = projection
       local count = 0
       for _, item in ipairs(annotation) do
-        if (item.kind == nil or item.kind == "comment") and not item.transient and not item.readonly then count = count + 1 end
+        if not item.transient and not item.readonly then count = count + 1 end
       end
       if owner.change_request_count ~= count then
         owner.change_request_count = count
@@ -550,6 +460,8 @@ function M.attach(options, callback)
     owner.replica.physical_row = nil
     if mark_phase then mark_phase("source_layout_ms") end
     owner.comment_state = comments.attach(options.buffer, options.window, source_lines, annotation, {
+      heading = "Feedback",
+      source_label = function(item) return diff_selection.plan_label(item.source_line, item.end_source_line) end,
       source_provider = function() return owner.optimistic_source or source end, after_render = paint,
       source_message = source_message,
       baseline = recovered and baseline or nil,
@@ -557,12 +469,27 @@ function M.attach(options, callback)
       readonly = options.plan.historical_revision ~= nil,
       markdown = true,
       popup_input = true,
+      thread_fold_changed = cards.fold_changed,
       folded_thread = folded_thread,
       guard_source = true,
     }, mark_phase)
     if mark_phase then mark_phase("source_paint_ms") end
     require("forge.draft_source").attach(owner.replica, owner.comment_state, source)
-    show_answers(opened.annotation)
+    local scope = { kind = "plan_review", plan = options.plan.id, revision = opened.saved_source_digest or owner.saved_source_digest }
+    local anchor_row = {}
+    for _, row in ipairs(source) do
+      if row.annotation_anchor then anchor_row[row.source_line] = row end
+    end
+    cards.project(scope, owner.comment_state, function(anchor)
+      local row = anchor_row[anchor.source_line]
+      if not row then return end
+      if type(anchor.walkthrough) == "table" then
+        if anchor.walkthrough.version ~= scope.revision
+          or row.block ~= ("plan:walkthrough:%d"):format(anchor.walkthrough.step) then return end
+        return row.source_line, source_message[row.source_line]
+      end
+      if not row.walkthrough_note then return row.source_line end
+    end)
     if mark_phase then mark_phase("answer_layout_ms") end
   end
   ---@param selected ForgePlanTestSelection[]
@@ -676,7 +603,7 @@ function M.attach(options, callback)
     owner.sync_editability()
     local retained = {}
     for _, pending in ipairs(owner.pending_operation) do
-      pending.capture = reanchor(pending.capture)
+      if pending.capture then pending.capture = reanchor(pending.capture) end
       if pending.method then
         local captured, failure = input.capture(owner.replica, owner.current_view(), pending.method)
         if not captured then
@@ -933,11 +860,12 @@ function M.attach(options, callback)
   function owner.action(action, receive, window, settled)
     if not owner.attached() then return false end
     if action == "comment" or action == "question" then
-      local captured
+      local captured, thread_context
       local target = comments.input_target(options.buffer, function(annotation)
         annotation.diff = captured
+        annotation.thread_context = thread_context
         return true
-      end)
+      end, action == "question")
       if not target then return false end
       local visual = vim.fn.mode():match("^[vV\22]") ~= nil
       local first, last, fragments, discussion = diff_selection.region(target.window, visual)
@@ -966,10 +894,68 @@ function M.attach(options, callback)
             before = before, after = after, marker = marker }
         end)
       end
-      require("forge.shared.comment_input").open(target, action == "question", save, options.harness, {
-        source_caption = captured and ((action == "question" and "Ask" or "Comment") .. " · " .. captured.caption),
-        is_current = owner.attached,
-      })
+      local card = cards.find(target.parent)
+      local source_lines, note, step = {}, nil, nil
+      for index, row in ipairs(owner.source or {}) do
+        if row.source_line >= target.first and row.source_line <= target.last and row.annotation_anchor then
+          if row.walkthrough_note then
+            note = row.walkthrough_note
+            step = tonumber(row.block:match("^plan:walkthrough:(%d+)$"))
+            local declaration = owner.source[index - 1]
+            if declaration then source_lines[#source_lines + 1] = declaration.text end
+          else
+            source_lines[#source_lines + 1] = row.text
+          end
+        end
+      end
+      local popup = require("forge.shared.comment_input")
+      if action == "question" then
+        local discussion_thread = card and card.discussion
+        if not discussion_thread then
+          local digest = owner.saved_source_digest
+          local context = captured and table.concat(captured.excerpt, "\n") or table.concat(source_lines, "\n")
+          if note then context = note.body .. "\n\n" .. context end
+          discussion_thread = discussions.capture({
+            scope = { kind = "plan_review", plan = options.plan.id, revision = digest },
+            anchor = { kind = "plan_review", source_line = target.first, line_range = { target.first, target.last },
+              walkthrough = step and { version = digest, step = step } or nil },
+            label = captured and captured.caption or note and note.heading or "Plan " .. options.plan.id,
+            context = context,
+          }, options.session_id)
+        end
+        popup.open(target, true, function() end, options.harness, {
+          discussion = discussion_thread,
+          source_caption = discussion_thread.source.label,
+          discussion_quote = target.parent and discussion or nil,
+          is_current = owner.attached,
+          discussion_sent = function(sent)
+            local annotation = cards.add(discussion_thread, sent and sent.text)
+            if annotation then target.follow(annotation) comments.redraw(owner.comment_state) end
+          end,
+        })
+      else
+        local source_digest = owner.saved_source_digest
+        popup.open(target, false, save, options.harness, {
+          heading = "Plan feedback",
+          source_caption = captured and ("Plan feedback · " .. captured.caption) or "Plan feedback",
+          is_current = owner.attached,
+          confirm = function(draft, done)
+            local function retain(context, failure)
+              if failure then done(failure) return end
+              thread_context = context
+              local feedback = target.prepare_annotation(draft.text, nil, nil, draft.attachments)
+              if not feedback then done("The feedback source is unavailable.") return end
+              enqueue_operation({ feedback = feedback, source_digest = source_digest,
+                receive = function(_, failure) done(failure) end })
+            end
+            if card then
+              discussion_cards.context(card, target.reply_index, retain)
+            else
+              retain(note and ("Walkthrough\n" .. note.body) or nil)
+            end
+          end,
+        })
+      end
       receive({}, nil)
       return true
     end

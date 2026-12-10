@@ -1,5 +1,25 @@
 local M = {}
 
+---Format the file and one-based line range shown on a diff card.
+---@param path string
+---@param range? integer[]
+---@return string
+function M.label(path, range)
+  local name = vim.fs.basename(path)
+  if not range then return name end
+  local first, last = range[1], range[2]
+  return name .. ":" .. first .. (first ~= last and "-" .. last or "")
+end
+
+---Format a selection in a rendered plan.
+---@param first integer
+---@param last integer
+---@return string
+function M.plan_label(first, last)
+  if first == last then return "line " .. first end
+  return ("lines %d-%d"):format(first, last)
+end
+
 ---@class ForgeDiffExcerpt
 ---@field caption string
 ---@field excerpt string[]
@@ -73,6 +93,7 @@ end
 ---@return ForgeDiffExcerpt?
 ---@return string? location Full ranges across all files.
 ---@return T? anchor
+---@return integer[]? line_range One-based endpoints on the anchor's side.
 function M.capture(first, last, fragments, lookup)
   local anchor, change, files, by_file = nil, nil, {}, {}
   for row = first, last do
@@ -113,8 +134,16 @@ function M.capture(first, last, fragments, lookup)
     excerpt[#excerpt + 1] = ("File: %s (%s)"):format(file.path, file.comparison)
     vim.list_extend(excerpt, file.lines)
   end
+  anchor = change and change.file == anchor.file and change or anchor
+  local range
+  local line = not anchor.heading and (anchor.after or anchor.before)
+  if line then
+    local file = by_file[anchor.file]
+    local numbers = anchor.after and file.after or file.before
+    range = #files == 1 and { numbers[1], numbers[#numbers] } or { line + 1, line + 1 }
+  end
   return { caption = labels[1] .. (#labels > 1 and (" · +%d files"):format(#labels - 1) or ""), excerpt = excerpt },
-    table.concat(labels, "; "), change and change.file == anchor.file and change or anchor
+    table.concat(labels, "; "), anchor, range
 end
 
 return M

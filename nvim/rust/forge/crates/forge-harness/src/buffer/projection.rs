@@ -3620,6 +3620,7 @@ impl<'profile> TimelineRenderer<'profile> {
                     let label = match &prompt.intent {
                         crate::exchange::InputIntent::User { content } => match content {
                             crate::input::UserInputContent::UserText { .. } => None,
+                            crate::input::UserInputContent::StatusChange { .. } => Some("Change request"),
                             crate::input::UserInputContent::QuestionResponse { .. } => {
                                 Some("Question response")
                             }

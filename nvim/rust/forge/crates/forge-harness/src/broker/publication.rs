@@ -139,10 +139,6 @@ pub enum SessionUpdate {
     DocumentChanged {
         patch: crate::timeline::stream::TimelinePatch,
     },
-    /// Capture display settings before a review answer publishes its first timeline revision.
-    ReviewAnswerStarted {
-        progress: super::review_question::ReviewAnswerProgress,
-    },
     Configuration {
         snapshot: Box<super::BrokerSnapshot>,
         operation_id: Option<String>,
@@ -407,11 +403,6 @@ pub fn encode_session_update(update: &SessionUpdate) -> Result<Value, serde_json
             serde_json::to_value(progress)?,
         ),
         SessionUpdate::DocumentChanged { patch } => return Ok(patch.notification()),
-        SessionUpdate::ReviewAnswerStarted { progress } => (
-            "review_answer_started",
-            None,
-            serde_json::to_value(progress)?,
-        ),
         SessionUpdate::Configuration {
             snapshot,
             operation_id,
@@ -476,7 +467,6 @@ pub(crate) fn encode_session_event(
         | SessionUpdate::TurnStarted { .. }
         | SessionUpdate::Timeline { .. }
         | SessionUpdate::PlanProgress { .. }
-        | SessionUpdate::ReviewAnswerStarted { .. }
         | SessionUpdate::CleanupProgress { .. }
         | SessionUpdate::Diagnostic { .. }
         | SessionUpdate::CheckFailure { .. } => ("provider_event", payload),
@@ -546,12 +536,6 @@ impl SessionUpdateSink {
 }
 
 impl SessionUpdateStream {
-    /// Stop observation admission while retaining the accepted prefix for draining.
-    /// This closes only the publication receiver; native execution and cleanup keep their owners.
-    pub(crate) fn close(&mut self) {
-        self.0.close();
-    }
-
     pub async fn recv(&mut self) -> Result<Option<SessionUpdate>, std::io::Error> {
         loop {
             match self.0.recv().await {

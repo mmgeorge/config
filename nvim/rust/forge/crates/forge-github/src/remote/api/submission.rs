@@ -193,6 +193,7 @@ fn decode_member(record: &Value) -> Result<PendingReviewMember, RemoteFailure> {
             .get("side")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        in_reply_to: record.get("in_reply_to_id").and_then(Value::as_u64),
     })
 }
 

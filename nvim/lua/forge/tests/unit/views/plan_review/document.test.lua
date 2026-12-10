@@ -124,6 +124,7 @@ T["document"] = function()
     if echo_markdown_preview(request_specification, callback) then return end
     local method = request_specification.method
     local params = request_specification.params or {}
+    if method == "thread.list" then callback({}) return end
 
     -- The plan buffer attaches text correction, whose initialization arrives whenever its word
     -- list finishes loading; leaving its requests pending keeps it out of this fixture.
@@ -282,6 +283,7 @@ T["drafts"] = function()
     if echo_markdown_preview(request_specification, callback) then return end
     local method = request_specification.method
     local params = request_specification.params or {}
+    if method == "thread.list" then callback({}) return end
 
     -- Comment buffers attach text correction; leaving its requests pending keeps it out of this fixture.
     if vim.startswith(method, "text.") then return end
@@ -383,200 +385,6 @@ T["drafts"] = function()
     "completion callback save did not follow the queued save")
   pending[8].callback({ saved = true })
   assert(not vim.bo[native_buffer].modified)
-end
-
-T["questions"] = function()
-  require("forge.infra.highlights").setup()
-  local encode_delivery = dofile("nvim/lua/forge/tests/support/plan_delivery.lua")
-  local client = require("forge.client")
-  local pending = {}
-  local saves = {}
-  client.host_get_generation = function() return 1 end
-  client.host_is_accepting = function() return true end
-  client.request = function(request_specification, callback, progress)
-    if echo_markdown_preview(request_specification, callback) then return end
-    local method = request_specification.method
-    local params = request_specification.params or {}
-
-    callback = encode_delivery(callback)
-    if method == "session.active.document" and params.operation == "plan_save_annotations" then
-      saves[#saves + 1] = vim.deepcopy(params)
-      callback({ saved = true })
-      return
-    end
-    pending[#pending + 1] = { method = method, params = vim.deepcopy(params), callback = callback, progress = progress }
-  end
-  local buffer = buffer_support.scratch(nil, { name = vim.fn.tempname() .. ".md" })
-  vim.api.nvim_win_set_buf(0, buffer)
-  local notices = {}
-  local owner = require("forge.views.plan_review.document").attach({ session_id = "session", buffer = buffer,
-    window = vim.api.nvim_get_current_win(), plan = { id = "plan", review_digest = "canonical" },
-    notice = function(message) notices[#notices + 1] = message end }, function(_, failure) assert(not failure, failure) end)
-  local opened = { saved_source_digest = "saved", annotation = {}, source_row = {
-    { id = "source", target = "source", text = "pub struct State;", source_line = 1,
-      block = "plan:source", position = { row = 0, column = 0 }, metadata = {} },
-  }, snapshot = { document = owner.document, revision = 0, block = {
-    { id = "plan:source", text = { "pub struct State;" }, metadata = { target = {}, editable_region = {}, decoration = {} } },
-  } } }
-  pending[1].callback(opened)
-  local comments = require("forge.draft_comments")
-  local function replace_body(body)
-    local captured = comments.capture(buffer)[1]
-    assert(comments.focus(buffer, captured.id))
-    local row = vim.api.nvim_win_get_cursor(0)[1] - 1
-    vim.api.nvim_buf_set_lines(buffer, row, row + 1, false, { body })
-    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buffer })
-  end
-  local function leave_and_return(expected)
-    vim.api.nvim_win_set_cursor(0, { 1, 0 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
-    assert(buffer_support.text(buffer):find(expected, 1, true), "leaving question lost " .. expected)
-    local question_row = buffer_support.find_row(buffer, "Why own this state?")
-    if question_row then
-      vim.api.nvim_win_set_cursor(0, { question_row, 0 })
-      vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
-    end
-    assert(buffer_support.text(buffer):find(expected, 1, true), "returning to question lost " .. expected)
-  end
-  owner.action("question", function() end)
-  finish_input({ "Why own this state?" })
-  assert(table.concat(frame_lines(buffer), "\n"):find("Plan question", 1, true), "question used the ordinary comment heading")
-  vim.cmd("write")
-  eq(pending[2].method, "session.active.plan.question.answer", { fail_reason = "saving did not ask the LLM" })
-  eq(saves[1].annotation[1].kind, "question", { fail_reason = "question kind was lost in the saved annotation" })
-  local question_id = saves[1].annotation[1].id
-  eq(pending[2].params.question_ids[1], question_id, { fail_reason = "answer request lost its saved question identity" })
-  assert(buffer_support.text(buffer):find("Resolving model…", 1, true), "request omitted persistent progress")
-  pending[2].progress({ question_id = "other", model = "wrong-model", effort = "low" })
-  assert(not buffer_support.text(buffer):find("wrong-model", 1, true), "another question changed this pending answer")
-  pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
-    service_tier = "ultrafast" })
-  assert(buffer_support.text(buffer):find("󱐋 Test Ask high", 1, true),
-    "request did not display its resolved model and thinking")
-  assert(not buffer_support.text(buffer):find(" tools", 1, true), "an answer with zero calls showed a tool count")
-  pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
-    service_tier = "ultrafast", activity = { elapsed_ms = 3800, successful_tools = 0, total_tools = 1 } })
-  assert(buffer_support.text(buffer):find("󱐋 Test Ask high · 3s · 0/1 tools", 1, true), "tool progress waited for a thought")
-  local thought = "Noting verification caveat"
-  pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
-    service_tier = "ultrafast", activity = { elapsed_ms = 4200, successful_tools = 4, total_tools = 5 },
-    thought = { id = "thought", text = { thought }, metadata = { decoration = {
-      { capture = "@markup.strong.markdown_inline", priority = 110, range = {
-        start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #thought },
-      } },
-    } } } })
-  leave_and_return("󱐋 Test Ask high · 4s · 4/5 tools · " .. thought)
-  local row = assert(buffer_support.find_row(buffer, thought)) - 1
-  local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1]
-  local first, last = assert(line:find(thought, 1, true))
-  local marks = vim.api.nvim_buf_get_extmarks(buffer, -1, { row, 0 }, { row, -1 }, { details = true })
-  assert(vim.iter(marks):any(function(mark)
-    return mark[3] == first - 1 and mark[4].end_col == last and mark[4].hl_group == "@markup.strong.markdown_inline"
-  end), "the thought lost its native emphasis span")
-  local function response(question, answer)
-    return { annotation = { { id = question_id, kind = "question", source = { start_line = 1, end_line = 1, body = question },
-      reply = { question_body = question, body = answer, duration_ms = 3210 } } } }
-  end
-  pending[2].callback(response("Why own this state?", "It gives one component ownership. Callers use its public interface."))
-  assert(owner.ready and not owner.closed, "answer closed the review")
-  assert(not vim.bo[buffer].modified, "answer made a saved question dirty")
-  assert(table.concat(frame_lines(buffer), "\n"):find("Thought for 3 seconds", 1, true) and buffer_support.text(buffer):find("It gives one component ownership.", 1, true), "answer did not attach with its recorded duration")
-  eq(comments.capture(buffer)[1].source.body, "Why own this state?", { fail_reason = "reply entered the saved question body" })
-  leave_and_return("It gives one component ownership.")
-  vim.cmd("write")
-  assert(#saves == 2 and #pending == 2, "saving an answered question asked it again")
-  replace_body("Why this interface?")
-  vim.cmd("write")
-  eq(pending[3].method, "session.active.plan.question.answer", { fail_reason = "editing an answered question did not ask again" })
-  replace_body("Newer unsaved question?")
-  pending[3].callback(response("Why this interface?", "This is an older answer."))
-  assert(vim.bo[buffer].modified and comments.capture(buffer)[1].source.body == "Newer unsaved question?", "late answer overwrote newer typing")
-  assert(not buffer_support.text(buffer):find("This is an older answer.", 1, true), "late answer appeared beneath a different question")
-  vim.cmd("write")
-  pending[4].callback(nil, "Provider unavailable")
-  assert(#notices == 1 and notices[1] == "Provider unavailable", "provider failure was not surfaced")
-  assert(not vim.bo[buffer].modified and comments.capture(buffer)[1].source.body == "Newer unsaved question?" and not owner.saving,
-    "provider failure lost the saved question or blocked retry")
-  assert(not buffer_support.text(buffer):find("Resolving model…", 1, true), "provider failure retained a generating placeholder")
-  assert(buffer_support.text(buffer):find("No answer · failed: Provider unavailable · <C-s> to regenerate", 1, true),
-    "provider failure left the question without an explicit failed state")
-  vim.cmd("write")
-  eq(pending[5].method, "session.active.plan.question.answer", { fail_reason = "retry did not resubmit the unanswered question" })
-  pending[5].callback(response("Newer unsaved question?", "The interface establishes the ownership boundary."))
-  pending[4].progress({ question_id = question_id, model = "obsolete-model", effort = "low" })
-  assert(not buffer_support.text(buffer):find("obsolete-model", 1, true), "retired request progress replaced the completed answer")
-  assert(not vim.bo[buffer].modified and buffer_support.text(buffer):find("ownership boundary.", 1, true), "retry did not retain the answer")
-  owner.action("toggle_visibility", function(_, failure) assert(not failure, failure) end)
-  local refreshed = vim.deepcopy(opened)
-  refreshed.patch = {}
-  refreshed.annotation = response("Newer unsaved question?", "unused").annotation
-  refreshed.annotation[1].reply = nil
-  pending[6].callback(refreshed)
-  assert(buffer_support.text(buffer):find("ownership boundary.", 1, true), "source refresh discarded the retained answer")
-  local answer_row = buffer_support.find_row(buffer, "ownership boundary.")
-  if answer_row then
-    vim.api.nvim_win_set_cursor(0, { answer_row, 0 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
-    owner.sync_editability()
-    assert(not vim.bo[buffer].modifiable, "view adapter made the focused answer editable")
-  end
-  owner.action("question", function() end)
-  finish_input({ "Which getter should I use?" })
-  local captured = comments.capture(buffer)
-  assert(#captured == 2 and captured[2].parent_id == question_id, "A on the answer did not create a linked follow-up")
-  local follow_up_id = captured[2].id
-  assert(follow_up_id ~= question_id, "follow-up reused the parent question identity")
-  vim.cmd("write")
-  assert(pending[7].method == "session.active.plan.question.answer" and saves[#saves].annotation[2].parent_id == question_id and pending[7].params.question_ids[1] == follow_up_id,
-    "question request omitted the follow-up identity")
-  local threaded = response("Newer unsaved question?", "The interface establishes the ownership boundary.")
-  threaded.annotation[2] = { id = follow_up_id, kind = "question", parent_id = question_id,
-    source = { start_line = 1, end_line = 1, body = "Which getter should I use?" },
-    reply = { question_body = "Which getter should I use?", body = "Use the state getter.", duration_ms = 1000 } }
-  pending[7].callback(threaded)
-  assert(not vim.bo[buffer].modified and buffer_support.text(buffer):find("Use the state getter.", 1, true), "follow-up answer was not retained")
-  assert(table.concat(frame_lines(buffer), "\n"):find("Thought for 1 second", 1, true), "one-second duration was not rendered correctly")
-  local follow_up_row = buffer_support.find_row(buffer, "Use the state getter.")
-  if follow_up_row then
-    vim.api.nvim_win_set_cursor(0, { follow_up_row, 0 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
-  end
-  owner.action("comment", function() end)
-  finish_input({ "Retain that getter." })
-  eq(comments.capture(buffer)[3].parent_id, follow_up_id, { fail_reason = "C on a follow-up answer lost the conversation" })
-  owner.close()
-  vim.api.nvim_buf_delete(buffer, { force = true })
-end
-
-T["question_whose_answer_did_not_survive_shows_interrupted"] = function()
-  local encode_delivery = dofile("nvim/lua/forge/tests/support/plan_delivery.lua")
-  local client = require("forge.client")
-  local pending = {}
-  client.host_get_generation = function() return 1 end
-  client.host_is_accepting = function() return true end
-  client.request = function(request_specification, callback)
-    if echo_markdown_preview(request_specification, callback) then return end
-    pending[#pending + 1] = { params = request_specification.params or {}, callback = encode_delivery(callback) }
-  end
-  local buffer = buffer_support.scratch(nil, { name = vim.fn.tempname() .. ".md" })
-  vim.api.nvim_win_set_buf(0, buffer)
-  local owner = require("forge.views.plan_review.document").attach({ session_id = "session", buffer = buffer,
-    window = vim.api.nvim_get_current_win(), plan = { id = "plan", review_digest = "canonical" },
-    notice = function() end }, function(_, failure) assert(not failure, failure) end)
-  -- The review reopens after an abrupt close: the saved question has no reply, and no answer job
-  -- runs in this editor.
-  pending[1].callback({ saved_source_digest = "saved", source_row = {
-    { id = "source", target = "source", text = "pub struct State;", source_line = 1,
-      block = "plan:source", position = { row = 0, column = 0 }, metadata = {} },
-  }, annotation = { { id = "1", kind = "question", source = { start_line = 1, end_line = 1, body = "Why own this state?" } } },
-  snapshot = { document = owner.document, revision = 0, block = {
-    { id = "plan:source", text = { "pub struct State;" }, metadata = { target = {}, editable_region = {}, decoration = {} } },
-  } } })
-  expand_saved_threads(owner, buffer)
-  assert(buffer_support.text(buffer):find("No answer · interrupted · <C-s> to regenerate", 1, true),
-    "a question whose answer did not survive showed no state: " .. buffer_support.text(buffer))
-  owner.close()
-  vim.api.nvim_buf_delete(buffer, { force = true })
 end
 
 -- A comment on a row with no source identity is refused, and the refusal changes nothing: the
@@ -710,10 +518,10 @@ end
 T["every card row opens a follow-up at the footer"] = function()
   local comments = require("forge.draft_comments")
   local owner, buffer = open_saving_review({
-    { id = "1", kind = "question", source = { start_line = 1, end_line = 1, body = "Why this row?" },
-      reply = { question_body = "Why this row?", body = "This is the answer.", duration_ms = 1000 } },
+    { id = "1", source = { start_line = 1, end_line = 1, body = "Why this row?" } },
   })
   local parent = vim.api.nvim_get_current_win()
+  comments.update(buffer, { { id = "1", replies = { { heading = "Answer", body_lines = { "This is the answer." } } } } })
   local range = owner.comment_state.range_list[1]
   local lines = buffer_support.lines(buffer)
   local width = vim.fn.strdisplaywidth(frame_lines(buffer)[1]) - 4
@@ -752,49 +560,8 @@ T["every card row opens a follow-up at the footer"] = function()
   local position = vim.fn.screenpos(parent, thread_footer + 1, 1)
   assert(position.row > 0, "the expanded answer pushed the popup anchor off screen")
   eq(vim.api.nvim_win_get_position(window), { position.row + 1, position.col + 1 })
-  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Another follow-up" })
-  vim.cmd("write")
+  finish_input({ "Another follow-up" }, "<C-s>")
   eq(comments.capture(buffer)[3].parent_id, "1")
-end
-
--- Every question-and-answer block draws in the same collapsed box after a save, including the
--- block whose follow-up comment was just saved. The save collapsed that block but placed the
--- cursor on the collapsed block's first row, so the editor's next CursorMoved focused it again
--- and redrew it as the plain editor while the other block kept its box.
-T["saved_follow_up_draws_its_block_like_the_others"] = function()
-  local owner, buffer = open_saving_review({
-    { id = "1", kind = "question", source = { start_line = 1, end_line = 1, body = "Why prorate?" },
-      reply = { question_body = "Why prorate?", body = "Prorating keeps charged amounts.", duration_ms = 8000 } },
-    { id = "2", kind = "question", source = { start_line = 3, end_line = 3, body = "Why sum duplicates?" },
-      reply = { question_body = "Why sum duplicates?", body = "Summing bounds returned units.", duration_ms = 8000 } },
-  }, { "Source row 1", "Source row 2", "Source row 3" })
-  ---@return string[] block_headings the first row of each question block, in document order
-  local function block_headings()
-    local headings = {}
-    for _, line in ipairs(frame_lines(buffer)) do
-      if line:find("Plan question", 1, true) then headings[#headings + 1] = line end
-    end
-    return headings
-  end
-  local function boxed(heading) return heading:find("╭─ ▾ Plan question", 1, true) ~= nil end
-  for index, heading in ipairs(block_headings()) do
-    assert(boxed(heading), ("question block %d opened without its box: %s"):format(index, heading))
-  end
-  for _, answer in ipairs({ "Prorating keeps charged amounts.", "Summing bounds returned units." }) do
-    vim.api.nvim_win_set_cursor(0, { buffer_support.find_row(buffer, answer), 0 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
-    assert(owner.action("comment", function() end), "the follow-up comment was refused")
-    finish_input({ "Follow up on: " .. answer }, "<C-s>")
-    -- The editor reports the cursor the save placed; a block it rests on may not reopen.
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
-    local headings = block_headings()
-    eq(#headings, 2, { fail_reason = "a question block disappeared after the save" })
-    eq(vim.tbl_map(boxed, headings), { true, true },
-      { fail_reason = "the blocks drew in different styles after saving a follow-up to " .. answer
-        .. ":\n" .. table.concat(headings, "\n") })
-    assert(vim.iter(owner.comment_state.range_list):all(function(range) return range.compact end),
-      "a saved block kept its editor decorations")
-  end
 end
 
 T["inline flows clip to the viewport and preserve their Markdown source"] = function()

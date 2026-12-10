@@ -1,4 +1,4 @@
-use forge_buffer::{patch::BufferSnapshot, width::WidthProfile};
+use forge_buffer::{identity::BlockId, patch::BufferSnapshot, width::WidthProfile};
 use serde::{Deserialize, Serialize};
 
 use super::{MessageSender, Request, Response, Result, RuntimeMethod, SessionControllerRegistry};
@@ -10,6 +10,14 @@ use crate::storage::{HistoryReader, SavedTranscriptTarget};
 struct TranscriptRequest {
     #[serde(default)]
     width: WidthProfile,
+    focus: Option<TranscriptFocus>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TranscriptFocus {
+    exchange_id: String,
+    stream_id: String,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +34,8 @@ struct TranscriptResponse {
     session: crate::session::HarnessSession,
     show_transcript_guides: bool,
     target: Vec<SavedTranscriptTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus_block: Option<BlockId>,
 }
 
 /// Read a committed transcript or one of its detail targets without acquiring a session owner.
@@ -61,8 +71,10 @@ pub(super) async fn respond(
             match RuntimeMethod::decode(&request.method)? {
                 RuntimeMethod::SessionTranscriptGet => {
                     let params: TranscriptRequest = serde_json::from_value(request.params)?;
-                    let (snapshot, target) =
-                        store.saved_transcript(&session_id, &params.width, show_token_usage)?;
+                    let focus = params.focus.as_ref()
+                        .map(|focus| (focus.exchange_id.as_str(), focus.stream_id.as_str()));
+                    let (snapshot, target, focus_block) =
+                        store.saved_transcript(&session_id, &params.width, show_token_usage, focus)?;
                     Ok(Response::success(
                         request.id,
                         TranscriptResponse {
@@ -73,6 +85,7 @@ pub(super) async fn respond(
                                 .show_transcript_guides
                                 .unwrap_or(true),
                             target,
+                            focus_block,
                         },
                     )?)
                 }

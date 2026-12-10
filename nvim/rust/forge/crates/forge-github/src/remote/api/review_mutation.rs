@@ -4,10 +4,17 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{ApiRequest, GithubClient, remote_result, request_not_sent};
-use crate::remote::{RemoteFailure, RemoteFailureKind};
+use crate::remote::{GithubRemote, RemoteFailure, RemoteFailureKind};
 use crate::review_mutation::{
-    GithubReviewWriteRemote, ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest,
+    GithubReviewWriteRemote, PendingReviewMember, ReviewMutation, ReviewMutationOutcome,
+    ReviewMutationRequest, ReviewSubmissionComment, ReviewSubmissionReply,
 };
+
+struct ReviewReplyTarget<'capture> {
+    thread: String,
+    root_comment_id: u64,
+    body: &'capture str,
+}
 
 impl GithubReviewWriteRemote for GithubClient {
     fn plan_review_write(
@@ -254,6 +261,7 @@ impl GithubClient {
         if let ReviewMutation::ReviewSubmit {
             pending_comment: Some(captured),
             comment,
+            reply,
             pending_review_id,
             ..
         } = &request.mutation
@@ -274,24 +282,206 @@ impl GithubClient {
                     "submitted review membership or text differs from capture",
                 ));
             }
-            if pending_review_id.is_none()
-                && (observed.len() != comment.len()
-                    || observed.iter().zip(comment).any(|(observed, captured)| {
-                        observed.body != captured.body
-                            || observed.path != captured.path
-                            || observed.line != Some(captured.line)
-                            || observed.side.as_deref()
-                                != Some(match captured.side {
-                                    crate::review_mutation::DiffSide::Left => "LEFT",
-                                    crate::review_mutation::DiffSide::Right => "RIGHT",
-                                })
-                            || observed.position.is_some()
-                    }))
-            {
-                return Err(invalid("submitted review comments differ from capture"));
+            if pending_review_id.is_none() {
+                let targets = self.review_reply_targets(request, reply, false).await?;
+                validate_review_members(&observed, comment, &targets)?;
             }
         }
         Ok(())
+    }
+
+    /// Resolve captured comments to the exact existing threads before writing the pending review.
+    async fn review_reply_targets<'capture>(
+        &self,
+        request: &ReviewMutationRequest,
+        replies: &'capture [ReviewSubmissionReply],
+        writing: bool,
+    ) -> Result<Vec<ReviewReplyTarget<'capture>>, RemoteFailure> {
+        use crate::review_api::{GithubReviewRemote, ReviewReadRequest, ReviewSection};
+
+        if replies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repository = &request.resource.repository;
+        let number = request.resource.number;
+        let prefix = format!("repos/{}", repository.repository_name());
+        let mut roots = Vec::with_capacity(replies.len());
+        for reply in replies {
+            let parent = remote_result(self.review_json_at(
+                request, format!("{prefix}/pulls/comments/{}", reply.parent_comment_id), "GET", None,
+            ).await)?;
+            if parent.get("id").and_then(Value::as_u64) != Some(reply.parent_comment_id)
+                || parent.get("pull_request_url").and_then(Value::as_str)
+                    .is_none_or(|url| !url.ends_with(&format!("/{prefix}/pulls/{number}")))
+            {
+                return Err(invalid("captured review reply belongs to a different pull request"));
+            }
+            roots.push(parent.get("in_reply_to_id").and_then(Value::as_u64).unwrap_or(reply.parent_comment_id));
+        }
+        let mut needed: std::collections::BTreeSet<_> = roots.iter().copied().collect();
+        let mut threads = std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cursor = None;
+        while !needed.is_empty() {
+            let page = self.read_review(ReviewReadRequest {
+                repository: repository.clone(), number, view: ReviewSection::Threads, cursor,
+            }).await?;
+            for thread in page.records {
+                let Some(root) = thread.pointer("/comments/nodes/0/databaseId").and_then(Value::as_u64) else { continue };
+                if needed.remove(&root) {
+                    if writing && thread.get("viewerCanReply").and_then(Value::as_bool) != Some(true) {
+                        return Err(invalid("GitHub no longer allows replies to a captured thread"));
+                    }
+                    let id = thread.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                        .ok_or_else(|| invalid("GitHub reply thread omitted its identity"))?;
+                    threads.insert(root, id.to_owned());
+                }
+            }
+            if needed.is_empty() {
+                break;
+            }
+            let next = page.next_cursor.ok_or_else(|| invalid("captured GitHub review thread is unavailable"))?;
+            if !seen.insert(next.clone()) {
+                return Err(invalid("GitHub review thread cursor did not advance"));
+            }
+            cursor = Some(next);
+        }
+        Ok(replies.iter().zip(roots).map(|(reply, root)| ReviewReplyTarget {
+            thread: threads[&root].clone(), root_comment_id: root, body: &reply.body,
+        }).collect())
+    }
+
+    /// Add existing-thread replies to a private pending review before publishing the captured batch.
+    async fn submit_review_with_replies(
+        &self,
+        request: &ReviewMutationRequest,
+        commit: &str,
+        summary: &str,
+        event: crate::review_mutation::ReviewEvent,
+        comments: &[ReviewSubmissionComment],
+        replies: &[ReviewSubmissionReply],
+    ) -> ReviewMutationOutcome {
+        use ReviewMutationOutcome::{Confirmed, OutcomeUnknown, Rejected};
+        let targets = match self.review_reply_targets(request, replies, true).await {
+            Ok(targets) => targets,
+            Err(failure) => return Rejected(failure),
+        };
+        let repository = &request.resource.repository;
+        let number = request.resource.number;
+        let review_path = format!("repos/{}/pulls/{number}/reviews", repository.repository_name());
+        let marker = review_capture_marker(request);
+        let pending = match self.matching_pending_review(request, &marker).await {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                let mut payload = json!({"commit_id": commit, "body": marker});
+                if !comments.is_empty() {
+                    payload["comments"] = json!(comments);
+                }
+                let result = self.review_json_at(request, review_path.clone(), "POST", Some(payload)).await;
+                let not_sent = result.as_ref().err().is_some_and(request_not_sent);
+                match remote_result(result) {
+                    Ok(pending) => pending,
+                    Err(failure) if not_sent => return Rejected(failure),
+                    Err(failure) => return OutcomeUnknown(failure),
+                }
+            }
+            Err(failure) => return Rejected(failure),
+        };
+        let (Some(id), Some(node)) = (
+            pending.get("id").and_then(Value::as_u64).filter(|id| *id > 0),
+            pending.get("node_id").and_then(Value::as_str).filter(|node| !node.is_empty()),
+        ) else {
+            return OutcomeUnknown(invalid("pending review creation omitted its identity"));
+        };
+        let submitted = async {
+            validate_pending_review(&pending, request, id, node, commit, &marker)?;
+            let members = self.pending_members_at(repository, number, id).await?;
+            let existing = members.len().checked_sub(comments.len()).filter(|count| *count <= targets.len())
+                .ok_or_else(|| invalid("pending GitHub review membership differs from the captured prefix"))?;
+            validate_review_members(&members, comments, &targets[..existing])?;
+            for (index, target) in targets.iter().enumerate().skip(existing) {
+                let value = remote_result(self.review_json_at(request, "graphql".into(), "POST", Some(json!({
+                    "query": "mutation($input:AddPullRequestReviewThreadReplyInput!){addPullRequestReviewThreadReply(input:$input){comment{databaseId body viewerDidAuthor pullRequestReview{id} replyTo{databaseId}}}}",
+                    "variables": {"input": {
+                        "pullRequestReviewId": node, "pullRequestReviewThreadId": target.thread, "body": target.body,
+                        "clientMutationId": format!("{}:{index}", request.operation_id),
+                    }},
+                }))).await)?;
+                let confirmed = value.pointer("/data/addPullRequestReviewThreadReply/comment")
+                    .ok_or_else(|| invalid("GitHub did not confirm the pending review reply"))?;
+                if confirmed.get("body").and_then(Value::as_str) != Some(target.body)
+                    || confirmed.pointer("/pullRequestReview/id").and_then(Value::as_str) != Some(node)
+                    || confirmed.pointer("/replyTo/databaseId").and_then(Value::as_u64) != Some(target.root_comment_id)
+                    || confirmed.get("viewerDidAuthor").and_then(Value::as_bool) != Some(true)
+                {
+                    return Err(invalid("GitHub pending reply differs from the captured reply"));
+                }
+            }
+            let observed = remote_result(self.review_json_at(
+                request, format!("{review_path}/{id}"), "GET", None,
+            ).await)?;
+            validate_pending_review(&observed, request, id, node, commit, &marker)?;
+            let members = self.pending_members_at(repository, number, id).await?;
+            validate_review_members(&members, comments, &targets)?;
+            self.validate_review_write_at(request.clone()).await?;
+            let actor = self.read_actor(repository.clone()).await?;
+            if actor.node_id != request.actor_node_id {
+                return Err(invalid("authenticated actor changed before publishing the pending review"));
+            }
+            let value = remote_result(self.review_json_at(
+                request, format!("{review_path}/{id}/events"), "POST", Some(json!({"body":summary,"event":event})),
+            ).await)?;
+            if value.get("id").and_then(Value::as_u64) != Some(id)
+                || value.get("commit_id").and_then(Value::as_str) != Some(commit)
+                || value.pointer("/user/node_id").and_then(Value::as_str) != Some(&request.actor_node_id)
+            {
+                return Err(invalid("submitted pending review differs from the captured review"));
+            }
+            let value = validate_confirmation(value, request)?;
+            let members = self.pending_members_at(repository, number, id).await?;
+            validate_review_members(&members, comments, &targets)?;
+            Ok(value)
+        }.await;
+        match submitted {
+            Ok(value) => Confirmed(value),
+            Err(mut failure) => {
+                failure.message = format!("GitHub review {id}: {}", failure.message);
+                OutcomeUnknown(failure)
+            }
+        }
+    }
+
+    /// Find an unfinished attempt of the same immutable capture without adopting someone else's draft.
+    async fn matching_pending_review(
+        &self,
+        request: &ReviewMutationRequest,
+        marker: &str,
+    ) -> Result<Option<Value>, RemoteFailure> {
+        use crate::review_api::{GithubReviewRemote, ReviewReadRequest, ReviewSection};
+
+        let mut cursor = None;
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let page = self.read_review(ReviewReadRequest {
+                repository: request.resource.repository.clone(), number: request.resource.number,
+                view: ReviewSection::Reviews, cursor,
+            }).await?;
+            for review in page.records {
+                if review.get("state").and_then(Value::as_str) == Some("PENDING")
+                    && review.pointer("/user/node_id").and_then(Value::as_str) == Some(&request.actor_node_id)
+                {
+                    if review.get("body").and_then(Value::as_str) != Some(marker) {
+                        return Err(invalid("GitHub already has a different pending review for this account"));
+                    }
+                    return Ok(Some(review));
+                }
+            }
+            let Some(next) = page.next_cursor else { return Ok(None) };
+            if !seen.insert(next.clone()) {
+                return Err(invalid("GitHub review cursor did not advance"));
+            }
+            cursor = Some(next);
+        }
     }
 
     async fn review_json_at(
@@ -557,6 +747,11 @@ impl GithubClient {
             PullRequestEdit, PullRequestMutation, PullRequestMutationOutcome, PullRequestTarget,
         };
         use crate::review_mutation::PullRequestAction;
+        if let ReviewMutation::ReviewSubmit { commit_id: Some(commit), body, event, comment, reply, .. } = &request.mutation
+            && !reply.is_empty()
+        {
+            return self.submit_review_with_replies(&request, commit, body, *event, comment, reply).await;
+        }
         let native_pr = match &request.mutation {
             ReviewMutation::PullRequestEdit {
                 node_id,
@@ -831,6 +1026,72 @@ impl GithubClient {
             Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
         }
     }
+}
+
+fn validate_pending_review(
+    review: &Value,
+    request: &ReviewMutationRequest,
+    id: u64,
+    node: &str,
+    commit: &str,
+    marker: &str,
+) -> Result<(), RemoteFailure> {
+    if review.get("state").and_then(Value::as_str) != Some("PENDING")
+        || review.get("id").and_then(Value::as_u64) != Some(id)
+        || review.get("node_id").and_then(Value::as_str) != Some(node)
+        || review.get("commit_id").and_then(Value::as_str) != Some(commit)
+        || review.get("body").and_then(Value::as_str) != Some(marker)
+        || review.pointer("/user/node_id").and_then(Value::as_str) != Some(&request.actor_node_id)
+    {
+        return Err(invalid("pending review identity, actor, or state differs from the captured review"));
+    }
+    Ok(())
+}
+
+fn review_capture_marker(request: &ReviewMutationRequest) -> String {
+    use sha2::{Digest, Sha256};
+    // A new explicit submit may resume the same private draft after the previous outcome was closed.
+    let capture = serde_json::to_vec(&(
+        &request.resource, &request.parent_node_id, &request.actor_node_id, &request.mutation,
+    )).expect("serialize the immutable GitHub review capture");
+    format!("<!-- Forge pending review {:x} -->", Sha256::digest(capture))
+}
+
+fn validate_review_members(
+    observed: &[PendingReviewMember],
+    comments: &[ReviewSubmissionComment],
+    replies: &[ReviewReplyTarget<'_>],
+) -> Result<(), RemoteFailure> {
+    use crate::review_mutation::DiffSide;
+    if observed.len() != comments.len() + replies.len() {
+        return Err(invalid("GitHub review membership differs from capture"));
+    }
+    let mut inline = observed.iter().filter(|item| item.in_reply_to.is_none());
+    for captured in comments {
+        let matched = inline.next().is_some_and(|item| {
+            item.body == captured.body && item.path == captured.path && item.line == Some(captured.line)
+                && item.side.as_deref() == Some(match captured.side {
+                    DiffSide::Left => "LEFT",
+                    DiffSide::Right => "RIGHT",
+                })
+        });
+        if !matched {
+            return Err(invalid("GitHub review inline comments differ from capture"));
+        }
+    }
+    if inline.next().is_some() {
+        return Err(invalid("GitHub review has an uncaptured inline comment"));
+    }
+    let mut actual: Vec<_> = observed.iter().filter_map(|item| {
+        item.in_reply_to.map(|parent| (parent, item.body.as_str()))
+    }).collect();
+    let mut expected: Vec<_> = replies.iter().map(|item| (item.root_comment_id, item.body)).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    if actual != expected {
+        return Err(invalid("GitHub review replies differ from capture"));
+    }
+    Ok(())
 }
 
 fn validate_confirmation(
@@ -1108,5 +1369,86 @@ fn invalid(message: impl Into<String>) -> RemoteFailure {
     RemoteFailure {
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review_mutation::DiffSide;
+
+    #[test]
+    fn pending_review_marker_binds_the_immutable_capture_across_explicit_attempts() {
+        let mut request = ReviewMutationRequest {
+            parent_node_id: Some("pr".into()),
+            resource: crate::recovery::RecoveryResource {
+                repository: crate::model::GithubRepositoryId::new("github.com", "owner", "repo").unwrap(),
+                kind: crate::recovery::RecoveryResourceKind::PullRequest,
+                number: 7,
+            },
+            operation_id: "first-attempt".into(),
+            actor_node_id: "actor".into(),
+            edit_sequence: Some(1),
+            draft_target: Some("review:submission".into()),
+            mutation: ReviewMutation::ReviewSubmit {
+                body: "summary".into(),
+                event: crate::review_mutation::ReviewEvent::Comment,
+                pending_review_id: None,
+                commit_id: Some("a".repeat(40)),
+                pending_comment: Some(vec![]),
+                comment: vec![],
+                reply: vec![ReviewSubmissionReply { parent_comment_id: 17, body: "reply".into() }],
+            },
+        };
+        let marker = review_capture_marker(&request);
+        request.operation_id = "later-attempt".into();
+        request.edit_sequence = Some(5);
+        assert_eq!(review_capture_marker(&request), marker);
+        let ReviewMutation::ReviewSubmit { reply, .. } = &mut request.mutation else { unreachable!() };
+        reply[0].body = "edited reply".into();
+        assert_ne!(review_capture_marker(&request), marker);
+    }
+
+    #[test]
+    fn review_membership_checks_reply_parent_and_exact_body_before_submission() {
+        let comments = [ReviewSubmissionComment {
+            body: "finding".into(),
+            path: "file.rs".into(),
+            line: 6,
+            side: DiffSide::Right,
+            start_line: None,
+            start_side: None,
+        }];
+        let replies = [ReviewReplyTarget {
+            thread: "thread".into(),
+            root_comment_id: 17,
+            body: "exact reply",
+        }];
+        let inline = PendingReviewMember {
+            id: 21,
+            node_id: "inline".into(),
+            body: "finding".into(),
+            path: "file.rs".into(),
+            commit_id: "a".repeat(40),
+            position: None,
+            line: Some(6),
+            side: Some("RIGHT".into()),
+            in_reply_to: None,
+        };
+        let reply = PendingReviewMember {
+            id: 22,
+            node_id: "reply".into(),
+            body: "exact reply".into(),
+            in_reply_to: Some(17),
+            ..inline.clone()
+        };
+        let mut observed = [inline, reply];
+        assert!(validate_review_members(&observed, &comments, &replies).is_ok());
+        assert!(validate_review_members(&observed[..1], &comments, &replies).is_err());
+        observed[1].in_reply_to = Some(18);
+        assert!(validate_review_members(&observed, &comments, &replies).is_err());
+        observed[1].in_reply_to = Some(17);
+        observed[1].body = "other reply".into();
+        assert!(validate_review_members(&observed, &comments, &replies).is_err());
     }
 }

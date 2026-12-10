@@ -17,11 +17,11 @@ use serde_json::{Value, json};
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Identify the new conversation or the saved review chain that owns the fork.
-#[derive(Clone, Copy)]
-pub enum ForkTarget {
+/// Identify the conversation or inline discussion that owns the fork.
+pub(crate) enum ForkTarget {
     Conversation,
-    PlanReviewAnswer(Uuid),
+    /// Start a read-only fork with a reserved source anchor and opening input.
+    InlineDiscussion { id: Uuid, reservation: crate::storage::thread::Reservation },
 }
 
 /// Represents a durable child session plus the provider work that materializes its native fork.
@@ -152,31 +152,35 @@ impl HarnessBroker {
             "source session uses a different configured provider"
         );
         let selected_turn = Self::selected_fork_turn(params)?;
-        let (purpose, target_id) = match target {
-            ForkTarget::Conversation => (SessionPurpose::Conversation, Uuid::new_v4()),
-            ForkTarget::PlanReviewAnswer(id) => {
-                anyhow::ensure!(
-                    store.load_session(&id.to_string())?.is_none(),
-                    "review answer session already exists"
-                );
-                (SessionPurpose::PlanReviewAnswer, id)
-            }
+        let (purpose, target_id, creation) = match target {
+            ForkTarget::Conversation => (
+                SessionPurpose::Conversation,
+                Uuid::new_v4(),
+                if params.get("aside").and_then(Value::as_bool) == Some(true) {
+                    ForkCreation::Aside
+                } else {
+                    ForkCreation::Fork
+                },
+            ),
+            ForkTarget::InlineDiscussion { id, reservation } => (
+                SessionPurpose::InlineDiscussion, id,
+                ForkCreation::InlineDiscussion {
+                    reservation,
+                    stops_at_compaction: capability.conversation_rewind_stops_at_compaction,
+                },
+            ),
         };
         let names = store.event_fork_names(&source.workspace)?;
         let mut child = source.clone();
         child.id = target_id.to_string();
         child.primary_agent_id = HarnessSession::primary_agent_id(&child.id);
         child.purpose = purpose;
-        let creation = match purpose {
-            SessionPurpose::Conversation
-                if params.get("aside").and_then(Value::as_bool) == Some(true) =>
-            {
-                ForkCreation::Aside
-            }
-            SessionPurpose::Conversation => ForkCreation::Fork,
-            SessionPurpose::PlanReviewAnswer => ForkCreation::PlanViewThread,
-        };
         child.name = resolve_fork_name(params, &source.name, &names);
+        if purpose == SessionPurpose::InlineDiscussion {
+            child.access.write_access = crate::session::WriteScope::Off;
+            child.access.writable_directory.clear();
+            capability.validate_access(&child.access).context("provider cannot enforce read-only discussion access")?;
+        }
         child.access = capability.resolve_access(child.access);
         child.active_task = None;
         child.context_usage = None;

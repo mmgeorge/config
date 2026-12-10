@@ -75,6 +75,9 @@ impl SqliteStore {
                                 == Some((&scope, AcceptedInputDelivery::Steering)),
                         "steering claim lost its prepared attempt before commit"
                     );
+                    pending_messages::admit_view_input(
+                        transaction, &message.recipient_session_id, &message.id,
+                    )?;
                     transaction.ensure_pending(message)
                 },
             )

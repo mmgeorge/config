@@ -19,9 +19,9 @@ pub(in crate::storage::event_store) enum SessionParent {
     Conversation,
     Aside(String),
     Background,
-    PlanViewThread(String),
     Subagent(String),
     Fork(String),
+    InlineDiscussion(String),
 }
 
 /// Resolve the inherited runtime context separately from the session's creation type.
@@ -82,9 +82,9 @@ enum SessionType {
     Conversation,
     Aside,
     Background,
-    PlanViewThread,
     Subagent,
     Fork,
+    InlineDiscussion,
 }
 
 /// Update a derived name and return the row's current name for the resident owner.
@@ -139,9 +139,9 @@ impl SessionParent {
             (SessionType::Conversation, None) => Ok(Self::Conversation),
             (SessionType::Background, None) => Ok(Self::Background),
             (SessionType::Aside, Some(parent)) => Ok(Self::Aside(parent)),
-            (SessionType::PlanViewThread, Some(parent)) => Ok(Self::PlanViewThread(parent)),
             (SessionType::Subagent, Some(parent)) => Ok(Self::Subagent(parent)),
             (SessionType::Fork, Some(parent)) => Ok(Self::Fork(parent)),
+            (SessionType::InlineDiscussion, Some(parent)) => Ok(Self::InlineDiscussion(parent)),
             _ => Err(rusqlite::Error::FromSqlConversionFailure(
                 parent_column,
                 rusqlite::types::Type::Text,
@@ -160,9 +160,9 @@ impl SessionParent {
             Self::Conversation => (SessionType::Conversation, None),
             Self::Aside(parent) => (SessionType::Aside, Some(parent.as_str())),
             Self::Background => (SessionType::Background, None),
-            Self::PlanViewThread(parent) => (SessionType::PlanViewThread, Some(parent.as_str())),
             Self::Subagent(parent) => (SessionType::Subagent, Some(parent.as_str())),
             Self::Fork(parent) => (SessionType::Fork, Some(parent.as_str())),
+            Self::InlineDiscussion(parent) => (SessionType::InlineDiscussion, Some(parent.as_str())),
         };
         (kind.storage_code(), parent)
     }
@@ -170,7 +170,8 @@ impl SessionParent {
     /// Get the immediate history source for a creation type that inherits a timeline.
     pub(super) fn history_source(&self) -> Option<&str> {
         match self {
-            Self::Aside(parent) | Self::PlanViewThread(parent) | Self::Fork(parent) => Some(parent),
+            Self::Aside(parent) | Self::Fork(parent)
+            | Self::InlineDiscussion(parent) => Some(parent),
             Self::Conversation | Self::Background | Self::Subagent(_) => None,
         }
     }
@@ -319,7 +320,7 @@ pub(super) fn inherited_context(
                 current = parent;
             }
             SessionParent::Fork(parent) => current = parent,
-            SessionParent::PlanViewThread(parent) => {
+            SessionParent::InlineDiscussion(parent) => {
                 resolve_aside = false;
                 current = parent;
             }
@@ -346,7 +347,7 @@ pub(in crate::storage::event_store) fn subagent_root(
             SessionParent::Conversation
             | SessionParent::Aside(_)
             | SessionParent::Background
-            | SessionParent::PlanViewThread(_)
+            | SessionParent::InlineDiscussion(_)
             | SessionParent::Fork(_) => return Ok(current),
         }
     }
@@ -618,9 +619,9 @@ impl StoredState for SessionType {
             Self::Conversation => 0,
             Self::Aside => 1,
             Self::Background => 2,
-            Self::PlanViewThread => 3,
             Self::Subagent => 4,
             Self::Fork => 5,
+            Self::InlineDiscussion => 6,
         }
     }
 
@@ -629,9 +630,9 @@ impl StoredState for SessionType {
             0 => Ok(Self::Conversation),
             1 => Ok(Self::Aside),
             2 => Ok(Self::Background),
-            3 => Ok(Self::PlanViewThread),
             4 => Ok(Self::Subagent),
             5 => Ok(Self::Fork),
+            6 => Ok(Self::InlineDiscussion),
             _ => Err(UnknownStateCode::new("SessionType", code)),
         }
     }
@@ -692,7 +693,7 @@ pub(in crate::storage::event_store) mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v113.sql"))?;
+        connection.execute_batch(include_str!("../schema_v114.sql"))?;
         Ok(connection)
     }
 
@@ -721,7 +722,7 @@ pub(in crate::storage::event_store) mod tests {
         insert_session(
             &connection,
             "review",
-            SessionParent::PlanViewThread("fork".into()),
+            SessionParent::InlineDiscussion("fork".into()),
         )?;
         connection.execute(
             "UPDATE session SET name = 'renamed' WHERE id = 'workspace'",

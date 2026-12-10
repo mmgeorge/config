@@ -66,7 +66,8 @@ impl SqliteStore {
             let counts = super::super::plan::record::counts(&self.connection)?;
             let mut sessions = session::list(&self.connection, workspace.as_deref())?;
             sessions.retain(|row| matches!(&row.parent,
-                SessionParent::Conversation | SessionParent::Fork(_) | SessionParent::Aside(_)));
+                SessionParent::Conversation | SessionParent::Fork(_) | SessionParent::Aside(_)
+                    | SessionParent::InlineDiscussion(_)));
             sessions.sort_by_key(|row| std::cmp::Reverse(row.created_at_ms));
             let mut conversation_query = self.connection.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM exchange
@@ -75,10 +76,17 @@ impl SqliteStore {
             )?;
             sessions
                 .into_iter()
-                .filter_map(|row| match record::inherited_context(&self.connection, &row.id) {
-                    Ok(context) if context.background => None,
-                    Ok(_) => Some(Ok(row)),
-                    Err(error) => Some(Err(error)),
+                .filter_map(|row| {
+                    let include = match &row.parent {
+                        SessionParent::InlineDiscussion(_) => self.thread_has_opening(&row.id),
+                        _ => record::inherited_context(&self.connection, &row.id)
+                            .map(|context| !context.background),
+                    };
+                    match include {
+                        Ok(true) => Some(Ok(row)),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
                 })
                 .map(|row| {
                     let row = row?;
@@ -483,8 +491,13 @@ impl SqliteStore {
             !has_managed_work,
             "cannot fork while child agents are running; wait for them to finish or interrupt them"
         );
+        let default_boundary = match &creation {
+            ForkCreation::InlineDiscussion { stops_at_compaction, .. } =>
+                fork::Boundary::LatestCommitted { stops_at_compaction: *stops_at_compaction },
+            _ => fork::Boundary::Latest,
+        };
         let boundary = selected_turn.map_or(
-            fork::Boundary::Latest,
+            default_boundary,
             |(exchange_id, turn_id, stops_at_compaction)| fork::Boundary::Turn {
                 exchange_id,
                 turn_id,
@@ -493,12 +506,17 @@ impl SqliteStore {
         );
         let mut child = SessionRow::from_session(child, None);
         child.workspace_path = canonical_workspace(&child.workspace_path);
-        child.parent = match creation {
+        child.parent = match &creation {
             ForkCreation::Fork => SessionParent::Fork(source_id.to_owned()),
             ForkCreation::Aside => SessionParent::Aside(source_id.to_owned()),
-            ForkCreation::PlanViewThread => SessionParent::PlanViewThread(source_id.to_owned()),
+            ForkCreation::InlineDiscussion { .. } => SessionParent::InlineDiscussion(source_id.to_owned()),
         };
         let row = fork::admit(&transaction, source_id, child, boundary)?;
+        if let ForkCreation::InlineDiscussion { reservation, .. } = creation {
+            crate::storage::thread::reserve(
+                &transaction, &row.id, &reservation.scope, &reservation.anchor, &reservation.opening_input_id,
+            )?;
+        }
         if row.fork.as_ref().is_some_and(|fork| {
             matches!(&fork.state, Some(session::ForkState::Preparing { point })
                 if point.checkpoint_id.is_none())

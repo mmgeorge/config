@@ -101,6 +101,44 @@ T["a replaced source row restores the tracked cursor before painting"] = functio
   MiniTest.expect.equality(vim.api.nvim_win_get_cursor(window), cursor_at_paint)
 end
 
+T["a card and its composer use eighty percent of the narrowest split's text width"] = function()
+  local comments = require("forge.draft_comments")
+  local buf = buffer_support.scratch()
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, buf)
+  vim.cmd("vsplit")
+  local narrow = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_width(narrow, 30)
+  vim.wo[narrow].signcolumn = "yes:1"
+  local function expected()
+    local usable = math.huge
+    for _, split in ipairs(vim.fn.win_findbuf(buf)) do
+      usable = math.min(usable, vim.api.nvim_win_get_width(split) - vim.fn.getwininfo(split)[1].textoff)
+    end
+    return math.floor(usable * 4 / 5)
+  end
+  comments.attach(buf, window, { "Source" }, {
+    { id = "draft", heading = "Feedback", source_line = 1, end_source_line = 1, body = "Comment body" },
+  })
+  local function check_width()
+    local footer = assert(buffer_support.find_row(buf, "╰"))
+    local line = vim.api.nvim_buf_get_lines(buf, footer - 1, footer, false)[1]
+    MiniTest.expect.equality(vim.fn.strdisplaywidth(vim.trim(line)), expected())
+    vim.api.nvim_set_current_win(window)
+    vim.api.nvim_win_set_cursor(window, { 1, 0 })
+    local composer = assert(comments.input_target(buf))
+    local _, _, width = composer.placement()
+    MiniTest.expect.equality(width + 2, expected())
+  end
+  check_width()
+  vim.api.nvim_win_set_width(narrow, 24)
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  check_width()
+  vim.api.nvim_win_close(narrow, false)
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  check_width()
+end
+
 T["a deferred file keeps its comment at its canonical line"] = function()
   local comments = require("forge.draft_comments")
   local buffer = buffer_support.scratch()

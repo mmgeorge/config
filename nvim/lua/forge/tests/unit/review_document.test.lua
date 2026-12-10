@@ -1595,6 +1595,87 @@ local function open_walkthrough_review(routes, walkthrough)
   return fixture
 end
 
+T["PR Overview and Review share local discussions and only Review binds C"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.text"), "attach", function() end)
+  local walkthrough = { stale = false, step = {
+    { path = "src/worker.rs", symbol = "Worker::run", title = "Ownership", comment = "The worker owns the queue.",
+      side = "after", anchor = 3, first = 3, last = 5, scope = "file:00000000000000aa" },
+  } }
+  local reveal
+  local fixture = open_walkthrough_review({
+    ["github.review.document.walkthrough.reveal"] = function(_, reply) reveal = reply end,
+    ["github.review.document.batch.begin"] = function(_, reply) reply({ mode = "batched" }) end,
+    ["github.actor.get"] = function(_, reply) reply({}) end,
+  }, walkthrough)
+  local state = fixture.state
+  local buf = state.replica.buffer
+  local session = require("forge.session")
+  session.harness.session = { id = "pr-origin", provider = "mock", model = "mock-model" }
+  session.harness_by_id["pr-origin"] = session.harness
+  session.activate_session("pr-origin", "Mock")
+  state.repository = { hostname = "github.com", owner = "Owner", name = "Project" }
+  state.comparison = { base_commit = "base", head_commit = "head" }
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  state.discussion_projection()
+  eq(requests[1].spec.params, { kind = "pull_request", host = "github.com", repository = "owner/project",
+    number = 9, base = "base", head = "head" })
+  requests[1].callback({})
+  wait_until(function() return not state.rendering end, "PR discussion scope did not settle")
+  eq(vim.fn.maparg("C", "n", false, true).buffer, nil)
+  keymap.invoke("z", { buffer = buf })
+  wait_until(function() return reveal end, "PR walkthrough did not request its source")
+  reveal(fixture.reveal(2, fixture.signature))
+  wait_until(function() return fixture.row("The worker owns the queue.") end, "PR walkthrough did not render")
+  local excerpt = "The worker owns the queue."
+  local row = assert(fixture.row(excerpt))
+  local column = assert(buffer.line(buf, row):find(excerpt, 1, true)) - 1
+  vim.api.nvim_win_set_cursor(state.window, { row, column })
+  keymap.feed("v" .. (#excerpt - 1) .. "l")
+  keymap.invoke("A", { buffer = buf, mode = "x" })
+  local composer = vim.api.nvim_get_current_buf()
+  eq(vim.wo.winhighlight:find("FloatBorder:", 1, true), nil)
+  eq(buffer.lines(composer), { "> The worker owns the queue.", "", "" })
+  vim.api.nvim_buf_set_lines(composer, 2, -1, false, { "Why is this owned here?" })
+  keymap.invoke("<C-s>", { buffer = composer })
+  local opening
+  wait_until(function()
+    opening = vim.iter(requests):find(function(request) return request.spec.method == "thread.open" end)
+    return opening
+  end, "PR did not open a local fork")
+  eq(opening.spec.session_id, "pr-origin")
+  eq(opening.spec.params.reservation.anchor.walkthrough.step, 1)
+  local fork = opening.spec.params.fork_session_id
+  opening.callback({ fork_session_id = fork })
+  requests[#requests].callback({ control_revision = 0 })
+  local delivery = requests[#requests]
+  eq(delivery.spec.session_id, fork)
+  eq(delivery.spec.params.action.message.authored.text, "> The worker owns the queue.\n\nWhy is this owned here?")
+  assert(delivery.spec.params.action.message.text:find("The worker owns the queue.", 1, true))
+  delivery.callback({})
+  eq(vim.api.nvim_get_current_buf(), buf)
+  eq(vim.api.nvim_buf_is_valid(composer), false)
+  eq(state.comment_by_region, {})
+
+  require("forge.review_document").begin_batched(state)
+  wait_until(function() return state.mode == "batched" and not state.rendering end, "PR review did not start")
+  eq(vim.fn.maparg("C", "n", false, true).buffer, 1)
+  vim.api.nvim_win_set_cursor(state.window, { assert(fixture.row("The worker owns the queue.")), 0 })
+  keymap.invoke("A", { buffer = buf })
+  local followup = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(followup, 0, -1, false, { "How does it release the queue?" })
+  local previous_count = #requests
+  keymap.invoke("<C-s>", { buffer = followup })
+  local resumed
+  wait_until(function()
+    resumed = vim.iter(vim.list_slice(requests, previous_count + 1))
+      :find(function(request) return request.spec.method == "thread.open" end)
+    return resumed
+  end, "PR Review did not resume the walkthrough discussion")
+  eq(resumed.spec.params.fork_session_id, fork)
+  eq(state.comment_by_region, {})
+end
+
 T["walkthrough keys reveal each step and move to its card"] = function()
   local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
   local warnings = notify.capture({ notifications = true })

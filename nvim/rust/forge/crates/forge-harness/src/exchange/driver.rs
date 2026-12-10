@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use forge_protocol::outbound::MessageSender;
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -1912,12 +1912,6 @@ fn forward_failed_update(
 
 /// Keep terminal result observation independent of who owns native work and committed output.
 enum ForegroundCompletion {
-    /// Commit the captured annotation even if its transport observer disconnects.
-    Review {
-        reply: oneshot::Sender<Result<DispatchResult>>,
-        scope: Arc<crate::plan::review_answer::ReviewAnswerScope>,
-        root: std::path::PathBuf,
-    },
     /// Notify a compatibility caller; its result publications retain their existing transport path.
     Caller(oneshot::Sender<Result<DispatchResult>>),
     /// Retain terminal events for owner-admitted work without requiring an external forwarder.
@@ -2527,42 +2521,6 @@ fn needs_forward(signal: &ForegroundSignal) -> bool {
     )
 }
 
-/// Publish a completed review answer only while its original source annotation remains current.
-fn retain_review_answer(
-    scope: &crate::plan::review_answer::ReviewAnswerScope,
-    root: &std::path::Path,
-    result: &DispatchResult,
-) -> Result<()> {
-    if result.response.error().is_some() {
-        return Ok(());
-    }
-    let id = result
-        .response
-        .result()
-        .and_then(|value| value.pointer("/exchange/id"))
-        .and_then(serde_json::Value::as_str)
-        .context("review answer has no completed exchange")?;
-    let exchange = crate::storage::HistoryReader::current(root)?
-        .load_exchange(id)?
-        .context("review answer exchange is missing")?;
-    anyhow::ensure!(
-        exchange.state() == crate::exchange::ExchangeState::Complete,
-        "review answer stopped before completion"
-    );
-    let answer = exchange
-        .turn
-        .iter()
-        .flat_map(|turn| turn.messages())
-        .filter(|message| {
-            message.kind() == crate::turn::MessageKind::Assistant
-                && message.delivery() == crate::turn::MessageDelivery::Final
-        })
-        .map(|message| message.text())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    scope.submit(answer)
-}
-
 /// Collect a stop's native work on a task, reporting a panic as unknown delivery.
 ///
 /// A panic inside collection proves nothing about what the provider received, so it reports
@@ -2629,21 +2587,12 @@ fn notify(
     session_id: &str,
     step: u64,
 ) {
-    let outcome = match &completion {
-        ForegroundCompletion::Review { scope, root, .. } => outcome.and_then(|result| {
-            retain_review_answer(scope, root, &result)?;
-            Ok(result)
-        }),
-        ForegroundCompletion::Caller(_)
-        | ForegroundCompletion::Retained { .. }
-        | ForegroundCompletion::Notified => outcome,
-    };
     let settled = outcome.is_ok();
     let response_succeeded = outcome
         .as_ref()
         .is_ok_and(|result| result.response.error().is_none());
     let observed = match completion {
-        ForegroundCompletion::Caller(reply) | ForegroundCompletion::Review { reply, .. } => {
+        ForegroundCompletion::Caller(reply) => {
             reply.send(outcome).is_ok()
         }
         ForegroundCompletion::Retained {

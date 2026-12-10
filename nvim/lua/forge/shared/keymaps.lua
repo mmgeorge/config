@@ -60,7 +60,7 @@ end
 ---@param group string
 ---@param specs ForgeStatusCommandSpec[]
 ---@param handlers table<string, function>
----@param options? {view?: string, keymaps?: table}
+---@param options? {view?: string, keymaps?: table, pass_key?: boolean}
 ---@return ForgeCommandBindings bindings
 function M.bind_commands(buf, group, specs, handlers, options)
   options = options or {}
@@ -84,7 +84,8 @@ function M.bind_commands(buf, group, specs, handlers, options)
     for _, key in ipairs(binding.keys) do
       for _, mode in ipairs(modes) do
         local prior = vim.api.nvim_buf_call(buf, function() return vim.fn.maparg(key, mode, false, true) end)
-        local mapping = { key = key, mode = mode, callback = handlers[spec.id], prior = prior,
+        local handle = handlers[spec.id]
+        local mapping = { key = key, mode = mode, callback = options.pass_key and function() handle(key) end or handle, prior = prior,
           command = spec.id, active = true, desc = spec.desc, nowait = mode == "n" and not M.is_prefix(key, normal_keys) }
         owner.mapping[#owner.mapping + 1] = mapping
         vim.keymap.set(mode, key, mapping.callback, { buffer = buf, silent = true,

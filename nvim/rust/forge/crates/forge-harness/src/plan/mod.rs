@@ -69,15 +69,12 @@ pub(crate) use review_cache::PlanReviewRevision;
 mod review_feedback;
 pub(crate) mod revision;
 pub(crate) use review_annotation::resolve_annotations;
-pub use review_annotation::{
-    ReviewAnnotation, ReviewAnnotationAnchor, ReviewAnnotationKind, ReviewQuestionReply,
-};
+pub use review_annotation::{ReviewAnnotation, ReviewAnnotationAnchor};
 pub(crate) use review_feedback::render as render_review_feedback;
 pub(crate) use review_feedback::{
     prepare_annotations as prepare_review_annotations, prepare_body as prepare_review_body,
 };
 pub(crate) mod execution;
-pub(crate) mod review_answer;
 pub(crate) mod review_document;
 mod review_projection;
 pub(crate) mod review_source;

@@ -157,7 +157,7 @@ mod tests {
         #[expect(clippy::disallowed_methods, reason = "load a disposable entity schema")]
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v113.sql"))?;
+        connection.execute_batch(include_str!("../schema_v114.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider,
                                   settings, deleted, created_at_ms, updated_at_ms)

@@ -179,10 +179,6 @@ impl CommentStore {
                 anchor.validate()?;
             }
             if let Some(parent) = draft.reply_to {
-                ensure!(
-                    self.mode == ReviewMode::Overview,
-                    "inline replies require PR overview mode"
-                );
                 let record = self.record(parent)?;
                 ensure!(
                     record.remote.is_some() && record.anchor.is_some() && !record.deleted,
@@ -248,10 +244,6 @@ impl CommentStore {
         ensure!(
             self.pending.is_empty(),
             "comment outcome requires reconciliation"
-        );
-        ensure!(
-            self.reply.is_empty(),
-            "inline reply drafts prevent batched review mode"
         );
         self.mode = mode;
         Ok(())
@@ -356,13 +348,9 @@ impl CommentStore {
         )
     }
 
-    /// Returns the parent's single reply draft. Batched review mode has no inline reply editor.
+    /// Return the parent's single local reply draft.
     pub fn reply_draft(&mut self, edits: &mut EditStore, parent: CommentId) -> Result<CommentId> {
         self.check_owner(edits)?;
-        ensure!(
-            self.mode == ReviewMode::Overview,
-            "inline replies require PR overview mode"
-        );
         let record = self.comment.get(&parent).context("unknown reply parent")?;
         ensure!(
             record.remote.is_some() && record.anchor.is_some() && !record.deleted,
@@ -440,9 +428,22 @@ impl CommentStore {
             "comment outcome requires reconciliation"
         );
         for record in self.comment.values_mut() {
-            if record.remote.is_none() && record.reply_to.is_none() && record.anchor.is_some() {
+            if record.remote.is_none() && record.anchor.is_some() {
                 record.deleted = true;
+                if let Some(parent) = record.reply_to.take() {
+                    self.reply.remove(&parent);
+                }
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_local_draft(&mut self, comment: CommentId) -> Result<()> {
+        let record = self.comment.get_mut(&comment).context("unknown review draft")?;
+        ensure!(record.remote.is_none(), "comment is not a local review draft");
+        record.deleted = true;
+        if let Some(parent) = record.reply_to.take() {
+            self.reply.remove(&parent);
         }
         Ok(())
     }

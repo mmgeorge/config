@@ -13,7 +13,7 @@ use forge_github::pull_request::{
     PullRequestEdit, PullRequestOutcome, PullRequestResult, PullRequestTarget,
 };
 use forge_github::review_mutation::{
-    DiffSide, ReviewEvent, ReviewMutation, ReviewSubmissionComment,
+    DiffSide, ReviewEvent, ReviewMutation, ReviewSubmissionComment, ReviewSubmissionReply,
 };
 use serde::{Deserialize, Serialize};
 
@@ -112,8 +112,23 @@ pub struct ReviewDocument {
 
 impl ReviewDocument {
     pub(crate) fn draft_payload(&self) -> Result<serde_json::Value> {
+        self.draft_payload_after_deletion(None)
+    }
+
+    pub(crate) fn draft_payload_after_deletion(
+        &self,
+        deleted: Option<crate::comments::CommentId>,
+    ) -> Result<serde_json::Value> {
         let comments: Vec<_> = self.comments.records().map(|(identity, record)| {
-            Ok(serde_json::json!({"identity":identity, "record":record, "field":self.comment_snapshot(identity)?, "target":self.comment_target.get(&identity)}))
+            let mut field = self.comment_snapshot(identity)?;
+            let mut encoded = serde_json::to_value(record)?;
+            if deleted == Some(identity) {
+                encoded["deleted"] = serde_json::json!(true);
+                encoded["reply_to"] = serde_json::Value::Null;
+                field.deleted = true;
+                field.reply_to = None;
+            }
+            Ok(serde_json::json!({"identity":identity, "record":encoded, "field":field, "target":self.comment_target.get(&identity)}))
         }).collect::<Result<_>>()?;
         Ok(
             serde_json::json!({"repo":self.target.repository.repository_name(), "number":self.target.number,
@@ -433,10 +448,11 @@ impl ReviewDocument {
         );
         let summary = self.summary_field()?;
         let mut comment = Vec::new();
+        let mut reply = Vec::new();
         let mut commit_id = None;
         let mut sequence = summary.sequence.0;
         for (identity, record) in self.comments.records() {
-            if record.deleted || record.remote.is_some() || record.reply_to.is_some() {
+            if record.deleted || record.remote.is_some() {
                 continue;
             }
             let Some(anchor) = &record.anchor else {
@@ -448,6 +464,16 @@ impl ReviewDocument {
                 "review draft comment body is empty"
             );
             sequence = sequence.max(body.sequence.0);
+            if let Some(parent) = record.reply_to {
+                let parent = self.comments.record(parent)?;
+                ensure!(!parent.deleted, "review reply parent is unavailable");
+                let remote = parent.remote.as_ref().context("review reply parent has no GitHub identity")?;
+                reply.push(ReviewSubmissionReply {
+                    parent_comment_id: remote.database_id,
+                    body: body.text.into(),
+                });
+                continue;
+            }
             if let Some(existing) = &commit_id {
                 ensure!(
                     existing == &anchor.revision,
@@ -472,6 +498,14 @@ impl ReviewDocument {
                 start_side: start_line.map(|_| side),
             });
         }
+        if !reply.is_empty() {
+            let comparison = self.comparison().context("review reply has no retained PR head")?;
+            ensure!(
+                commit_id.as_ref().is_none_or(|head| head == &comparison.head_commit),
+                "review drafts differ from the retained PR head"
+            );
+            commit_id = Some(comparison.head_commit.clone());
+        }
         ensure!(
             commit_id.is_some(),
             "review submission requires an inline draft at the retained PR head"
@@ -483,6 +517,7 @@ impl ReviewDocument {
             commit_id,
             pending_comment: Some(Vec::new()),
             comment,
+            reply,
         };
         self.saving = true;
         self.batched_operation = Some(operation_id);

@@ -443,7 +443,6 @@ impl CheckToolScope {
                             self.mode,
                             PromptMode::Plan
                                 | PromptMode::PlanDiscussion
-                                | PromptMode::PlanQuestion
                         ),
                     "this check operation is unavailable: plan Verify permits read-only checks, Resolve permits fixes, and check setup or active delegated agents exclude both"
                 );

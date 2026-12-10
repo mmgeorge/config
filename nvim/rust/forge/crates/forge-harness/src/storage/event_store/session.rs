@@ -192,10 +192,8 @@ impl SessionRow {
     pub(super) fn from_session(session: &HarnessSession, fork: Option<ForkLineage>) -> Self {
         let parent = if let Some(fork) = &fork {
             match session.purpose {
-                SessionPurpose::PlanReviewAnswer => {
-                    SessionParent::PlanViewThread(fork.parent_id.clone())
-                }
                 SessionPurpose::Conversation => SessionParent::Fork(fork.parent_id.clone()),
+                SessionPurpose::InlineDiscussion => SessionParent::InlineDiscussion(fork.parent_id.clone()),
             }
         } else if session.background {
             SessionParent::Background
@@ -226,7 +224,7 @@ impl SessionRow {
     ) -> HarnessSession {
         let managed_child = matches!(self.parent, SessionParent::Subagent(_));
         let purpose = match self.parent {
-            SessionParent::PlanViewThread(_) => SessionPurpose::PlanReviewAnswer,
+            SessionParent::InlineDiscussion(_) => SessionPurpose::InlineDiscussion,
             _ => SessionPurpose::Conversation,
         };
         let aside = inherited.aside;

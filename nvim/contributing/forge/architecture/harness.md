@@ -446,13 +446,15 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 ## Durable storage
 
-Version 113 stores history in `state/v113/state.sqlite3`. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
+Version 114 stores history in `state/v114/state.sqlite3`. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
 
 The resident session and exchange supply the previous state, addresses, and stream offsets for normal streaming, live projection, turn settlement, Stop, and ordinary close. The writer commits prepared keyed changes before the owner publishes them. Cold attach and detached settlement read owning rows. Saved display readers address local rows and their content ranges directly. A historical action that changes execution or history validates its authority through the owning workflow.
 
 The live execution-state packet uses the session owner's settings, artifact list, and agent summaries. Startup and explicit state reads refresh those records. Agent lifecycle updates refresh the summaries while retaining the original agent identities.
 
-Each session records its creation type. Conversation and Background start independently. Fork, Aside, and Plan-view threads name their immediate native source through their parent relationship. A `fork` row holds the selected turn while native preparation is unresolved and records native readiness after the copy. Aside origin resolution follows ordinary fork links to the first Aside, then reads its parent's current name. A Plan-view thread clears aside context. Background context follows inherited history across those links.
+Each session records its creation type. Conversation and Background start independently. Fork, Aside, and inline discussion sessions name their immediate native source through their parent relationship. A `fork` row holds the selected turn while native preparation is unresolved and records native readiness after the copy. Aside origin resolution follows ordinary fork links to the first Aside, then reads its parent's current name. An inline discussion clears aside context. Background context follows inherited history across those links.
+
+The inline discussion admission transaction reserves the fork and saves the source comparison, anchor, and opening input in `thread`. Native preparation starts from the latest usable committed checkpoint, so a subsequent running turn cannot move the discussion's starting point. A retry addresses the same reservation. The fork opens with read-only access and retains that restriction on resume and foreground dispatch. Confirmed discussion inputs remain in `pending_messages` until the same transaction admits their exchange or transfers them to the provider's steering claim. The session picker lists forks with a confirmed opening.
 
 A Subagent uses its immediate parent as its spawning session and opens its own timeline. Following only Subagent parent links finds the coordinating root, which can itself be a Fork or Aside. Retention keeps structural ancestors needed by surviving descendants.
 

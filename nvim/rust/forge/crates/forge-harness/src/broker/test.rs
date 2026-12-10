@@ -3752,7 +3752,7 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     broker.clock = Arc::new(FixedClock(10));
-    broker.session.purpose = crate::session::SessionPurpose::PlanReviewAnswer;
+    broker.session.purpose = crate::session::SessionPurpose::InlineDiscussion;
     broker.trace.configure(crate::trace::LogLevel::Info)?;
 
     let mut settled = completed_interaction("usage-owner", &broker.session.id, Vec::new());
@@ -3841,7 +3841,7 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let cache_records: Vec<_> = records
         .iter()
-        .filter(|record| record["event"] == "review.answer.model_usage")
+        .filter(|record| record["event"] == "discussion.model_usage")
         .collect();
     assert_eq!(cache_records.len(), 1, "replayed usage must not log twice");
     let inspected = crate::trace::inspection_record(cache_records[0]);

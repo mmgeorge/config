@@ -24,6 +24,29 @@ follow their own delivery order.
 
 The saved timeline reader opens local exchange summaries and display rows under one SQLite snapshot. Text lives on the record that owns it. The reader batches opening and response prefixes by identity and loads expanded body pages and artifacts on demand. Saved rows sort by display timestamp, then by row kind and stable row ID. Owning IDs place questions and approval notices under their tool and plan submissions before the response in their own turn.
 
+The inline discussion read uses the fork's opening input to bound its saved exchanges. Each completed exchange supplies its opening prompt and the response identified by `exchange_summary.response_stream_id`. The reader gets both bodies and their stream identities in one SQLite statement. The source lookup returns only discussion links, so opening a source view can defer message reads until a user expands a card.
+
+While the card is expanded, the editor samples the fork's resident status on
+status notifications and clock ticks. The shared status renderer uses the
+card's interior width. The editor matches the block to its exchange before
+redrawing and reloads saved history when the exchange settles. A detached
+exchange uses the same outcome projection as the saved timeline. Without a
+saved answer, an interrupted or cancelled exchange shows **Interrupted**.
+
+The host samples an unfinished exchange from its resident presentation. The
+same query includes that exchange's admitted prompt and shows progress until
+the saved summary owns the response. If settlement wins that race, the query
+returns the saved response in the same row.
+
+Enter or `.` on an inline message resolves its exchange and text stream to a
+timeline block in one saved snapshot. The editor reuses an open live timeline
+for the fork, synchronizing it if the block has yet to render. Otherwise it
+tries to resume the fork through the same session opening path as the session
+picker. A lease conflict opens or refreshes a saved timeline at the addressed
+block. If a later jump acquires the lease, the editor adds the composer in
+that tab. The fork retains its read-only workspace access and the editor's
+active session for source actions stays selected.
+
 The read-only Harness view uses the same indexed projection after a lease
 conflict. It renders the committed facts available at open, including the
 recorded state of an unfinished exchange. The buffer owns its cursor, fold

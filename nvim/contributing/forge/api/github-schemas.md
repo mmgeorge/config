@@ -1063,6 +1063,8 @@ pub enum ReviewMutation {
         pending_comment: Option<Vec<PendingReviewMember>>,
         #[serde(default)]
         comment: Vec<ReviewSubmissionComment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reply: Vec<ReviewSubmissionReply>,
     },
     ConversationEdit {
         comment_id: u64,
@@ -1119,6 +1121,17 @@ pub enum ReviewMutation {
 }
 ```
 
+## ReviewSubmissionReply
+
+```rust
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewSubmissionReply {
+    pub parent_comment_id: u64,
+    pub body: String,
+}
+```
+
 ## RecoveryResolution
 
 Source: [review_mutation.rs](../../../rust/forge/crates/forge-github/src/review_mutation.rs).
@@ -1149,6 +1162,8 @@ pub struct PendingReviewMember {
     pub position: Option<u32>,
     pub line: Option<u32>,
     pub side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<u64>,
 }
 ```
 

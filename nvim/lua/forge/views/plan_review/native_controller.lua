@@ -197,6 +197,7 @@ end
 
 local function action(review, name)
   if name == "open" or name == "jump_entity" then
+    if require("forge.shared.inline_thread").jump(review.win) then return end
     local destination = require("forge.draft_comments").link_at_cursor(review.win)
     if destination then
       require("forge.views.harness.source_actions").open_link(review.workspace or vim.fn.getcwd(), destination)
@@ -212,7 +213,7 @@ local function action(review, name)
   if name == "rename_entity" and (review.plan.historical_revision or review.plan.state ~= "awaiting_review") then
     notice("Only plans awaiting review can be renamed") return
   end
-  if review.plan.historical_revision and (name == "comment" or name == "question" or name == "delete") then return end
+  if review.plan.historical_revision and (name == "comment" or name == "delete") then return end
   local opening_cursor = vim.api.nvim_win_get_cursor(review.win)
   local function receive(result, failure, captured)
     if (name == "rename_entity" or name == "jump_entity" or name == "open" or name:find("jump_symbol:", 1, true) == 1 or name == "references" or name:find("reveal_reference:", 1, true) == 1) and (not review.owner.is_current(captured)

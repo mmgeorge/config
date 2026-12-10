@@ -1555,8 +1555,6 @@ mod tests {
         let annotation = ReviewAnnotation {
             attachments: Vec::new(),
             parent_id: None,
-            kind: Default::default(),
-            reply: None,
             anchor: None,
             id: "note".into(),
             source: PlanAnnotationInput {

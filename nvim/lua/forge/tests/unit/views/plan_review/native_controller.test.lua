@@ -149,6 +149,7 @@ T["controller"] = function()
     local params = request_specification.params or {}
 
     callback = encode_delivery(callback)
+    if method == "thread.list" then callback({}) return end
     eq(session_id, "plan-session")
     if method == "session.active.plan.freshness" then callback({ paths = {} }) return end
     if method == "session.active.plan.accept" or method == "session.active.plan.changes.request" then
@@ -389,6 +390,7 @@ T["submission_close"] = function()
     local params = request_specification.params or {}
 
     callback = encode_delivery(callback)
+    if method == "thread.list" then callback({}) return end
     if method == "session.active.plan.freshness" then callback({ paths = {} }) return end
     pending[#pending + 1] = { method = method, params = params, callback = callback }
   end
@@ -495,6 +497,106 @@ local function question_review(use_harness_controller, freshness)
   scene.comments = require("forge.draft_comments")
   focus_source(scene)
   return scene
+end
+
+T["Plan Ask sends to a fork and excludes its prompts from plan annotations"] = function()
+  local scene = question_review()
+  local review = scene.review
+  keymap.invoke("A", { buffer = review.buf })
+  local composer = vim.api.nvim_get_current_buf()
+  eq(vim.wo.winhighlight:find("FloatBorder:", 1, true), nil)
+  local text = "Who owns this behavior?"
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { text })
+  keymap.invoke("<C-s>", { buffer = composer })
+  wait_until(function() return scene.host.discussion_submission end, "Plan discussion did not submit")
+  local opening = scene.host.discussion_opening
+  local submission = scene.host.discussion_submission
+  eq(opening.session_id, "plan-session")
+  eq(opening.params.reservation.scope, { kind = "plan_review", plan = "plan", revision = "saved:1" })
+  eq(submission.session_id, opening.params.fork_session_id)
+  eq(submission.params.action.message.authored.text, text)
+  assert(submission.params.action.message.text:find("requested_change", 1, true))
+  eq(scene.comments.capture(review.buf), {})
+  eq(vim.api.nvim_get_current_buf(), review.buf)
+  eq(vim.api.nvim_buf_is_valid(composer), false)
+end
+
+T["Plan feedback captures a saved walkthrough discussion through the selected answer"] = function()
+  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "pub fn requested_change();", "Walkthrough" },
+    block_id = { "plan:source:1", "plan:walkthrough:1" },
+    walkthrough = { [2] = { heading = "1/1 Ownership", body = "This path owns the resource." } },
+    discussion_links = { { fork_session_id = "fork", origin_session_id = "plan-session", opening_input_id = "first",
+      source_anchor = { kind = "plan_review", source_line = 2, walkthrough = { version = "saved:1", step = 1 } } } },
+    discussion_exchanges = {
+      { exchange_id = "1", prompt = "First question", response = "First answer", response_stream_id = "answer", steers = {
+        { text = "Clarifying steer", after_response = false },
+        { text = "Later steer", after_response = true },
+      } },
+      { exchange_id = "2", prompt = "Later question", response = "Later answer" },
+    },
+  })
+  local review = host.open()
+  eq(buffer_support.find_row(review.buf, "First answer"), nil)
+  vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
+  keymap.invoke("<Tab>", { buffer = review.buf })
+  vim.api.nvim_win_set_cursor(review.win, { assert(buffer_support.find_row(review.buf, "First answer")), 0 })
+  local jumps = {}
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.views.harness.saved_navigation"), "open_message", function(address)
+    jumps[#jumps + 1] = address
+  end)
+  keymap.invoke("<CR>", { buffer = review.buf })
+  keymap.invoke(".", { buffer = review.buf })
+  local answer = { session_id = "fork", exchange_id = "1", stream_id = "answer" }
+  eq(jumps, { answer, answer })
+  keymap.invoke("C", { buffer = review.buf })
+  finish_input({ "Move this behavior to the resource owner." }, "<C-s>")
+  eq(#host.annotation, 1)
+  local annotation = host.annotation[1]
+  eq(annotation.parent_id, nil)
+  eq(annotation.source.start_line, 2)
+  eq(annotation.source.body, "Move this behavior to the resource owner.")
+  eq(annotation.source.thread_context, "Walkthrough\nThis path owns the resource.\n\nQuestion\nFirst question\n\n"
+    .. "Steer\nClarifying steer\n\nAnswer\nFirst answer")
+end
+
+T["Plan feedback keeps the composer open on a failed save and retries the same draft"] = function()
+  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "pub fn requested_change();" },
+    block_id = { "plan:source:1" },
+  })
+  local review = host.open()
+  local client = require("forge.client")
+  local request, first_id, reject = client.request
+  stub(client, "request", function(spec, callback, progress)
+    if spec.params and spec.params.operation == "plan_save_annotations" and not first_id then
+      first_id, reject = spec.params.annotation[1].id, callback
+      return
+    end
+    return request(spec, callback, progress)
+  end)
+  keymap.invoke("C", { buffer = review.buf })
+  local composer = vim.api.nvim_get_current_buf()
+  local text = "Move this behavior to the resource owner."
+  eq(vim.bo[composer].filetype, "ForgePlanCommentInput")
+  vim.cmd("stopinsert")
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { text })
+  keymap.invoke("<C-s>", { buffer = composer })
+  wait_until(function() return reject ~= nil end, "feedback save did not start")
+  eq(vim.api.nvim_get_current_buf(), composer)
+  eq(vim.bo[composer].modifiable, false)
+  reject(nil, "Fixture write failed")
+  eq(vim.api.nvim_get_current_buf(), composer)
+  eq(vim.bo[composer].modifiable, true)
+  eq(buffer_support.line(composer, 1), text)
+  eq(buffer_support.find_row(review.buf, text), nil)
+  keymap.invoke("<C-s>", { buffer = composer })
+  wait_until(function() return not vim.api.nvim_buf_is_valid(composer) end, "feedback composer did not close after save")
+  eq(vim.api.nvim_get_current_buf(), review.buf)
+  eq(#host.annotation, 1)
+  eq(host.annotation[1].id, first_id)
+  eq(host.annotation[1].source.body, text)
+  eq(type(buffer_support.find_row(review.buf, text)), "number")
 end
 
 -- Creates a question with `A` or a comment with `C` at the cursor, or over the visual selection,
@@ -605,16 +707,14 @@ T["winbar counts draft and saved change requests before help"] = function()
   assert(winbar():match("1 change requested.*%? help$"), winbar())
 
   focus_source(scene)
-  add_message(scene, "A", "Who owns this behavior?")
   add_message(scene, "C", "Add this follow-up change.")
   assert(winbar():match("2 changes requested.*%? help$"), winbar())
   save(scene)
-  scene.host.answer(1, "The caller owns it.")
   keymap.invoke("q", { buffer = scene.review.buf })
   scene.review = scene.host.open()
   assert(winbar():match("2 changes requested.*%? help$"), winbar())
 
-  assert(scene.comments.focus(scene.review.buf, scene.host.annotation[3].id))
+  assert(scene.comments.focus(scene.review.buf, scene.host.annotation[2].id))
   keymap.invoke("J", { buffer = scene.review.buf })
   assert(winbar():match("1 change requested.*%? help$"), winbar())
   assert(scene.comments.focus(scene.review.buf, scene.host.annotation[1].id))
@@ -681,97 +781,28 @@ T["review effort keys follow the plan session's jumplist"] = function()
   eq(vim.api.nvim_buf_get_changedtick(buf), tick)
 end
 
-T["review question prompt controls configure the Ask model"] = function()
-  local scene = question_review(true)
+T["discussion model controls update the read-only composer without changing the parent"] = function()
+  local scene = question_review()
   local state = require("forge.session").harness
-  state.session.provider, state.session.model = "mock", "mock-main"
-  state.session.effort, state.session.service_tier = "low", "fast"
-  state.capability = { model_selection = true, effort_selection = true, fast_mode = true }
-  state.model_provider = "mock"
-  state.model_list = {
-    { id = "mock-main", label = "Main model", reasoning = { "low", "medium", "high" }, default_reasoning = "low",
-      service_tiers = { "fast" } },
-    { id = "mock-ask", label = "Review model", reasoning = { "low", "high" }, default_reasoning = "low" },
-  }
-  local settings = {}
-  local client = require("forge.client")
-  local request = client.request
-  stub(client, "request", function(spec, callback, progress)
-    if spec.method == "provider.model.pin.list" then callback({}) return end
-    if spec.method == "session.active.configure" then
-      eq(spec.session_id, state.session.id)
-      settings[#settings + 1] = { params = spec.params, confirm = function() callback({ ask_model = spec.params.ask_model }) end }
-      return
-    end
-    return request(spec, callback, progress)
-  end)
-  local function check_header(window, title, model)
-    local config = vim.api.nvim_win_get_config(window)
-    local line = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, config.title))
-    local start, finish = "─ " .. title .. " ", " " .. model .. " ─"
-    eq(config.title_pos, "left")
-    eq(line:sub(1, #start), start)
-    eq(line:sub(-#finish), finish)
-    eq(vim.fn.strdisplaywidth(line), config.width)
-    eq(vim.wo[window].winbar, "")
-  end
-
-  keymap.invoke("C", { buffer = scene.review.buf })
-  local comment_window = vim.api.nvim_get_current_win()
-  check_header(comment_window, "Comment", "󱐌 Main model low")
-  buffer_support.set(0, { "Feedback draft" })
-  keymap.invoke("om")
-  eq(vim.bo.filetype, "ForgePicker")
-  keymap.invoke("q")
-  eq(vim.api.nvim_get_current_win(), comment_window)
-  eq(buffer_support.lines(0), { "Feedback draft" })
-  keymap.invoke("<C-c>")
-
-  focus_source(scene)
+  state.session.provider, state.session.model, state.session.effort = "mock", "parent-model", "low"
   keymap.invoke("A", { buffer = scene.review.buf })
-  local ask_window = vim.api.nvim_get_current_win()
-  check_header(ask_window, "Ask", "󱐌 Main model low")
-  keymap.invoke("<M-.>", { mode = "i" })
-  keymap.invoke("<M-.>", { mode = "i" })
-  eq(#settings, 1)
-  check_header(ask_window, "Ask", "󱐌 Main model high")
-  eq(settings[1].params, { ask_model = { model = "mock-main", effort = "medium", service_tier = "fast" } })
-  settings[1].confirm()
-  eq(settings[2].params, { ask_model = { model = "mock-main", effort = "high", service_tier = "fast" } })
-  settings[2].confirm()
-
-  buffer_support.set(0, { "Question draft", "/model" })
-  vim.api.nvim_win_set_cursor(ask_window, { 2, 0 })
-  keymap.invoke(keymap.invoke("<CR>", { mode = "i" }), { mode = "i" })
-  eq(vim.bo.filetype, "ForgePicker")
-  local picker = require("forge.views.picker")
-  local selected = picker._state_for_test()
-  eq(require("forge.views.picker.state").selected_option(selected.state, selected.spec).id, "mock-main")
-  keymap.invoke("<Down>")
-  keymap.invoke("<CR>")
-  eq(vim.api.nvim_get_current_win(), ask_window)
-  eq(buffer_support.lines(0), { "Question draft", "" })
-  check_header(ask_window, "Ask", "Review model low")
-  eq(settings[3].params, { ask_model = { model = "mock-ask", effort = "low", service_tier = "default" } })
-  keymap.invoke("<C-s>")
-  eq(#scene.host.answers, 0)
-  settings[3].confirm()
-  wait_until(function() return scene.host.answers[1] end, "Plan question did not submit")
-  eq(#scene.host.answers, 1)
-  eq(state.ask_model, settings[3].params.ask_model)
-  eq({ state.session.model, state.session.effort, state.session.service_tier }, { "mock-main", "low", "fast" })
-  scene.host.answer(1, "The original model is unchanged.")
-end
-
-local function leave_question(scene, id)
-  vim.api.nvim_set_current_win(scene.review.win)
-  vim.api.nvim_win_set_cursor(scene.review.win, { 1, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = scene.review.buf })
-  local compact = vim.iter(scene.review.owner.comment_state.range_list):any(function(range)
-    return tostring(range.annotation.id) == tostring(id) and range.compact
-  end)
-  assert(compact, "leaving the question did not collapse its thread")
-  return vim.api.nvim_win_get_cursor(scene.review.win)
+  local composer = vim.api.nvim_get_current_buf()
+  local window = vim.api.nvim_get_current_win()
+  local prompt = require("forge.shared.prompt")
+  local editor = assert(prompt.get(composer))
+  local function title()
+    return table.concat(vim.tbl_map(function(chunk) return chunk[1] end, vim.api.nvim_win_get_config(window).title))
+  end
+  assert(title():find("Read-only", 1, true))
+  eq(vim.wo[window].winhighlight:find("FloatBorder:", 1, true), nil)
+  prompt.configure(editor, { model = "fork-model", effort = "high", service_tier = "default" })
+  assert(title():find("fork-model high", 1, true), title())
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Why this setup?" })
+  keymap.invoke("<C-s>", { buffer = composer })
+  wait_until(function() return scene.host.discussion_submission ~= nil end, "discussion did not submit")
+  eq(scene.host.discussion_submission.params.action.message.config,
+    { model = "fork-model", effort = "high", service_tier = "default" })
+  eq({ state.session.model, state.session.effort }, { "parent-model", "low" })
 end
 
 local function expand_thread(review, id)
@@ -794,111 +825,6 @@ end
 
 -- `options.others_pending` marks a review in which another question still awaits its answer, so
 -- only this question's own progress row must be gone.
-local function assert_answer(scene, question, body, options)
-  expand_thread(scene.review, question.id)
-  local question_row = row_containing(scene, question.source.body)
-  local answer_row = row_containing(scene, body, question_row + 1)
-  assert(answer_row > question_row, "answer did not appear below its question")
-  if options and options.others_pending then
-    local progress_row = buffer_support.find_row(scene.review.buf, "mock-model high", { first_row = question_row + 1 })
-    assert(not progress_row or progress_row > answer_row, "completed question retained its progress row")
-  else
-    assert(not buffer_support.text(scene.review.buf):find("mock-model high", 1, true), "completed question retained its progress row")
-  end
-  local reply = scene.review.owner.reply_by_id[tostring(question.id)]
-  assert(reply and reply.question_body == question.source.body, "answer attached to a different question")
-  assert(not vim.bo[scene.review.buf].modified, "completed answer left the saved question dirty")
-end
-
-local function ask(scene, body, answer)
-  local question = add_message(scene, "A", body)
-  save(scene)
-  scene.host.answer(#scene.host.answers, answer)
-  assert_answer(scene, question, answer)
-  return question
-end
-
-T["Tab folds only the selected comment chain and counts its messages"] = function()
-  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({ lines = { "Source" } })
-  local function message(id, body, kind, parent, answer)
-    return { id = id, kind = kind, parent_id = parent, source = { start_line = 1, end_line = 1, body = body },
-      reply = answer and { question_body = body, body = answer, duration_ms = 1000 } or nil }
-  end
-  host.annotation = {
-    message("1", "First question", "question", nil, "First answer"),
-    message("2", "Separate comment"),
-    message("3", "Follow-up comment", nil, "1"),
-    message("4", "Nested question", "question", "3", "Nested answer"),
-  }
-  local review = host.open()
-  local function toggle() keymap.invoke("<Tab>", { buffer = review.buf }) end
-  local function summary()
-    local row = vim.api.nvim_win_get_cursor(review.win)[1] - 1
-    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(review.buf, review.owner.comment_state.namespace,
-      { row, 0 }, { row, -1 }, { details = true })) do
-      local text = mark[4].virt_text
-      if text then return { vim.trim(text[2][1]), vim.trim(text[#text - 1][1]) } end
-    end
-  end
-  eq(buffer_support.lines(review.buf), { "Source", "", "" })
-  local border_count = 0
-  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(review.buf, review.owner.comment_state.namespace,
-    { 1, 0 }, { 1, -1 }, { details = true })) do
-    border_count = border_count + #(mark[4].virt_lines or {})
-  end
-  eq(border_count, 1)
-  expand_thread(review, "1")
-  expand_thread(review, "2")
-  for _, body in ipairs({ "First question", "First answer", "Follow-up comment", "Nested question", "Nested answer" }) do
-    vim.api.nvim_win_set_cursor(review.win, { assert(buffer_support.find_row(review.buf, body)), 0 })
-    toggle()
-    eq(summary(), { "▸ Plan question • line 1", "3" })
-    eq(buffer_support.lines(review.buf), { "Source", "", "Separate comment" })
-    toggle()
-    eq(vim.api.nvim_get_current_line(), "First question")
-  end
-  vim.api.nvim_win_set_cursor(review.win, { assert(buffer_support.find_row(review.buf, "Separate comment")), 0 })
-  toggle()
-  eq(summary(), { "▸ Plan comment • line 1", "1" })
-  assert(buffer_support.find_row(review.buf, "Nested answer"))
-  eq({ vim.bo[review.buf].modified, host.saves }, { false, 0 })
-end
-
-T["answer arrives after cursor leaves question"] = function()
-  local scene = question_review()
-  local question = add_message(scene, "A", "Why does requested_change own this behavior?")
-  save(scene)
-  local cursor = leave_question(scene, question.id)
-  scene.host.answer(1, "The caller owns it.")
-  assert_answer(scene, question, "The caller owns it.")
-  eq(vim.api.nvim_win_get_cursor(scene.review.win), cursor, { fail_reason = "answer moved the cursor back to its question" })
-  assert(scene.comments.focus(scene.review.buf, question.id))
-  assert_answer(scene, question, "The caller owns it.")
-end
-
-T["close and reopen preserves question and answer"] = function()
-  local scene = question_review()
-  local question = ask(scene, "Why does requested_change own this behavior?", "The caller owns it.")
-  leave_question(scene, question.id)
-  reopen(scene)
-  assert_answer(scene, question, "The caller owns it.")
-  assert(scene.comments.focus(scene.review.buf, question.id))
-  assert_answer(scene, question, "The caller owns it.")
-end
-
-T["prose question stays on its requirement after reopening"] = function()
-  local scene = question_review()
-  focus_source(scene, requirement)
-  local question = ask(scene, "Why must the registry retain this ownership boundary?", "The registry owns it.")
-  leave_question(scene, question.id)
-  reopen(scene)
-  assert_answer(scene, question, "The registry owns it.")
-  assert(row_containing(scene, question.source.body) > row_containing(scene, requirement),
-    "question moved before the requirement it describes")
-  reopen(scene)
-  assert_answer(scene, question, "The registry owns it.")
-end
-
 T["prose comment preserves both selected range endpoints"] = function()
   local scene = question_review()
   focus_source(scene, "Requirements")
@@ -924,7 +850,6 @@ T["comment over a visual selection leaves Visual mode for the editor"] = functio
   local heading_row = vim.api.nvim_win_get_cursor(scene.review.win)[1]
   keymap.feed("V" .. string.rep("<Down>", row_containing(scene, requirement, heading_row) - heading_row))
   eq(vim.api.nvim_get_mode().mode, "V")
-  local selected_lines = vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = "V" })
   local inserted = 0
   local original_cmd = vim.cmd
   vim.cmd = setmetatable({}, { __index = original_cmd, __call = function(_, command)
@@ -935,28 +860,10 @@ T["comment over a visual selection leaves Visual mode for the editor"] = functio
   keymap.invoke("C", { buffer = scene.review.buf, mode = "x" })
   vim.cmd = original_cmd
   eq({ vim.api.nvim_get_mode().mode, inserted }, { "n", 1 })
-  local quote = vim.tbl_map(function(line) return line == "" and ">" or "> " .. line end, selected_lines)
-  vim.list_extend(quote, { "", "" })
-  eq(vim.api.nvim_buf_get_lines(0, 0, -1, true), quote)
+  eq(vim.api.nvim_buf_get_lines(0, 0, -1, true), { "" })
   finish_input({ "Selected range" })
   local comment = scene.comments.capture(scene.review.buf)[1]
   assert(comment and comment.source.end_line > comment.source.start_line, "the comment lost its selected range")
-end
-
-T["answer completes while another tab owns the cursor"] = function()
-  local scene = question_review()
-  local question = add_message(scene, "A", "Why does requested_change own this behavior?")
-  save(scene)
-  vim.api.nvim_set_current_tabpage(scene.review.return_tab)
-  local window = vim.api.nvim_get_current_win()
-  local cursor = vim.api.nvim_win_get_cursor(window)
-  scene.host.answer(1, "The caller owns it.")
-  eq(vim.api.nvim_get_current_win(), window, { fail_reason = "answer stole focus from another tab" })
-  eq(vim.api.nvim_win_get_cursor(window), cursor, { fail_reason = "answer moved another tab's cursor" })
-  assert_answer(scene, question, "The caller owns it.")
-  scene.host.open()
-  eq(vim.api.nvim_get_current_tabpage(), scene.review.tab, { fail_reason = "review did not regain focus" })
-  assert_answer(scene, question, "The caller owns it.")
 end
 
 T["unsaved comment survives closing and reopening the plan"] = function()
@@ -977,117 +884,6 @@ T["unsaved comment survives closing and reopening the plan"] = function()
   expand_thread(scene.review, comment.id)
   assert(buffer_support.text(scene.review.buf):find(comment.source.body, 1, true), "saving discarded the recovered comment")
   assert(not vim.bo[scene.review.buf].modified, "saved recovered comment remained dirty")
-end
-
-T["wiped review buffer settles its answer and can reopen"] = function()
-  local scene = question_review()
-  local question = add_message(scene, "A", "Why does requested_change own this behavior?")
-  save(scene)
-  local owner = scene.review.owner
-  vim.api.nvim_buf_delete(scene.review.buf, { force = true })
-  scene.host.answer(1, "The caller owns it.")
-  assert(not owner.saving, "closed review retained a completed answer operation")
-  scene.review = scene.host.open()
-  assert(vim.api.nvim_buf_is_valid(scene.review.buf), "wiped PlanReview did not reopen")
-  assert_answer(scene, question, "The caller owns it.")
-end
-
-T["wiped review settles a failed answer and allows retry"] = function()
-  local scene = question_review()
-  local question = add_message(scene, "A", "Why does requested_change own this behavior?")
-  save(scene)
-  local owner = scene.review.owner
-  vim.api.nvim_buf_delete(scene.review.buf, { force = true })
-  scene.host.fail(1, "Provider unavailable")
-  assert(not owner.saving, "closed review retained a failed answer operation")
-  eq(#scene.notices, 1, { fail_reason = "failed closed review did not report one failure" })
-  scene.notices:clear()
-  scene.review = scene.host.open()
-  assert(vim.api.nvim_buf_is_valid(scene.review.buf), "failed wiped review did not reopen")
-  save(scene)
-  scene.host.answer(#scene.host.answers, "The caller owns it.")
-  assert_answer(scene, question, "The caller owns it.")
-end
-
-local function pending_progress(scene, question)
-  local question_row = row_containing(scene, question.source.body)
-  row_containing(scene, "mock-model high", question_row + 1)
-  eq(scene.review.owner.reply_by_id[tostring(question.id)], nil, { fail_reason = "pending question already has an answer" })
-end
-
-T["one save sends one answer request per question"] = function()
-  local scene = question_review()
-  local first = add_message(scene, "A", "Why does the first declaration exist?")
-  focus_source(scene)
-  local second = add_message(scene, "A", "Why does the second declaration exist?")
-  save(scene)
-  eq(scene.host.saves, 1, { fail_reason = "two questions took more than one save" })
-  eq(vim.tbl_map(function(request) return request.question_id end, scene.host.answers),
-    { tostring(first.id), tostring(second.id) }, { fail_reason = "each question did not get its own answer request" })
-  pending_progress(scene, first)
-  pending_progress(scene, second)
-  scene.host.answer(2, "The second caller owns it.")
-  assert_answer(scene, second, "The second caller owns it.", { others_pending = true })
-  pending_progress(scene, first)
-  assert(scene.review.owner.saving, "the pending first answer lost its lifecycle owner")
-  scene.host.answer(1, "The first caller owns it.")
-  assert_answer(scene, first, "The first caller owns it.")
-  assert_answer(scene, second, "The second caller owns it.")
-  assert(not scene.review.owner.saving, "answered questions left the review saving")
-end
-
-T["later question completes while the first answer is pending"] = function()
-  local scene = question_review()
-  local first = add_message(scene, "A", "Why does the first caller own this behavior?")
-  save(scene)
-  focus_source(scene)
-  local second = add_message(scene, "A", "Which second caller uses this interface?")
-  save(scene)
-  eq(scene.host.answers[2].question_id, tostring(second.id), { fail_reason = "second save did not ask the second question" })
-  scene.host.answer(2, "The second caller uses it.")
-  assert_answer(scene, second, "The second caller uses it.", { others_pending = true })
-  pending_progress(scene, first)
-  assert(scene.review.owner.saving, "the pending first answer lost its lifecycle owner")
-  scene.host.answer(1, "The first caller owns it.")
-  assert_answer(scene, first, "The first caller owns it.")
-  assert_answer(scene, second, "The second caller uses it.")
-end
-
-T["failed answer clears only its own question"] = function()
-  local scene = question_review()
-  local first = add_message(scene, "A", "Why does the first declaration exist?")
-  focus_source(scene)
-  local second = add_message(scene, "A", "Why does the second declaration exist?")
-  save(scene)
-  scene.host.fail(1, "Provider unavailable")
-  eq(#scene.notices, 1, { fail_reason = "the failed answer did not report one failure" })
-  local first_row = row_containing(scene, first.source.body)
-  local second_row = row_containing(scene, second.source.body)
-  local progress_row = buffer_support.find_row(scene.review.buf, "mock-model high", { first_row = first_row + 1 })
-  assert(progress_row and progress_row > second_row, "the failure cleared the other question's pending answer")
-  scene.host.answer(2, "The second caller owns it.")
-  assert_answer(scene, second, "The second caller owns it.")
-  eq(scene.review.owner.reply_by_id[tostring(first.id)], nil, { fail_reason = "the failed question gained an answer" })
-end
-
-T["close during pending answer retains review then reopens"] = function()
-  local scene = question_review()
-  local question = add_message(scene, "A", "Why does requested_change own this behavior?")
-  save(scene)
-  pending_progress(scene, question)
-  local review = scene.review
-  vim.api.nvim_set_current_win(review.win)
-  keymap.feed("q")
-  eq(require("forge.session").harness.plan_review, review, { fail_reason = "closing dropped a pending question" })
-  local messages = scene.notices:messages()
-  -- The notice is one complete sentence that names what keeps the review open; a bare phrase
-  -- ending at the notifier's edge read as a message cut off there.
-  eq(messages, { "Plan review stays open until its running answers and edits finish." },
-    { fail_reason = "pending close did not explain what keeps the review open" })
-  leave_question(scene, question.id)
-  scene.host.answer(1, "The caller owns it.")
-  reopen(scene)
-  assert_answer(scene, question, "The caller owns it.")
 end
 
 -- Presses made while a visibility toggle awaits its reply collapse to their parity, and every

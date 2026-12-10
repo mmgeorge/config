@@ -1,7 +1,5 @@
 use super::PlanNavigationAnchor;
-use super::review_annotation::{
-    ReviewAnnotation, ReviewAnnotationKind, ReviewAnnotationStore, ReviewQuestionReply,
-};
+use super::review_annotation::{ReviewAnnotation, ReviewAnnotationStore};
 use super::review_source::PlanReviewSource;
 use anyhow::{Context, Result, ensure};
 use forge_buffer::admission::{DocumentAdmission, DocumentAdmissionStore};
@@ -13,7 +11,6 @@ use forge_buffer::patch::BufferSnapshot;
 use forge_buffer::view::DocumentViews;
 use forge_buffer::width::WidthProfile;
 use forge_diff::view::{DiffCapabilities, DiffPresentation, DiffViewOptions, DiffVisibility};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -22,18 +19,6 @@ pub(crate) struct PlanReviewStore {
     admission: Arc<DocumentAdmissionStore>,
     document: Mutex<HashMap<DocumentId, (ReadOnlyPlanReview, DocumentAdmission)>>,
     recent_symbols: Mutex<Option<(String, super::review_files::ReviewSymbolCache)>>,
-}
-
-/// Captures one unanswered question and the immutable design context used to answer it.
-pub(crate) struct PlanReviewQuestion {
-    /// Durable answer session shared by this annotation chain on this saved review.
-    pub answer_session: uuid::Uuid,
-    /// Stable identity of the question's annotation.
-    pub id: String,
-    /// Exact editable text captured at submission.
-    pub draft: crate::attachment::PromptDraft,
-    /// Saved declaration design and anchored review excerpt supplied to the model.
-    pub prompt: String,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -280,79 +265,6 @@ impl PlanReviewStore {
             .context("plan review document is closed")?;
         admission.check()?;
         document.editable()?.submission(input)
-    }
-
-    /// Capture unanswered questions after validating their native document identity.
-    pub(crate) fn questions(
-        &self,
-        source_session: &str,
-        input: DocumentInput,
-    ) -> Result<Vec<PlanReviewQuestion>> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| anyhow::anyhow!("plan review store lock poisoned"))?;
-        let (document, admission) = store
-            .get_mut(&input.document)
-            .context("plan review document is closed")?;
-        admission.check()?;
-        document.editable()?.questions(source_session, input)
-    }
-
-    /// Validate the captured question against the current admitted review document.
-    pub(crate) fn question_pending(
-        &self,
-        id: &DocumentId,
-        question: &PlanReviewQuestion,
-    ) -> Result<bool> {
-        let store = self
-            .document
-            .lock()
-            .map_err(|_| anyhow::anyhow!("plan review store lock poisoned"))?;
-        let (document, admission) = store.get(id).context("plan review document is closed")?;
-        admission.check()?;
-        let annotation = document
-            .annotation
-            .annotation()
-            .iter()
-            .find(|annotation| {
-                annotation.id == question.id
-                    && annotation.kind == ReviewAnnotationKind::Question
-                    && annotation.source.body == question.draft.text
-                    && annotation.attachments == question.draft.attachments
-            })
-            .context("plan question changed before its answer arrived")?;
-        Ok(annotation.reply.is_none())
-    }
-
-    /// Persist an answer only while its original question and source snapshot remain current.
-    pub(crate) fn answer(
-        &self,
-        id: &DocumentId,
-        question: &PlanReviewQuestion,
-        body: String,
-        duration_ms: u64,
-    ) -> Result<Vec<ReviewAnnotation>> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| anyhow::anyhow!("plan review store lock poisoned"))?;
-        let (document, admission) = store
-            .get_mut(id)
-            .context("plan review document is closed")?;
-        admission.check()?;
-        document.editable()?.answer(question, body, duration_ms)
-    }
-
-    /// Return persisted comments and answers independently of the visible source filter.
-    pub(crate) fn annotations(&self, id: &DocumentId) -> Result<Vec<ReviewAnnotation>> {
-        let store = self
-            .document
-            .lock()
-            .map_err(|_| anyhow::anyhow!("plan review store lock poisoned"))?;
-        let (document, admission) = store.get(id).context("plan review document is closed")?;
-        admission.check()?;
-        Ok(document.annotation.annotation().to_vec())
     }
 
     pub(crate) fn admit(&self, id: DocumentId) -> Result<DocumentAdmission> {
@@ -827,17 +739,6 @@ impl EditablePlanReview<'_> {
         );
         let mut captured = annotation;
         for annotation in &mut captured {
-            annotation.reply = document
-                .annotation
-                .annotation()
-                .iter()
-                .find(|saved| {
-                    saved.id == annotation.id
-                        && saved.kind == annotation.kind
-                        && saved.source.body == annotation.source.body
-                        && saved.attachments == annotation.attachments
-                })
-                .and_then(|saved| saved.reply.clone());
             let start = document
                 .source
                 .rendered
@@ -867,125 +768,10 @@ impl EditablePlanReview<'_> {
             serde_json::json!({"plan_id":document.source.document.plan_id,
             "digest":super::digest(&crate::plan::codec::to_vec(&document.source.document)?),
             "saved_source_digest":document.source.saved_digest,
-            "annotations":document.annotation.annotation().iter().filter(|annotation| annotation.kind == ReviewAnnotationKind::Comment
-                && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty()))
+            "annotations":document.annotation.annotation().iter().filter(|annotation| !annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
                 .map(|annotation| document.annotation.feedback_input(annotation))
                 .collect::<Result<Vec<_>>>()? }),
         )
-    }
-
-    /// Bind each question to exact numbered text from the captured review snapshot.
-    fn questions(
-        self,
-        source_session: &str,
-        input: DocumentInput,
-    ) -> Result<Vec<PlanReviewQuestion>> {
-        let document = self.0;
-        // Independent answer forks read the same snapshot without consuming each other's input sequence.
-        ensure!(
-            document.view.contains_key(&input.view),
-            "plan review view is closed"
-        );
-        document.input_target(&input)?;
-        let design = document
-            .source
-            .document
-            .design
-            .as_ref()
-            .context("plan questions require a declaration design")?;
-        let mut context = serde_json::json!({"proposed":design.parsed()?.proposed});
-        context["document"] = super::codec::to_value(&design.document)?;
-        let context = super::codec::to_string_pretty(&context)?;
-        let mut question = Vec::new();
-        for annotation in document
-            .annotation
-            .annotation()
-            .iter()
-            .filter(|annotation| {
-                annotation.kind == ReviewAnnotationKind::Question
-                    && annotation.reply.is_none()
-                    && (!annotation.source.body.trim().is_empty()
-                        || !annotation.attachments.is_empty())
-            })
-        {
-            let evidence = if let Some(diff) = &annotation.source.diff {
-                format!(
-                    "Captured plan diff (old/new numbers are from the displayed comparison):\n{}",
-                    diff.evidence()
-                )
-            } else {
-                let mut resolved = super::resolve_annotations(
-                    &document.source.rendered,
-                    vec![annotation.source.clone()],
-                )?;
-                resolved[0].body.clear();
-                let excerpt = super::render_review_feedback(&document.source.document, &resolved)?;
-                let selection = super::review_feedback::selected_lines(
-                    &document.source.rendered,
-                    &annotation.source,
-                )?;
-                format!(
-                    "Exact selection from the reviewed plan (canonical plan lines):\n{selection}\n\
-                    Semantic source context (declaration excerpts use their own file line numbers):\n{excerpt}"
-                )
-            };
-            let (root, thread) = document.annotation.thread_context(annotation)?;
-            // A saved review can reopen under a different editor document ID.
-            let key = serde_json::to_vec(&(
-                "plan-review-answer",
-                source_session,
-                &document.source.document.plan_id,
-                root,
-            ))?;
-            let mut bytes = [0; 16];
-            bytes.copy_from_slice(&Sha256::digest(key)[..16]);
-            let answer_session = uuid::Builder::from_custom_bytes(bytes).into_uuid();
-            let prompt = format!(
-                "Reviewed plan: {}\nReviewed plan version: {}\nSaved source digest: {}\n\
-                 \nSaved declaration design:\n{context}\n\
-                 \n{evidence}\n\nConversation thread:\n{thread}",
-                document.source.document.plan_id,
-                document.source.document.version,
-                document.source.saved_digest,
-            );
-            question.push(PlanReviewQuestion {
-                answer_session,
-                id: annotation.id.clone(),
-                draft: crate::attachment::PromptDraft {
-                    text: annotation.source.body.clone(),
-                    attachments: annotation.attachments.clone(),
-                },
-                prompt,
-            });
-        }
-        Ok(question)
-    }
-
-    fn answer(
-        self,
-        question: &PlanReviewQuestion,
-        body: String,
-        duration_ms: u64,
-    ) -> Result<Vec<ReviewAnnotation>> {
-        let document = self.0;
-        let mut annotation = document.annotation.annotation().to_vec();
-        let selected = annotation
-            .iter_mut()
-            .find(|annotation| {
-                annotation.id == question.id
-                    && annotation.kind == ReviewAnnotationKind::Question
-                    && annotation.source.body == question.draft.text
-                    && annotation.attachments == question.draft.attachments
-            })
-            .context("plan question changed before its answer arrived")?;
-        selected.reply = Some(ReviewQuestionReply {
-            question_body: question.draft.text.clone(),
-            question_attachments: question.draft.attachments.clone(),
-            body,
-            duration_ms: Some(duration_ms),
-        });
-        document.annotation.replace(annotation.clone())?;
-        Ok(annotation)
     }
 
     fn prepare_update(
@@ -3520,8 +3306,6 @@ mod tests {
             attachments: Vec::new(),
             parent_id: None,
             id: "comment".into(),
-            kind: ReviewAnnotationKind::Comment,
-            reply: None,
             anchor: None,
             source: crate::plan::PlanAnnotationInput {
                 attachments: Vec::new(),
@@ -3785,8 +3569,6 @@ mod tests {
             attachments: Vec::new(),
             parent_id: None,
             id: "comment".into(),
-            kind: ReviewAnnotationKind::Comment,
-            reply: None,
             anchor: Some(super::super::ReviewAnnotationAnchor {
                 start: target(start),
                 end: target(end),
@@ -3940,348 +3722,5 @@ mod tests {
     }
 
     /// Keep code and same-section prose questions bound to their own saved selections.
-    #[test]
-    fn questions_preserve_design_and_persist_answers_bound_to_current_text() {
-        let temporary = tempfile::tempdir().unwrap();
-        let file = PlanFileStore::new(temporary.path().join("data"), temporary.path()).unwrap();
-        crate::checks::configure_fixture(&file.workspace);
-        let mut canonical = crate::plan::document::test_fixture("plan", "Question the API.");
-        let mut design = crate::plan::DeclarationDesign::default();
-        design.document.objective = "Expose shared state.".into();
-        design.document.background = "The fixture contains the declarations under review.".into();
-        design.document.requirements = vec!["Preserve the declared behavior and ownership.".into()];
-        design.document.design =
-            "Use a focused state owner.\nPreserve independent readers.\nKeep writes explicit.\nReport failures."
-                .into();
-        design.proposed_source.insert(
-            "state.rs".into(),
-            "/// Owns shared state.\npub struct State;\n".into(),
-        );
-        design.parsed = crate::plan::DeclarationDesign::scratch(design.proposed_source.clone())
-            .unwrap()
-            .parsed;
-        canonical.design = Some(design);
-        file.write_working_document("session", "plan", &canonical)
-            .unwrap();
-        let (_, _, checksum) = file
-            .submit_document_revision("session", "plan", 1, 1)
-            .unwrap();
-        let source = file
-            .capture_review_source("session", "plan", Some(1), &checksum)
-            .unwrap();
-        let source_path = source.path.with_extension("json");
-        let original = std::fs::read(&source_path).unwrap();
-        let digest = source.saved_digest.clone();
-        let id = DocumentId("questions".into());
-        let document = ReadOnlyPlanReview::new(
-            id.clone(),
-            ViewId("view".into()),
-            source,
-            WidthProfile::default(),
-            None,
-        )
-        .unwrap();
-        let anchor = document
-            .source
-            .rendered
-            .navigation
-            .anchor
-            .iter()
-            .find(|anchor| {
-                matches!(
-                    &anchor.target,
-                    crate::plan::PlanReviewTarget::Declaration { .. }
-                )
-            })
-            .unwrap();
-        let line = anchor.line;
-        let prose_start = document
-            .source
-            .rendered
-            .markdown
-            .lines()
-            .position(|row| row == "Use a focused state owner.")
-            .unwrap();
-        let prose_line = u32::try_from(prose_start + 1).unwrap();
-        let snapshot = document.snapshot();
-        let target = snapshot.block[0].metadata.target[0].clone();
-        let mut input = DocumentInput {
-            document: id.clone(),
-            revision: snapshot.revision,
-            view: ViewId("view".into()),
-            sequence: InputSequence(1),
-            action: "session.active.plan.question.answer".into(),
-            block: snapshot.block[0].id.clone(),
-            position: target.range.start,
-            target: Some(target.id),
-        };
-        let store = PlanReviewStore::default();
-        let admission = store.admit(id.clone()).unwrap();
-        store.insert(document, admission).unwrap();
-        let mut question = ReviewAnnotation {
-            attachments: Vec::new(),
-            parent_id: None,
-            id: "question".into(),
-            kind: ReviewAnnotationKind::Question,
-            reply: None,
-            anchor: None,
-            source: crate::plan::PlanAnnotationInput {
-                attachments: Vec::new(),
-                thread_context: None,
-                start_line: line,
-                end_line: line,
-                body: "Why use this owner?".into(),
-                diff: Some(crate::plan::ReviewDiffExcerpt {
-                    caption: "src/lib.rs · new line 1".into(),
-                    excerpt: vec![
-                        "File: src/lib.rs (plan revision 1)".into(),
-                        "+ new:1 | pub struct State;".into(),
-                    ],
-                    quote: None,
-                }),
-            },
-        };
-        let mut comment = question.clone();
-        comment.id = "comment".into();
-        comment.kind = ReviewAnnotationKind::Comment;
-        comment.source.body = "Keep this interface.".into();
-        let prose_questions = [
-            (prose_line, prose_line),
-            (prose_line + 1, prose_line + 1),
-            (prose_line + 2, prose_line + 3),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (start_line, end_line))| {
-            let mut annotation = question.clone();
-            annotation.id = format!("prose-{index}");
-            annotation.source = crate::plan::PlanAnnotationInput {
-                attachments: Vec::new(),
-                thread_context: None,
-                start_line,
-                end_line,
-                body: "why?".into(),
-                diff: None,
-            };
-            annotation
-        })
-        .collect();
-        store
-            .save_annotations(&id, &digest, prose_questions)
-            .unwrap();
-        let captured = store.questions("session", input.clone()).unwrap();
-        assert_eq!(captured.len(), 3);
-        for (question, expected) in captured.iter().zip([
-            format!("{prose_line}: Use a focused state owner.\n"),
-            format!("{}: Preserve independent readers.\n", prose_line + 1),
-            format!(
-                "{}: Keep writes explicit.\n{}: Report failures.\n",
-                prose_line + 2,
-                prose_line + 3
-            ),
-        ]) {
-            let selected = question
-                .prompt
-                .split_once("\nSelected text:\n")
-                .unwrap()
-                .1
-                .split_once("\nContext after:\n")
-                .unwrap()
-                .0;
-            assert_eq!(selected, expected);
-            assert!(
-                question
-                    .prompt
-                    .contains("Reviewed plan: plan\nReviewed plan version: 1\n")
-            );
-            assert!(
-                question
-                    .prompt
-                    .contains(&format!("Saved source digest: {digest}"))
-            );
-        }
-        store
-            .save_annotations(&id, &digest, vec![question.clone(), comment.clone()])
-            .unwrap();
-        let questions = store.questions("session", input.clone()).unwrap();
-        assert_eq!(questions.len(), 1);
-        assert!(
-            questions[0]
-                .prompt
-                .contains("File: src/lib.rs (plan revision 1)\n+ new:1 | pub struct State;")
-                && questions[0].draft.text == "Why use this owner?"
-        );
-        assert!(
-            !questions[0].prompt.contains("Selected plan lines:")
-                && !questions[0].prompt.contains(&questions[0].draft.text)
-        );
-        {
-            let documents = store.document.lock().unwrap();
-            let source = &documents[&id].0.source;
-            let resolved =
-                crate::plan::resolve_annotations(&source.rendered, vec![comment.source.clone()])
-                    .unwrap();
-            let feedback =
-                crate::plan::render_review_feedback(&source.document, &resolved).unwrap();
-            assert!(feedback.contains(
-                "+ new:1 | pub struct State;\n\nReviewer comment:\nKeep this interface."
-            ));
-        }
-        let captured = store
-            .answer(&id, &questions[0], "It isolates ownership.".into(), 3210)
-            .unwrap();
-        assert_eq!(
-            captured[0].reply.as_ref().unwrap().body,
-            "It isolates ownership."
-        );
-        store
-            .save_annotations(&id, &digest, vec![question.clone(), comment.clone()])
-            .unwrap();
-        input.sequence = InputSequence(2);
-        assert!(
-            store
-                .questions("session", input.clone())
-                .unwrap()
-                .is_empty(),
-            "answered questions were submitted twice"
-        );
-        input.sequence = InputSequence(3);
-        let feedback = store.submission(input.clone()).unwrap();
-        assert_eq!(
-            feedback["annotations"].as_array().unwrap().len(),
-            1,
-            "questions became revision instructions"
-        );
-        assert_eq!(feedback["annotations"][0]["body"], "Keep this interface.");
-        let reopened = file
-            .capture_review_source("session", "plan", Some(1), &checksum)
-            .unwrap();
-        let reopened = ReadOnlyPlanReview::new(
-            DocumentId("reopened".into()),
-            ViewId("other".into()),
-            reopened,
-            WidthProfile::default(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            reopened.annotation.annotation()[0]
-                .reply
-                .as_ref()
-                .unwrap()
-                .body,
-            "It isolates ownership."
-        );
-        assert_eq!(
-            reopened.annotation.annotation()[0]
-                .reply
-                .as_ref()
-                .unwrap()
-                .duration_ms,
-            Some(3210)
-        );
-        let mut followup = question.clone();
-        followup.id = "followup".into();
-        followup.parent_id = Some(question.id.clone());
-        followup.source.body = "How can callers observe it?".into();
-        store
-            .save_annotations(
-                &id,
-                &digest,
-                vec![question.clone(), comment.clone(), followup.clone()],
-            )
-            .unwrap();
-        input.sequence = InputSequence(4);
-        let followup_question = store.questions("session", input.clone()).unwrap();
-        assert_eq!(followup_question.len(), 1);
-        assert!(
-            followup_question[0].prompt.contains("Why use this owner?")
-                && followup_question[0]
-                    .prompt
-                    .contains("It isolates ownership.")
-                && followup_question[0].prompt.contains("pub struct State;")
-        );
-        store
-            .answer(&id, &followup_question[0], "Use a getter.".into(), 1000)
-            .unwrap();
-        let mut change = comment.clone();
-        change.id = "change".into();
-        change.parent_id = Some(followup.id.clone());
-        change.source.body = "Add that getter.".into();
-        store
-            .save_annotations(
-                &id,
-                &digest,
-                vec![question.clone(), comment.clone(), followup, change],
-            )
-            .unwrap();
-        input.sequence = InputSequence(5);
-        let feedback = store.submission(input.clone()).unwrap();
-        let body = feedback["annotations"][1]["body"].as_str().unwrap();
-        for expected in [
-            "Why use this owner?",
-            "It isolates ownership.",
-            "How can callers observe it?",
-            "Use a getter.",
-            "Add that getter.",
-        ] {
-            assert!(body.contains(expected), "missing thread entry: {expected}");
-        }
-        assert_eq!(
-            body.matches("Add that getter.").count(),
-            1,
-            "the follow-up comment reached the revision twice: {body}"
-        );
-        assert!(
-            !body.contains("Keep this interface."),
-            "unrelated feedback entered the thread"
-        );
-        let reopened = file
-            .capture_review_source("session", "plan", Some(1), &checksum)
-            .unwrap();
-        let reopened = ReadOnlyPlanReview::new(
-            DocumentId("thread-reopened".into()),
-            ViewId("thread-view".into()),
-            reopened,
-            WidthProfile::default(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            reopened.annotation.annotation()[3].parent_id.as_deref(),
-            Some("followup")
-        );
-        assert_eq!(
-            reopened.annotation.annotation()[2]
-                .reply
-                .as_ref()
-                .unwrap()
-                .body,
-            "Use a getter."
-        );
-        question.source.body = "Why this interface?".into();
-        store
-            .save_annotations(&id, &digest, vec![question.clone(), comment])
-            .unwrap();
-        assert!(
-            store.annotations(&id).unwrap()[0].reply.is_none(),
-            "edited question retained a previous answer"
-        );
-        assert!(
-            store
-                .answer(&id, &questions[0], "Stale answer.".into(), 0)
-                .is_err()
-        );
-        input.sequence = InputSequence(6);
-        assert_eq!(
-            store.questions("session", input).unwrap()[0].draft.text,
-            question.source.body
-        );
-        assert_eq!(
-            std::fs::read(source_path).unwrap(),
-            original,
-            "answering changed the declaration artifact"
-        );
-    }
     use crate::plan::PlanFileStore;
 }

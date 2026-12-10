@@ -3,6 +3,9 @@ local comments = require("forge.draft_comments")
 local editable = require("forge.editable")
 local source_mapping = require("forge.draft_source")
 local walkthrough = require("forge.review_walkthrough")
+local discussions = require("forge.shared.inline_thread")
+local discussion_cards = require("forge.shared.discussion_cards")
+local diff_selection = require("forge.shared.diff_selection")
 local namespace = vim.api.nvim_create_namespace("ForgeReviewDraftField")
 
 local function anchor_key(anchor)
@@ -36,11 +39,28 @@ end
 ---@field local_comment_sequence? integer
 ---@field comment_focus? ForgeReviewLocalComment
 ---@field walkthrough? ForgeReviewWalkthrough Authored steps whose cards follow their diff rows.
+---@field discussion_cards? ForgeDiscussionCards
+---@field discussion_projection? fun()
 
 ---@class ForgeReviewCommentPresentation
 ---@field snapshot table
 ---@field comment ForgeReviewLocalComment[]
 ---@field inline_anchor table<string, ForgeReviewCommentAnchor>
+---@field comparison? {base_commit: string, head_commit: string}
+
+local function discussion_scope(state)
+  local comparison, repository = state.comparison, state.repository
+  if type(comparison) ~= "table" or not repository or not state.number then return end
+  return { kind = "pull_request", repository = (repository.owner .. "/" .. repository.name):lower(),
+    host = (repository.hostname or state.hostname):lower(), number = state.number,
+    base = comparison.base_commit, head = comparison.head_commit }
+end
+
+local function discussion_anchor(anchor)
+  if type(anchor) ~= "table" then return end
+  return { kind = "pull_request", path = anchor.path, side = anchor.side == "left" and "base" or "head",
+    line = anchor.last_line }
+end
 
 ---@param state ForgeReviewCommentOwner
 function M.capture(state)
@@ -73,6 +93,9 @@ end
 ---@param recovery? table
 function M.attach(state, delivery, recovery)
   local replica = state.replica
+  state.comparison = delivery.comparison
+  local ai_cards = state.discussion_cards or discussion_cards.attach(state.notice)
+  state.discussion_cards = ai_cards
   local source, annotation, inline_region = {}, {}, {}
   local snapshot_by_region = {}
   for _, comment in ipairs(delivery.comment or {}) do
@@ -156,7 +179,8 @@ function M.attach(state, delivery, recovery)
       if anchor and anchor.revision == comment.anchor.revision and anchor.path == comment.anchor.path
         and anchor.side == comment.anchor.side and anchor.last_line == comment.anchor.last_line then
         annotation[#annotation + 1] = { id = region, source_line = row.source_line,
-          end_source_line = row.source_line, body = comment.text, readonly = not comment.viewer_did_author }
+          end_source_line = row.source_line, body = comment.text,
+          readonly = not comment.viewer_did_author or state.mode == "batched" and comment.local_draft }
         break
       end
     end
@@ -254,6 +278,7 @@ function M.attach(state, delivery, recovery)
       -- A walkthrough card follows whichever diff row now shows its declaration, so every
       -- render places the cards again on the rows it is about to draw.
       walkthrough.sync(local_state.annotation_list, state.walkthrough, source, retained_source)
+      ai_cards.reposition()
     end
   end
   local function after_render(_, _, projection)
@@ -332,13 +357,14 @@ function M.attach(state, delivery, recovery)
   for _, row in ipairs(source) do lines[#lines + 1] = row.text end
   local_state = comments.attach(replica.buffer, state.window, lines, annotation, {
     baseline = baseline,
-    heading = "Comment", source_provider = function() return source end, markdown = true,
+    heading = "GitHub comment", source_provider = function() return source end, markdown = true,
+    thread_fold_changed = ai_cards.fold_changed,
     source_label = function(annotation)
       if annotation.walkthrough_label then return annotation.walkthrough_label end
-      local anchor = state.comment_by_region[annotation.id].anchor
+      local comment = state.comment_by_region[annotation.id]
+      local anchor = comment and comment.anchor
       if not anchor or anchor == vim.NIL then return "Conversation" end
-      if anchor.first_line == anchor.last_line then return "line " .. anchor.last_line end
-      return ("lines %d-%d"):format(anchor.first_line, anchor.last_line)
+      return diff_selection.label(anchor.path, { anchor.first_line, anchor.last_line })
     end,
     before_render = before_render, after_render = after_render,
     editable_source = function(row)
@@ -349,6 +375,30 @@ function M.attach(state, delivery, recovery)
     end,
   })
   state.local_comment_view = local_state
+  state.discussion_projection = function()
+    local scope = discussion_scope(state)
+    ai_cards.project(scope, local_state, function(anchor)
+      if not scope or not vim.deep_equal(scope, discussion_scope(state)) then return end
+      if type(anchor.walkthrough) == "table" then
+        for _, note in ipairs(local_state.annotation_list) do
+          if note.walkthrough_step == anchor.walkthrough.step and note.walkthrough_version == anchor.walkthrough.version then
+            return note.source_line, note
+          end
+        end
+        return
+      end
+      for _, row in ipairs(source) do
+        local native_anchor = row.target and state.inline_anchor[row.target]
+        if native_anchor and native_anchor.revision == scope.head then
+          local position = discussion_anchor(native_anchor)
+          if position.path == anchor.path and position.side == anchor.side and position.line == anchor.line then
+            return row.source_line
+          end
+        end
+      end
+    end)
+  end
+  state.discussion_projection()
   replica.local_projection = true
   source_mapping.attach(replica, local_state, source)
   state.update_comment_source = function(fragment, anchors, incoming)
@@ -538,7 +588,10 @@ function M.apply_snapshot(state, delivery)
       local _, row = next_source.sequence:position(id)
       prepared.position[id], prepared.changed[id] = row, true
     end
-    return publish_source(state, next_source, prepared, delivery.inline_anchor or {}, delivery.comment or {})
+    state.comparison = delivery.comparison
+    local applied = publish_source(state, next_source, prepared, delivery.inline_anchor or {}, delivery.comment or {})
+    if state.discussion_projection then state.discussion_projection() end
+    return applied
   end)
   if ok then return result end
   return buffer.fail_apply(replica, result)
@@ -572,6 +625,10 @@ end
 ---@param state ForgeReviewCommentOwner
 function M.detach(state)
   if not state.local_comment_view then return end
+  if state.discussion_cards then
+    state.discussion_cards.close()
+    state.discussion_cards, state.discussion_projection = nil, nil
+  end
   editable.applying(state.replica.editable, true)
   comments.detach(state.replica.buffer, false)
   editable.applying(state.replica.editable, false)
@@ -582,15 +639,156 @@ function M.detach(state)
   state.replica.local_projection = nil
 end
 
+---Open a local discussion on the diff or generated walkthrough under the cursor.
+---@param state ForgeReviewCommentOwner
+---@param visual boolean
+function M.ask(state, visual)
+  local view, cards = state.local_comment_view, state.discussion_cards
+  if not view or not cards then return end
+  local target = comments.input_target(state.replica.buffer)
+  if not target then return end
+  local session = require("forge.session")
+  local card = cards.find(target.parent)
+  local active = card and card.discussion.link.origin_session_id or session.active_session_id()
+  local harness = active and session.harness_by_id[active]
+  if not active then state.notice("Activate a Harness session before opening a discussion") return end
+  local _, _, _, selection = require("forge.shared.diff_selection").region(target.window, visual)
+  local discussion = card and card.discussion
+  if not discussion then
+    local scope = discussion_scope(state)
+    local parent = target.parent
+    local step = parent and parent.walkthrough_step and state.walkthrough.step[parent.walkthrough_step]
+    local anchor, context, label
+    if step then
+      anchor = { kind = "pull_request", path = step.path, side = step.side == "before" and "base" or "head",
+        line = (type(step.anchor) == "number" and step.anchor or step.first) + 1,
+        walkthrough = { version = parent.walkthrough_version, step = parent.walkthrough_step } }
+      label = parent.heading
+      context = parent.body
+    end
+    local excerpt = {}
+    for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(target.window))) do
+      if not row.hidden and row.source_line >= target.first and row.source_line <= target.last then
+        local native_anchor = row.target and state.inline_anchor[row.target]
+        if native_anchor and scope and native_anchor.revision == scope.head then
+          anchor = anchor or discussion_anchor(native_anchor)
+          local side = native_anchor.side == "left" and "base" or "head"
+          if not step and native_anchor.path == anchor.path and side == anchor.side then
+            local range = anchor.line_range or { native_anchor.first_line, native_anchor.last_line }
+            anchor.line_range = { math.min(range[1], native_anchor.first_line), math.max(range[2], native_anchor.last_line) }
+          end
+          excerpt[#excerpt + 1] = ("%s %d | %s"):format(native_anchor.side, native_anchor.last_line, row.text)
+        end
+      end
+    end
+    if not anchor or not scope then state.notice("Select a PR diff line or a walkthrough card") return end
+    local source_lines = not parent and selection or excerpt
+    discussion = discussions.capture({ scope = scope, anchor = anchor,
+      label = label or ("%s:%d"):format(anchor.path, anchor.line),
+      context = table.concat({ anchor.path, context or "", table.concat(source_lines, "\n") }, "\n") }, active)
+  end
+  require("forge.shared.comment_input").open(target, true, function() end, harness, {
+    discussion = discussion, source_caption = discussion.source.label,
+    discussion_quote = target.parent and selection or nil,
+    is_current = function() return state.local_comment_view == view end,
+    discussion_sent = function(sent)
+      local annotation = cards.add(discussion, sent and sent.text)
+      if annotation then target.follow(annotation) comments.redraw(view) end
+    end,
+  })
+end
+
+---Compose an anchored draft or reply in the shared inline composer.
+function M.compose(state, save)
+  local view = state.local_comment_view
+  if not view then return false end
+  local buf = state.replica.buffer
+  local target = comments.input_target(buf, nil, true)
+  if not target then return false end
+  local parent = target.parent and state.comment_by_region[target.parent.id]
+  local anchor = parent and parent.anchor
+  local comparison = vim.deepcopy(state.comparison)
+  if not parent then
+    local first, last
+    for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(target.window))) do
+      local candidate = row.target and state.inline_anchor[row.target]
+      if candidate and row.source_line == target.first then first = candidate end
+      if candidate and row.source_line == target.last then last = candidate end
+    end
+    if first and last and first.path == last.path and first.revision == last.revision and first.side == last.side then
+      anchor = vim.tbl_extend("force", {}, last, {
+        first_line = math.min(first.first_line, last.first_line),
+        last_line = math.max(first.last_line, last.last_line),
+      })
+    end
+  end
+  if not anchor or anchor == vim.NIL then
+    state.notice("Select commentable lines on one side of the PR diff")
+    return false
+  end
+  local existing = parent and parent.local_draft and parent or nil
+  if parent and not existing then
+    for _, draft in pairs(state.comment_by_region) do
+      if draft.local_draft and draft.reply_to == parent.comment then existing = draft break end
+    end
+  end
+  local region = existing and existing.region or ("draft-comment/%s/body"):format(require("forge.command").identity())
+  local reply_to = existing and existing.reply_to or parent and not parent.local_draft and parent.comment or nil
+  local definition = { region = region, anchor = vim.deepcopy(anchor), reply_to = reply_to }
+  local heading = reply_to and "GitHub reply" or "GitHub comment"
+  require("forge.shared.comment_input").open(target, false, function() end, nil, {
+    plain = true, filetype = "ForgeReviewCommentInput", heading = heading, source_caption = heading,
+    save_view = "review", save_action = "sync", initial_text = existing and existing.text or nil,
+    is_current = function() return state.active and state.local_comment_view == view end,
+    confirm = function(draft, done)
+      if not vim.deep_equal(comparison, state.comparison) then
+        done("The PR comparison changed. Reopen the draft on the current diff.")
+        return
+      end
+      save(definition, draft.text, function(delivery, failure)
+        if failure or not delivery or type(delivery.snapshot) ~= "table" or type(delivery.snapshot.text) ~= "string" then
+          done(failure or "GitHub draft save did not return its saved text")
+          return
+        end
+        if state.local_comment_view == view and vim.deep_equal(comparison, state.comparison) then
+          local annotation = vim.iter(view.annotation_list):find(function(item) return item.id == region end)
+          if not annotation and vim.api.nvim_win_is_valid(target.window) then
+            local row = vim.iter(view.source_provider(vim.api.nvim_win_get_width(target.window))):find(function(item)
+              local current = item.target and state.inline_anchor[item.target]
+              return current and current.path == anchor.path and current.revision == anchor.revision
+                and current.side == anchor.side and current.last_line == anchor.last_line
+            end)
+            if row then
+              annotation = { id = region, source_line = row.source_line, end_source_line = row.source_line, readonly = true, heading = heading }
+              view.annotation_list[#view.annotation_list + 1] = annotation
+            end
+          end
+          if annotation then
+            annotation.body = delivery.snapshot.text
+            comments.redraw(view)
+          end
+        end
+        done()
+      end)
+    end,
+  })
+  return true
+end
+
 ---@param state ForgeReviewCommentOwner
 ---@param parent? ForgeReviewLocalComment
 ---@return boolean
 function M.add(state, parent)
   if not state.local_comment_view then return false end
+  if parent and parent.local_draft then
+    state.comment_focus = parent
+    return comments.focus(state.replica.buffer, parent.region)
+  end
   local cursor = vim.api.nvim_win_get_cursor(state.window)
   local location = state.replica.locate(cursor[1] - 1, cursor[2])
+  local line = comments.source_line_at_cursor(state.replica.buffer)
   local anchor = parent and parent.anchor or location and location.target and state.inline_anchor[location.target]
-  if parent and (parent.local_draft or not parent.comment or not anchor or anchor == vim.NIL) then return false end
+  if parent and (not parent.comment or not anchor or anchor == vim.NIL) then return false end
   if parent then
     for region, draft in pairs(state.comment_by_region) do
       if draft.local_draft and draft.reply_to == parent.comment then
@@ -601,7 +799,6 @@ function M.add(state, parent)
   end
   state.local_comment_sequence = (state.local_comment_sequence or 0) + 1
   local region = ("draft-comment/%s/%d/body"):format(tostring(vim.uv.hrtime()), state.local_comment_sequence)
-  local line = comments.source_line_at_cursor(state.replica.buffer)
   if parent then
     for _, annotation in ipairs(state.local_comment_view.annotation_list) do
       if annotation.id == parent.region then line = annotation.end_source_line break end

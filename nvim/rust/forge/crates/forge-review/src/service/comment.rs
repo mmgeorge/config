@@ -14,6 +14,8 @@ pub struct ReviewCommentResult {
     pub remote: Option<CommentResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<forge_buffer::patch::BufferPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_write_failure: Option<String>,
 }
 
 struct CommentCapture {
@@ -52,6 +54,7 @@ impl ReviewService {
                 snapshot,
                 remote: None,
                 patch: None,
+                draft_write_failure: None,
             });
         }
         let job = Arc::clone(&self.job_admission)
@@ -166,6 +169,7 @@ impl ReviewService {
                         snapshot,
                         remote: Some(remote),
                         patch: None,
+                        draft_write_failure: None,
                     });
                 }
                 let PreparedComment::Remote {
@@ -173,21 +177,38 @@ impl ReviewService {
                     settlement,
                 } = prepared
                 else {
-                    let PreparedComment::Snapshot(snapshot) = prepared else {
-                        unreachable!()
-                    };
                     let _publication = guard.owner.publication.lock().await;
+                    let deletion = match &prepared {
+                        PreparedComment::DeleteLocal(comment) => Some(*comment),
+                        _ => None,
+                    };
                     let draft = guard
                         .owner
                         .document
                         .lock()
                         .expect("review document poisoned")
-                        .draft_payload()?;
-                    service.github.review_draft_write(resource, draft).await?;
+                        .draft_payload_after_deletion(deletion)?;
+                    let stored = service.github.review_draft_write(resource, draft).await;
+                    let draft_write_failure = if matches!(&prepared, PreparedComment::Snapshot(snapshot) if snapshot.local_draft) {
+                        stored.err().map(|failure| format!("{failure:#}"))
+                    } else {
+                        stored?;
+                        None
+                    };
+                    let snapshot = match prepared {
+                        PreparedComment::Snapshot(snapshot) => snapshot,
+                        PreparedComment::DeleteLocal(comment) => {
+                            let mut document = guard.owner.document.lock().expect("review document poisoned");
+                            document.comments.delete_local_draft(comment)?;
+                            document.comment_snapshot(comment)?
+                        }
+                        _ => unreachable!(),
+                    };
                     return Ok(ReviewCommentResult {
                         snapshot,
                         remote: None,
                         patch: None,
+                        draft_write_failure,
                     });
                 };
                 if let Some(capture) = capture {
@@ -276,6 +297,7 @@ impl ReviewService {
                         snapshot,
                         remote: Some(translated),
                         patch: None,
+                        draft_write_failure: None,
                     });
                 }
                 let CommentRequest::Existing { target, operation } = request else {
@@ -347,6 +369,7 @@ impl ReviewService {
                     snapshot,
                     remote: Some(observed),
                     patch: None,
+                    draft_write_failure: None,
                 })
             }
             .await;

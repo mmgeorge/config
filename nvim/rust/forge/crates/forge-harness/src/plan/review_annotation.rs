@@ -15,44 +15,6 @@ pub struct ReviewAnnotation {
     pub attachments: Vec<crate::attachment::AttachmentSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<ReviewAnnotationAnchor>,
-    #[serde(default, skip_serializing_if = "ReviewAnnotationKind::is_comment")]
-    /// Identifies whether saving this annotation asks the model a question.
-    pub kind: ReviewAnnotationKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Retains the answer independently of the user's editable text.
-    pub reply: Option<ReviewQuestionReply>,
-}
-
-/// Distinguishes revision feedback from questions that leave the proposal unchanged.
-#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewAnnotationKind {
-    #[default]
-    /// Feedback applied when the user requests a revision.
-    Comment,
-    /// A request for an explanation that leaves the proposal unchanged.
-    Question,
-}
-
-impl ReviewAnnotationKind {
-    fn is_comment(&self) -> bool {
-        *self == Self::Comment
-    }
-}
-
-/// Binds a persisted answer to the question text and selected paths it answered.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct ReviewQuestionReply {
-    /// Exact question body used to generate this answer.
-    pub question_body: String,
-    /// Ordered source paths used to generate this answer.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub question_attachments: Vec<crate::attachment::AttachmentSelection>,
-    /// Concise explanation shown in the attached read-only box.
-    pub body: String,
-    /// Execution duration recorded by the question's main-conversation exchange.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
 }
 
 /// Binds a review selection to immutable saved declaration positions.
@@ -104,7 +66,7 @@ impl ReviewAnnotationStore {
         let path = source_path
             .parent()
             .context("physical plan parent is missing")?
-            .join(format!("review-annotations-{source_digest}.json"));
+            .join(format!("annotations-{source_digest}.json"));
         let saved = read_optional_review_file(&path)?;
         let annotation = if let Some(saved) = &saved {
             let decoded: SavedAnnotation = serde_json::from_slice(saved)?;
@@ -196,15 +158,7 @@ impl ReviewAnnotationStore {
         let root = ancestors.last().unwrap_or(selected).id.as_str();
         let mut context = String::new();
         for item in ancestors.into_iter().rev() {
-            let heading = if item.kind == ReviewAnnotationKind::Question {
-                "Plan question"
-            } else {
-                "Plan comment"
-            };
-            context.push_str(&format!("{heading}:\n{}\n\n", item.source.body));
-            if let Some(reply) = &item.reply {
-                context.push_str(&format!("Plan answer:\n{}\n\n", reply.body));
-            }
+            context.push_str(&format!("Plan comment:\n{}\n\n", item.source.body));
         }
         Ok((root, context))
     }
@@ -305,16 +259,6 @@ fn validate(annotation: &[ReviewAnnotation]) -> Result<()> {
                 parent.source.start_line == annotation.source.start_line
                     && parent.source.end_line == annotation.source.end_line,
                 "follow-up must retain its parent's source range"
-            );
-        }
-        if let Some(reply) = &annotation.reply {
-            ensure!(
-                annotation.kind == ReviewAnnotationKind::Question
-                    && reply.question_body == annotation.source.body
-                    && reply.question_attachments == annotation.attachments
-                    && !reply.body.trim().is_empty()
-                    && !reply.body.contains('\0'),
-                "invalid plan question reply"
             );
         }
         identities.insert(&annotation.id, annotation);
@@ -473,61 +417,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_attachment_metadata_is_optional_in_both_reader_directions() {
-        #[derive(Deserialize)]
-        struct PreviousAnnotation {
-            id: String,
-            source: PreviousSource,
-            reply: PreviousReply,
-        }
-
-        #[derive(Deserialize)]
-        struct PreviousSource {
-            start_line: u32,
-            end_line: u32,
-            body: String,
-        }
-
-        #[derive(Deserialize)]
-        struct PreviousReply {
-            question_body: String,
-            body: String,
-        }
-
-        let original = serde_json::json!({
-            "id": "question",
-            "kind": "question",
-            "source": {"start_line": 1, "end_line": 1, "body": "Why here?"},
-            "reply": {"question_body": "Why here?", "body": "This owns the state."},
-        });
-        let mut annotation: ReviewAnnotation = serde_json::from_value(original.clone()).unwrap();
-        assert!(annotation.attachments.is_empty());
-        assert!(
-            annotation
-                .reply
-                .as_ref()
-                .unwrap()
-                .question_attachments
-                .is_empty()
-        );
-        assert_eq!(serde_json::to_value(&annotation).unwrap(), original);
-
-        annotation.attachments = vec!["second.txt".into(), "first.txt".into()];
-        annotation.reply.as_mut().unwrap().question_attachments = annotation.attachments.clone();
-        validate(std::slice::from_ref(&annotation)).unwrap();
-        let current = serde_json::to_value(&annotation).unwrap();
-        let legacy: PreviousAnnotation = serde_json::from_value(current.clone()).unwrap();
-        assert_eq!(legacy.id, "question");
-        assert_eq!((legacy.source.start_line, legacy.source.end_line), (1, 1));
-        assert_eq!(legacy.reply.question_body, legacy.source.body);
-        assert_eq!(legacy.reply.body, "This owns the state.");
-        let mut saved: ReviewAnnotation = serde_json::from_value(current).unwrap();
-        assert_eq!(saved.attachments, annotation.attachments);
-        saved.attachments.reverse();
-        assert!(validate(&[saved]).is_err());
-    }
-
-    #[test]
     fn annotation_restart_preserves_text_and_rejects_concurrent_or_source_changes() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("working.json");
@@ -538,8 +427,6 @@ mod tests {
         let annotation = vec![ReviewAnnotation {
             attachments: Vec::new(),
             parent_id: None,
-            kind: Default::default(),
-            reply: None,
             anchor: None,
             id: "comment".into(),
             source: PlanAnnotationInput {
@@ -583,22 +470,13 @@ mod tests {
                 diff: None,
             },
             anchor: None,
-            kind: ReviewAnnotationKind::Comment,
-            reply: None,
         };
-        let mut question = annotation("question", None, "Why this rounding rule?");
-        question.kind = ReviewAnnotationKind::Question;
-        question.reply = Some(ReviewQuestionReply {
-            question_attachments: Vec::new(),
-            question_body: "Why this rounding rule?".into(),
-            body: "The first shares absorb the remainder.".into(),
-            duration_ms: None,
-        });
+        let first = annotation("first", None, "Clarify this rounding rule.");
         store
             .replace(vec![
-                question,
-                annotation("followup", Some("question"), "follow-up note"),
-                annotation("sibling", Some("question"), "sibling note"),
+                first,
+                annotation("followup", Some("first"), "follow-up note"),
+                annotation("sibling", Some("first"), "sibling note"),
                 annotation("nested", Some("followup"), "nested note"),
             ])
             .unwrap();
@@ -612,12 +490,11 @@ mod tests {
         };
         assert_eq!(
             context_of("followup"),
-            "Plan question:\nWhy this rounding rule?\n\n\
-             Plan answer:\nThe first shares absorb the remainder.\n\n"
+            "Plan comment:\nClarify this rounding rule.\n\n"
         );
         let nested = context_of("nested");
-        assert!(nested.contains("Why this rounding rule?") && nested.contains("follow-up note"));
+        assert!(nested.contains("Clarify this rounding rule.") && nested.contains("follow-up note"));
         assert!(!nested.contains("nested note") && !nested.contains("sibling note"));
-        assert_eq!(context_of("question"), "");
+        assert_eq!(context_of("first"), "");
     }
 }

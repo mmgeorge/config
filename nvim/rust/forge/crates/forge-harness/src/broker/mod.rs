@@ -85,7 +85,8 @@ mod host_settlement;
 pub(crate) mod review_question;
 pub(crate) use observation::BrokerObserver;
 
-pub use fork::{ForkPreparation, ForkTarget};
+pub use fork::ForkPreparation;
+pub(crate) use fork::ForkTarget;
 pub use new_session::prepare_new_session;
 
 use self::agent_catalog::{AgentExchangeCatalog, agent_summaries};
@@ -2981,8 +2982,11 @@ impl HarnessBroker {
             let workspace_choice = store.load_preference(&session.workspace, &session.provider)?;
             shared.apply_provider_defaults(&mut session, workspace_choice.as_ref())?;
         }
-        if request.background {
+        if request.background || session.purpose == crate::session::SessionPurpose::InlineDiscussion {
             session.access.write_access = crate::session::WriteScope::Off;
+        }
+        if session.purpose == crate::session::SessionPurpose::InlineDiscussion {
+            session.access.writable_directory.clear();
         }
         permission_coordinator.configure_timeout(&session.id, session.approval_timeout)?;
         startup_timing.insert(
@@ -3749,9 +3753,6 @@ impl HarnessBroker {
             RuntimeMethod::SessionPlanChangesRequest => Box::pin(std::future::ready(
                 self.dispatch_session_command("session.active.plan.changes.request", params),
             )),
-            RuntimeMethod::SessionPlanQuestionAnswer => Box::pin(async {
-                anyhow::bail!("plan review questions must route through the session coordinator")
-            }),
             RuntimeMethod::SessionQuestionContinue => Box::pin(async move {
                 if let Some(target) = params.get("target") {
                     let active = self
@@ -3938,9 +3939,6 @@ impl HarnessBroker {
             RuntimeMethod::SessionQuestionSkip => self.skip_question(params),
             RuntimeMethod::SessionInputTimeoutConfigure => {
                 anyhow::bail!("input timeout settings require the service coordinator")
-            }
-            RuntimeMethod::SessionStatusQuestionSave => {
-                Ok((self.observer.status_question_save(params)?, Vec::new()))
             }
             RuntimeMethod::SessionExchangeRollbackPreview => Ok((
                 self.observer
@@ -10441,7 +10439,7 @@ impl HarnessBroker {
             }
             _ if usage.is_some() => {
                 let usage = usage.as_ref().expect("checked usage mutation");
-                self.record_review_model_usage(&interaction.id, usage);
+                self.record_discussion_model_usage(&interaction.id, usage);
             }
             (_, None, None, Some(update)) => {
                 self.store.save_tool_lifecycle(interaction, update)?;
@@ -11043,7 +11041,7 @@ impl HarnessBroker {
                     {
                         *baseline = following;
                     }
-                    self.record_review_model_usage(&exchange_id, &mutation);
+                    self.record_discussion_model_usage(&exchange_id, &mutation);
                     let patch = self
                         .presentation
                         .lock()
@@ -13317,7 +13315,7 @@ impl HarnessBroker {
         &self,
         mut access: crate::session::AccessPolicy,
     ) -> crate::session::AccessPolicy {
-        if self.question_discussion {
+        if self.question_discussion || self.session.purpose == crate::session::SessionPurpose::InlineDiscussion {
             access.write_access = crate::session::WriteScope::Off;
             access.writable_directory.clear();
         }

@@ -9,6 +9,8 @@ local pad = "  "
 ---@field body_lines? string[]
 ---@field literal? boolean
 ---@field status? ForgeCommentStatusSegment[] Literal, styled status displayed on one row.
+---@field message? ForgeInlineMessageAddress
+---@field preview? ForgeMarkdownPreview Native rows and decorations.
 
 --- Box content the renderer reads; the full descriptor adds identity/anchor for dispatch.
 ---@class ForgeCommentBoxContent
@@ -44,8 +46,6 @@ local M = {}
 ---@field reply_start_list? integer[]
 ---@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer }>
 ---@field status_rows table<integer, integer> Byte length of each literal status body.
-
-M.box_max_inner_width = 84
 
 ---@type ForgeCommentBoxStyle
 M.default_style = {
@@ -105,12 +105,13 @@ end
 ---@param window_width integer
 ---@return integer
 function M.inner_width(window_width)
-  return math.max(4, math.min(M.box_max_inner_width, window_width - 8))
+  return math.max(3, math.floor(window_width * 4 / 5) - 2)
 end
 
 local function top_border(text, inner_width, style, continuation, thread)
   local marker = thread and (thread.folded and " ▸ " or " ▾ ") or ""
   local count = thread and thread.message_count > 0 and (" " .. thread.message_count .. " ") or ""
+  if #count > inner_width - 5 then count = "" end
   local label_width = inner_width - vim.fn.strdisplaywidth(marker) - #count - 3
   local heading = truncate_display(thread and vim.trim(text) or text, label_width - (thread and 1 or 0))
   if thread and heading ~= "" then heading = heading .. " " end
@@ -141,19 +142,19 @@ function M.build_box_lines(desc, win_width, style)
   local body_prefix = pad .. "│ "
   local body_column = vim.fn.strdisplaywidth(body_prefix)
   local inner_width = M.inner_width(tonumber(win_width) or 80)
-  if desc.thread then
-    local count_width = desc.thread.message_count > 0 and #tostring(desc.thread.message_count) + 2 or 0
-    inner_width = math.max(inner_width, count_width + 6)
-  end
   local content_width = math.max(1, inner_width - 2)
 
   ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
   local content = {}
   local function append_body(lines, preview)
+    if preview and vim.iter(preview.block.text):any(function(line)
+      return vim.fn.strdisplaywidth(line, body_column) > content_width
+    end) then
+      preview = nil
+    end
     local wrapped = M.wrap_body(lines, content_width, preview)
     for index, line in ipairs(wrapped) do
       content[#content + 1] = { text = line, hl = style.body, source_row = index - 1, preview = preview }
-      if preview then inner_width = math.max(inner_width, vim.fn.strdisplaywidth(line, body_column) + 2) end
     end
   end
   append_body(desc.body_lines or {}, desc.preview)

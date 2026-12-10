@@ -13,13 +13,14 @@ local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 local function respond(responses, options)
+  responses["thread.list"] = responses["thread.list"] or {}
   responses["markdown.preview"] = function(spec, reply)
     local params = spec.params
     reply({ generation = params.generation,
       block = { id = params.id, text = vim.split(params.source, "\n", { plain = true }), metadata = {} } })
   end
   return mock_client.respond(responses, vim.tbl_extend("force", options or {},
-    { unrecorded = { ["markdown.preview"] = true } }))
+    { unrecorded = { ["markdown.preview"] = true, ["thread.list"] = true } }))
 end
 
 local function start_directory_plan(flow_lines)
@@ -250,16 +251,9 @@ T["directory_planning"] = function()
   MiniTest.expect.equality(file_section(), "Viewed Changes")
   MiniTest.expect.equality(declaration_visible(), true)
   local comments = require("forge.draft_comments")
-  local function add_message(key, source, message)
-    assert(vim.fn.search(source, "cw") > 0, "annotation source is missing")
-    keymap.invoke(key, { buffer = review.buf })
-    finish_input(vim.split(message, "\n", { plain = true }))
-    local draft = comments.capture(review.buf)
-    return draft[#draft].id
-  end
-  local question_body = "Why does this declaration need its own file?"
-  local question_id = add_message("A", "/// Apply the requested behavior", question_body)
-  add_message("C", "pub fn requested_change", "Keep this declaration.\n\nKeep its documentation.\n\n```rust\nuse scene::Scene;\n```")
+  assert(vim.fn.search("pub fn requested_change", "cw") > 0)
+  keymap.invoke("C", { buffer = review.buf })
+  finish_input({ "Keep this declaration.", "", "Keep its documentation.", "", "```rust", "use scene::Scene;", "```" })
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Keep this declaration.")), 0 })
   vim.cmd("normal! 0")
   local content_column = vim.fn.wincol()
@@ -270,9 +264,8 @@ T["directory_planning"] = function()
   wait_until(function() return buffer.find_row(review.buf, "use scene::Scene;")
     and not buffer.find_row(review.buf, "```rust") end, "comment Markdown did not settle")
   local draft = comments.capture(review.buf)
-  local asked = assert(vim.iter(draft):find(function(item) return item.id == question_id end))
-  assert(asked.source.diff.caption:find("src/change.rs · new line", 1, true))
-  assert(table.concat(asked.source.diff.excerpt, "\n"):match("%+ new:%d+ | /// Apply the requested behavior"))
+  assert(draft[1].source.diff.caption:find("src/change.rs · new line", 1, true))
+  assert(table.concat(draft[1].source.diff.excerpt, "\n"):match("%+ new:%d+ | pub fn requested_change"))
   assert(vim.fn.search([[src/change\.rs]], "cw") > 0)
   local file_row = vim.api.nvim_win_get_cursor(review.win)[1]
   keymap.invoke("U", { buffer = review.buf })
@@ -281,54 +274,9 @@ T["directory_planning"] = function()
     { fail_reason = "moving the last expanded file scrolled to its new section" })
   MiniTest.expect.equality(comments.capture(review.buf), draft)
   MiniTest.expect.equality(vim.bo[review.buf].modified, true)
-  request("session.active.configure", { ask_model = { model = "mock-alternate", effort = "high", service_tier = "fast" } })
-  local progress_label = "󱐌 mock-alternate high"
-  local answer = require("forge.tests.support.mock_provider").hold(state.session.id, nil, true)
   vim.cmd("write")
-  local held_question = answer:wait()
-  assert(held_question.prompt:find(question_body, 1, true), "mock provider held a different request")
-  wait_until(function() return buffer.find_row(review.buf, progress_label) end, "the answer did not display its Ask model")
-  for _, move in ipairs({ { "S", "Viewed Changes" }, { "U", "Unviewed Changes" } }) do
-    assert(vim.fn.search([[src/change\.rs]], "cw") > 0)
-    keymap.invoke(move[1], { buffer = review.buf })
-    wait_until(function() return file_section() == move[2] end, "file did not move while the answer was pending", { errors = errors })
-    assert(review.owner.pending_reply_by_id[question_id], "moving the file dropped the pending question")
-    assert(buffer.find_row(review.buf, progress_label), "the moved question lost its progress row")
-    MiniTest.expect.equality(comments.capture(review.buf), draft)
-  end
-  local progress_row = assert(buffer.find_row(review.buf, progress_label))
-  vim.api.nvim_win_set_cursor(review.win, { progress_row, 0 })
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  MiniTest.expect.equality(buffer.find_row(review.buf, question_body), nil, { fail_reason = "Tab inside the pending answer did not fold the question thread" })
-  assert(buffer.find_row(review.buf, "Keep this declaration."), "folding the question hid another comment")
-  answer:release()
-  wait_until(function()
-    local reply = review.owner.reply_by_id[question_id]
-    return not review.owner.saving and not vim.bo[review.buf].modified and reply and #reply.body > 0
-  end, "moved file's comment and question did not save and receive an answer", { errors = errors })
-  local reply = review.owner.reply_by_id[question_id]
-  MiniTest.expect.equality(reply.question_body, question_body)
-  MiniTest.expect.equality(buffer.find_row(review.buf, question_body), nil)
-  MiniTest.expect.equality(vim.bo[review.buf].modified, false)
-  MiniTest.expect.equality(comments.capture(review.buf), draft)
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  local question_row = assert(buffer.find_row(review.buf, question_body), "moved question is missing")
-  assert(buffer.find_row(review.buf, "Mock response:", { first_row = question_row + 1 }),
-    "answer did not render below the moved question")
-  local boxed_lines = buffer.lines(review.buf)
-  vim.api.nvim_win_set_cursor(review.win, { question_row, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
-  MiniTest.expect.equality(buffer.lines(review.buf), boxed_lines, { fail_reason = "hovering opened the saved question for editing" })
-  local answer_line = buffer.line(review.buf, question_row + 1)
-  assert(vim.startswith(reply.body, answer_line) and vim.startswith(answer_line, "Mock response:"))
-  vim.cmd("normal! 0Vj")
-  MiniTest.expect.equality(vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = "V" }),
-    { question_body, answer_line }, { fail_reason = "card decorations entered the native line selection" })
-  keymap.invoke("C", { buffer = review.buf, mode = "x" })
-  local composer = vim.api.nvim_get_current_buf()
-  MiniTest.expect.equality(vim.bo[composer].filetype, "ForgePlanCommentInput")
-  MiniTest.expect.equality(buffer.lines(composer), { "" })
-  keymap.invoke("<Esc>", { buffer = composer })
+  wait_until(function() return not review.owner.saving and not vim.bo[review.buf].modified end,
+    "moved file's feedback did not save", { errors = errors })
   MiniTest.expect.equality(comments.capture(review.buf), draft)
   toggle_file()
   keymap.invoke("q", { buffer = review.buf })
@@ -336,12 +284,11 @@ T["directory_planning"] = function()
   MiniTest.expect.equality(declaration_visible(), false)
   MiniTest.expect.equality(deferred(), placeholder)
   MiniTest.expect.equality(comments.capture(review.buf), draft)
-  MiniTest.expect.equality(review.owner.reply_by_id[question_id], reply)
   assert(not vim.bo[review.buf].modifiable, "reviewed declarations became an editable proposal")
   toggle_file()
   wait_until(declaration_visible, "reopened review did not show the declaration")
-  MiniTest.expect.equality(buffer.find_row(review.buf, question_body), nil, { fail_reason = "reopened plan expanded an existing comment" })
-  MiniTest.expect.equality(#review.owner.comment_state.range_list, 2)
+  MiniTest.expect.equality(buffer.find_row(review.buf, "Keep this declaration."), nil)
+  MiniTest.expect.equality(#review.owner.comment_state.range_list, 1)
   for _, range in ipairs(review.owner.comment_state.range_list) do MiniTest.expect.equality(range.folded, true) end
   toggle_file()
   local function schema()
@@ -358,80 +305,6 @@ T["directory_planning"] = function()
   vim.fn.writefile({ "/// Revise the proposal.", "pub fn changed();" }, proposal)
   MiniTest.expect.equality(schema(), submitted_schema)
   MiniTest.expect.equality(buffer.lines(review.buf), submitted_lines)
-  errors:assert_none()
-  assert(host.stop(), "planning host did not stop")
-end
-
--- requires-forge-host
-T["review_answer_reasoning_preview"] = function()
-  local fixture = start_directory_plan()
-  local request, errors = fixture.request, fixture.errors
-  request("session.active.configure", { ask_model = { model = "mock-alternate", effort = "high", service_tier = "fast" } })
-  local review = fixture.open_review()
-  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "src/change.rs")), 0 })
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  wait_until(function() return buffer.find_row(review.buf, "pub fn requested_change") end, "review file did not expand")
-  local function ask(source, body)
-    vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, source)), 0 })
-    keymap.invoke("A", { buffer = review.buf })
-    finish_input({ body })
-    local annotations = require("forge.draft_comments").capture(review.buf)
-    vim.cmd("write")
-    return annotations[#annotations].id
-  end
-
-  local hold = require("forge.tests.support.mock_provider").hold(fixture.state.session.id, nil, true)
-  local question_body = "Why does this declaration exist?"
-  local question = ask("pub fn requested_change", question_body)
-  local answer_session = vim.json.decode(hold:wait().session_id)[1]
-  hold:release()
-  wait_until(function() return review.owner.reply_by_id[question] end, "the first answer did not finish", { errors = errors })
-
-  -- A follow-up reuses the first answer's binding, so the mock can stream its status in steps.
-  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
-    { kind = "message", content = { reasoning = "summary" }, text = "**Inspecting   the\n declaration**" },
-    { kind = "barrier", id = "review-first-thought" },
-    { kind = "tool_event", id = "inspect", event = { kind = "announced",
-      descriptor = { name = "inspect", title = "Inspect", semantics = { kind = "other" }, arguments = {} } } },
-    { kind = "tool_event", id = "inspect", event = { kind = "execution_started" } },
-    { kind = "barrier", id = "review-tool-running" },
-    { kind = "tool_event", id = "inspect", event = { kind = "completed", outcome = { kind = "succeeded" } } },
-    { kind = "barrier", id = "review-tool-complete" },
-    { kind = "message", content = { reasoning = "summary" }, text = "Verifying the follow-up" },
-    { kind = "barrier", id = "review-next-thought" },
-    { kind = "message", content = "response", text = "The declaration owns it." },
-  }, terminal = "completed" } }, answer_session)
-  local follow_up = ask(question_body, "Who owns the follow-up?")
-  local progress_label = "󱐌 mock-alternate high"
-  local function barrier(operation, id)
-    request("session.active.provider.mock_response", { operation = operation, id = id }, answer_session)
-  end
-  for _, stage in ipairs({
-    { "review-first-thought", "Inspecting the declaration" },
-    { "review-tool-running", "0/1 tools · Inspecting the declaration" },
-    { "review-tool-complete", "1/1 tools · Inspecting the declaration" },
-    { "review-next-thought", "1/1 tools · Verifying the follow-up" },
-  }) do
-    barrier("wait", stage[1])
-    wait_until(function()
-      local text = buffer.text(review.buf)
-      return text:find(progress_label, 1, true) and text:find("s · " .. stage[2], 1, true)
-    end,
-      "review answer did not show " .. stage[2], { errors = errors })
-    if stage[1] == "review-first-thought" then
-      local row = assert(buffer.find_row(review.buf, stage[2]))
-      local line = buffer.line(review.buf, row)
-      local first, last = line:find("Inspecting", 1, true)
-      local marks = vim.api.nvim_buf_get_extmarks(review.buf, -1, { row - 1, 0 }, { row - 1, -1 },
-        { details = true })
-      MiniTest.expect.equality(vim.iter(marks):any(function(mark)
-        return mark[3] == first - 1 and (mark[4].end_col or 0) >= last and mark[4].hl_group == "@markup.strong.markdown_inline"
-      end), true)
-    end
-    barrier("release", stage[1])
-  end
-  wait_until(function() return review.owner.reply_by_id[follow_up] end, "the follow-up did not finish", { errors = errors })
-  MiniTest.expect.equality(buffer.find_row(review.buf, progress_label), nil)
   errors:assert_none()
   assert(host.stop(), "planning host did not stop")
 end
@@ -600,7 +473,7 @@ T["recovery"] = function()
     tab = vim.api.nvim_get_current_tabpage() }
   harness.plan_review = previous
   local before = buffer.lines(native_buffer)
-  owner.annotation_saving, owner.saving = true, true
+  owner.saving = true
   vim.cmd("write")
   assert(owner.pending_operation[1] and owner.pending_operation[1].capture[1].source.body == "draft\nλ\r\n")
   generation = 2
@@ -670,10 +543,10 @@ T["recovery"] = function()
   vim.api.nvim_buf_set_lines(native_buffer, closing_row, closing_row + 1, false, { "Save before this buffer closes" })
   vim.api.nvim_exec_autocmds("TextChanged", { buffer = native_buffer })
   vim.cmd("write")
-  assert(pending[7].spec.params.operation == "plan_save_annotations" and submission_owner.annotation_saving)
+  assert(pending[7].spec.params.operation == "plan_save_annotations" and submission_owner.saving)
   vim.api.nvim_buf_delete(native_buffer, { force = true })
   pending[7].callback({ saved = true })
-  assert(not submission_owner.annotation_saving and not submission_owner.saving,
+  assert(not submission_owner.saving,
     "closed review retained a completed annotation save")
   assert(submission_owner.close(), "invalid review buffer prevented owner cleanup")
 end
@@ -878,82 +751,30 @@ T["plan_test_delete"] = function()
   assert(opened == 1 and closed == 0, "subsequent deletion reopened the native document")
 end
 
-T["walkthrough fold and thread commands share the comment target"] = function()
-  local client = require("forge.client")
-  local harness = require("forge.session").harness
-  harness.session = { id = "session" }
-  client.host_get_generation = function() return 1 end
-  client.host_is_accepting = function() return true end
-  local frame, code = "plan:walkthrough:1", "plan:declaration"
-  local body = "Explain setup"
-  local pending = respond({ ["session.active.document"] = function() end })
-  require("forge.views.plan_review.native_controller").open({ id = "plan", state = "awaiting_review",
-    working_path = temp.file("walkthrough-review.md"), review_digest = "canonical" })
-  local review = harness.plan_review
-  local upsert = { { id = code .. ":0", source_line = 4 },
-    { id = frame .. ":0", source_line = 30, walkthrough_file = "plan:design:file:setup",
-      walkthrough_note = { heading = "1/1 Setup", body = body } } }
-  pending[1].callback({ saved_source_digest = "saved", annotation = {}, source_edit = { upsert = upsert, remove = {} },
-    snapshot = { document = review.owner.document, revision = 0, block = {
-      { id = frame, text = { "" }, metadata = { target = {}, editable_region = {}, decoration = {} } },
-      { id = code, text = { "fn setup();" }, metadata = { target = {}, editable_region = {}, decoration = {} } },
-    } } })
-  assert(review.owner.ready)
-
-  local function cursor_at(label)
-    vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, label)), 0 })
-  end
-  local function press(key) keymap.invoke(key, { buffer = review.buf }) end
-  local comments = review.owner.comment_state
-  local function frame_text()
-    local text = {}
-    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(review.buf, comments.namespace, 0, -1, { details = true })) do
-      for _, line in ipairs(mark[4].virt_lines or { mark[4].virt_text }) do
-        for _, part in ipairs(line) do text[#text + 1] = part[1] end
-      end
-    end
-    return table.concat(text)
-  end
-  local function thread_heading(text, chevron)
-    local start = assert(text:find("╭─ " .. chevron .. " 1/1 Setup", 1, true), text)
-    local _, finish = text:find("╮", start, true)
-    return text:sub(start, assert(finish))
-  end
-
-  MiniTest.expect.equality(buffer.find_row(review.buf, body), nil)
-  local folded = frame_text()
-  local empty_header = thread_heading(folded, "▸")
-  assert(not empty_header:find(" 0 ", 1, true) and folded:find("╰─", 1, true), folded)
-  local folded_row = comments.range_list[1].first_row
-  MiniTest.expect.equality(vim.api.nvim_win_text_height(review.win, {
-    start_row = folded_row, end_row = folded_row + 1, end_vcol = 0,
-  }).all, 2)
-  vim.api.nvim_win_set_cursor(review.win, { comments.range_list[1].first_row + 1, 0 })
-  press("A")
-  assert(buffer.find_row(review.buf, body), "the question composer kept its source collapsed")
-  MiniTest.expect.equality(thread_heading(frame_text(), "▾"), (empty_header:gsub("▸", "▾")))
-  finish_input({ "Why this setup?" })
-  cursor_at(body)
-  press("C")
-  finish_input({ "Clarify the setup." })
-  local drawn = frame_text()
-  local expanded_header = thread_heading(drawn, "▾")
-  assert(vim.endswith(expanded_header, " 2 ─╮") and drawn:find("├─ Plan question", 1, true)
-    and drawn:find("├─ Plan comment", 1, true), drawn)
-  cursor_at(body)
-  press("]w")
-  local next_step = pending[#pending]
-  MiniTest.expect.equality(next_step.spec.params.input.block, frame)
-  next_step.callback({ walkthrough = { step = 1, total = 1 } })
-  cursor_at("Why this setup?")
-  press("<Tab>")
-  MiniTest.expect.equality(buffer.find_row(review.buf, body), nil)
-  assert(not buffer.find_row(review.buf, "Why this setup?") and not buffer.find_row(review.buf, "Clarify the setup."))
-  MiniTest.expect.equality(thread_heading(frame_text(), "▸"), (expanded_header:gsub("▾", "▸")))
-  local captured = require("forge.draft_comments").capture(review.buf)
-  MiniTest.expect.equality(#captured, 2)
-  MiniTest.expect.equality({ captured[1].kind, captured[1].source.start_line, captured[2].source.start_line },
-    { "question", 30, 30 })
+T["walkthrough head supports a local discussion and plan feedback"] = function()
+  local plan = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "fn setup();", "Walkthrough" },
+    block_id = { "plan:source:1", "plan:walkthrough:1" },
+    walkthrough = { [2] = { heading = "1/1 Setup", body = "Explain setup" } },
+  })
+  local review = plan.open()
+  MiniTest.expect.equality(buffer.find_row(review.buf, "Explain setup"), nil)
+  vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
+  keymap.invoke("A", { buffer = review.buf })
+  assert(buffer.find_row(review.buf, "Explain setup"), "the composer kept its source collapsed")
+  local composer = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Why this setup?" })
+  keymap.invoke("<C-s>", { buffer = composer })
+  wait_until(function() return plan.discussion_submission ~= nil end, "walkthrough question did not submit")
+  MiniTest.expect.equality(plan.discussion_opening.params.reservation.anchor.walkthrough,
+    { version = "saved:1", step = 1 })
+  assert(plan.discussion_submission.params.action.message.text:find("Explain setup", 1, true))
+  MiniTest.expect.equality(vim.api.nvim_get_current_buf(), review.buf)
+  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Explain setup")), 0 })
+  keymap.invoke("C", { buffer = review.buf })
+  finish_input({ "Clarify the setup." }, "<C-s>")
+  MiniTest.expect.equality(#plan.annotation, 1)
+  MiniTest.expect.equality(plan.annotation[1].source.thread_context, "Walkthrough\nExplain setup")
 end
 
 T["card navigation and native visual selection exclude the frame"] = function()
@@ -1088,79 +909,6 @@ T["card navigation and native visual selection exclude the frame"] = function()
   child.api.nvim_ui_try_resize(26, 28)
   local narrow = painted_header()
   assert(vim.startswith(narrow.line, "╭─ Ask ") and vim.endswith(narrow.line, "… ─╮"), narrow.line)
-end
-
-T["review_prompt_targets_ask_and_planner"] = function()
-  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
-    lines = { "pub fn requested_change();" }, use_harness_controller = true,
-  })
-  local state = require("forge.session").harness
-  state.session.provider = "mock"
-  state.session.workspace = temp.directory("review-prompt")
-  state.capability = { catalog = { skill = true } }
-  local client = require("forge.client")
-  local plan_request = client.request
-  local requests = mock_client.respond({
-    ["session.active.document"] = plan_request,
-    ["markdown.preview"] = plan_request,
-    ["session.active.plan.question.answer"] = plan_request,
-    ["session.active.plan.changes.request"] = plan_request,
-    ["session.active.provider.skill.list"] = { { name = "review", enabled = true } },
-    ["session.active.configure"] = function(spec, reply) reply({ ask_model = spec.params.ask_model }) end,
-  }, { unknown = "record" })
-  local review = plan_host.open()
-  local prompt = require("forge.shared.prompt")
-  local attachment = require("forge.views.harness.attachment")
-  local comments = require("forge.draft_comments")
-  local source = temp.file("review-reference.txt", { "Evidence" })
-  local function add(key, anchor, kind, text)
-    vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, anchor)), 0 })
-    keymap.invoke(key, { buffer = review.buf })
-    local composer = vim.api.nvim_get_current_buf()
-    local editor = assert(prompt.get(composer))
-    MiniTest.expect.equality(editor.target.kind, kind)
-    MiniTest.expect.equality(editor.target.session.session.id, state.session.id)
-    prompt.configure(editor, { effort = "low" })
-    vim.api.nvim_buf_set_lines(composer, 0, -1, false, { text })
-    attachment.restore(composer, { source })
-    keymap.invoke("<CR>", { buffer = composer })
-    wait_until(function() return not vim.api.nvim_buf_is_valid(composer) end, "Review draft did not transfer")
-  end
-  local question = "$review Why this declaration?"
-  add("A", "pub fn requested_change", "ask", question)
-  add("A", question, "ask", "What else?")
-  add("C", "pub fn requested_change", "main", "$review Keep this declaration.")
-  local annotations = comments.capture(review.buf)
-  MiniTest.expect.equality(annotations[2].parent_id, annotations[1].id)
-  for _, annotation in ipairs(annotations) do MiniTest.expect.equality(annotation.attachments, { source }) end
-  MiniTest.expect.equality(annotations[1].source.body, question)
-  vim.cmd("write")
-  MiniTest.expect.equality(plan_host.annotation[1].attachments, { source })
-  MiniTest.expect.equality(plan_host.answers[1].question_id, annotations[1].id)
-  plan_host.answer(1, "The caller owns it.")
-  plan_host.answer(2, "The successor handles retries.")
-  keymap.invoke("oN", { buffer = review.buf })
-  local decision = vim.api.nvim_get_current_buf()
-  local decision_editor = assert(prompt.get(decision))
-  MiniTest.expect.equality(decision_editor.target.kind, "main")
-  local completion
-  require("forge.views.harness.completion.command_source").new():get_completions(
-    { bufnr = decision, cursor = { 1, 2 }, line = "$r" }, function(result) completion = result end)
-  MiniTest.expect.equality(completion.items[1].label, "$review")
-  vim.api.nvim_buf_set_lines(decision, 0, -1, false, { "$review Please revise." })
-  attachment.restore(decision, { source })
-  keymap.invoke("<CR>", { buffer = decision })
-  wait_until(function() return plan_host.requests[1] end, "Decision draft did not submit")
-  MiniTest.expect.equality(plan_host.requests[1].params.comment, "$review Please revise.")
-  MiniTest.expect.equality(plan_host.requests[1].params.attachments, { source })
-  MiniTest.expect.equality(plan_host.requests[1].params.draft_annotation[3].attachments, { source })
-  local configurations = vim.iter(requests):filter(function(request) return request.spec.method == "session.active.configure" end)
-    :map(function(request) return { request.spec.session_id, request.spec.params } end):totable()
-  MiniTest.expect.equality(configurations, {
-    { state.session.id, { ask_model = { model = "mock-model", effort = "low" } } },
-    { state.session.id, { ask_model = { model = "mock-model", effort = "low" } } },
-    { state.session.id, { effort = "low" } },
-  })
 end
 
 T["a plan diff comment captures the visible sides outside its body"] = function()
@@ -1313,101 +1061,6 @@ T["behavior-only signature occupies one display row and keeps baseline comments"
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
   MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { blank_row, gutter.width })
   MiniTest.expect.equality(vim.wo[review.win].virtualedit, virtualedit)
-end
-
-T["expanded answer paints fenced Rust inside the card borders"] = function()
-  local source = "Show **both** versions."
-  local answer = "Current code\n\n```rust\nuse scene::Scene;\n```"
-  local code = "use scene::Scene;"
-  local strong = function(row, column, width, group)
-    return { capture = group, priority = 110, range = {
-      start = { row = row, column = column }, ["end"] = { row = row, column = column + width },
-    } }
-  end
-  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
-    lines = { "Original source" },
-    preview = function(body)
-      if body == source then return { "Show both versions." }, { decoration = {
-        strong(0, 5, 4, "@markup.strong.markdown_inline"),
-      } } end
-      if body == answer then return { "Current code", "", code }, { visible_decoration = {
-        strong(2, 0, 3, "@keyword.import.rust"),
-      } } end
-    end,
-  })
-  plan_host.annotation = {
-    { id = "question", kind = "question", source = { start_line = 1, end_line = 1, body = source },
-      reply = { question_body = source, body = answer, duration_ms = 7000 } },
-  }
-  local review = plan_host.open()
-  vim.api.nvim_win_set_cursor(review.win, { review.owner.comment_state.range_list[1].first_row + 1, 0 })
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  wait_until(function() return buffer.find_row(review.buf, "Show both versions.")
-    and buffer.find_row(review.buf, code) end, "host-rendered answer did not arrive")
-  MiniTest.expect.equality(buffer.find_row(review.buf, "```rust"), nil)
-  local function has_span(text, capture, column, end_col)
-    local row = assert(buffer.find_row(review.buf, text)) - 1
-    local namespace = vim.api.nvim_get_namespaces().ForgeDraftComments
-    return vim.iter(vim.api.nvim_buf_get_extmarks(review.buf, namespace, { row, 0 }, { row, -1 },
-      { details = true })):any(function(mark)
-      return mark[3] == column and mark[4].end_col == end_col and mark[4].hl_group == capture
-    end)
-  end
-  MiniTest.expect.equality(has_span("Show both versions.", "@markup.strong.markdown_inline", 5, 9), true)
-  MiniTest.expect.equality(has_span(code, "@keyword.import.rust", 0, 3), true)
-  MiniTest.expect.equality(require("forge.draft_comments").capture(review.buf)[1].source.body, source)
-end
-
-T["answer_arrival_leaves_the_readers_cursor_alone"] = function()
-  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
-    lines = { "Keep reading here.", "Ask about this line." }, markdown = true,
-  })
-  local review = plan_host.open()
-  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Ask about this line.")), 0 })
-  keymap.invoke("A", { buffer = review.buf })
-  finish_input({ "Why?" })
-  vim.cmd("write")
-
-  local position = { assert(buffer.find_row(review.buf, "Keep reading here.")), 5 }
-  vim.api.nvim_win_set_cursor(review.win, position)
-  local set_cursor = vim.api.nvim_win_set_cursor
-  local writes = {}
-  dofile("nvim/lua/forge/tests/support/stub.lua")(vim.api, "nvim_win_set_cursor", function(win, target)
-    if win == review.win then writes[#writes + 1] = target end
-    set_cursor(win, target)
-  end)
-  plan_host.answer(1, "The **answer** arrived.")
-  MiniTest.expect.no_equality(buffer.find_row(review.buf, "The **answer** arrived."), nil)
-  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), position)
-  MiniTest.expect.equality(writes, {}, { fail_reason = "answer publication forced cursor layout on an unchanged row" })
-end
-
-T["focused question keeps authored delimiters beside the rendered reply"] = function()
-  local question = "Why **local** here?"
-  local example = '    local example = "two  spaces"'
-  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
-    lines = { "local before = 1", "local after = 2" },
-    preview = function(body)
-      if body == question then return { "Why local here?" } end
-      return { "Call example() like this.", "", example }
-    end,
-  })
-  plan_host.annotation = {
-    { id = "question", kind = "question", source = { start_line = 1, end_line = 1, body = question },
-      reply = { question_body = question, body = "Call `example()`.\n\n```lua\n" .. example .. "\n```",
-        duration_ms = 1000 } },
-  }
-  local review = plan_host.open()
-  vim.api.nvim_win_set_cursor(review.win, { review.owner.comment_state.range_list[1].first_row + 1, 0 })
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  wait_until(function() return buffer.find_row(review.buf, "Why local here?") end, "question preview did not arrive")
-  local comments = require("forge.draft_comments")
-  assert(comments.focus(review.buf, "question"))
-  wait_until(function() return buffer.find_row(review.buf, "Call example() like this.") end, "reply preview did not arrive")
-  MiniTest.expect.no_equality(buffer.find_row(review.buf, question), nil)
-  MiniTest.expect.no_equality(buffer.find_row(review.buf, example), nil)
-  MiniTest.expect.equality(buffer.find_row(review.buf, "```lua"), nil)
-  MiniTest.expect.equality(comments.capture(review.buf)[1].source.body, question)
 end
 
 T["flow titles fold independently and b browses the flow under the cursor"] = function()

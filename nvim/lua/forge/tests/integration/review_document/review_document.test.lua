@@ -159,10 +159,36 @@ T["review_comments"] = function()
   state.comment_focus = parent
   assert(review.reply_comment(state) and state.comment_focus == reply, "repeated reply creation must reuse one draft")
   assert(#request == 1, "reply creation and re-entry must not contact Rust")
-  state.mode, state.comment_focus = "batched", parent
-  assert(not review.reply_comment(state), "batched review must reject reply creation locally")
-  state.mode, state.comment_focus = "overview", reply
+  state.comment_focus = reply
   assert(review.save_comment(state, "delete"))
+  state.mode = "batched"
+  local parent_range = assert(vim.iter(state.local_comment_view.range_list):find(function(item)
+    return item.annotation.id == parent.region
+  end))
+  local mark = vim.api.nvim_buf_get_extmark_by_id(replica.buffer, state.local_comment_view.namespace, parent_range.header_mark, {})
+  vim.api.nvim_win_set_cursor(window, { mark[1] + 1, 0 })
+  assert(review.add_comment(state), "the batched comment action must reply to the selected GitHub thread")
+  local composer = vim.api.nvim_get_current_buf()
+  assert(vim.bo[composer].filetype == "ForgeReviewCommentInput")
+  assert(#request == 1, "opening the composer must leave the draft local")
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local body = "Reply from the shared composer"
+  vim.cmd("stopinsert")
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { body })
+  keymap.invoke("<CR>", { buffer = composer })
+  assert(request[2].params.capture[1].text == body)
+  local draft = request[2].params.draft_comment[1]
+  assert(draft.reply_to == parent.comment and vim.deep_equal(draft.anchor, parent.anchor))
+  request[2].callback({ draft_write_failure = "Fixture draft write failed", snapshot = { revision = 1 } })
+  wait_until(function() return not state.comment_running end, "failed reply save did not settle")
+  assert(vim.api.nvim_get_current_buf() == composer and buffer.line(composer, 1) == body)
+  keymap.invoke("<CR>", { buffer = composer })
+  assert(request[3].params.draft_comment[1].region == draft.region)
+  assert(request[3].params.capture[1].base == 1)
+  request[3].callback({ snapshot = { comment = 2, region = draft.region, revision = 2,
+    text = body, anchor = draft.anchor, reply_to = draft.reply_to, local_draft = true, viewer_did_author = true } })
+  wait_until(function() return vim.api.nvim_get_current_buf() == replica.buffer end, "successful reply save did not close the composer")
+  assert(buffer.find_row(replica.buffer, body))
   comments.detach(state)
   forge_buffer.close(replica)
 end

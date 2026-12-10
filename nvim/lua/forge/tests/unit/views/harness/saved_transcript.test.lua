@@ -55,6 +55,48 @@ T["retry_of_a_lease_conflict_refreshes_the_same_buffer_and_cursor_block"] = func
   eq(#requests, 2)
 end
 
+T["discussion navigation retries a lease conflict and reuses the saved timeline"] = function()
+  local requests = mock_client.record()
+  local client = require("forge.client")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local generation = 0
+  stub(client, "host_is_accepting", function() return generation > 0 end)
+  stub(client, "host_get_generation", function() return generation end)
+  local source = vim.api.nvim_get_current_win()
+  local session = require("forge.session")
+  session.activate_session("origin", "fixture")
+  local navigation = require("forge.views.harness.saved_navigation")
+  local function conflict(request_index, exchange_id, stream_id)
+    navigation.open_message({ session_id = "saved", exchange_id = exchange_id, stream_id = stream_id }, source)
+    eq(requests[request_index].spec, { method = "session.resume", session_id = "saved", params = { session_id = "saved" } })
+    generation = 1
+    requests[request_index].callback(nil, "lease conflict", { code = "session_lease_conflict", data = { session_id = "saved" } })
+    local read = requests[request_index + 1]
+    eq(read.spec.method, "session.transcript.get")
+    eq(read.spec.session_id, "saved")
+    eq(read.spec.params.focus, { exchange_id = exchange_id, stream_id = stream_id })
+    return read.callback
+  end
+  local snapshot = saved({ block("prompt", "Prompt"), block("response", "Answer"), block("later", "Later") })
+  snapshot.focus_block = "response"
+  conflict(1, "42", "response")(snapshot)
+  wait_until(function() return vim.api.nvim_get_current_win() ~= source end, "addressed timeline did not open")
+  eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
+  eq(vim.api.nvim_get_current_line(), "Answer")
+  local timeline_window = vim.api.nvim_get_current_win()
+  local timeline_buffer = vim.api.nvim_get_current_buf()
+  vim.api.nvim_set_current_win(source)
+
+  local refreshed = saved({ block("prompt", "Prompt"), block("response", "Answer"), block("newest", "New answer") })
+  refreshed.focus_block = "newest"
+  conflict(3, "43", "newest")(refreshed)
+  wait_until(function() return vim.api.nvim_get_current_line() == "New answer" end, "saved timeline did not refresh")
+  eq(vim.api.nvim_get_current_win(), timeline_window)
+  eq(vim.api.nvim_get_current_buf(), timeline_buffer)
+  eq(session.active_session_id(), "origin")
+  eq(#requests, 4)
+end
+
 T["collapsed_section_and_its_reopened_request_ignore_the_old_reply"] = function()
   local requests = mock_client.record()
   local target = { block_id = "heading", version = "version", kind = "section", fold_id = "section",

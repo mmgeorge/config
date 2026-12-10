@@ -67,11 +67,6 @@ async fn collect(
 ) -> Result<()> {
     controller.stop_inherited_model_resolution();
     controller.plan_review.close_all()?;
-    registry
-        .review_standby
-        .lock()
-        .await
-        .close_session(session_id);
     let fork = {
         let _tasks = registry.fork_task.lock().await;
         registry

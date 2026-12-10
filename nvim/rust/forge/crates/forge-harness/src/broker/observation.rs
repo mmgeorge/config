@@ -1040,10 +1040,30 @@ impl BrokerObserver {
         })
     }
 
+    /// Sample the unfinished exchange published by this owner.
+    pub(crate) fn live_thread_exchange(&self) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
+        let presentation = self.presentation.lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+        Ok(presentation.unfinished_exchange().map(|exchange| (exchange.id.clone(), exchange.state())))
+    }
+
+    /// Sample status from this owner without opening a transcript or reading history.
+    pub(crate) fn inline_thread_status(
+        &self,
+        width: &forge_buffer::width::WidthProfile,
+    ) -> Result<Option<crate::buffer::session::InlineThreadStatus>> {
+        self.presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .inline_thread_status(width)
+    }
+
     /// Handles session queries and independent metadata writes without a provider turn lock.
     pub(crate) fn query(&self, method: RuntimeMethod, params: Value) -> Result<Option<Value>> {
         if saved::handles(method) {
-            return saved::read(&self.data_root, None, Some(&self.session_id), method, params).map(Some);
+            let active = if method == RuntimeMethod::ThreadExchangeList { self.live_thread_exchange()? } else { None };
+            return saved::read(&self.data_root, None, Some(&self.session_id), method, params,
+                active.as_ref().map(|(id, state)| (id.as_str(), *state))).map(Some);
         }
         let result = match method {
             RuntimeMethod::SessionStateGet => serde_json::to_value(self.client_snapshot()?)?,
@@ -1077,7 +1097,6 @@ impl BrokerObserver {
                     Some(_) => anyhow::bail!("unknown restore recovery action"),
                 }
             }
-            RuntimeMethod::SessionStatusQuestionSave => self.status_question_save(params)?,
             RuntimeMethod::SessionPromptHistoryRecord => self.record_prompt_history(params)?.0,
             RuntimeMethod::PermissionsDocumentOpen => self.open_permission_document()?.0,
             RuntimeMethod::PermissionsDocumentSave => self.save_permission_document(params)?.0,
@@ -1113,17 +1132,6 @@ impl BrokerObserver {
             store.list_user_session(Some(&workspace))?
         };
         Ok((serde_json::to_value(session)?, Vec::new()))
-    }
-
-    /// Save a link in the current session.
-    pub(super) fn status_question_save(&self, params: Value) -> Result<Value> {
-        let store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
-        store.status_question_save(
-            &self.session_id,
-            serde_json::from_value(params)?,
-            SystemClock.now_ms(),
-        )?;
-        Ok(json!({ "saved": true }))
     }
 
     /// Retain an authored draft and acknowledge it after the history transaction commits.

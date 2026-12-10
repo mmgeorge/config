@@ -558,8 +558,12 @@ function M.open(options, callback)
     end
   end
 
-  function owner.sync()
+  local sync_waiter_list = {}
+
+  ---@param on_synced? fun() Runs after a synchronization requested by this call commits.
+  function owner.sync(on_synced)
     if not alive() or not owner.ready or owner.failure then return end
+    if on_synced then sync_waiter_list[#sync_waiter_list + 1] = on_synced end
     owner.pending = true
     if owner.syncing or owner.selecting then return end
     if owner.next_timeline and not owner.restore_timeline then
@@ -590,6 +594,8 @@ function M.open(options, callback)
     end
     owner.refresh_ready = nil
     owner.pending, owner.syncing = false, true
+    local waiters = sync_waiter_list
+    sync_waiter_list = {}
     request({ operation = "sync", document = identity,
       revision = owner.transcript.revision }, function(result, failure)
       if not alive() then owner.syncing = false return end
@@ -645,6 +651,7 @@ function M.open(options, callback)
         response_reveal:publish(owner.transcript, owner.views,
           exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil or not status_applied,
           owner.status_view:handoff())
+        for _, waiter in ipairs(waiters) do waiter() end
         if result.syntax_pending then owner.highlight() end
         if owner.pending then owner.sync() end
         dispatch_next()

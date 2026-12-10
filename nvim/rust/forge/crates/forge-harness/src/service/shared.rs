@@ -13,7 +13,9 @@ struct SessionListEntry {
 pub(super) fn handles(method: RuntimeMethod) -> bool {
     saved::handles(method) || matches!(
         method,
-        RuntimeMethod::SettingsGet
+        RuntimeMethod::ThreadOpen
+            | RuntimeMethod::ThreadStatusGet
+            | RuntimeMethod::SettingsGet
             | RuntimeMethod::SettingsProviderGet
             | RuntimeMethod::SettingsProviderSet
             | RuntimeMethod::SettingsUpdate
@@ -48,7 +50,37 @@ pub(super) async fn dispatch(
     message_sink: &MessageSender,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
+    if method == RuntimeMethod::ThreadOpen {
+        let origin = session_id.context("opening a discussion requires an originating session")?;
+        return Box::pin(open_thread(registry, origin, request, message_sink)).await;
+    }
+    if method == RuntimeMethod::ThreadStatusGet {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StatusRequest {
+            width: forge_buffer::width::WidthProfile,
+        }
+        let params: StatusRequest = serde_json::from_value(request.params)?;
+        let id = session_id.context("discussion status requires a fork ID")?;
+        let controller = registry.controller_by_id.read().await.get(&id).cloned();
+        let status = match controller {
+            Some(controller) => controller.observer.inline_thread_status(&params.width)?,
+            None => None,
+        };
+        message_sink
+            .send_response(Response::success(request.id, serde_json::to_value(status)?)?)
+            .await?;
+        return Ok(());
+    }
     if saved::handles(method) {
+        let active = if method == RuntimeMethod::ThreadExchangeList
+            && let Some(id) = session_id.as_deref()
+            && let Some(controller) = registry.controller_by_id.read().await.get(id).cloned()
+        {
+            controller.observer.live_thread_exchange()?
+        } else {
+            None
+        };
         let root = PathBuf::from(&registry.initialize.data_root);
         let workspace = match registry.runtime.workspace_kind() {
             crate::workspace::WorkspaceKind::Git(path)
@@ -56,7 +88,8 @@ pub(super) async fn dispatch(
         };
         let request_id = request.id;
         let result = tokio::task::spawn_blocking(move || {
-            saved::read(&root, Some(&workspace), session_id.as_deref(), method, request.params)
+            saved::read(&root, Some(&workspace), session_id.as_deref(), method, request.params,
+                active.as_ref().map(|(id, state)| (id.as_str(), *state)))
         })
         .await??;
         message_sink.send_response(Response::success(request_id, result)?).await?;
@@ -212,6 +245,68 @@ pub(super) async fn dispatch(
         }
         _ => anyhow::bail!("request is not owned by shared services"),
     }
+}
+
+async fn open_thread(
+    registry: Arc<SessionControllerRegistry>,
+    origin_session_id: String,
+    request: Request,
+    message_sink: &MessageSender,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Opening {
+        fork_session_id: uuid::Uuid,
+        source_label: String,
+        reservation: crate::storage::thread::Reservation,
+    }
+
+    let opening: Opening = serde_json::from_value(request.params)?;
+    ensure!(!opening.source_label.trim().is_empty(), "missing discussion source label");
+    let fork_session_id = opening.fork_session_id.to_string();
+    let root = PathBuf::from(&registry.initialize.data_root);
+    let range = opening.reservation.anchor.range();
+    let existing = {
+        let store = crate::storage::HistoryReader::current(&root)?;
+        let existing = store.load_session(&fork_session_id)?;
+        if let Some(child) = &existing {
+            ensure!(
+                child.purpose == crate::session::SessionPurpose::InlineDiscussion
+                    && store.thread_matches_reservation(&fork_session_id, &origin_session_id, &opening.reservation)?,
+                "discussion opening conflicts with the existing fork reservation"
+            );
+        }
+        existing.is_some()
+    };
+
+    if existing {
+        let child = registry.resolve_reopening(&fork_session_id).await?;
+        registry.await_provider_fork(&fork_session_id, &child, message_sink).await?;
+    } else {
+        let (_, gate) = super::start_session_fork(
+            registry,
+            origin_session_id,
+            json!({"name": opening.source_label}),
+            None,
+            crate::broker::ForkTarget::InlineDiscussion {
+                id: opening.fork_session_id,
+                reservation: opening.reservation,
+            },
+            message_sink,
+        ).await?;
+        gate.wait().await?;
+    }
+    if let Some(range) = range {
+        let id = fork_session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::storage::thread::save_header_range(&root, &id, range)
+        })
+        .await??;
+    }
+    message_sink.send_response(Response::success(request.id, json!({
+        "fork_session_id": fork_session_id,
+    }))?).await?;
+    Ok(())
 }
 
 async fn settings(
@@ -484,11 +579,9 @@ async fn settings(
             params: json!({"operation_id":operation_id,"action":"configure","config":{"settings_revision":mutation.revision,"setting_fields":mutation.field}}),
         };
         native_settings::apply(&controller, &request, message_sink).await?;
-        review_standby::refresh_open(&registry, message_sink).await;
         return Ok(());
     }
     message_sink.send_response(Response::success(request.id, json!({"id":operation_id,"state":"saved","revision":mutation.revision,"restart_required":false}))?).await?;
-    review_standby::refresh_open(&registry, message_sink).await;
     Ok(())
 }
 

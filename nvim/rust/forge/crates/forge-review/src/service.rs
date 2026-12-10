@@ -456,7 +456,7 @@ impl ReviewService {
                 )
                 .await?;
             match record.state {
-                RecoveryPhase::Confirmed { .. } => (true, "confirmed", false),
+                RecoveryPhase::Confirmed { .. } | RecoveryPhase::UserLinked { .. } => (true, "confirmed", false),
                 RecoveryPhase::Rejected { .. } => (false, "rejected", false),
                 RecoveryPhase::UserClosedUnknown { .. } => (false, "closed_unknown", true),
                 _ => anyhow::bail!("review submission recovery remains unresolved"),

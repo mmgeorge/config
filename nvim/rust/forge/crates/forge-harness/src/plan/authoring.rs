@@ -1216,9 +1216,7 @@ impl PlanFileStore {
             .annotation()
             .iter()
             .filter(|annotation| {
-                annotation.kind == super::ReviewAnnotationKind::Comment
-                    && (!annotation.source.body.trim().is_empty()
-                        || !annotation.attachments.is_empty())
+                !annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty()
             })
             .map(|annotation| store.feedback_input(annotation))
             .collect()

@@ -999,22 +999,6 @@ List plans available for replanning/review.
 
 No parameter fields. Returns an array of [PlanChoice](runtime-schemas.md#planchoice) for this session. Each choice identifies the plan, submitted digest if present, title, creation time, model revision count, current plan state, session name, and whether a completed execution exists. Empty results are valid. It does not select, approve, execute, or mutate a plan and emits no progress.
 
-## `session.active.plan.question.answer`
-
-Answer a question about a reviewed plan.
-
-- **Context:** Explicit existing session; coordinator handles control methods.
-- **Input:** The captured plan-question target and answer.
-- **Result and effects:** Returns the coordinator's answer/result updates.
-- **Boundary:** The active question/plan revision must still match the captured target.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/broker/mod.rs`](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
-
-### Contract
-
-Requires `review` ([DocumentInput](repository-schemas.md#documentinput)), `draft_source_digest`, and `draft_annotation` (captured review annotations). It first saves annotations against that source digest, then collects questions owned by the captured review. Returns `{ "annotation": [...] }` after all selected questions have been answered. The first Ask in an annotation chain claims a ready, matching standby or creates a same-provider fork immediately. An editable Plan Review keeps one standby available for new chains. Later questions in the chain resume that fork, including after reopening the review. Each question uses the provider-local Ask model selection or the current planning model. Plain comments start no provider turn. The answer session has write access disabled. Forge saves its final response on the question. Stale review/source identity, unsupported native fork, unavailable model, provider failure, or invalid answer fails. The source session does not receive a new chat exchange for these questions.
-
 ## `session.active.plan.test.delete`
 
 Remove selected tests from the reviewed plan inventory.
@@ -1407,3 +1391,55 @@ Steer active execution through the coordinator.
 ### Contract
 
 Requires nonempty `text`, optional root `target`, and optional attachment input in the same shape as [session.active.prompt.submit](#sessionactivepromptsubmit). The service resolves attachments and persists a steering submission before delivering through the active parent-input boundary or provider-native steering. Returns `{ "steered": true, "delivery": "direct" }` when delivery is accepted. This is not a new completed exchange. Wrong target, missing attachment, unavailable steering, or provider rejection fails. A submitted goal/plan command should use the canonical task action rather than being treated as literal steering text.
+
+## `thread.open`
+
+Reserve or reopen a read-only discussion fork under the originating session.
+Supply the source session ID in the envelope. Parameters contain
+`fork_session_id` (UUID), `source_label`, and `reservation` with `scope`,
+`anchor`, and `opening_input_id`. The reservation and child commit together.
+The host waits for native fork readiness and returns `{ "fork_session_id": "…" }`.
+Retry with the same IDs and reservation to reuse the child. The caller submits
+prompts to the returned fork through the ordinary input queue.
+
+## `thread.list`
+
+Read the confirmed thread links in a source comparison. Supply the scope as
+the parameter object. Each link contains `fork_session_id`, `origin_session_id`,
+`origin_name`, `opening_input_id`, the typed `source_anchor`, and the fork's
+model settings. The read spans originating sessions and needs no session lease.
+When Forge has the original selected line range, `source_anchor.line_range`
+contains the two one-based endpoints for display.
+
+A Status scope identifies a worktree and base commit. A Plan Review scope
+identifies a plan and saved revision. A pull request scope identifies the
+GitHub host, repository, PR number, and base and head commits. See the
+[scope and anchor declarations](../../../rust/forge/crates/forge-harness/src/storage/thread.rs)
+for their fields.
+
+## `thread.exchange.list`
+
+Read the inline exchange projection for the fork in the envelope. An empty
+parameter object returns the displayed prompt and summary-selected response
+with their stream IDs and owning exchange ID. An active exchange can include
+its execution state. Pass `include_handoff: true` to also read the original
+opening excerpt and saved steers for an explicit change request. Ordinary
+expansion uses only the summary projection and reads no turn or event rows.
+An exchange whose recovered outcome is interrupted or cancelled carries
+`interrupted: true`. The editor shows it when there is no saved answer.
+
+## `thread.status.get`
+
+Render the resident Harness status for the unfinished exchange in the fork
+named by the envelope. Supply the card's interior `width` profile. The result
+contains `exchange_id` and the rendered `block` with text and decorations, or
+null when no live status is available. The host reads its in-memory presentation
+and uses the same renderer as the session status split.
+
+## `status.change.list`
+
+Read queued and admitted change requests for the supplied Status comparison.
+Each request includes its originating `session_id`, `input_id`, displayed
+`prompt`, and captured `source` anchor. An admitted request also has its
+`exchange_id` and `stream_id` for timeline navigation. The read spans
+originating sessions and needs no session lease.

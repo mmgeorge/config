@@ -45,6 +45,7 @@ T["plan_check_selection"] = function()
       snapshot = { document = document, revision = version - 1, block = blocks } }
   end
   mock_client.respond({
+    ["thread.list"] = {},
     ["session.active.plan.check.update"] = function(spec, callback)
       pending = { params = spec.params or {}, callback = callback }
     end,

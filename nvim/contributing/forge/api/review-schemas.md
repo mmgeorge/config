@@ -581,8 +581,14 @@ pub struct ReviewCommentResult {
     pub remote: Option<CommentResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<forge_buffer::patch::BufferPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_write_failure: Option<String>,
 }
 ```
+
+A batched draft write can fail after the document accepts the editor revision.
+The snapshot carries the accepted edit sequence so the composer can keep the
+text and retry. A result with `draft_write_failure` has no remote outcome.
 
 ## ReviewCommentCommand
 

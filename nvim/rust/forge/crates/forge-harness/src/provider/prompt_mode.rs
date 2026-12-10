@@ -14,8 +14,6 @@ pub enum PromptMode {
     Chat,
     Plan,
     PlanDiscussion,
-    /// Answer an anchored review question in a fork without plan mutations.
-    PlanQuestion,
     ExecutePlan,
     GoalContinuation,
     RequestChanges,
@@ -27,7 +25,6 @@ impl PromptMode {
     /// Draft authoring needs ordinary file tools; only review questions request native read-only planning.
     pub fn execution(self) -> forge_provider_api::ExecutionMode {
         match self {
-            Self::PlanQuestion => forge_provider_api::ExecutionMode::Planning,
             Self::Background
             | Self::Plan
             | Self::PlanDiscussion

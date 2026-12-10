@@ -714,6 +714,160 @@ async fn fork_of_a_running_session_uses_the_active_history_boundary() -> Result<
     }
 }
 
+#[tokio::test]
+async fn inline_discussion_reuses_its_reserved_fork_at_the_committed_boundary() -> Result<()> {
+    let fixture = RunningSourceFixture::start().await?;
+    let scenario = async {
+        let fork_id = uuid::Uuid::new_v4().to_string();
+        let opening = json!({
+            "fork_session_id": fork_id,
+            "source_label": "Diff discussion · src/lib.rs",
+            "reservation": {
+                "scope": {"kind": "status", "workspace": fixture.controller.data_root, "base": "base"},
+                "anchor": {"kind": "status", "path": "src/lib.rs", "fingerprint": "raw:new:0"},
+                "opening_input_id": "discussion-opening",
+            },
+        });
+        for request_id in [21, 22] {
+            fixture.service.dispatch(
+                Some(fixture.session_id.clone()),
+                Request { id: request_id, method: "thread.open".into(), params: opening.clone() },
+                &fixture.sink,
+            ).await?;
+            assert_eq!(fixture.response(request_id).await["result"]["fork_session_id"], fork_id);
+        }
+        let registry = fixture.service.registry().await?;
+        let saved = registry.saved_root(&fork_id)?;
+        assert_eq!(saved.purpose, crate::session::SessionPurpose::InlineDiscussion);
+        assert_eq!(saved.access.write_access, crate::session::WriteScope::Off);
+        let fork = registry.resolve(&fork_id).await?;
+        {
+            let broker = fork.broker.lock().await;
+            let refusal = broker.prepare_permission_configuration(&json!({
+                "change": {"kind": "toggle_write_enabled"},
+            })).err().context("discussion accepted writable permissions")?;
+            assert!(refusal.to_string().contains("read-only"), "{refusal:#}");
+        }
+        let control = fork.coordinator.submissions.snapshot()?.control_revision;
+        fixture.service.dispatch(
+            Some(fork_id.clone()),
+            Request { id: 23, method: "session.active.input.apply".into(), params: json!({
+                "id": "discussion-submit", "control_revision": control,
+                "action": {"kind": "submit", "message": {
+                    "id": "discussion-opening", "text": "Explain this change.\n\nSource context\n+example",
+                    "authored": {"text": "Explain this change.", "attachments": []},
+                    "intent": "auto", "attachments": []
+                }}
+            }) },
+            &fixture.sink,
+        ).await?;
+        let submission = fixture.response(23).await;
+        assert!(submission["error"].is_null(), "{submission}");
+        settle_exchanges(&fork, &fork_id, 1).await?;
+        fixture.service.dispatch(
+            Some(fork_id.clone()),
+            Request { id: 24, method: "thread.exchange.list".into(), params: json!({}) },
+            &fixture.sink,
+        ).await?;
+        let payload = fixture.response(24).await;
+        assert_eq!(payload["result"][0]["input_id"], "discussion-opening", "{payload}");
+        assert_eq!(payload["result"][0]["prompt"], "Explain this change.");
+        assert!(payload["result"][0]["opening_context"].is_null());
+        fixture.service.dispatch(
+            Some(fork_id.clone()),
+            Request { id: 31, method: "thread.exchange.list".into(), params: json!({"include_handoff":true}) },
+            &fixture.sink,
+        ).await?;
+        let context = fixture.response(31).await;
+        assert_eq!(context["result"][0]["opening_context"], "+example", "{context}");
+        let follow_up = fixture.hold_turn(&fork, &fork_id, 28, "Review the edge case.").await?;
+        fixture.service.dispatch(
+            Some(fork_id.clone()),
+            Request { id: 29, method: "thread.exchange.list".into(), params: json!({}) },
+            &fixture.sink,
+        ).await?;
+        let active = fixture.response(29).await;
+        assert_eq!(active["result"][1]["prompt"], "Review the edge case.", "{active}");
+        assert_eq!(active["result"][1]["active_state"], "running");
+        fixture.service.dispatch(
+            Some(fork_id.clone()),
+            Request { id: 32, method: "thread.status.get".into(), params: json!({
+                "width": forge_buffer::width::WidthProfile::default(),
+            }) },
+            &fixture.sink,
+        ).await?;
+        let status = fixture.response(32).await;
+        assert_eq!(status["result"]["exchange_id"], active["result"][1]["exchange_id"], "{status}");
+        assert!(status["result"]["block"]["text"][0].as_str().is_some_and(|line| line.starts_with("Working")), "{status}");
+        fixture.release(&fork_id, &follow_up).await?;
+        settle_exchanges(&fork, &fork_id, 2).await?;
+        let workspace = &fixture.controller.data_root;
+        fixture.service.dispatch(
+            Some(fixture.session_id.clone()),
+            Request { id: 25, method: "session.active.input.apply".into(), params: json!({
+                "id": "change-submit",
+                "control_revision": fixture.controller.coordinator.submissions.snapshot()?.control_revision,
+                "target": { "owner": "status_diff", "action": "request_changes", "context": {
+                    "location": "src/lib.rs", "excerpt": ["+example"],
+                    "thread": [{ "request": "Explain this change.", "replies": ["Explanation"] }],
+                    "source": { "workspace": workspace, "base": "base", "path": "src/lib.rs",
+                        "fingerprint": "raw:new:0", "discussion_session_id": fork_id },
+                }},
+                "action": { "kind": "submit", "message": {
+                    "id": "status-change", "text": "Make the change.", "intent": "queue", "attachments": [],
+                    "authored": { "text": "Make the change.", "attachments": [] }
+                }}
+            }) },
+            &fixture.sink,
+        ).await?;
+        let submitted = fixture.response(25).await;
+        assert!(submitted["error"].is_null() && submitted["result"]["error"].is_null(), "{submitted}");
+        assert!(fixture.controller.coordinator.submissions.snapshot()?.messages.iter()
+            .any(|message| message.id == "status-change"));
+        let scope = json!({ "kind": "status", "workspace": workspace, "base": "base" });
+        fixture.service.dispatch(
+            None,
+            Request { id: 30, method: "status.change.list".into(), params: scope.clone() },
+            &fixture.sink,
+        ).await?;
+        let queued = fixture.response(30).await;
+        assert_eq!(queued["result"][0]["input_id"], "status-change", "{queued}");
+        assert!(queued["result"][0]["exchange_id"].is_null(), "{queued}");
+        let history = crate::storage::HistoryReader::current(workspace)?;
+        let retained = history.load_view_inputs(&fixture.session_id)?;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, "status-change");
+        assert!(retained[0].prompt_id().is_some());
+        drop(history);
+        fixture.release(&fixture.session_id, &fixture.hold_id).await?;
+        settle_exchanges(&fixture.controller, &fixture.session_id, 3).await?;
+        fixture.service.dispatch(
+            None,
+            Request { id: 26, method: "status.change.list".into(), params: scope },
+            &fixture.sink,
+        ).await?;
+        let link = fixture.response(26).await;
+        assert_eq!(link["result"][0]["session_id"], fixture.session_id, "{link}");
+        assert_eq!(link["result"][0]["source"]["discussion_session_id"], fork_id);
+        assert_eq!(link["result"][0]["prompt"], "Make the change.");
+        assert_eq!(link["result"].as_array().context("missing Status links")?.len(), 1);
+        fixture.service.dispatch(
+            Some(fixture.session_id.clone()),
+            Request { id: 27, method: "session.transcript.get".into(), params: json!({
+                "focus": {
+                    "exchange_id": link["result"][0]["exchange_id"],
+                    "stream_id": link["result"][0]["stream_id"]
+                }
+            }) },
+            &fixture.sink,
+        ).await?;
+        let timeline = fixture.response(27).await;
+        assert!(timeline["result"]["focus_block"].is_string(), "{timeline}");
+        Ok(())
+    }.await;
+    fixture.finish(scenario).await
+}
+
 /// Read the acknowledged fork while its source turn is still held by the mock provider.
 async fn assert_running_turn_pin(fixture: &RunningSourceFixture) -> Result<()> {
     use crate::session::ProviderForkState;

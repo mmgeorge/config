@@ -34,15 +34,26 @@ function M.register(state, region, revision)
   state.region[region] = { revision = revision }
 end
 
+local function next_sequence(state)
+  assert(state.sequence < MAX_COUNTER, "edit sequence exhausted")
+  state.sequence = state.sequence + 1
+  return state.sequence
+end
+
 function M.record(state, region, rows)
   local entry = assert(state.region[region], "unknown editable region")
   local text = copy_rows(rows)
   assert(entry.revision < MAX_COUNTER, "region revision exhausted")
-  assert(state.sequence < MAX_COUNTER, "edit sequence exhausted")
-  state.sequence = state.sequence + 1
-  entry.pending = { sequence = state.sequence, text = text }
+  entry.pending = { sequence = next_sequence(state), text = text }
   state.suspended = true
   return state.sequence
+end
+
+---Capture a separate composer without introducing an editable field in the source buffer.
+function M.capture_text(state, region, revision, text)
+  assert(valid_counter(revision) and revision < MAX_COUNTER, "invalid region revision")
+  return { document = state.document, region = region, base = revision,
+    sequence = next_sequence(state), text = text }
 end
 
 function M.suspend_generated_text(state)

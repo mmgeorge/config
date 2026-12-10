@@ -64,23 +64,36 @@ pub(crate) enum SavedTranscriptDetail {
 }
 
 impl SqliteStore {
-    /// Project the locally recorded timeline and its available demand reads in one snapshot.
+    /// Project the locally recorded timeline and resolve an optional focus by its owning exchange and stream.
     pub(crate) fn saved_transcript(
         &self,
         session_id: &str,
         width: &WidthProfile,
         show_token_usage: bool,
-    ) -> Result<(BufferSnapshot, Vec<SavedTranscriptTarget>)> {
+        focus: Option<(&str, &str)>,
+    ) -> Result<(BufferSnapshot, Vec<SavedTranscriptTarget>, Option<BlockId>)> {
         self.read_snapshot(|| {
             let page = self.collapsed_document(session_id, width, show_token_usage, HistoryView::Recorded)?;
             let mut target = Vec::new();
             for entry in &page.entries {
                 target.extend(entry_targets(&self.connection, session_id, entry, None)?);
             }
+            let focused = focus.and_then(|(exchange, stream)| {
+                page.entries.iter().find_map(|entry| {
+                    entry.entry.block.iter().find(|block| {
+                        block.metadata.transcript_exchange.as_deref() == Some(exchange)
+                            && entry.text_body.get(&block.id).is_some_and(|body| body.stream_id == stream)
+                    }).map(|block| block.id.clone())
+                })
+            });
             let mut snapshot = preview_snapshot(session_id, page.entries)?;
             retain_visible_targets(&snapshot.block, &mut target);
             keep_available_sections(&mut snapshot.block, &target, None);
-            Ok((snapshot, target))
+            let focused = focused.filter(|id| {
+                snapshot.block.iter().any(|block| &block.id == id && block.text.row_count() > 0)
+            });
+            anyhow::ensure!(focus.is_none() || focused.is_some(), "discussion message is no longer visible in the fork's saved timeline");
+            Ok((snapshot, target, focused))
         })
     }
 

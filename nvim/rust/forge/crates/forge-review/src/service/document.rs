@@ -41,6 +41,9 @@ impl std::ops::Deref for ReviewEditResult {
 #[derive(Debug, Serialize)]
 pub struct ReviewMaterialization {
     pub diff_view: forge_diff::view::DiffViewOptions,
+    /// The base and head of the source rows in this presentation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<super::ReviewComparisonIdentity>,
     pub field: Vec<crate::review::ReviewField>,
     pub comment: Vec<crate::review::ReviewCommentSnapshot>,
     pub inline_anchor: std::collections::BTreeMap<TargetId, crate::comments::CommentAnchor>,
@@ -806,6 +809,7 @@ impl ReviewService {
         }
         Ok(ReviewMaterialization {
             diff_view: document.diff_view.committed(),
+            comparison: document.projection_comparison.clone(),
             field: document.snapshot()?.field,
             inline_anchor: document.inline_anchors(document.projection_target.keys()),
             comment: document

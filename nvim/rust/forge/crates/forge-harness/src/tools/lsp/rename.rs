@@ -48,8 +48,7 @@ pub(crate) fn allowed_mode(mode: crate::provider::PromptMode) -> bool {
         | PromptMode::RequestChanges => true,
         PromptMode::Background
         | PromptMode::Plan
-        | PromptMode::PlanDiscussion
-        | PromptMode::PlanQuestion => false,
+        | PromptMode::PlanDiscussion => false,
     }
 }
 

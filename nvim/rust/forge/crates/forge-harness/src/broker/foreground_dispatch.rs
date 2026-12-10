@@ -819,46 +819,6 @@ impl HarnessBroker {
         Ok(dispatch)
     }
 
-    /// Admit a review answer with its original display text and restricted prompt mode.
-    pub(crate) fn begin_review_question_dispatch(
-        &mut self,
-        context: String,
-        draft: crate::attachment::PromptDraft,
-        sink: publication::SessionUpdateSink,
-    ) -> Result<TurnTransaction> {
-        let input = crate::provider::parse_user_input(&draft.text);
-        let attachments = crate::attachment::resolve_selections(
-            Path::new(&self.session.workspace),
-            draft.attachments,
-        )?;
-        let inherited_planner_history = self
-            .store
-            .event_session_inherited_history(&self.session.id)?;
-        let request = Request {
-            id: 0,
-            method: "session.active.prompt.submit".into(),
-            params: json!({"text":draft.text}),
-        };
-        let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
-        dispatch.set_attachments(attachments)?;
-        let TurnTransaction::Admitting(admission) = &mut dispatch else {
-            unreachable!()
-        };
-        // The question's stance applies to this one forked turn, so it is the kind's fixed
-        // instruction rather than a tracked context section; the user's question stays unwrapped.
-        admission.local_interaction = Some((
-            PromptMode::PlanQuestion,
-            Some(ExchangeAdmission::chat(draft.text)),
-            ProviderInput::kind(forge_provider_api::forge::TurnKind::PlanReviewQuestion {
-                input,
-                context,
-                inherited_planner_history,
-            }),
-        ));
-        admission.phase = AdmissionPhase::Prepared;
-        Ok(dispatch)
-    }
-
     /// Stage an owner-authorized selected continuation without deciding whether it should resume.
     pub(crate) fn begin_selected_continuation_dispatch(
         &mut self,

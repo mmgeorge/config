@@ -54,9 +54,24 @@ The draft stores hunk progress and its comparison under the top-level `review_pr
 
 Batched review uses the same file, raw-hunk, and changed-line targeting and section projection as PlanReview. The editor captures the blocks under the cursor or Visual selection, not the path of the last file opened. When a file appears in both sections the service retains its unsplit source body for pagination and reflow. Section pagination and loading state stay on the Unviewed section.
 
-A submission captures the summary and every inline draft and sends them in one review request. The operation ID and complete capture reach durable storage before dispatch. An unknown outcome survives reopen, blocks another submission, and requires explicit recovery through `gB`. A missing recovery journal cannot establish confirmation.
+Saving an inline comment or reply in a batched review updates the local review draft. Submission captures the summary, new inline comments, and replies to existing GitHub threads. The operation ID and complete capture reach durable storage before dispatch.
+
+A submission with replies creates a private pending GitHub review, attaches its replies, and verifies the exact comment and reply membership before publishing. The host verifies the pull request, head, and actor before submission. If the outcome is unknown, `gB` can link the published review after checking its membership. After an explicit close of the unknown outcome, submitting the same capture can resume its private pending review once GitHub proves which replies already belong to it.
 
 ## Walkthrough
+
+A PR overview and its batched review share the same local AI discussions. Their
+source scope uses the GitHub host, repository, PR number, and base and head
+commits in the published comparison. `A` opens a read-only Harness discussion
+on a diff line or a walkthrough card. Forge retains the generated walkthrough
+as the discussion's opening card and captures its text with the first prompt.
+The anchor includes the generated walkthrough's content identity and step so
+changing the walkthrough cannot attach an old reply to unrelated text.
+
+`C` is bound in the batched review. It selects a GitHub comment anchor from
+the published diff, keeping the selected range on a single side. The review's
+draft capture reads editable comment regions. Discussion cards use transient
+annotations and their prompts and replies live in Harness.
 
 A walkthrough is an ordered list of review comments that a Harness session writes for one pull request. It reuses the entry shape of a plan's `docs/walkthrough.json`, which is `path`, `symbol`, `title`, and `comment`, and nothing from the larger `.walkthrough.json` artifact that the Status view opens. The cards are local reading aids and never reach GitHub.
 

@@ -21,6 +21,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field block table[]
 ---@field target ForgeSavedTranscriptTarget[]
 ---@field show_transcript_guides boolean
+---@field focus_block? string
 
 ---@class ForgeSavedTranscriptView
 ---@field session ForgeSavedTranscriptSession

@@ -17,6 +17,7 @@ local prompt = require("forge.shared.prompt")
 ---@field title string
 ---@field harness? ForgeHarnessPresentationState
 ---@field kind "main"|"ask"
+---@field discussion? ForgeInlineThread
 ---@field is_current? fun(): boolean
 ---@field resize? fun()
 
@@ -155,6 +156,7 @@ function M.status(state, progress)
     if not active then return { { text = "Resolving model…", group = "ForgeStatusHint" } } end
     progress = ask_model.selection(state, models)
   end
+  if not progress.model then return { { text = "Resolving model…", group = "ForgeStatusHint" } } end
   local model = model_options.find(models, progress.model)
   local id = model and model.id or progress.model
   local saved_label = type(progress.model_label) == "string" and progress.model_label
@@ -192,14 +194,26 @@ function M.attach(options)
   local editor, header
   local function render()
     if not vim.api.nvim_win_is_valid(window) then return end
-    local status = editor.provider and prompt.current(editor) and M.status(state, prompt.selection(editor)) or nil
+    local status = (options.discussion or editor.provider) and prompt.current(editor)
+      and M.status(state, prompt.selection(editor)) or nil
     local chunks = border_title(options.title, vim.api.nvim_win_get_width(window), status)
     if vim.deep_equal(header, chunks) then return end
     vim.api.nvim_win_set_config(window, { title = chunks, title_pos = "left" })
     header = chunks
   end
-  editor = prompt.attach(buffer, { kind = options.kind, session = state, window = window, parent = options.parent,
-    is_current = options.is_current, resize = options.resize, on_settings_changed = render })
+  if options.discussion then
+    local session = state and state.session
+    local link = options.discussion.link
+    local settings = link.model and link or session
+    editor = prompt.attach(buffer, { kind = "discussion", window = window, parent = options.parent,
+      provider = link.provider or session and session.provider,
+      workspace = link.workspace or session and session.workspace,
+      selection = settings and { model = settings.model, effort = settings.effort, service_tier = settings.service_tier },
+      is_current = options.is_current, resize = options.resize, on_settings_changed = render })
+  else
+    editor = prompt.attach(buffer, { kind = options.kind, session = state, window = window, parent = options.parent,
+      is_current = options.is_current, resize = options.resize, on_settings_changed = render })
+  end
   vim.api.nvim_create_autocmd("BufEnter", { buffer = buffer, callback = render })
   render()
   return { editor = editor, refresh_header = render }

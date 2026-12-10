@@ -133,7 +133,6 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.active.plan.entity.rename` | [session](session.md#sessionactiveplanentityrename) | Required explicit session ID |
 | `session.plan.get` | [session](session.md#sessionplanget) | Required explicit session ID |
 | `session.plan.list` | [session](session.md#sessionplanlist) | Required explicit session ID |
-| `session.active.plan.question.answer` | [session](session.md#sessionactiveplanquestionanswer) | Required explicit session ID |
 | `session.active.plan.test.delete` | [session](session.md#sessionactiveplantestdelete) | Required explicit session ID |
 | `session.preview` | [session](session.md#sessionpreview) | Session ID forbidden |
 | `session.active.prompt.history.record` | [session](session.md#sessionactiveprompthistoryrecord) | Required explicit session ID |
@@ -161,5 +160,10 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `settings.mcp.set_enabled` | [shared](shared.md#settingsmcpset_enabled) | Optional explicit session ID |
 | `settings.skill.set_enabled` | [shared](shared.md#settingsskillset_enabled) | Optional explicit session ID |
 | `settings.update` | [shared](shared.md#settingsupdate) | Optional explicit session ID |
+| `status.change.list` | [session](session.md#statuschangelist) | Session ID forbidden |
 | `text.correct` | [text](text.md#textcorrect) | Session ID forbidden |
 | `text.initialize` | [text](text.md#textinitialize) | Session ID forbidden |
+| `thread.exchange.list` | [session](session.md#threadexchangelist) | Required discussion fork ID |
+| `thread.list` | [session](session.md#threadlist) | Session ID forbidden |
+| `thread.open` | [session](session.md#threadopen) | Required originating session ID |
+| `thread.status.get` | [session](session.md#threadstatusget) | Required discussion fork ID |

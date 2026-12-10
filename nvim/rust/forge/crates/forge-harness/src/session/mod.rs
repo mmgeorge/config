@@ -72,15 +72,19 @@ impl std::error::Error for SessionLeaseConflict {}
 pub enum SessionPurpose {
     #[default]
     Conversation,
-    PlanReviewAnswer,
+    /// A read-only discussion attached to an editor source comparison.
+    InlineDiscussion,
 }
 
 /// Distinguish the creation intent of a history-inheriting session.
-#[derive(Clone, Copy)]
 pub(crate) enum ForkCreation {
     Fork,
     Aside,
-    PlanViewThread,
+    /// Reserve the source link and opening input on the same transaction as the fork.
+    InlineDiscussion {
+        reservation: crate::storage::thread::Reservation,
+        stops_at_compaction: bool,
+    },
 }
 
 /// Names the session an aside was forked from.
@@ -236,7 +240,7 @@ impl HarnessSession {
     /// Check whether this session can capture Git workspace checkpoints.
     pub(crate) fn git_checkpoints_enabled(&self) -> bool {
         !self.background
-            && self.purpose != SessionPurpose::PlanReviewAnswer
+            && self.purpose == SessionPurpose::Conversation
             && !self.git_checkpoints_disabled
     }
 

@@ -100,8 +100,8 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-The v113 host opens only `state/v113/`. v112 sessions, transcripts, and plans remain
-in `state/v112/`, which editors still running the v112 host can continue to use.
+The v114 host opens only `state/v114/`. v113 sessions, transcripts, and plans remain
+in `state/v113/`, which editors still running the v113 host can continue to use.
 `:ForgeHistoryClear` is optional and deletes history in unlocked versions.
 Persistent preferences and permissions stay outside the versioned store.
 
@@ -228,31 +228,30 @@ keeps the stash available.
 
 ### Diff questions
 
-Press `A` on a file heading, a diff line, or a Visual selection to ask the
-active Harness session about the change without editing. Press `C` on the same
-targets to ask the session to make changes instead. Both use the same composer
-and session permissions. Submit with `Ctrl-S` or Normal-mode
-`Enter`. The timeline shows your request and the reply, not the captured diff
-or the instruction Forge sends with it. The reply also appears beneath the diff.
-Move the cursor into a question or answer and press `A` or `C` to follow up in the
-same thread. A Visual selection opens a blank composer with the selected file
-and line range in its title. Forge sends the selected diff text with its old
-and new line numbers and `+`/`-` markers as context. Selecting text in a
-question or answer adds that text to the context without inserting a quote.
-File links in Ask answers and the Harness timeline show their labels, not their
-destinations. Press `.` on a label to open its file and line in the current tab.
-Press `,` to return to the label with the same scroll position. Web links open in the browser.
-If the session is busy, the question queues for its own turn. While it runs,
-Status and Plan Review Ask cards show the model, active working time, successful
-tool calls out of total calls, and the latest visible thought in italics.
-Time spent waiting for input or approval does not count. The Status card
-follows the change when you stage, unstage, ignore, or unignore it. Folding
-the file hides its question threads; expanding it shows them again.
-When you reopen Status, it restores questions from the activated session on
-matching changed lines. A new commit or a rewritten hunk leaves the discussion
-in the timeline without carrying it forward to the new diff. A question on a
-file heading can be restored if Status had loaded the complete comparison
-identity when you asked. Questions on unchanged context are not restored.
+Press `A` on a changed line, a diff selection, or a loaded file heading to open
+a read-only discussion. The first `Ctrl-S` sends the question and its captured
+diff excerpt to a fork of the session that was active when the composer opened.
+`Ctrl-S` closes the composer after Harness accepts the prompt. If sending fails,
+the draft stays open. Press `A` again to continue the fork or `Esc` to dismiss a
+draft. Press `C` on a diff
+selection to queue a request for changes under the active session's permissions.
+
+Restored discussions start collapsed. Press `Tab` on a card to load its
+questions and answers, or `A` to continue the discussion. Select text in a card
+and press `A` to prefill the draft with an editable quote. Expanded cards show
+the fork's live Harness status while it is working. An interrupted exchange
+without an answer keeps its prompt and shows **Interrupted**. Staging or unstaging
+an intact hunk preserves its card. A changed base or rewritten hunk leaves the
+discussion accessible in the Harness session picker.
+
+Press `Enter` or `.` on a question or answer to jump to it in the discussion's
+timeline. Forge reuses an open tab and resumes the discussion if it needs to
+open the session. If another editor holds the lease, Forge shows the saved
+transcript. Jump again after the lease is released to resume in the same tab.
+The discussion's composer can send prompts with read-only workspace access.
+
+Diff card headers show the filename and original line or range, such as
+`Diff • worker.rs:42-47`.
 
 File rows in ForgeStatus, Plan Review's Viewed and Unviewed Changes, and PR Review
 shorten long paths as you resize the window. They keep the filename and nearby
@@ -1632,19 +1631,13 @@ without a reported size shows its name. This setting does not change automatic
 compaction. Main and Background include their own Compact toggle and threshold:
 64k, 128k, 256k, or 512k. Once the provider
 reports the main model's context window, the Main threshold offers only values below it.
-Ask lists the current session's models. A Background settings failure
-disables only the Background rows.
-Ask serves Plan Review questions created with `A` and defaults to the main planning
-model. Turn on **Override** to select a separate model, thinking level, and speed.
-The **Ask** prompt shows the Ask model in its header. The **Comment** prompt shows
-the planner's model.
-Use the main prompt's model and thinking shortcuts there, or type `/model` on its own
-line to open the picker. `/fast` and `/ultrafast` toggle supported speeds for the
-destination. Comments become review feedback for the planner.
-Answers run in a separate read-only session using the same provider. They use
-forked planner history when available and appear below their review questions
-without entering the main timeline. Answer sessions do not take Git workspace
-snapshots or appear in `/sessions` or **Resume session**.
+A Background settings failure disables only the Background rows.
+Inline discussions created with `A` show **Read-only** and the discussion's
+selected model and thinking level. Use the model and thinking shortcuts in
+the composer, or type `/model` on its own line. `/fast` and `/ultrafast` toggle
+supported speeds for the discussion. The first send forks the originating
+conversation at its latest usable committed boundary. Sent discussions also
+appear in `/sessions` under their source labels.
 
 **Permissions** groups read/write scopes and extra directories under **Access**.
 Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,
@@ -1976,9 +1969,10 @@ diff thread keeps the original excerpt. Selecting part of a reply adds that text
 context. Other plan selections still open as quotes in the popup.
 The card stays boxed as you move through it. Plan Review scrolls to the bottom of its
 thread and opens a multiline input aligned with the card's borders.
-In Insert mode, `Enter` adds a line. `Ctrl-S` or `:write` saves feedback and submits
-unanswered questions. In Normal mode, `Enter` keeps the draft in the review for a
-later save. `Ctrl-C` cancels the input.
+In Insert mode, `Enter` adds a line. `Ctrl-S` or `:write` saves feedback and closes
+its composer once the save succeeds. A failed save keeps the text and attachments
+in the composer. In Normal mode, `Enter` keeps the draft in the review for a later
+save. `Ctrl-C` cancels the input.
 Press `oY` to accept a plan. If captured files changed or proposed destinations are now
 occupied, Forge lists the paths before opening the approval comment. Press `y` to ask
 the planner to refresh and resubmit the plan with your saved feedback, or `n` to return

@@ -61,8 +61,6 @@ mod question_event_test;
 #[cfg(test)]
 mod question_wait_test;
 mod reconnect;
-mod review_questions;
-mod review_standby;
 mod saved_transcript;
 #[cfg(test)]
 mod session_observation_test;
@@ -246,7 +244,7 @@ impl HarnessService {
         &self,
         session_id: Option<String>,
         request: crate::buffer::session::PresentationRequest,
-        sink: &MessageSender,
+        _sink: &MessageSender,
     ) -> Result<Value> {
         let _activity = self.admit().await?;
         let registry = self.registry().await?;
@@ -417,8 +415,6 @@ impl HarnessService {
                 }
                 admission.check()?;
                 controller.plan_review.reuse_symbols(&mut source)?;
-                let warm = !source.is_historical() && source.document.design.is_some();
-                let review_id = document.clone();
                 let document = crate::plan::review_document::ReadOnlyPlanReview::new(
                     document.clone(),
                     view.clone(),
@@ -426,17 +422,7 @@ impl HarnessService {
                     width.clone(),
                     focused_annotation.clone(),
                 )?;
-                let opened = controller.plan_review.insert(document, admission)?;
-                if warm {
-                    review_standby::activate(&registry, &controller, review_id, sink).await;
-                } else {
-                    registry
-                        .review_standby
-                        .lock()
-                        .await
-                        .close_view(&session_id, &review_id);
-                }
-                return Ok(opened);
+                return controller.plan_review.insert(document, admission);
             }
             crate::buffer::session::PresentationRequest::PlanBody {
                 document,
@@ -530,11 +516,6 @@ impl HarnessService {
             }
             crate::buffer::session::PresentationRequest::PlanClose { document } => {
                 controller.plan_review.close(document).await?;
-                registry
-                    .review_standby
-                    .lock()
-                    .await
-                    .close_view(&session_id, document);
                 return Ok(json!({}));
             }
             _ => {}
@@ -1171,7 +1152,6 @@ impl HarnessService {
             let registry = self.registry.lock().await.clone();
             if let Some(registry) = &registry {
                 registry.fork_wait_shutdown.send_replace(true);
-                review_standby::shutdown(registry).await?;
                 registry.runtime.lsp.close();
                 let controllers: Vec<_> = registry
                     .controller_by_id
@@ -1558,7 +1538,6 @@ struct SessionController {
     session_event_task: Mutex<Option<provider_lifecycle::SessionObservationTask>>,
     plan_review: Arc<crate::plan::review_document::PlanReviewStore>,
     /// Serialize lookup, fork creation, and answer turns within each saved annotation chain.
-    review_answer_lane: Mutex<HashMap<uuid::Uuid, Arc<Mutex<()>>>>,
     broker: Arc<Mutex<HarnessBroker>>,
     exchange_owner: crate::exchange::ExchangeOwner,
     exchange_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1734,7 +1713,6 @@ impl SessionController {
             parent_input: broker.parent_input.clone(),
             session_event_task: Mutex::new(None),
             plan_review: Arc::clone(&broker.plan_review),
-            review_answer_lane: Mutex::default(),
             presentation: broker.presentation(),
             cancellation: broker.turn_cancellation(),
             provider: Arc::new(std::sync::RwLock::new(broker.provider_handle())),
@@ -2136,7 +2114,6 @@ struct SessionControllerRegistry {
     /// Serialize replacing failed owners, so concurrent resumes stop one controller once.
     reopen: Mutex<()>,
     provider_fork_by_id: RwLock<HashMap<String, Arc<ProviderForkGate>>>,
-    review_standby: Mutex<review_standby::ReviewStandbyPool>,
     fork_task: Mutex<JoinSet<()>>,
     /// Release source-turn waits before shutdown waits for request activity.
     fork_wait_shutdown: tokio::sync::watch::Sender<bool>,
@@ -2217,7 +2194,6 @@ impl SessionControllerRegistry {
             stopped_epoch_by_id: std::sync::Mutex::default(),
             reopen: Mutex::new(()),
             provider_fork_by_id: RwLock::new(HashMap::new()),
-            review_standby: Mutex::default(),
             fork_task: Mutex::new(JoinSet::new()),
             fork_wait_shutdown: tokio::sync::watch::channel(false).0,
             client_sink: std::sync::Mutex::new(None),
@@ -3207,9 +3183,6 @@ async fn route_request(
             .input_request(request, method, message_sink)
             .await;
     }
-    if method == RuntimeMethod::SessionPlanQuestionAnswer {
-        return review_questions::answer(registry, controller, request, message_sink).await;
-    }
     if method == RuntimeMethod::SessionProviderMockResponse {
         let mock_provider = controller.provider_handle();
         let control = mock_provider
@@ -3241,7 +3214,6 @@ async fn route_request(
     }
     if native_settings::handles(&request) {
         native_settings::apply(&controller, &request, message_sink).await?;
-        review_standby::refresh_open(&registry, message_sink).await;
         return Ok(());
     }
     if compaction::handles(&request) {
@@ -3838,7 +3810,6 @@ async fn delete_session(
         controller.input_stopping.store(true, Ordering::Release);
         controller.coordinator.submissions.changed.notify_one();
     }
-    registry.review_standby.lock().await.close_session(&target);
     let deleted = delete_stopping_session(&registry, &target, selected.as_ref()).await;
     if let Err(error) = deleted {
         // Evict the closed controller so a later deletion or explicit resume can take its lease.

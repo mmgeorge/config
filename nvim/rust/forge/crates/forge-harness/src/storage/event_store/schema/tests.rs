@@ -2,7 +2,7 @@ use super::*;
 use crate::storage::{database::HistoryConnection, preferences, state};
 use std::path::Path;
 
-const VERSION: u32 = 113;
+const VERSION: u32 = 114;
 
 #[test]
 fn detached_and_explicit_reads_seek_by_entity_owner() -> Result<()> {
@@ -47,6 +47,11 @@ fn detached_and_explicit_reads_seek_by_entity_owner() -> Result<()> {
             "SELECT id FROM plan_execution WHERE plan_id = 'plan' ORDER BY created_at_ms, id",
             "plan_execution_plan_created",
         ),
+        (
+            "SELECT fork_session_id FROM thread
+             WHERE source_kind = 'status' AND source_scope = 'worktree-and-base'",
+            "thread_source",
+        ),
     ] {
         assert_indexed(&connection, query, index)?;
     }
@@ -73,6 +78,7 @@ fn older_and_newer_databases_keep_their_version() -> Result<()> {
 #[test]
 fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() -> Result<()> {
     for (statement, table) in [
+        ("DROP TABLE thread", "thread"),
         ("DROP TABLE pending_messages", "pending_messages"),
         (
             "DROP TABLE pending_messages;
@@ -153,7 +159,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     preferences::host_set(root, "shared-setting", &"retained")?;
 
     let current = HistoryConnection::open_attaching(root, preferences::attach)?;
-    assert_eq!(state::database(root), root.join("state/v113/state.sqlite3"));
+    assert_eq!(state::database(root), root.join("state/v114/state.sqlite3"));
     let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, VERSION);
     let session_count: i64 =
@@ -192,7 +198,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
 }
 
 #[test]
-fn v113_declares_exactly_the_entity_history_tables() -> Result<()> {
+fn v114_declares_exactly_the_entity_history_tables() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let writer = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -234,6 +240,7 @@ fn v113_declares_exactly_the_entity_history_tables() -> Result<()> {
             "skill_read",
             "steer",
             "subagent",
+            "thread",
             "tool_call",
             "turn",
         ],

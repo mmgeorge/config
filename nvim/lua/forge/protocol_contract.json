@@ -392,14 +392,6 @@
     "github.issue.sync.progress": {
       "route": "progress",
       "required": {}
-    },
-    "session.active.plan.question.answer.progress": {
-      "route": "progress",
-      "required": {
-        "question_id": "string",
-        "model": "string",
-        "effort": "string"
-      }
     }
   },
   "document": {
@@ -1020,16 +1012,37 @@
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.status.question.list": {
+    "thread.list": {
+      "session_context": "none",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "thread.exchange.list": {
       "session_context": "required",
       "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.active.status.question.save": {
+    "thread.status.get": {
       "session_context": "required",
-      "ownership": "required",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "status.change.list": {
+      "session_context": "none",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "thread.open": {
+      "session_context": "required",
+      "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
@@ -1278,13 +1291,6 @@
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
-    },
-    "session.active.plan.question.answer": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "session_command"
     },
     "session.active.plan.test.delete": {
       "session_context": "required",

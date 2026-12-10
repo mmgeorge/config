@@ -892,6 +892,11 @@ impl HarnessBroker {
             .map(crate::session::AccessPolicy::validate)
             .transpose()
             .context(ConfigurationRejection::AccessPolicyInvalid)?;
+        anyhow::ensure!(
+            self.session.purpose != crate::session::SessionPurpose::InlineDiscussion
+                || access.as_ref().is_none_or(|access| access.write_access == crate::session::WriteScope::Off),
+            "inline discussions are read-only"
+        );
         if let Some(value) = params.get("shell") {
             configured.shell = serde_json::from_value(value.clone())?;
             configured
@@ -1893,6 +1898,11 @@ impl HarnessBroker {
             None
         } else {
             let access = access.validate()?;
+            anyhow::ensure!(
+                self.session.purpose != crate::session::SessionPurpose::InlineDiscussion
+                    || access.write_access == crate::session::WriteScope::Off,
+                "inline discussions are read-only"
+            );
             if action.get("permission_selection").is_some() {
                 self.capability
                     .validate_access(&access)

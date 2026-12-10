@@ -471,7 +471,7 @@ impl ReviewFixture {
                 "anchor":{"start":target,"end":target}}
         ]});
         std::fs::write(
-            working.with_file_name(format!("review-annotations-{working_digest}.json")),
+            working.with_file_name(format!("annotations-{working_digest}.json")),
             serde_json::to_vec(&saved)?,
         )?;
         Ok(())
@@ -674,13 +674,9 @@ async fn request_changes_sends_workspace_drift_with_review_feedback() -> Result<
     fixture.finish().await
 }
 
-/// Keep authored paths and skills with the review question and the planner's revision feedback.
+/// Keep authored paths and skills with the planner's revision feedback.
 #[tokio::test]
 async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
-    use crate::plan::ReviewAnnotation;
-    use crate::plan::review_document::ReadOnlyPlanReview;
-    use forge_buffer::identity::{DocumentId, ViewId};
-
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
     let workspace = fixture.root.path();
@@ -701,77 +697,7 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
             .as_deref()
             .context("review digest is missing")?,
     )?;
-    let saved_digest = source.saved_digest.clone();
     let line = source.rendered.navigation.anchor[0].line;
-    let document_id = DocumentId("review-draft".into());
-    let view = ViewId("plan".into());
-    let document = ReadOnlyPlanReview::new(
-        document_id.clone(),
-        view.clone(),
-        source,
-        Default::default(),
-        None,
-    )?;
-    let snapshot = document.snapshot();
-    let block = &snapshot.block[0];
-    let target = &block.metadata.target[0];
-    let review = json!({"document":document_id,"revision":snapshot.revision,"view":view,"sequence":1,
-        "action":"session.active.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
-    let store = &fixture.controller.plan_review;
-    store.insert(document, store.admit(document_id.clone())?)?;
-    let input = json!({"id":"question","kind":"question","attachments":["review-source.txt"],
-        "source":{"start_line":line,"end_line":line,"body":"$review-draft Explain this change"}});
-    let mut annotations: Vec<ReviewAnnotation> = serde_json::from_value(json!([input]))?;
-    store.save_annotations(&document_id, &saved_digest, annotations.clone())?;
-    let captured = store
-        .questions(&fixture.session_id, serde_json::from_value(review.clone())?)?
-        .pop()
-        .context("question was not captured")?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.plan.question.answer",
-            json!({"review":review,"question_ids":["question"]}),
-        )
-        .await?;
-    let response = fixture.response(20).await?;
-    assert_eq!(
-        response["result"]["annotation"][0]["reply"]["question_attachments"],
-        json!(["review-source.txt"]),
-        "{response}"
-    );
-    let registry = fixture.service.registry().await?;
-    let children = registry.controller_by_id.read().await.clone();
-    let mut read_only_turn = None;
-    for child in children.keys().filter(|id| *id != &fixture.session_id) {
-        read_only_turn = fixture
-            .submitted_inputs_for(child)?
-            .into_iter()
-            .find(|input| input["turn"]["kind"]["kind"] == "plan_review_question");
-        if read_only_turn.is_some() {
-            break;
-        }
-    }
-    let input = read_only_turn.context("read-only question was not submitted")?;
-    let turn = &input["turn"];
-    assert_eq!(
-        input["attachments"],
-        json!([workspace.join("review-source.txt")])
-    );
-    assert_eq!(
-        turn["kind"]["input"]["skill"],
-        json!({"name":"review-draft","arguments":"Explain this change"}),
-    );
-    assert!(turn["kind"]["context"].is_string());
-
-    annotations[0].attachments = vec!["replacement.txt".into()];
-    store.save_annotations(&document_id, &saved_digest, annotations)?;
-    assert!(store.annotations(&document_id)?[0].reply.is_none());
-    assert!(
-        store
-            .answer(&document_id, &captured, "Stale answer".into(), 1)
-            .is_err()
-    );
 
     fixture
         .script_prose_responses(usize::from(
@@ -826,7 +752,7 @@ async fn abandoned_revision_returns_to_review_and_keeps_comments() -> Result<()>
     let plan = fixture.plan_in_review().await?;
     let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
     let working_digest = crate::plan::digest(&std::fs::read(&working)?);
-    let comment_path = working.with_file_name(format!("review-annotations-{working_digest}.json"));
+    let comment_path = working.with_file_name(format!("annotations-{working_digest}.json"));
     let comments = json!({"source_digest":working_digest,"annotation":[
         {"id":"comment-1","source":{"start_line":1,"end_line":1,"body":"Rename the callable"}}
     ]});
@@ -4333,152 +4259,6 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
     fixture.finish().await
 }
 
-/// Follow an intervening comment on one chain and start another chain at the same plan line.
-#[tokio::test]
-async fn review_asks_reuse_the_comment_chain_session() -> Result<()> {
-    use crate::plan::review_document::ReadOnlyPlanReview;
-    use forge_buffer::identity::{DocumentId, ViewId};
-
-    let fixture = ReviewFixture::open(true).await?;
-    let files =
-        crate::plan::PlanFileStore::new(&fixture.controller.data_root, fixture.root.path())?;
-    let mut plan = crate::plan::test_fixture("review", "Explain ownership.");
-    let mut design = crate::plan::DeclarationDesign::scratch(
-        [(
-            "owner.rs".into(),
-            "/// Own state.\npub struct Owner;\n".into(),
-        )]
-        .into(),
-    )?;
-    design.document.objective = "Explain ownership.".into();
-    design.document.background = "The plan introduces an owner.".into();
-    design.document.requirements = vec!["Preserve state.".into()];
-    design.document.design = "Add an owner.".into();
-    plan.design = Some(design);
-    files.write_working_document(&fixture.session_id, "review", &plan)?;
-    let (_, _, digest) = files.submit_document_revision(&fixture.session_id, "review", 1, 1)?;
-    let store = &fixture.controller.plan_review;
-    let open_review = |id: &DocumentId| -> Result<_> {
-        let source =
-            files.capture_review_source(&fixture.session_id, "review", Some(1), &digest)?;
-        let saved_digest = source.saved_digest.clone();
-        let line = source.rendered.navigation.anchor[0].line;
-        let view = ViewId("plan".into());
-        let document =
-            ReadOnlyPlanReview::new(id.clone(), view.clone(), source, Default::default(), None)?;
-        let snapshot = document.snapshot();
-        let block = &snapshot.block[0];
-        let target = &block.metadata.target[0];
-        let review = json!({"document":id,"revision":snapshot.revision,"view":view,"sequence":1,
-            "action":"session.active.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
-        store.insert(document, store.admit(id.clone())?)?;
-        Ok((review, saved_digest, line))
-    };
-    let id = DocumentId("review".into());
-    let (mut review, saved_digest, line) = open_review(&id)?;
-    let mut first_binding = None;
-    let mut annotations = Vec::new();
-    for (index, (name, parent, kind)) in [
-        ("first", None, "question"),
-        ("feedback", Some("first"), "comment"),
-        ("follow-up", Some("feedback"), "question"),
-        ("inherit", Some("follow-up"), "question"),
-        ("independent", None, "question"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let configuration = match name {
-            "first" => Some(json!({"model":"mock-model","effort":"low"})),
-            "follow-up" => Some(
-                json!({"ask_model":{"model":"mock-alternate","effort":"high","service_tier":"fast"}}),
-            ),
-            "inherit" => Some(json!({"ask_model":{}, "effort":"medium"})),
-            _ => None,
-        };
-        if let Some(configuration) = configuration {
-            let request = 20 + index as u64;
-            fixture
-                .dispatch(request, "session.active.configure", configuration)
-                .await?;
-            let response = fixture.response(request).await?;
-            assert_eq!(response["result"]["state"], "completed", "{response}");
-        }
-        if name == "follow-up" {
-            store.close(&id).await?;
-            (review, _, _) = open_review(&DocumentId("reopened".into()))?;
-        }
-        annotations.push(json!({"id":name, "parent_id":parent, "kind":kind,
-            "source":{"start_line":line,"end_line":line,"body":name}}));
-        let request = 10 + index as u64;
-        fixture.dispatch(request, "session.active.plan.question.answer", json!({"review":review,
-            "draft_source_digest":saved_digest,"draft_annotation":annotations,"question_ids":[name]})).await?;
-        let response = fixture.response(request).await?;
-        annotations = serde_json::from_value(response["result"]["annotation"].clone())
-            .with_context(|| format!("missing answered annotations: {response}"))?;
-        assert_eq!(
-            annotations.last().unwrap()["reply"]["body"].is_string(),
-            kind == "question"
-        );
-        let registry = fixture.service.registry().await?;
-        let children: Vec<_> = registry
-            .controller_by_id
-            .read()
-            .await
-            .iter()
-            .filter(|(child, _)| **child != fixture.session_id)
-            .map(|(child, _)| child.clone())
-            .collect();
-        assert_eq!(
-            children.len(),
-            if name == "independent" { 2 } else { 1 },
-            "{name}"
-        );
-        if matches!(name, "first" | "follow-up" | "inherit") {
-            use crate::session::SessionStore;
-            let history = fixture.store()?;
-            assert!(!history.event_session_inherited_history(&children[0])?);
-            let session = history
-                .load_session(&children[0])?
-                .context("missing review session")?;
-            let exchange = history
-                .latest_exchange(&children[0])?
-                .context("missing review exchange")?;
-            let observed_model = exchange
-                .turn
-                .last()
-                .and_then(|turn| turn.resolved_model())
-                .context("mock provider did not report its invocation model")?;
-            let (model, effort, tier) = match name {
-                "follow-up" => ("mock-alternate", "high", crate::provider::ServiceTier::Fast),
-                "inherit" => (
-                    "mock-model",
-                    "medium",
-                    crate::provider::ServiceTier::Standard,
-                ),
-                _ => ("mock-model", "low", crate::provider::ServiceTier::Standard),
-            };
-            assert_eq!(observed_model.model_id.as_str(), model);
-            assert_eq!(
-                (session.effort.as_str(), session.service_tier),
-                (effort, tier)
-            );
-            let binding = session
-                .provider_session_id
-                .context("missing native conversation")?;
-            if name == "first" {
-                first_binding = Some(binding);
-            } else {
-                assert_eq!(Some(binding), first_binding);
-            }
-        }
-        if name == "follow-up" {
-            assert_eq!(fixture.store()?.list_exchange(&children[0])?.len(), 2);
-        }
-    }
-    fixture.finish().await
-}
-
 /// Read file review progress from the opening snapshot after replacing the session owner.
 #[tokio::test]
 async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() -> Result<()> {
@@ -4609,26 +4389,16 @@ async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() ->
     fixture.finish().await
 }
 
-/// Open an editable review and observe its idle provider binding before any question is sent.
+/// Open an editable review without creating a provider fork.
 #[tokio::test]
-async fn plan_tab_warms_an_idle_answer_fork() -> Result<()> {
+async fn opening_plan_review_does_not_fork_the_conversation() -> Result<()> {
     use crate::buffer::session::PresentationRequest;
     use forge_buffer::identity::{DocumentId, ViewId};
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
-    let mut settings = crate::settings::SettingsStore::open(&fixture.controller.data_root)?;
-    let workspace = fixture.root.path().to_string_lossy();
-    let revision = settings
-        .get(&workspace, &fixture.session_id, "mock")?
-        .revision;
-    settings.save_provider(
-        revision,
-        "mock",
-        &json!({"ask_model":{"model":"mock-alternate","effort":"low"}}),
-    )?;
-    let document = DocumentId("warm-review".into());
+    let document = DocumentId("lazy-review".into());
     let view = ViewId("review".into());
-    let opened = fixture
+    fixture
         .service
         .document(
             Some(fixture.session_id.clone()),
@@ -4647,178 +4417,6 @@ async fn plan_tab_warms_an_idle_answer_fork() -> Result<()> {
         )
         .await?;
     let registry = fixture.service.registry().await?;
-    let ready_child = |excluded: Option<String>| {
-        let registry = registry.clone();
-        let source = fixture.session_id.clone();
-        async move {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if let Some(child) = registry.review_standby.lock().await.ready_child(&source)
-                        && Some(&child.observer.session_id().to_owned()) != excluded.as_ref()
-                    {
-                        return child.observer.session_id().to_owned();
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .context("review has no ready standby")
-        }
-    };
-    let first = ready_child(None).await?;
-    {
-        let history = fixture.store()?;
-        assert!(history.list_exchange(&first)?.is_empty());
-        assert!(history.event_session_inherited_history(&first)?);
-        let source = history
-            .load_session(&fixture.session_id)?
-            .context("missing planner session")?;
-        assert!(source.git_checkpoints_enabled());
-        let answer = history
-            .load_session(&first)?
-            .context("missing answer session")?;
-        assert!(
-            !answer.git_checkpoints_enabled(),
-            "standby answer sessions must not capture Git workspace checkpoints"
-        );
-    }
-    let snapshot: forge_buffer::patch::BufferSnapshot =
-        serde_json::from_value(opened["snapshot"].clone())?;
-    let block = &snapshot.block[0];
-    let target = &block.metadata.target[0];
-    let input = json!({"document":document,"view":view,"revision":snapshot.revision,"sequence":1,
-        "action":"session.active.plan.question.answer","block":block.id,"position":target.range.start,"target":target.id});
-    fixture.dispatch(44,"session.active.plan.question.answer",json!({"review":input,
-        "draft_source_digest":opened["saved_source_digest"],"draft_annotation":[{"id":"first","kind":"question",
-        "source":{"start_line":1,"end_line":1,"body":"Explain the objective."}}]})).await?;
-    let exchanges = fixture.store()?.list_exchange(&first)?;
-    assert_eq!(exchanges.len(), 1);
-    assert!(exchanges[0].checkpoint_before.is_none() && exchanges[0].checkpoint_after.is_none());
-    assert!(exchanges[0].native_checkpoint().is_some());
-    let spare = ready_child(Some(first.clone())).await?;
-    assert!(fixture.store()?.list_exchange(&spare)?.is_empty());
-    // Only thinking effort changes. This external save sends no configure event to this host.
-    let revision = settings
-        .get(&registry.initialize.workspace, &fixture.session_id, "mock")?
-        .revision;
-    settings.save_provider(
-        revision,
-        "mock",
-        &json!({"ask_model":{"model":"mock-alternate","effort":"high"}}),
-    )?;
-    let mut annotations = fixture.response(44).await?["result"]["annotation"]
-        .as_array()
-        .unwrap()
-        .clone();
-    annotations.push(json!({"id":"second","kind":"question","source":{"start_line":1,"end_line":1,"body":"How does this work?"}}));
-    fixture
-        .dispatch(
-            45,
-            "session.active.plan.question.answer",
-            json!({"review":input,"draft_source_digest":opened["saved_source_digest"],
-        "draft_annotation":annotations,"question_ids":["second"]}),
-        )
-        .await?;
-    let replacement = ready_child(Some(spare.clone())).await?;
-    assert!(fixture.store()?.list_exchange(&spare)?.is_empty());
-    let controllers = registry.controller_by_id.read().await.clone();
-    let mut answering = Vec::new();
-    for child in controllers.keys().filter(|id| *id != &fixture.session_id) {
-        if let Some(exchange) = fixture.store()?.latest_exchange(child)? {
-            answering.push(child.clone());
-            if child != &first {
-                let model = exchange.turn.last().unwrap().resolved_model().unwrap();
-                assert_eq!(model.model_id.as_str(), "mock-alternate");
-                assert_ne!(child, &replacement);
-            }
-        }
-    }
-    assert_eq!(answering.len(), 2);
-    annotations.push(
-        json!({"id":"followup","parent_id":"first","kind":"question",
-        "source":{"start_line":1,"end_line":1,"body":"Explain the first answer."}}),
-    );
-    fixture
-        .dispatch(
-            46,
-            "session.active.plan.question.answer",
-            json!({"review":input,"draft_source_digest":opened["saved_source_digest"],
-        "draft_annotation":annotations,"question_ids":["followup"]}),
-        )
-        .await?;
-    assert_eq!(fixture.store()?.list_exchange(&first)?.len(), 2);
-    assert_eq!(
-        registry
-            .review_standby
-            .lock()
-            .await
-            .ready_child(&fixture.session_id)
-            .unwrap()
-            .observer
-            .session_id(),
-        replacement
-    );
-    fixture
-        .service
-        .document(
-            Some(fixture.session_id.clone()),
-            PresentationRequest::PlanClose { document },
-            &fixture.sink,
-        )
-        .await?;
-    super::super::review_standby::shutdown(&registry).await?;
-    assert!(
-        !registry
-            .controller_by_id
-            .read()
-            .await
-            .contains_key(&replacement)
-    );
-    assert!(!registry.controller_by_id.read().await.contains_key(&spare));
-    assert!(registry.controller_by_id.read().await.contains_key(&first));
-    fixture.finish().await
-}
-
-/// A request admitted before its standby worker is polled takes the ordinary fork path.
-#[tokio::test]
-async fn opening_standby_does_not_delay_a_new_chain() -> Result<()> {
-    use super::super::review_standby;
-    use forge_buffer::identity::DocumentId;
-    let fixture = ReviewFixture::open(true).await?;
-    let registry = fixture.service.registry().await?;
-    let (selection, _) = fixture.controller.broker.lock().await.review_settings()?;
-    let document = DocumentId("pending-review".into());
-    review_standby::activate(
-        &registry,
-        &fixture.controller,
-        document.clone(),
-        &fixture.sink,
-    )
-    .await;
-    // This current-thread test has not yielded to the spawned preparation worker.
-    assert!(
-        registry
-            .review_standby
-            .lock()
-            .await
-            .ready_child(&fixture.session_id)
-            .is_none()
-    );
-    let chain = uuid::Uuid::new_v4();
-    let child = review_standby::claim(
-        &registry,
-        &fixture.controller,
-        chain,
-        &selection,
-        &fixture.sink,
-    )
-    .await?;
-    assert_eq!(child.observer.session_id(), chain.to_string());
-    registry
-        .review_standby
-        .lock()
-        .await
-        .close_view(&fixture.session_id, &document);
-    review_standby::shutdown(&registry).await?;
+    assert_eq!(registry.controller_by_id.read().await.len(), 1);
     fixture.finish().await
 }

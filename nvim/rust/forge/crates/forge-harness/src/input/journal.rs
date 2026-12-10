@@ -35,6 +35,14 @@ impl InputJournal {
         })
     }
 
+    pub(super) fn restore_view_inputs(&self, state: &mut InputState) -> Result<()> {
+        let store = crate::storage::HistoryReader::current(&self.root)?;
+        let inputs = store.load_view_inputs(&self.session_id)?;
+        state.submitted.extend(inputs.iter().map(|message| message.id.clone()));
+        state.snapshot.messages = inputs;
+        Ok(())
+    }
+
     /// Move ownership from the queue to the parked exchange without a crash window.
     pub(super) fn save_steering_transfer(
         &mut self,
@@ -132,7 +140,14 @@ impl InputJournal {
                         .iter()
                         .find(|entry| entry.id == message.id)
                         .unwrap_or(&message);
-                    if matches!(message.purpose, super::InputPurpose::Clarification { .. }) {
+                    let discussion = is_discussion_input(transaction, &self.session_id, message)?;
+                    if discussion || is_status_change(message) {
+                        let prompt_id = message.prompt_id().or_else(|| prompts.iter()
+                            .find_map(|(id, prompt)| (id == &message.id).then_some(*prompt)));
+                        crate::storage::pending_messages::save_view_input(
+                            transaction, &self.session_id, message, prompt_id, discussion,
+                        )?;
+                    } else if matches!(message.purpose, super::InputPurpose::Clarification { .. }) {
                         transaction.enqueue_pending(PendingMessage::prepare_clarification(
                             message.id.clone(),
                             self.session_id.clone(),
@@ -149,6 +164,17 @@ impl InputJournal {
                             self.session_id.clone(),
                             &crate::provider::ProviderInput::from_message(message),
                         )?)?;
+                    }
+                } else if let Some(super::InputAction::Commit { edits, .. }) = action {
+                    for message in snapshot.messages.iter()
+                        .filter(|message| edits.iter().any(|edit| edit.id == message.id))
+                    {
+                        let discussion = is_discussion_input(transaction, &self.session_id, message)?;
+                        if discussion || is_status_change(message) {
+                            crate::storage::pending_messages::save_view_input(
+                                transaction, &self.session_id, message, message.prompt_id(), discussion,
+                            )?;
+                        }
                     }
                 }
                 if let Some((id, _, outcome)) = receipt {
@@ -169,4 +195,26 @@ impl InputJournal {
         }
         Ok(prompts)
     }
+}
+
+fn is_status_change(message: &super::InputMessage) -> bool {
+    use forge_provider_api::forge::{StatusDiffAction, TurnKind};
+    matches!(
+        message.turn().map(|turn| turn.kind()),
+        Some(TurnKind::StatusDiff { action: StatusDiffAction::RequestChanges, context, .. })
+            if context.source.is_some()
+    )
+}
+
+fn is_discussion_input(
+    connection: &rusqlite::Connection,
+    session_id: &str,
+    message: &super::InputMessage,
+) -> Result<bool> {
+    if message.turn().is_some() || !matches!(message.purpose, super::InputPurpose::User) {
+        return Ok(false);
+    }
+    Ok(connection.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM thread WHERE fork_session_id = ?1)",
+    )?.query_row([session_id], |row| row.get(0))?)
 }

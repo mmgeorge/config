@@ -12,6 +12,7 @@ local width = require("forge.width")
 ---@field expected_id? string
 ---@field startup? ForgeHarnessStartupTrace
 ---@field render_window? integer
+---@field saved_focus? { exchange_id: string, stream_id: string }
 ---@field owns_destination? ForgeHarnessOpenCurrent
 ---@field live fun(result: table)
 ---@field saved? ForgeHarnessSavedOpening
@@ -83,6 +84,7 @@ function M.open(attempt, initialize)
     if not render_window or not vim.api.nvim_win_is_valid(render_window) then render_window = destination.window end
     client.request({ session_id = target, method = "session.transcript.get", params = {
       width = width.capture(render_window),
+      focus = attempt.saved_focus,
     } }, function(saved, read_failure)
       if not current() then return end
       if read_failure then

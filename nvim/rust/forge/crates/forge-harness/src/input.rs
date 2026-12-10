@@ -429,9 +429,11 @@ impl SessionInputQueue {
         workspace: &std::path::Path,
     ) -> Result<Self> {
         let journal = journal::InputJournal::open(root, session_id)?;
+        let mut state = journal::InputJournal::new_state()?;
+        journal.restore_view_inputs(&mut state)?;
         Ok(Self {
             workspace: workspace.to_owned(),
-            state: Mutex::new(journal::InputJournal::new_state()?),
+            state: Mutex::new(state),
             journal: Some(Mutex::new(journal)),
             submissions: Some(submissions.clone()),
             changed: Arc::default(),

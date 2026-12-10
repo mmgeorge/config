@@ -53,7 +53,7 @@ pub(crate) use reader::HistoryReader;
 mod recovery;
 pub(crate) use recovery::ExchangeCloseIntent;
 pub mod state;
-pub(crate) mod status_question;
+pub(crate) mod thread;
 mod task;
 mod terminal;
 pub(crate) use state::{bootstrap_lock, exclusive_file_lock};

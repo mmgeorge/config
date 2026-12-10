@@ -7,7 +7,7 @@
 //! delivered moves onto the new revision, or is reported when the new revision no longer has
 //! its rows, and an edit no prompt delivered stays pending.
 
-use super::review_annotation::{ReviewAnnotation, ReviewAnnotationKind, ReviewAnnotationStore};
+use super::review_annotation::{ReviewAnnotation, ReviewAnnotationStore};
 use super::{PlanFileStore, PlanRecord, RenderedPlan, digest};
 use anyhow::Result;
 use forge_provider_api::forge::PlanEdit;
@@ -37,8 +37,7 @@ impl ReviewCommentSnapshot {
     /// Check for a saved comment that the planner has not received.
     pub(crate) fn has_undelivered_comment(&self, delivery: &ReviewDelivery) -> bool {
         self.annotation.iter().any(|annotation| {
-            annotation.kind == ReviewAnnotationKind::Comment
-                && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
+            (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
                 && !delivery.comment_ids.contains(&annotation.id)
         })
     }
@@ -76,7 +75,6 @@ impl PlanFileStore {
             self.review_comment_snapshot(&plan.session_id, &plan.id)?
                 .annotation
                 .into_iter()
-                .filter(|annotation| annotation.kind == ReviewAnnotationKind::Comment)
                 .map(|annotation| annotation.id),
         );
         super::write_json_atomically(&self.review_delivery_path(plan), &delivery)
@@ -141,9 +139,7 @@ impl PlanFileStore {
         let pending = annotation
             .into_iter()
             .filter(|annotation| {
-                annotation.kind == ReviewAnnotationKind::Comment
-                    && (!annotation.source.body.trim().is_empty()
-                        || !annotation.attachments.is_empty())
+                (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
                     && !delivery.comment_ids.contains(&annotation.id)
             })
             .collect::<Vec<_>>();
@@ -261,8 +257,6 @@ mod tests {
                 diff: None,
             },
             anchor: None,
-            kind: ReviewAnnotationKind::Comment,
-            reply: None,
         }
     }
 

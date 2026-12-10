@@ -5,7 +5,6 @@ use crate::question::{
     QuestionAnswer, QuestionContent, QuestionDelivery, QuestionId, QuestionMessage, QuestionRecord,
     QuestionRequirement, QuestionResolution,
 };
-use crate::storage::status_question::{Link, Scope};
 use crate::task::TaskPhase;
 
 use super::admission::{read_id, row_id};
@@ -463,57 +462,6 @@ pub(crate) fn retire_task_questions(
     Ok(retired)
 }
 
-/// Retain the Status diff anchor under the exact authored input and worktree base.
-pub(in crate::storage) fn link_status_question(
-    connection: &Connection,
-    session_id: &str,
-    link: &Link,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    require_transaction(connection)?;
-    link.validate()?;
-    let scope = serde_json::to_vec(&(&link.scope.workspace, &link.scope.base))?;
-    let scope_id = crate::plan::digest(&scope);
-    let command_id = format!("status-question:{scope_id}:{}", link.input_id);
-    connection.execute(
-        "INSERT INTO command_receipt (session_id, command_id, request_json, state, result_json)
-         VALUES (?1, ?2, ?3, 'committed', json_object('linked_at_ms', ?4))
-         ON CONFLICT DO NOTHING",
-        params![
-            session_id,
-            command_id,
-            serde_json::to_string(link)?,
-            occurred_at_ms
-        ],
-    )?;
-    Ok(())
-}
-
-/// List local links from the active worktree diff in submission order.
-pub(in crate::storage) fn status_links(
-    connection: &Connection,
-    session_id: &str,
-    scope: &Scope,
-) -> Result<Vec<Link>> {
-    let scope = serde_json::to_vec(&(&scope.workspace, &scope.base))?;
-    let scope_id = crate::plan::digest(&scope);
-    let mut statement = connection.prepare_cached(
-        "SELECT request_json FROM command_receipt WHERE session_id = ?1 AND command_id >= ?2
-           AND command_id < ?3 AND state = 'committed'
-         ORDER BY json_extract(result_json, '$.linked_at_ms'), command_id",
-    )?;
-    let mut rows = statement.query(params![
-        session_id,
-        format!("status-question:{scope_id}:"),
-        format!("status-question:{scope_id}~")
-    ])?;
-    let mut links = Vec::new();
-    while let Some(row) = rows.next()? {
-        links.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-    }
-    Ok(links)
-}
-
 fn require_transaction(connection: &Connection) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
@@ -583,7 +531,7 @@ mod tests {
     #[test]
     fn task_retirement_advances_question_revision_and_releases_required_gate() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v113.sql"))?;
+        connection.execute_batch(include_str!("schema_v114.sql"))?;
         let transaction = connection.transaction()?;
         let exchange = fixture_exchange(&transaction)?;
         let id = QuestionId::try_from("required".to_owned())?;
@@ -635,7 +583,7 @@ mod tests {
         use crate::plan::{PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionSet};
 
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v113.sql"))?;
+        connection.execute_batch(include_str!("schema_v114.sql"))?;
         let transaction = connection.transaction()?;
         let exchange = fixture_exchange(&transaction)?;
         let mut elicitation = PlanElicitation::new(PlanQuestionSet {
@@ -694,31 +642,6 @@ mod tests {
         );
         let details = display::details(&connection, &questions[0])?;
         assert_eq!(details.messages[0].text.read(&connection)?, "Changed");
-        Ok(())
-    }
-
-    #[test]
-    fn status_links_are_scoped_to_their_worktree_and_input() -> Result<()> {
-        let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v113.sql"))?;
-        let transaction = connection.transaction()?;
-        let exchange = fixture_exchange(&transaction)?;
-        transaction.execute(
-            "UPDATE exchange SET opening_input_id = 'admitted-input' WHERE id = ?1",
-            [row_id(exchange.as_str())?],
-        )?;
-        for input in ["admitted-input", "queued-input"] {
-            let link = serde_json::from_value::<Link>(serde_json::json!({
-                "scope": { "workspace": "/workspace", "base": "HEAD" },
-                "input_id": input, "path": "file.rs", "anchor": "line", "body": "Why?",
-                "context": "line", "excerpt": [],
-            }))?;
-            link_status_question(&transaction, "source", &link, 2)?;
-        }
-        let scope = serde_json::from_value(
-            serde_json::json!({ "workspace": "/workspace", "base": "HEAD" }),
-        )?;
-        assert_eq!(status_links(&transaction, "source", &scope)?.len(), 2);
         Ok(())
     }
 

@@ -59,6 +59,13 @@ struct SteeringAvailability {
     pending: bool,
 }
 
+/// Rendered status rows tagged with their resident exchange.
+#[derive(Serialize)]
+pub(crate) struct InlineThreadStatus {
+    exchange_id: String,
+    block: forge_buffer::block::BufferBlock,
+}
+
 struct OpenPresentation {
     diff: diff_view::TimelineDiffStore,
     status: super::status::StatusDocument,
@@ -2420,6 +2427,30 @@ impl SessionPresentation {
                 | ExchangeState::Cancelled
                 | ExchangeState::Interrupted => 0,
             })
+    }
+
+    /// Render the same resident status rows as the session status split at the card's width.
+    pub(crate) fn inline_thread_status(
+        &self,
+        width: &WidthProfile,
+    ) -> Result<Option<InlineThreadStatus>> {
+        width.validate()?;
+        let Some(exchange) = self.unfinished_exchange() else {
+            return Ok(None);
+        };
+        let id = format!("{}:status", self.session_id);
+        let Some(entry) = self.timeline.entry(&id) else {
+            return Ok(None);
+        };
+        let super::status::StatusProjection::Replace { rendered, .. } =
+            super::status::StatusProjection::render(entry, width, self.clock.now_ms())?
+        else {
+            return Ok(None);
+        };
+        Ok(rendered.block.map(|block| InlineThreadStatus {
+            exchange_id: exchange.id.clone(),
+            block,
+        }))
     }
 
     /// Check whether a later open root superseded the parked exchange's continuation.

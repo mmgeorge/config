@@ -55,16 +55,6 @@ pub enum TurnKind {
         questions: PendingQuestions,
         scope: PendingScope,
     },
-    /// The user asked about the plan in a read-only review session.
-    PlanReviewQuestion {
-        input: PromptInput,
-        /// Saved plan evidence and earlier messages, separate from the editable question.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        context: String,
-        /// Planner history copied into this answer session by a native provider fork.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        inherited_planner_history: bool,
-    },
     /// The user asked about or requested edits to a captured Status diff.
     StatusDiff {
         input: PromptInput,
@@ -105,8 +95,6 @@ pub enum TurnKind {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusDiffAction {
-    /// Explain the selected change without editing.
-    Ask,
     /// Make the requested changes within the session's permissions.
     RequestChanges,
 }
@@ -124,6 +112,21 @@ pub struct StatusDiffContext {
     pub quote: Option<String>,
     /// Earlier messages on this discussion branch, oldest first.
     pub thread: Vec<StatusDiffExchange>,
+    /// Identity of the Status anchor that will link to the admitted request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StatusDiffSource>,
+}
+
+/// Address of a change request within one Status comparison.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusDiffSource {
+    pub workspace: String,
+    pub base: String,
+    pub path: String,
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discussion_session_id: Option<String>,
 }
 
 /// A prior request and its replies on a Status discussion branch.
@@ -617,7 +620,6 @@ impl TurnInput {
             | TurnKind::PlanDiscussion { input }
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::PlanReviewQuestion { input, .. }
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input }
             | TurnKind::QuestionsResolved { original: input } => Some(input),
@@ -643,7 +645,6 @@ impl TurnInput {
             | TurnKind::PlanDiscussion { input }
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::PlanReviewQuestion { input, .. }
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input }
             | TurnKind::QuestionsResolved { original: input } => input,
@@ -673,7 +674,6 @@ impl TurnInput {
             | TurnKind::PlanDiscussion { input }
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::PlanReviewQuestion { input, .. }
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input } => input.display_text(),
             TurnKind::QuestionsResolved { .. } => "Questions resolved".into(),
@@ -824,11 +824,6 @@ impl TurnInput {
             },
             TurnKind::WorkflowAnswers { answers } => answers.write(writer),
             TurnKind::PlanReview { review } => review.write(writer),
-            TurnKind::PlanReviewQuestion { context, .. } => {
-                if !context.is_empty() {
-                    writer.element("plan_review_context", &[], context);
-                }
-            }
             TurnKind::CheckRepair { repair } => repair.write(writer),
             TurnKind::CheckResult { result } => result.write(writer),
             TurnKind::AgentTask { task } => task.write(writer),

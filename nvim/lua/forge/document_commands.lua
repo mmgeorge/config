@@ -192,15 +192,18 @@ function M.attach(session, options)
   local callbacks = {}
   for _, spec in ipairs(specs.specs) do
     if handler[spec.id] then
-      callbacks[spec.id] = function()
+      callbacks[spec.id] = function(key)
         if spec.id ~= "close" and spec.id ~= "help"
           and (session.status ~= "Applied" or session.applying) then return end
         local mode = vim.api.nvim_get_mode().mode
+        if spec.id == "open" and mode == "n" and key and (key == "." or vim.keycode(key) == vim.keycode("<CR>"))
+          and require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()) then return end
         handler[spec.id](mode == "v" or mode == "V" or mode == "\22")
       end
     end
   end
-  local bindings = keymaps.bind_commands(session.buffer, "status", specs.specs, callbacks, options)
+  local bindings = keymaps.bind_commands(session.buffer, "status", specs.specs, callbacks,
+    { view = options.view, keymaps = options.keymaps, pass_key = true })
   owner.binding, owner.mapping = bindings.binding, bindings.mapping
   function owner.sync_editing()
     if not options.editable or owner.closed then return end

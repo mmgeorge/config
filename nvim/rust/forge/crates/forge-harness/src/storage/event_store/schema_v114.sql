@@ -1,4 +1,4 @@
--- Forge entity history schema for state version 110.
+-- Forge entity history schema for state version 114.
 
 CREATE TABLE session (
     id TEXT NOT NULL PRIMARY KEY,
@@ -17,7 +17,7 @@ CREATE TABLE session (
     configuration_operation_json TEXT,
     provider_resume_json TEXT,
     auto_compaction_attempt_turn_id INTEGER REFERENCES turn(id) ON DELETE SET NULL,
-    CHECK(session_type NOT IN (1, 3, 4, 5) OR parent_id IS NOT NULL)
+    CHECK(session_type NOT IN (1, 4, 5, 6) OR parent_id IS NOT NULL)
 );
 
 CREATE TABLE fork (
@@ -28,6 +28,16 @@ CREATE TABLE fork (
     provider_checkpoint_id TEXT,
     error TEXT
 );
+
+CREATE TABLE thread (
+    fork_session_id TEXT NOT NULL PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('status', 'plan_review', 'pull_request')),
+    source_scope TEXT NOT NULL CHECK(length(source_scope) > 0),
+    source_anchor TEXT NOT NULL CHECK(json_valid(source_anchor) AND json_type(source_anchor) = 'object'),
+    opening_input_id TEXT NOT NULL CHECK(length(opening_input_id) > 0)
+);
+
+CREATE INDEX thread_source ON thread(source_kind, source_scope);
 
 CREATE TABLE exchange (
     id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -500,6 +510,12 @@ CREATE TABLE pending_messages (
     payload BLOB NOT NULL
 ) STRICT;
 
+CREATE INDEX pending_status_change_source ON pending_messages (
+    json_extract(CAST(payload AS TEXT), '$.status_change.message.turn.kind.context.source.workspace'),
+    json_extract(CAST(payload AS TEXT), '$.status_change.message.turn.kind.context.source.base')
+) WHERE CASE WHEN json_valid(CAST(payload AS TEXT))
+    THEN json_type(CAST(payload AS TEXT), '$.status_change') END = 'object';
+
 CREATE TABLE question_operation (
     session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
     operation_id TEXT NOT NULL,
@@ -544,6 +560,14 @@ CREATE INDEX artifact_reference_artifact ON artifact_reference(artifact_id);
 CREATE INDEX checkpoint_manifest ON checkpoint(manifest_artifact_id);
 
 CREATE INDEX exchange_session_opening ON exchange(session_id, opened_at_ms, id);
+CREATE INDEX exchange_inline_opening ON exchange(session_id, opening_input_id, opened_at_ms, id)
+    WHERE history_disposition = 0 AND retracted_at_ms IS NULL;
+CREATE INDEX exchange_status_change_source ON exchange(
+    json_extract(opening_generated_input_json, '$.context.source.workspace'),
+    json_extract(opening_generated_input_json, '$.context.source.base'),
+    opened_at_ms, id
+) WHERE CASE WHEN json_valid(opening_generated_input_json)
+    THEN json_extract(opening_generated_input_json, '$.kind') END = 'status_change';
 CREATE INDEX exchange_opening_prompt ON exchange(session_id, opening_prompt_id, opened_at_ms, id)
     WHERE opening_prompt_id IS NOT NULL;
 CREATE INDEX exchange_assigning ON exchange(assigning_exchange_id, state, opened_at_ms, id)

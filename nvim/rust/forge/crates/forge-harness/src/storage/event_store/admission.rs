@@ -129,6 +129,9 @@ pub(super) fn allocate_exchange(
             params![exchange_id, stream_id, i64::try_from(text.len())?, text],
         )?;
     }
+    if let Some(input_id) = input_id {
+        super::pending_messages::admit_view_input(transaction, session_id, input_id.as_str())?;
+    }
     Ok(ExchangeId::from(exchange_id.to_string()))
 }
 
@@ -487,7 +490,7 @@ mod tests {
     fn store() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v113.sql"))?;
+        connection.execute_batch(include_str!("schema_v114.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                 id, workspace_path, name, session_type, provider, settings,

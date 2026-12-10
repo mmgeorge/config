@@ -108,40 +108,29 @@ uses that message as the parent and the thread's final footer as the popup ancho
 For an empty body row, the review positions the idle cursor after the virtual border
 and restores the logical end of line before input so motions, yanks, and quotes use
 the same bytes as an ordinary empty row.
-Opening the review folds existing threads. While the review is open it keeps fold
-choices by root message ID. A folded thread projects one
-summary row counting its question and comment annotations, and incoming answers update
-the underlying thread while it stays folded. The popup tracks the footer across redraws. Confirming text or an attachment appends a new annotation to the review. Saving uses the existing annotation queue and submits unanswered questions. The annotation JSON retains the selected paths in order. The live editor keeps their inline positions until the draft is saved or closed. Canceling discards the popup buffer.
+Opening a review starts its saved discussion cards collapsed. The source
+comparison uses the plan ID and saved digest, which holds canonical source
+lines stable across display changes. For a generated walkthrough, the
+anchor also identifies the step within that saved revision. The card retains
+its generated head when the discussion opens.
 
-A follow-up question or comment carries its ancestors, oldest first and each with its answer, as conversation context (`ReviewAnnotationStore::thread_context`); its own body follows that context once, and its siblings and its own follow-ups stay out, so every saved comment reaches the revising model exactly once as its own requested change. Revision requests carry structured comment anchors. Feedback formatting finishes before the broker changes plan state, so an invalid anchor cannot drop comments from a revision.
+`A` opens the shared read-only composer on the selected plan source or walkthrough.
+The first send uses the owning plan session as the fork source and includes
+the captured plan selection. The generated walkthrough text is included
+when the discussion starts on that card. Subsequent prompts use the fork's
+native conversation. The Harness history owns those prompts and responses,
+and the editor fetches their saved bodies on expansion.
 
-`session.active.plan.question.answer` assigns a fork of the source session on the first Ask in an annotation chain. Follow-ups reuse that chain’s provider conversation, including after reopening the review. The plan ID and root annotation identify the chain within the source session. New annotations get fresh IDs even when an earlier card at the same location was deleted. Questions in one chain run in order, and separate chains can answer concurrently. Saving a plain comment records revision feedback without starting a provider turn.
-
-The answer session receives the authored question and selected attachments. The host parses a leading skill selector before adding the review context. For planner feedback, it resolves the selected skill and includes the selected paths with the owning comment. When the provider copied planner history, `<instructions>` identifies the read-only fork and tells the model to use the inherited discussion as background. The instructions keep read-only tool use for questions the supplied context cannot resolve. A session opened without inherited history omits the fork notice.
-
-The separate `<plan_review_context>` element carries the saved design, plan ID, version, source digest, selection, and earlier discussion as evidence. For a diff selection, the model sees the same caption as the reviewer and the selected diff text with old/new coordinates. Revision feedback uses that same saved excerpt. For prose, the model receives numbered canonical plan lines and up to three surrounding lines on each side. Neither selection reads current workspace files.
-
-Answer sessions cannot write files or change the plan. New and reopened answer sessions skip [Git workspace checkpoints](checkpoints.md) without changing the source session’s checkpoints or the provider’s conversation checkpoints. Answers persist in the annotation store. A reply can publish only while the question text and ordered source paths match the draft sent to the answer session.
-
-`/config` exposes a provider-local Ask model, thinking level, and speed. Forge reads these settings for each Ask. Changing them applies to the next request in the same provider conversation. Clearing the override restores the source session’s current model and tuning.
-
-Opening an editable Plan Review starts one read-only standby fork per source session. The provider opens the conversation without submitting a prompt. At the first Ask in a new chain, Forge checks that the native binding is live and that the source history, provider generation, access, model, effort, context window, speed, and resource settings still match. A matching fork starts answering immediately and Forge prepares its replacement in parallel. A missing, stale, or still-opening standby sends the question through ordinary fork creation. Additional views of the source share its standby. Closing the last editable view retires its unused fork.
-
-The answer request publishes the fork's active execution clock and tool counts
-as it works. Plan Review uses the same progress formatter and clock as the
-[Status question card](status.md), while keeping the reply in its own annotation.
-The progress relay reads the final clock, tool counts, and reasoning summary
-from each timeline patch. It publishes one update when those values change.
-The host renders the reasoning preview with the same Markdown sentence
-projector as the Harness status area. The progress event carries an optional
-`thought` buffer block with byte ranges for inline styles. The card applies
-those styles to the projected text beside the model and activity labels.
-Both views remove inline link destinations before wrapping answer text and
-attach the destinations to the resulting label spans. The stored answer stays
-unchanged. The open action uses the same file navigation as the Harness
-timeline and records its origin in Neovim's jump list.
-
-Within the source session’s disposable state directory, each standby has a marker under `review-forks/unused`. Claiming it atomically renames the marker to `review-forks/chains/<chain-id>`, so reopening the card reaches the same provider conversation. Chains created through ordinary fork creation use their deterministic session ID. On reopening a review after a host interruption, Forge collects marked unused forks after checking their parent, purpose, and empty exchange history.
+`C` adds feedback to the reviewed revision. When the cursor is in an AI
+discussion, the feedback captures the rendered discussion through the
+selected message. A generated walkthrough head can supply its context even
+with no AI conversation. Forge retains that context separately from the
+reviewer's authored text and attachments in `annotations-<digest>.json`.
+On confirmation, the composer waits for the annotation write before publishing
+the feedback card and closing. A failed write leaves the draft available to retry.
+The planner receives it through the existing revision submission flow.
+Feedback formatting finishes before the broker changes plan state, so an
+invalid anchor cannot drop comments from a revision.
 
 ## Decisions
 

@@ -2407,11 +2407,18 @@ pub(crate) fn input_content(
         }
         TurnKind::QuestionResponse { response } => std::slice::from_ref(response),
         TurnKind::QuestionBatch { responses } => responses.as_slice(),
+        TurnKind::StatusDiff { action: forge_provider_api::forge::StatusDiffAction::RequestChanges, context, .. }
+            if context.source.is_some() =>
+        {
+            return Ok(UserInputContent::StatusChange {
+                text: text.to_owned(),
+                context: Box::new(context.clone()),
+            });
+        }
         TurnKind::UserMessage { .. }
         | TurnKind::PlanDiscussion { .. }
         | TurnKind::ChecksSetup { .. }
         | TurnKind::PendingQuestions { .. }
-        | TurnKind::PlanReviewQuestion { .. }
         | TurnKind::StatusDiff { .. }
         | TurnKind::QuestionsResolved { .. }
         | TurnKind::PlanFeedback { .. }

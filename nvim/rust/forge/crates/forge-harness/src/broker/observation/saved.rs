@@ -9,7 +9,9 @@ pub(crate) fn handles(method: RuntimeMethod) -> bool {
         RuntimeMethod::SessionExchangeList
             | RuntimeMethod::SessionForkTurnList
             | RuntimeMethod::SessionExchangeAnswerGet
-            | RuntimeMethod::SessionStatusQuestionList
+            | RuntimeMethod::ThreadList
+            | RuntimeMethod::ThreadExchangeList
+            | RuntimeMethod::StatusChangeList
             | RuntimeMethod::SessionPromptHistoryRecall
             | RuntimeMethod::SessionPlanGet
             | RuntimeMethod::SessionPlanList
@@ -25,11 +27,20 @@ pub(crate) fn read(
     session_id: Option<&str>,
     method: RuntimeMethod,
     params: Value,
+    live_thread_exchange: Option<(&str, crate::exchange::ExchangeState)>,
 ) -> Result<Value> {
     let store = HistoryReader::current(data_root)?;
     store.read_snapshot(|| {
         if method == RuntimeMethod::SessionPromptHistoryRecall {
             return recall_prompt_history(&store, params);
+        }
+        if method == RuntimeMethod::ThreadList {
+            let scope = serde_json::from_value(params)?;
+            return Ok(serde_json::to_value(store.thread_list(scope)?)?);
+        }
+        if method == RuntimeMethod::StatusChangeList {
+            let scope = serde_json::from_value(params)?;
+            return Ok(serde_json::to_value(store.status_change_list(scope)?)?);
         }
         let id = session_id.context("saved read requires a session")?;
         let session = store
@@ -56,9 +67,18 @@ pub(crate) fn read(
                 reads.fork_turn_list()
             }
             RuntimeMethod::SessionExchangeAnswerGet => reads.exchange_answer(&params),
-            RuntimeMethod::SessionStatusQuestionList => Ok(serde_json::to_value(
-                store.status_question_list(&reads.session.id, serde_json::from_value(params)?)?,
-            )?),
+            RuntimeMethod::ThreadExchangeList => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct DiscussionRead {
+                    #[serde(default)]
+                    include_handoff: bool,
+                }
+                let request: DiscussionRead = serde_json::from_value(params)?;
+                Ok(serde_json::to_value(store.thread_exchange_list(
+                    id, live_thread_exchange, request.include_handoff,
+                )?)?)
+            }
             RuntimeMethod::SessionPlanGet => reads.plan(params),
             RuntimeMethod::SessionPlanList => reads.plan_list(),
             RuntimeMethod::SessionPlanDeclarationGet => reads.plan_declaration(params),

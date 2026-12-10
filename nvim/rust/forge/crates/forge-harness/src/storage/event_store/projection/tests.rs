@@ -313,7 +313,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
             .any(|action| matches!(action, TranscriptAction::Tool { .. }))
     );
 
-    let (saved, target) = store.saved_transcript("session", &width, true)?;
+    let (saved, target, _) = store.saved_transcript("session", &width, true, None)?;
     let target = serde_json::to_value(target)?;
     let target = target.as_array().context("saved target list is missing")?;
     let thought = target.iter().find(|target| target["block_id"] == "1:summary")
@@ -339,6 +339,17 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     }))?;
     assert!(read_detail(tool)?["block"].to_string().contains("Fixture tool"));
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read { table_name: "session_event", .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    for (stream, block) in [("opening", "1:prompt"), ("answer", "1:response")] {
+        let (_, _, focus) = store.saved_transcript("session", &width, true, Some(("1", stream)))?;
+        assert_eq!(focus, Some(BlockId(block.into())));
+    }
+    assert!(store.saved_transcript("session", &width, true, Some(("2", "answer"))).is_err());
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
     connection.execute(
         "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id,
@@ -346,7 +357,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
          VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
         [],
     )?;
-    let (running, _) = store.saved_transcript("session", &width, true)?;
+    let (running, _, _) = store.saved_transcript("session", &width, true, None)?;
     assert_eq!(running.block.iter().filter(|block| block.id.0 == "12:prompt").count(), 1);
     let running_heading = running.block.iter().find(|block| block.id.0 == "12:summary")
         .context("recorded running heading is missing")?;
@@ -387,7 +398,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         [],
     )?;
     assert_eq!(read_detail(thought)?["status"], "missing");
-    assert!(store.saved_transcript("fork", &width, true)?.0.block.is_empty());
+    assert!(store.saved_transcript("fork", &width, true, None)?.0.block.is_empty());
     let fork = store.indexed_session_preview_with_usage("fork", &width, true)?;
     assert!(fork.entries.is_empty());
     assert!(
@@ -449,7 +460,7 @@ fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Res
     )?;
 
     let width = WidthProfile::default();
-    let (_, targets) = store.saved_transcript("session", &width, true)?;
+    let (_, targets, _) = store.saved_transcript("session", &width, true, None)?;
     let targets = serde_json::to_value(targets)?;
     let target = targets.as_array().context("missing saved targets")?
         .iter().find(|target| target["block_id"] == "notice:1")

@@ -37,6 +37,16 @@ pub(crate) enum PendingPayload {
     Provider(ProviderPayload),
     /// Informational parent input sent through an active managed child or its next assignment.
     ManagedMessage(AgentMessage),
+    /// An ordered Status request still waiting for its own exchange.
+    StatusChange(Box<QueuedViewInput>),
+    /// An inline discussion prompt awaiting admission or a steering claim.
+    DiscussionInput(Box<QueuedViewInput>),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct QueuedViewInput {
+    pub(crate) message: InputMessage,
+    authored_prompt_id: Option<i64>,
 }
 
 /// Prepared provider input retained with its local routing evidence.
@@ -218,7 +228,7 @@ impl PendingPayload {
                 }
                 _ => None,
             },
-            Self::ManagedMessage(_) => None,
+            Self::ManagedMessage(_) | Self::StatusChange(_) | Self::DiscussionInput(_) => None,
         }
     }
 
@@ -281,13 +291,100 @@ impl PendingPayload {
     }
 }
 
+/// Keep a confirmed view input in its recipient's ordered editor queue.
+pub(crate) fn save_view_input(
+    connection: &Connection,
+    session_id: &str,
+    message: &InputMessage,
+    prompt_id: Option<PromptId>,
+    discussion: bool,
+) -> Result<()> {
+    let mut queued = InputMessage::queued(crate::input::InputDraft {
+        id: message.id.clone(),
+        text: message.text.clone(),
+        purpose: InputPurpose::User,
+        attachments: message.attachments.clone(),
+        config: message.config.clone(),
+        intent: crate::input::InputIntent::Queue,
+    });
+    if let Some(turn) = message.turn() {
+        queued = queued.with_turn(turn.clone());
+    }
+    let queued = Box::new(QueuedViewInput {
+        message: queued,
+        authored_prompt_id: prompt_id.map(PromptId::get),
+    });
+    let payload = if discussion {
+        PendingPayload::DiscussionInput(queued)
+    } else {
+        PendingPayload::StatusChange(queued)
+    };
+    let payload = serde_json::to_vec(&payload)?;
+    let count = connection.execute(
+        "INSERT INTO pending_messages (id, recipient_session_id, payload) VALUES (?1, ?2, ?3)
+         ON CONFLICT (id) DO UPDATE SET payload = excluded.payload
+         WHERE recipient_session_id = excluded.recipient_session_id
+           AND CASE WHEN json_valid(CAST(pending_messages.payload AS TEXT))
+               THEN json_type(CAST(pending_messages.payload AS TEXT), ?4) END = 'object'",
+        params![message.id, session_id, payload,
+            if discussion { "$.discussion_input" } else { "$.status_change" }],
+    )?;
+    ensure!(count == 1, "view input conflicts with another pending input");
+    Ok(())
+}
+
+impl crate::storage::SqliteStore {
+    /// Restore the confirmed view inputs in their original submission order.
+    pub(crate) fn load_view_inputs(&self, session_id: &str) -> Result<Vec<InputMessage>> {
+        load_view_inputs(&self.connection, session_id)
+    }
+}
+
+fn load_view_inputs(connection: &Connection, session_id: &str) -> Result<Vec<InputMessage>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT payload FROM pending_messages WHERE recipient_session_id = ?1
+           AND CASE WHEN json_valid(CAST(payload AS TEXT))
+               THEN coalesce(json_type(CAST(payload AS TEXT), '$.status_change'),
+                             json_type(CAST(payload AS TEXT), '$.discussion_input')) END = 'object'
+         ORDER BY rowid",
+    )?;
+    let mut rows = statement.query([session_id])?;
+    let mut messages = Vec::new();
+    while let Some(row) = rows.next()? {
+        let payload = serde_json::from_slice::<PendingPayload>(&row.get::<_, Vec<u8>>(0)?)?;
+        let (PendingPayload::StatusChange(change) | PendingPayload::DiscussionInput(change)) = payload else {
+            anyhow::bail!("pending view input has a different payload kind");
+        };
+        let mut message = change.message;
+        if let Some(prompt_id) = change.authored_prompt_id {
+            message.bind_prompt(PromptId::new(prompt_id)?);
+        }
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+/// Transfer a confirmed view input from the editor queue to its admitted exchange.
+pub(crate) fn admit_view_input(connection: &Connection, session_id: &str, id: &str) -> Result<()> {
+    connection.execute(
+        "DELETE FROM pending_messages WHERE id = ?1 AND recipient_session_id = ?2
+           AND CASE WHEN json_valid(CAST(payload AS TEXT))
+               THEN coalesce(json_type(CAST(payload AS TEXT), '$.status_change'),
+                             json_type(CAST(payload AS TEXT), '$.discussion_input')) END = 'object'",
+        params![id, session_id],
+    )?;
+    Ok(())
+}
+
 /// Get authored prompts still addressed by a recipient's pending inputs.
 pub(in crate::storage::event_store) fn authored_prompt_ids(
     connection: &Connection,
     recipient_session_id: &str,
 ) -> Result<Vec<i64>> {
     let mut statement = connection.prepare_cached(
-        "SELECT json_extract(CAST(payload AS TEXT), '$.provider.authored_prompt_id')
+        "SELECT coalesce(json_extract(CAST(payload AS TEXT), '$.provider.authored_prompt_id'),
+                         json_extract(CAST(payload AS TEXT), '$.status_change.authored_prompt_id'),
+                         json_extract(CAST(payload AS TEXT), '$.discussion_input.authored_prompt_id'))
          FROM pending_messages WHERE recipient_session_id = ?1",
     )?;
     let prompts = statement
@@ -649,7 +746,10 @@ pub(crate) fn load_for_recipient(
 ) -> Result<Vec<PendingMessage>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, recipient_session_id, payload FROM pending_messages
-         WHERE recipient_session_id = ?1 ORDER BY rowid",
+         WHERE recipient_session_id = ?1
+           AND CASE WHEN json_valid(CAST(payload AS TEXT))
+               THEN coalesce(json_type(CAST(payload AS TEXT), '$.status_change'),
+                             json_type(CAST(payload AS TEXT), '$.discussion_input')) END IS NULL ORDER BY rowid",
     )?;
     let messages = statement.query_map([recipient_session_id], |row| {
         Ok(PendingMessage {

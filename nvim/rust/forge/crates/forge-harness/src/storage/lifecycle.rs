@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::params;
 
 use super::{SessionRuntimeOwner, SqliteStore};
 use crate::session::HarnessSession;
@@ -63,15 +62,6 @@ impl SessionRuntimeOwner {
 }
 
 impl SqliteStore {
-    /// Confirm the direct source of a retained fork.
-    pub(crate) fn session_forked_from(&self, session_id: &str, source: &str) -> Result<bool> {
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session JOIN fork ON fork.session_id = session.id WHERE session.id = ?1 AND session.parent_id = ?2 AND session.deleted = 0)",
-            params![session_id, source],
-            |row| row.get(0),
-        )?)
-    }
-
     /// Captures revocable metadata access without extending the runtime owner's lifetime.
     pub(crate) fn session_metadata_writer(
         &self,

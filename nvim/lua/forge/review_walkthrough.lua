@@ -35,6 +35,18 @@ function M.annotation_id(index)
   return "walkthrough:" .. index
 end
 
+---Identify the ordered generated walkthrough independently of projection and fold state.
+---@param authored ForgeReviewWalkthrough
+---@return string
+function M.version(authored)
+  local steps = {}
+  for index, step in ipairs(authored.step) do
+    steps[index] = { step.path, step.symbol, step.title or vim.NIL, step.comment,
+      step.side, step.anchor or vim.NIL, step.first, step.last }
+  end
+  return vim.fn.sha256(vim.json.encode(steps))
+end
+
 ---@param value any
 ---@return any? value `nil` for a JSON null.
 local function present(value)
@@ -84,6 +96,7 @@ end
 function M.annotations(walkthrough, rows, fragment)
   local annotation = {}
   if not walkthrough or walkthrough.stale or #walkthrough.step == 0 then return annotation end
+  local version = M.version(walkthrough)
   local rows_by_scope = {}
   for _, step in ipairs(walkthrough.step) do rows_by_scope[step.scope] = {} end
   for _, row in ipairs(rows) do
@@ -96,6 +109,7 @@ function M.annotations(walkthrough, rows, fragment)
       annotation[#annotation + 1] = {
         id = M.annotation_id(index), source_line = row.source_line, end_source_line = row.source_line,
         body = step.comment, readonly = true, transient = true, walkthrough_step = index,
+        walkthrough_version = version,
         heading = ("%d/%d %s"):format(index, #walkthrough.step, present(step.title) or "Walkthrough"),
         walkthrough_label = step.symbol ~= "" and step.symbol or vim.fs.basename(step.path),
       }
@@ -110,10 +124,20 @@ end
 ---@param rows table[] Every source row of the review, in buffer order.
 ---@param fragment table Retained source that owns the rows' blocks.
 function M.sync(list, walkthrough, rows, fragment)
+  local retained = {}
   for index = #list, 1, -1 do
-    if list[index].walkthrough_step then table.remove(list, index) end
+    if list[index].walkthrough_step then
+      retained[list[index].id] = table.remove(list, index)
+    end
   end
-  vim.list_extend(list, M.annotations(walkthrough, rows, fragment))
+  for _, next_card in ipairs(M.annotations(walkthrough, rows, fragment)) do
+    local prior = retained[next_card.id]
+    if prior and prior.walkthrough_version == next_card.walkthrough_version then
+      prior.source_line, prior.end_source_line = next_card.source_line, next_card.end_source_line
+      next_card = prior
+    end
+    list[#list + 1] = next_card
+  end
 end
 
 --- Find the rendered card of a step.

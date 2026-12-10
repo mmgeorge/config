@@ -1160,7 +1160,7 @@ function M.save_comment(state, action, callback)
   if not state.active or not comment or (type(comment.comment) ~= "number" and not comment.local_draft) then return false end
   if comment.viewer_did_author == false then return false end
   if action ~= "save" and action ~= "delete" then return false end
-  if action == "delete" and comment.local_draft then
+  if action == "delete" and comment.local_draft and not comment.comment then
     if state.save_recovering or state.comment_running or state.saving or state.submission_running or state.lifecycle_running then return false end
     local deleted = require("forge.review_comments").delete(state)
     if deleted and callback then callback({ local_draft = true }) end
@@ -1172,7 +1172,9 @@ function M.save_comment(state, action, callback)
   return M.comment(state, command, function(delivery, failure)
     if not failure and delivery and delivery.snapshot and delivery.snapshot ~= vim.NIL then
       if action == "delete" then
-        state.comment_by_region[comment.region], state.comment_focus = nil, nil
+        state.comment_by_region[comment.region] = nil
+        if state.comment_focus and state.comment_focus.region == comment.region then state.comment_focus = nil end
+        if comment.local_draft then require("forge.draft_comments").remove(state.replica.buffer, comment.region) end
       else M.focus_comment(state, delivery.snapshot) end
     end
     if callback then callback(delivery, failure) end
@@ -1190,14 +1192,33 @@ end
 
 function M.add_comment(state, callback)
   if not state.active or not state.replica or not state.view then return false end
-  if require("forge.review_comments").add(state) then
+  local comments = require("forge.review_comments")
+  if state.mode == "batched" then
+    local adopted_revision
+    return comments.compose(state, function(definition, text, finish)
+      local existing = state.comment_by_region[definition.region]
+      local capture = editable.capture_text(state.replica.editable, definition.region,
+        adopted_revision or existing and existing.revision or 0, text)
+      local command = { operation = "save_draft", region = definition.region, action = "save" }
+      local function saved(delivery, failure)
+        if delivery and delivery.snapshot and type(delivery.snapshot.revision) == "number" then
+          adopted_revision = delivery.snapshot.revision
+        end
+        finish(delivery, failure)
+      end
+      if not M.comment(state, command, saved, { capture = { capture }, draft_comment = { definition } }) then
+        finish(nil, "The review is no longer available")
+      end
+    end)
+  end
+  if comments.add(state) then
     if callback then callback({ local_draft = true }) end
     return true
   end
   return false
 end
 
-function M.comment(state, command, callback)
+function M.comment(state, command, callback, composer)
   if not state.active or not state.document or not state.replica then return false end
   local recovering = command and command.operation == "recover"
   local pending
@@ -1205,6 +1226,9 @@ function M.comment(state, command, callback)
     if publication_unavailable(state, true) then return false end
     pending = { kind = "comment", command = vim.deepcopy(command), callback = callback,
       capture = {}, draft_comment = {} }
+  elseif composer then
+    queue_operation(state, { kind = "comment", command = command, callback = callback,
+      capture = composer.capture, draft_comment = composer.draft_comment, composer = true })
   elseif command then
     local selected = {}
     for region, comment in pairs(state.comment_by_region or {}) do
@@ -1225,13 +1249,14 @@ function M.comment(state, command, callback)
   local capture = pending.capture
   for _, field in ipairs(capture) do
     local entry = state.replica.editable.region[field.region]
-    if entry then field.base = entry.revision end
+    if entry and not pending.composer then field.base = entry.revision end
   end
   request(state, "github.review.document.comment", { document = state.document, command = pending.command, capture = capture,
     draft_comment = pending.draft_comment }, function(delivery, failure)
     if delivery then editable.saved_capture(state.replica.editable, capture) end
     state.comment_running = false
     if not failure and type(delivery) ~= "table" then failure = "Missing native comment delivery" end
+    if not failure and type(delivery.draft_write_failure) == "string" then failure = delivery.draft_write_failure end
     if not failure and recovering and (type(delivery.snapshot) ~= "table"
       or type(delivery.snapshot.region) ~= "string") then failure = "Missing native comment recovery snapshot" end
     if not failure and delivery.patch and delivery.patch ~= vim.NIL then
@@ -1239,7 +1264,7 @@ function M.comment(state, command, callback)
       if applied.kind == "Deferred" then state.refresh_pending = true
       elseif applied.kind ~= "Applied" then failure = applied.reason or applied.kind end
     end
-    if failure then failed(state, failure) end
+    if failure and not pending.composer then failed(state, failure) end
     if not failure and delivery.snapshot and delivery.snapshot ~= vim.NIL
       and type(delivery.snapshot.region) == "string" then
       state.comment_by_region = state.comment_by_region or {}
@@ -1677,6 +1702,9 @@ function M.open(options)
       title = function() return titled((batched and "Review #" or "PR #") .. tostring(state.number or "")) end,
       narrow_title = function() return titled("< #" .. tostring(state.number or "")) end,
       diff_view = function() return state.diff_view end,
+      toggle_thread = function()
+        return require("forge.draft_comments").toggle_thread_fold(state.replica.buffer, state.window)
+      end,
       changed = function(identity, closed)
         local cursor = vim.api.nvim_win_get_cursor(state.window)
         local location = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
@@ -1701,6 +1729,7 @@ function M.open(options)
           if visual or not browse_reference(state) then M.activate(state, "browse") end
         end,
         review = function() M.begin_batched(state) end,
+        ask = function(visual) require("forge.review_comments").ask(state, visual) end,
         reply = function() if not M.reply_comment(state) then M.refresh(state) end end,
         comment = function()
           M.add_comment(state, function(delivery, failure)

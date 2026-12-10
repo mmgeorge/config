@@ -11,6 +11,7 @@ use super::{
 /// Select the head turn or an exact local turn within its exchange.
 pub(super) enum Boundary<'target> {
     Latest,
+    LatestCommitted { stops_at_compaction: bool },
     Turn {
         exchange_id: &'target str,
         turn_id: &'target str,
@@ -66,6 +67,35 @@ pub(super) fn admit(
             }
             None => None,
         },
+        Boundary::LatestCommitted { stops_at_compaction } => {
+            let turn = transaction
+                .prepare_cached(
+                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
+                     FROM exchange JOIN turn ON turn.exchange_id = exchange.id
+                     WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
+                       AND exchange.retracted_at_ms IS NULL AND turn.finished_at_ms IS NOT NULL
+                       AND turn.provider_boundary_id IS NOT NULL
+                     ORDER BY exchange.opened_at_ms DESC, exchange.id DESC,
+                              turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
+                )?
+                .query_row([source_id], read_turn)
+                .optional()?;
+            if let Some(turn) = turn {
+                Some(select(transaction, &source, turn, stops_at_compaction)?)
+            } else {
+                let has_exchange: bool = transaction.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM exchange WHERE session_id = ?1
+                       AND history_disposition = 0 AND retracted_at_ms IS NULL)",
+                    [source_id],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    !has_exchange && source.provider_thread_id.is_none(),
+                    "source session has no forkable committed turn"
+                );
+                None
+            }
+        }
         Boundary::Turn {
             exchange_id,
             turn_id,

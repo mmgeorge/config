@@ -5,7 +5,7 @@ local notifications = require("forge.infra.notifications")
 
 local M = {}
 
----@alias ForgePromptTarget ForgeSessionPromptTarget|ForgeProfilePromptTarget|ForgeTurnPromptTarget
+---@alias ForgePromptTarget ForgeSessionPromptTarget|ForgeProfilePromptTarget|ForgeTurnPromptTarget|ForgeDiscussionPromptTarget
 
 ---@class ForgePromptDestination
 ---@field window? integer
@@ -37,6 +37,13 @@ local M = {}
 ---@field revision? integer
 ---@field session? ForgeHarnessPresentationState
 ---@field child_id? string
+---@field provider? string
+---@field selection? ForgePromptModelSelection
+---@field selection_changed? boolean
+
+---@class ForgeDiscussionPromptTarget: ForgePromptDestination
+---@field kind "discussion"
+---@field workspace? string
 ---@field provider? string
 ---@field selection? ForgePromptModelSelection
 ---@field selection_changed? boolean
@@ -127,6 +134,7 @@ end
 function M.selection(editor)
   local target = editor.target
   if editor.selection then return editor.selection end
+  if target.kind == "discussion" then return target.selection or {} end
   if target.kind == "profile" then
     return vim.tbl_extend("force", { model = "default", effort = "default", service_tier = "default" },
       target.selection or {})
@@ -259,7 +267,7 @@ end
 function M.configure(editor, selection)
   if not M.current(editor) then return end
   local target = editor.target
-  if target.kind == "profile" or (target.kind == "turn" and target.child_id) then
+  if target.kind == "profile" or target.kind == "discussion" or (target.kind == "turn" and target.child_id) then
     local selected = vim.tbl_extend("force", M.selection(editor), selection)
     if target.child_id and target.session then
       local state = target.session

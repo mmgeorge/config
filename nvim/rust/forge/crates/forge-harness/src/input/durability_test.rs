@@ -557,6 +557,65 @@ fn new_queue_owner_recalls_authored_paths_without_restoring_failed_or_queued_dra
     Ok(())
 }
 
+#[test]
+fn queue_owner_restores_confirmed_status_changes_with_context_and_attachments() -> Result<()> {
+    use forge_provider_api::{
+        PromptInput,
+        forge::{StatusDiffAction, StatusDiffContext, StatusDiffSource, TurnInput, TurnKind},
+    };
+
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let open_queue =
+        || SessionInputQueue::open(root.path(), "session", &submissions, root.path());
+    let queue = open_queue()?;
+    let mut operation = attached_operation(root.path(), "change")?;
+    let InputAction::Submit { message } = &mut operation.action else {
+        anyhow::bail!("fixture requires a submission");
+    };
+    let turn = TurnInput::new(TurnKind::StatusDiff {
+        input: PromptInput::Text(message.text.clone()),
+        action: StatusDiffAction::RequestChanges,
+        context: StatusDiffContext {
+            location: "src/lib.rs".into(),
+            excerpt: vec!["+example".into()],
+            quote: None,
+            thread: Vec::new(),
+            source: Some(StatusDiffSource {
+                workspace: root.path().to_string_lossy().into_owned(),
+                base: "base".into(),
+                path: "src/lib.rs".into(),
+                fingerprint: "raw:new:0".into(),
+                discussion_session_id: Some("fork".into()),
+            }),
+        },
+    });
+    **message = message.as_ref().clone().with_turn(turn.clone());
+    operation.control_revision = queue.snapshot()?.control_revision;
+    queue.apply(operation.clone())?;
+    let saved = queue.snapshot()?.messages.remove(0);
+    drop(queue);
+
+    let queue = open_queue()?;
+    let snapshot = queue.snapshot()?;
+    assert_eq!(snapshot.messages.len(), 1);
+    let restored = &snapshot.messages[0];
+    assert_eq!(restored.id, saved.id);
+    assert_eq!(restored.attachments, saved.attachments);
+    assert_eq!(restored.prompt_id(), saved.prompt_id());
+    assert_eq!(restored.turn(), Some(&turn));
+    let remove = InputOperation {
+        id: "remove-change".into(),
+        control_revision: snapshot.control_revision,
+        after_control: None,
+        action: InputAction::Remove { id: restored.id.clone(), revision: restored.revision },
+    };
+    queue.apply(remove)?;
+    drop(queue);
+    assert!(open_queue()?.snapshot()?.messages.is_empty());
+    Ok(())
+}
+
 /// Build the provider request journaled for the queued fixture message.
 fn fixture_request() -> crate::provider::ProviderRequest {
     crate::provider::ProviderRequest {

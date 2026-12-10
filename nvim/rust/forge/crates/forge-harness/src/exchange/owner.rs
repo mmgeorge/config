@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use forge_protocol::outbound::MessageSender;
 use tokio::sync::{mpsc, oneshot};
 
@@ -14,7 +14,6 @@ use super::input_readiness::{InputOfferError, InputReadiness};
 use super::input_receipts::{InputReceiptError, InputReceiptFact};
 use super::journal::{CommandJournal, CommandJournalError, CommandRecord};
 use super::queue::{CommandQueue, CommandReply, QueueAvailability};
-use crate::broker::DispatchResult;
 
 /// Submit caller intent and normalized facts to the session's persistent exchange owner.
 /// A dropped response waiter never owns or cancels admitted work.
@@ -427,33 +426,6 @@ impl ExchangeOwner {
             .map_err(|_| ExecuteCommandError::ObservationLost)?
     }
 
-    /// Admit one dedicated review answer while retaining preparation and final annotation ownership.
-    pub(crate) async fn review_question(
-        &self,
-        scope: Arc<crate::plan::review_answer::ReviewAnswerScope>,
-        selection: crate::broker::review_question::ReviewAnswerModel,
-        catalog: Option<crate::broker::ConfigurationCatalogResult>,
-        sink: crate::broker::publication::SessionUpdateSink,
-        messages: MessageSender,
-    ) -> Result<DispatchResult> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(OwnerEvent::ReviewQuestion {
-                scope,
-                selection,
-                catalog,
-                sink,
-                messages,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("review answer owner closed before admission"))?;
-        crate::admission::complete();
-        response
-            .await
-            .context("review answer owner closed before completion")?
-    }
-
     /// Offer steering without claiming it or owning its subsequent transport lifetime.
     #[cfg(test)]
     pub(crate) async fn offer_steering(
@@ -587,14 +559,6 @@ pub(super) enum OwnerEvent {
     RecoverObservation {
         inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
         reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleFailure>>,
-    },
-    ReviewQuestion {
-        scope: Arc<crate::plan::review_answer::ReviewAnswerScope>,
-        selection: crate::broker::review_question::ReviewAnswerModel,
-        catalog: Option<crate::broker::ConfigurationCatalogResult>,
-        sink: crate::broker::publication::SessionUpdateSink,
-        messages: MessageSender,
-        reply: oneshot::Sender<Result<DispatchResult>>,
     },
     ApprovalTimeout {
         schedule_revision: u64,

@@ -1,0 +1,317 @@
+local client = require("forge.client")
+local command = require("forge.command")
+
+local M = {}
+
+---@class ForgeInlineThreadSource
+---@field scope table The comparison identity passed to Harness.
+---@field anchor table The source row identity within the comparison.
+---@field label string Source label for the session picker.
+---@field context? string Source excerpt and any generated walkthrough head.
+
+---@class ForgeInlineThreadLink
+---@field fork_session_id string
+---@field origin_session_id string
+---@field origin_name? string
+---@field opening_input_id string
+---@field source_anchor table
+---@field provider? string
+---@field workspace? string
+---@field model? string
+---@field effort? string
+---@field service_tier? string
+
+---@class ForgeInlineThread
+---@field link ForgeInlineThreadLink
+---@field source ForgeInlineThreadSource
+---@field opened boolean Whether Harness accepted the opening input.
+---@field sending? boolean
+---@field uncertain? table Immutable input operation awaiting a confirmed outcome.
+
+---@class ForgeInlineThreadExchange
+---@field exchange_id string
+---@field input_id? string
+---@field prompt_stream_id? string
+---@field prompt? string
+---@field response_stream_id? string
+---@field response? string
+---@field diagnostic? string
+---@field active_state? "queued"|"running"|"finalizing"
+---@field interrupted? boolean An exchange that ended or detached without an answer.
+---@field progress? ForgeMarkdownPreviewBlock Resident status at the card's width.
+---@field opening_context? string Exact context delivered with the first input, when requested.
+---@field steers? { text: string, after_response: boolean }[] Submitted steers included in an explicit handoff.
+
+---@class ForgeInlineMessageAddress
+---@field session_id string
+---@field exchange_id string
+---@field stream_id string
+
+---Open the exact saved transcript message under the cursor, when one exists.
+---@param window integer
+---@return boolean
+function M.jump(window)
+  local message = require("forge.draft_comments").message_at_cursor(window)
+  if not message then return false end
+  require("forge.views.harness.saved_navigation").open_message(message, window)
+  return true
+end
+
+---Read the saved messages for one expanded card or a change request.
+---@param link ForgeInlineThreadLink
+---@param done fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
+---@param include_handoff? boolean
+function M.read(link, done, include_handoff)
+  client.request({ session_id = link.fork_session_id, method = "thread.exchange.list",
+    params = include_handoff and { include_handoff = true } or {} }, done)
+end
+
+---Visit the captured discussion in order, ending at the selected rendered message.
+---@param exchanges ForgeInlineThreadExchange[]
+---@param reply_index? integer
+---@param walkthrough boolean
+---@param visit fun(kind: "Question"|"Steer"|"Answer", body: string)
+function M.handoff(exchanges, reply_index, walkthrough, visit)
+  local cursor = walkthrough and 1 or 0
+  for _, exchange in ipairs(exchanges) do
+    if reply_index and cursor > reply_index then return end
+    if type(exchange.prompt) == "string" then
+      visit("Question", exchange.prompt)
+      cursor = cursor + 1
+    end
+    if reply_index and cursor > reply_index then return end
+    for _, steer in ipairs(exchange.steers or {}) do
+      if not steer.after_response then visit("Steer", steer.text) end
+    end
+    if type(exchange.response) == "string" then
+      visit("Answer", exchange.response)
+      cursor = cursor + 1
+      if reply_index and cursor > reply_index then return end
+    elseif exchange.diagnostic or exchange.active_state or exchange.interrupted then
+      cursor = cursor + 1
+    end
+    for _, steer in ipairs(exchange.steers or {}) do
+      if steer.after_response then visit("Steer", steer.text) end
+    end
+  end
+end
+
+---Refresh an expanded card. Live status ticks use the resident owner alone.
+---@param link ForgeInlineThreadLink
+---@param publish fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
+---@param width fun(): table? Capture the card's current interior width.
+---@return fun() close
+function M.watch(link, publish, width)
+  local closed, reading, scheduled = false, false, false
+  local history_pending, status_pending = true, false
+  local exchanges, active_index, progress, timer, last_failure
+  local refresh
+  local function schedule()
+    if closed or reading or scheduled then return end
+    scheduled = true
+    vim.schedule(function()
+      scheduled = false
+      if not closed then refresh() end
+    end)
+  end
+  local function update_status()
+    status_pending = true
+    schedule()
+  end
+  local function emit()
+    if not exchanges then return end
+    local view = vim.list_extend({}, exchanges)
+    local current = active_index and view[active_index]
+    if current and progress and progress.exchange_id == current.exchange_id then
+      view[active_index] = vim.tbl_extend("force", current, { progress = progress.block })
+    end
+    publish(view)
+  end
+  local function finish(failure)
+    if failure and failure ~= last_failure then publish(nil, failure) end
+    last_failure = failure
+    if history_pending or status_pending then schedule() end
+  end
+  refresh = function()
+    if history_pending then
+      history_pending, reading = false, true
+      M.read(link, function(snapshot, failure)
+        reading = false
+        if closed then return end
+        if snapshot then
+          exchanges, active_index = snapshot, nil
+          for index, exchange in ipairs(exchanges) do
+            if exchange.active_state then active_index = index end
+          end
+          if active_index then
+            if not timer then
+              timer = assert(vim.uv.new_timer())
+              timer:start(1000, 1000, vim.schedule_wrap(update_status))
+            end
+            status_pending = true
+          else
+            status_pending, progress = false, nil
+            if timer then timer:close() timer = nil end
+          end
+          emit()
+        end
+        finish(failure)
+      end)
+      return
+    end
+    if not status_pending then return end
+    status_pending = false
+    local profile = active_index and width()
+    if not profile then return end
+    reading = true
+    client.request({ session_id = link.fork_session_id, method = "thread.status.get", params = { width = profile } },
+      function(status, failure)
+      reading = false
+      if closed then return end
+      if status and not history_pending and status.exchange_id == exchanges[active_index].exchange_id
+        and not vim.deep_equal(progress, status) then
+        progress = status
+        emit()
+      end
+      finish(failure)
+    end)
+  end
+  local unsubscribe = client.session_events_subscribe(function(event, payload, session_id)
+    if session_id ~= link.fork_session_id then return end
+    if event == "document_changed" and payload.status and active_index and payload.status.kind ~= "idle" then
+      update_status()
+    elseif event == "activity_changed" or event == "input_changed"
+      or event == "document_changed" and payload.status
+      or event == "provider_event" and payload.kind == "turn_started" then
+      history_pending = true
+      schedule()
+    end
+  end)
+  refresh()
+  return function()
+    if closed then return end
+    closed = true
+    unsubscribe()
+    if timer then timer:close() end
+  end
+end
+
+---Project the summary-selected prompt and answer pairs into an existing comment card.
+---@param annotation ForgeDraftComment
+---@param exchanges ForgeInlineThreadExchange[]
+---@param session_id string Discussion fork.
+---@param walkthrough? boolean Keep the generated opening message above all prompts.
+function M.present(annotation, exchanges, session_id, walkthrough)
+  local replies = {}
+  annotation.message = nil
+  local function address(exchange, stream)
+    if type(stream) == "string" and stream ~= "" then
+      return { session_id = session_id, exchange_id = exchange.exchange_id, stream_id = stream }
+    end
+  end
+  for index, exchange in ipairs(exchanges) do
+    if type(exchange.prompt) == "string" then
+      if index == 1 and not walkthrough then
+        annotation.body = exchange.prompt
+        annotation.message = address(exchange, exchange.prompt_stream_id)
+      else
+        replies[#replies + 1] = { heading = "Question", body_lines = vim.split(exchange.prompt, "\n", { plain = true }),
+          message = address(exchange, exchange.prompt_stream_id) }
+      end
+    end
+    if type(exchange.response) == "string" then
+      replies[#replies + 1] = { heading = "Answer", body_lines = vim.split(exchange.response, "\n", { plain = true }),
+        message = address(exchange, exchange.response_stream_id) }
+    elseif exchange.interrupted then
+      replies[#replies + 1] = { heading = "Discussion", status = { { text = "Interrupted", group = "ForgeStatusHint" } } }
+    elseif type(exchange.diagnostic) == "string" then
+      replies[#replies + 1] = { heading = "Discussion", body_lines = { exchange.diagnostic }, literal = true }
+    elseif exchange.progress then
+      replies[#replies + 1] = { heading = "Discussion", body_lines = exchange.progress.text,
+        literal = true, preview = { generation = 0, block = exchange.progress } }
+    elseif type(exchange.active_state) == "string" then
+      replies[#replies + 1] = { heading = "Discussion", status = {
+        { text = exchange.active_state == "queued" and "Queued" or "Working", group = "ForgeStatusHint" },
+      } }
+    end
+  end
+  annotation.replies = replies
+end
+
+---Capture an existing discussion or reserve stable identities for its first send.
+---@param source ForgeInlineThreadSource
+---@param origin_session_id string
+---@param link? ForgeInlineThreadLink
+---@return ForgeInlineThread
+function M.capture(source, origin_session_id, link)
+  if link then return { source = source, link = link, opened = true } end
+  local random = { assert(vim.uv.random(16)):byte(1, 16) }
+  random[7] = bit.bor(bit.band(random[7], 15), 64)
+  random[9] = bit.bor(bit.band(random[9], 63), 128)
+  local bytes = vim.text.hexencode(string.char(unpack(random))):lower()
+  local id = table.concat({ bytes:sub(1, 8), bytes:sub(9, 12), bytes:sub(13, 16),
+    bytes:sub(17, 20), bytes:sub(21, 32) }, "-")
+  return { source = source, opened = false, link = {
+    fork_session_id = id, origin_session_id = origin_session_id,
+    opening_input_id = command.identity(), source_anchor = source.anchor,
+  } }
+end
+
+---Submit to the fork's queue using the Harness composer's admission and steering rules.
+---@param thread ForgeInlineThread
+---@param draft ForgePromptDraft
+---@param done fun(failure: string?, sent?: ForgePromptDraft)
+---@param selection? ForgePromptModelSelection
+function M.send(thread, draft, done, selection)
+  if thread.sending then return end
+  local link, source = thread.link, thread.source
+  thread.sending = true
+  local function finish(failure, sent)
+    thread.sending = false
+    done(failure, sent)
+  end
+  local function submit(params)
+    client.request({ session_id = link.fork_session_id, method = "session.active.input.apply", params = params },
+      function(result, failure, detail)
+        if not result and not failure then failure = "Harness did not acknowledge the discussion input" end
+        failure = result and type(result.error) == "string" and result.error or failure
+        thread.uncertain = type(detail) == "table" and detail.code == "outcome_unknown" and params or nil
+        if not failure then
+          thread.opened = true
+          local config = params.action.message.config
+          if config then
+            link.model, link.effort, link.service_tier = config.model, config.effort, config.service_tier
+          end
+        end
+        finish(failure, params.action.message.authored)
+      end)
+  end
+  client.request({ session_id = link.origin_session_id, method = "thread.open", params = {
+    fork_session_id = link.fork_session_id, source_label = source.label,
+    reservation = { scope = source.scope, anchor = link.source_anchor, opening_input_id = link.opening_input_id },
+  } }, function(result, failure)
+    if failure or not result or result.fork_session_id ~= link.fork_session_id then
+      finish(failure or "Harness returned a different discussion fork")
+      return
+    end
+    if thread.uncertain then submit(thread.uncertain) return end
+    client.request({ session_id = link.fork_session_id, method = "session.active.input.get", params = {} },
+      function(queue, queue_failure)
+        if queue_failure or not queue or type(queue.control_revision) ~= "number" then
+          finish(queue_failure or "Harness discussion input state is missing")
+          return
+        end
+        local text = draft.text
+        if not thread.opened and source.context then text = text .. "\n\nSource context\n" .. source.context end
+        local input_id = thread.opened and command.identity() or link.opening_input_id
+        submit({ id = command.identity(), control_revision = queue.control_revision,
+          action = { kind = "submit", message = {
+            id = input_id, text = text, attachments = draft.attachments, intent = "auto",
+            authored = { text = draft.text, attachments = draft.attachments },
+            config = selection,
+          } } })
+      end)
+  end)
+end
+
+return M

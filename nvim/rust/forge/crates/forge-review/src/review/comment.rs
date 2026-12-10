@@ -69,6 +69,8 @@ pub struct ReviewCommentSnapshot {
     pub uncertain: bool,
     pub saving: bool,
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_draft: bool,
     pub viewer_did_author: bool,
     pub anchor: Option<CommentAnchor>,
     pub reply_to: Option<CommentId>,
@@ -80,6 +82,7 @@ pub(crate) enum PreparedComment {
         resolution: Option<forge_github::review_mutation::RecoveryResolution>,
     },
     Snapshot(ReviewCommentSnapshot),
+    DeleteLocal(CommentId),
     Remote {
         request: CommentRequest,
         settlement: CommentSettlement,
@@ -321,6 +324,7 @@ impl ReviewDocument {
                     .as_ref()
                     .is_some_and(|save| save.comment() == comment),
             deleted: record.deleted,
+            local_draft: record.remote.is_none(),
             viewer_did_author: record.viewer_did_author,
             anchor: record.anchor.clone(),
             reply_to: record.reply_to,
@@ -481,9 +485,17 @@ impl ReviewDocument {
                     self.pending.is_empty() && self.pending_comment.is_none(),
                     "review outcome requires reconciliation"
                 );
+                let record = self.comments.record(comment)?;
+                if record.remote.is_none() && action == CommentSaveAction::Delete {
+                    return Ok(PreparedComment::DeleteLocal(comment));
+                }
+                if self.mode == super::ReviewMode::Batched
+                    && record.remote.is_none() && record.anchor.is_some()
+                {
+                    return Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?));
+                }
                 let target = self.comment_target.get(&comment).cloned();
                 let creation = if target.is_none() {
-                    let record = self.comments.record(comment)?;
                     ensure!(
                         record.remote.is_none(),
                         "remote comment has no native target"

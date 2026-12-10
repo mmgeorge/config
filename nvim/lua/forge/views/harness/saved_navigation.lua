@@ -1,9 +1,12 @@
 local M = {}
+local replica = require("forge.buffer")
+local client = require("forge.client")
 local layout = require("forge.views.harness.layout")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
 local session_open = require("forge.views.harness.session_open")
 local saved_transcript = require("forge.views.harness.saved_transcript")
+local message_attempt = {}
 
 ---@param view ForgeSavedTranscriptView
 ---@param window integer
@@ -31,9 +34,28 @@ function M.open_tab(view, from_tab)
   attach_tab(view, vim.api.nvim_get_current_tabpage() == from_tab)
 end
 
+---@param session_id string
+---@return ForgeSavedTranscriptView?
+local function saved_view(session_id)
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    local view = saved_transcript.in_tab(tab)
+    if view and view.session.id == session_id then return view end
+  end
+end
+
+---@param transcript table
+---@param block_id string
+---@return integer?
+local function message_row(transcript, block_id)
+  if not transcript.sequence.node[block_id] then return end
+  local _, row = transcript.sequence:position(block_id)
+  return replica.physical_row(transcript, row) + 1
+end
+
 ---@param view ForgeSavedTranscriptView
 ---@param result table
-local function activate_live(view, result)
+---@param on_open? fun(state: ForgeHarnessPresentationState)
+local function activate_live(view, result, on_open)
   local destination = assert(view.destination)
   local window = destination.window
   local focus = vim.api.nvim_get_current_tabpage() == destination.tab
@@ -55,13 +77,167 @@ local function activate_live(view, result)
   state.transcript_buf, state.transcript_win, state.timeline_tab = transcript, window, destination.tab
   state.composer_buf, state.composer_win = composer, composer_window
   require("forge.views.harness.session_navigation").activate(result, {
-    state = state, source_state = state, open_mode = "current", focus = focus,
+    state = state, source_state = state, open_mode = "current", focus = focus, on_open = on_open,
   })
   if retained_elsewhere and retained.transcript_win == window then
     layout.detach(transcript, composer)
     if vim.api.nvim_buf_is_valid(transcript) then vim.api.nvim_buf_delete(transcript, { force = true }) end
     if vim.api.nvim_buf_is_valid(composer) then vim.api.nvim_buf_delete(composer, { force = true }) end
   end
+end
+
+---@param state? ForgeHarnessPresentationState
+---@return ForgeHarnessOpenDestination?
+local function live_destination(state)
+  if not (state and state.timeline_tab and state.transcript_win and state.transcript_buf) then return end
+  local destination = { tab = state.timeline_tab, window = state.transcript_win, buffer = state.transcript_buf }
+  if session_open.is_displayed(destination) and not vim.api.nvim_win_get_config(destination.window).hide then
+    return destination
+  end
+end
+
+---Resume a discussion and jump to the addressed message.
+---@param address ForgeInlineMessageAddress
+---@param source_window integer
+function M.open_message(address, source_window)
+  local source = { window = source_window, tab = vim.api.nvim_win_get_tabpage(source_window),
+    buffer = vim.api.nvim_win_get_buf(source_window) }
+  local generation = client.host_is_accepting() and client.host_get_generation() or nil
+  local attempt = {}
+  message_attempt[source_window] = attempt
+  local function current()
+    if message_attempt[source_window] ~= attempt then return false end
+    if (not generation or generation == client.host_get_generation()) and session_open.is_displayed(source)
+      and vim.api.nvim_get_current_win() == source_window then return true end
+    message_attempt[source_window] = nil
+    return false
+  end
+  local function failed(failure)
+    if message_attempt[source_window] == attempt then message_attempt[source_window] = nil end
+    notifications.error(failure, "Forge discussion timeline")
+  end
+  local function leave_source()
+    message_attempt[source_window] = nil
+    vim.api.nvim_win_call(source_window, function() vim.cmd("normal! m'") end)
+  end
+  local function focus_row(window, row)
+    vim.api.nvim_set_current_win(window)
+    vim.api.nvim_win_set_cursor(window, { row, 0 })
+    vim.cmd("normal! zv")
+  end
+  local missing = "The discussion message is missing from the timeline"
+  local function show_live(state, block_id)
+    local presentation = state.presentation
+    if not presentation then return end
+    local focused_window = vim.api.nvim_get_current_win()
+    local function get_destination()
+      local opened = live_destination(state)
+      if opened and vim.api.nvim_get_current_win() == focused_window
+        and opened.tab == vim.api.nvim_get_current_tabpage() and state.presentation == presentation then return opened end
+    end
+    local function show()
+      local opened = get_destination()
+      if not opened then return end
+      local row = message_row(presentation.transcript, block_id)
+      if row then focus_row(opened.window, row) else failed(missing) end
+    end
+    presentation.when_rendered(function(rendered)
+      if not rendered then return end
+      vim.schedule(function()
+        if not get_destination() then return end
+        if message_row(presentation.transcript, block_id) then
+          show()
+        elseif presentation.timeline_key == "main" then
+          presentation.sync(show)
+        else
+          presentation.select_agent(nil, function(failure, superseded)
+            if not failure and not superseded and get_destination() then presentation.sync(show) end
+          end, nil, address.exchange_id)
+        end
+      end)
+    end)
+  end
+  local function show_saved(result)
+    local block_id = result.focus_block
+    if type(block_id) ~= "string" then failed(missing) return end
+    local function show(view, failure)
+      if failure or not view then failed(failure or "Could not open the saved transcript") return end
+      local row = message_row(view.transcript, block_id)
+      if not row then
+        if not view.destination then saved_transcript.release(view) end
+        failed(missing)
+        return
+      end
+      leave_source()
+      if not view.destination then attach_tab(view, true) end
+      focus_row(assert(view.destination).window, row)
+    end
+    local view = saved_view(address.session_id)
+    if not view then
+      saved_transcript.prepare(result, current, show)
+    elseif view.transcript.sequence.node[block_id] then
+      show(view)
+    else
+      saved_transcript.replace(view, result, function()
+        return current() and saved_transcript.is_displayed(view)
+      end, function(failure) show(view, failure) end)
+    end
+  end
+  local focus = { exchange_id = address.exchange_id, stream_id = address.stream_id }
+  local live = session.harness_by_id[address.session_id]
+  local destination = live_destination(live)
+  local function resolve_message(done)
+    client.request({ session_id = address.session_id, method = "session.transcript.get", params = {
+      width = require("forge.width").capture(source_window), focus = focus,
+    } }, function(result, failure)
+      if not current() then return end
+      generation = client.host_get_generation()
+      if failure or not result or not result.session or result.session.id ~= address.session_id
+        or type(result.focus_block) ~= "string" then
+        failed(failure or missing)
+        return
+      end
+      done(result.focus_block)
+    end)
+  end
+  if destination and live and live.presentation and not live.host_error
+    and not require("forge.views.harness.activity").unavailable_reason(live) then
+    resolve_message(function(block_id)
+      if not session_open.is_displayed(destination) then return end
+      leave_source()
+      vim.api.nvim_set_current_win(destination.window)
+      show_live(live, block_id)
+    end)
+    return
+  end
+  local existing = saved_view(address.session_id)
+  session_open.open({
+    destination = source,
+    expected_id = address.session_id,
+    owns_destination = current,
+    render_window = existing and assert(existing.destination).window or nil,
+    saved_focus = focus,
+    saved = function(result, _, settle)
+      generation = client.host_get_generation()
+      settle()
+      show_saved(result)
+    end,
+    live = function(result)
+      generation = client.host_get_generation()
+      resolve_message(function(block_id)
+        local function on_open(state) show_live(state, block_id) end
+        leave_source()
+        local view = saved_view(address.session_id)
+        if view then
+          vim.api.nvim_set_current_win(assert(view.destination).window)
+          activate_live(view, result, on_open)
+        else
+          require("forge.views.harness.session_navigation").activate(result, { open_mode = "tab", on_open = on_open })
+        end
+      end)
+    end,
+    failed = failed,
+  }, false)
 end
 
 ---@param view ForgeSavedTranscriptView

@@ -5,6 +5,11 @@ pub enum UserInputContent {
     UserText {
         text: String,
     },
+    /// Link the admitted request back to its Status source.
+    StatusChange {
+        text: String,
+        context: Box<forge_provider_api::forge::StatusDiffContext>,
+    },
     /// Preserve host check evidence through steering and transcript replay.
     CheckResult {
         result: Box<forge_provider_api::forge::CheckResult>,
@@ -19,7 +24,7 @@ pub enum UserInputContent {
 impl UserInputContent {
     pub(crate) fn label(&self) -> String {
         match self {
-            Self::UserText { text } => text.clone(),
+            Self::UserText { text } | Self::StatusChange { text, .. } => text.clone(),
             Self::CheckResult {
                 result,
                 additional_results,
@@ -38,7 +43,7 @@ impl UserInputContent {
 
     pub(crate) fn question_replies(&self) -> &[QuestionReplyContent] {
         match self {
-            Self::UserText { .. } | Self::CheckResult { .. } => &[],
+            Self::UserText { .. } | Self::StatusChange { .. } | Self::CheckResult { .. } => &[],
             Self::QuestionResponse { responses } => responses,
         }
     }
@@ -50,7 +55,7 @@ impl UserInputContent {
                 crate::exchange::InputIntent::user_text(text.clone()),
                 text.clone(),
             ),
-            Self::QuestionResponse { .. } | Self::CheckResult { .. } => (
+            Self::QuestionResponse { .. } | Self::CheckResult { .. } | Self::StatusChange { .. } => (
                 crate::exchange::InputIntent::User {
                     content: self.clone(),
                 },

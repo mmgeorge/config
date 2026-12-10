@@ -108,15 +108,6 @@ impl ControlToolRegistry {
                 if matches!(definition.name, "plan_capture_file" | "plan_submit" | "plan_status") {
                     return root && context.is_some_and(|context| context.plan_authoring.is_some());
                 }
-                if context.is_some_and(|context| {
-                    context.mode == crate::provider::PromptMode::PlanQuestion
-                }) && !(definition.name.starts_with("repository_")
-                    || lsp::is_tool(definition.name)
-                    || session::is_tool(definition.name)
-                    || definition.name == super::config::NAME)
-                {
-                    return false;
-                }
                 if session::is_tool(definition.name) || definition.name == super::config::NAME {
                     return root
                         && context

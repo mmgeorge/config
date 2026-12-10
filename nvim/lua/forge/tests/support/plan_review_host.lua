@@ -1,7 +1,6 @@
 -- A mock plan host for PlanReview cases that need review state without the real Forge host. It
 -- answers `forge.client` for the rest of the current case: `plan_open` presents the plan lines and
--- every annotation saved so far with its answer, `plan_save_annotations` stores the annotations,
--- each `session.active.plan.question.answer` request waits in `answers` until the case completes it, and
+-- saved feedback, and `plan_save_annotations` stores the feedback.
 -- each `plan_action` visibility toggle waits in `actions` until `complete_action` answers it the way
 -- the real host does: an input captured at an older document revision is rejected, and an
 -- accepted toggle returns a patch that advances the revision. A `rename_entity` action answers at
@@ -13,8 +12,6 @@
 --   local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
 --   local plan_host = plan_review_host.start({ lines = { "pub fn requested_change();" } })
 --   local review = plan_host.open()
---   ... save a question ...
---   plan_host.answer(1, "The caller owns it.")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -33,16 +30,15 @@ local plan_review_host = {}
 ---@field open_path? table<string, string> workspace files by their heading block ID
 ---@field use_harness_controller? boolean Keep the real Harness controller while mocking host requests.
 ---@field freshness? fun(spec: table, callback: function)
-
----@class PendingPlanAnswer
----@field question_id string
----@field progress fun(value: table)?
----@field callback fun(result: table?, failure: string?)
+---@field discussion_links? ForgeInlineThreadLink[]
+---@field discussion_exchanges? ForgeInlineThreadExchange[]
+---@field walkthrough? table<integer, {heading: string, body: string}>
 
 ---@param options PlanReviewHostOptions
 function plan_review_host.start(options)
+  stub(require("forge.text"), "attach", function() end)
   local session_id = options.session_id or "plan-session"
-  local host = { annotation = {}, answers = {}, actions = {}, requests = {}, saves = 0, revision = 0,
+  local host = { annotation = {}, actions = {}, requests = {}, saves = 0, revision = 0,
     public_only = false, show_tests = false, show_imports = false,
     version = 1 }
   local client = require("forge.client")
@@ -68,7 +64,8 @@ function plan_review_host.start(options)
         metadata = vim.tbl_extend("force", metadata, options.metadata[index])
       end
       source_row[index] = { id = id, target = id, text = text, source_line = index, block = id,
-        position = { row = 0, column = 0 }, metadata = metadata }
+        position = { row = 0, column = 0 }, metadata = metadata,
+        walkthrough_note = options.walkthrough and options.walkthrough[index] }
       block[index] = { id = id, text = { text }, metadata = metadata }
     end
     return { version = host.version, saved_source_digest = "saved:" .. host.version, annotation = vim.deepcopy(host.annotation),
@@ -77,6 +74,17 @@ function plan_review_host.start(options)
   end
 
   local handler = {
+    ["thread.list"] = options.discussion_links or {},
+    ["thread.exchange.list"] = options.discussion_exchanges or {},
+    ["thread.open"] = function(spec, callback)
+      host.discussion_opening = spec
+      callback({ fork_session_id = spec.params.fork_session_id })
+    end,
+    ["session.active.input.get"] = { control_revision = 0 },
+    ["session.active.input.apply"] = function(spec, callback)
+      host.discussion_submission = spec
+      callback({})
+    end,
     ["session.active.plan.freshness"] = options.freshness or { paths = {} },
     ["markdown.preview"] = function(spec, callback)
       local params = spec.params
@@ -111,20 +119,9 @@ function plan_review_host.start(options)
       end
       if params.operation == "plan_close" or params.operation == "plan_view" then callback({}) return end
       assert(params.operation == "plan_save_annotations", "unexpected plan document operation " .. tostring(params.operation))
-      local replies = {}
-      for _, annotation in ipairs(host.annotation) do replies[tostring(annotation.id)] = annotation.reply end
       host.annotation = vim.deepcopy(params.annotation)
-      for _, annotation in ipairs(host.annotation) do
-        local reply = replies[tostring(annotation.id)]
-        if reply and reply.question_body == annotation.source.body then annotation.reply = reply end
-      end
       host.saves = host.saves + 1
       callback({ saved = true })
-    end,
-    ["session.active.plan.question.answer"] = function(spec, callback, progress)
-      local question_id = spec.params.question_ids[1]
-      host.answers[#host.answers + 1] = { question_id = question_id, callback = callback, progress = progress }
-      if progress then progress({ question_id = question_id, model = state.session.model, effort = state.session.effort }) end
     end,
   }
   for _, method in ipairs({ "session.active.plan.accept", "session.active.plan.changes.request", "session.active.plan.cancel",
@@ -139,19 +136,6 @@ function plan_review_host.start(options)
   function host.open()
     require("forge.views.plan_review.native_controller").open(host.plan)
     return assert(state.plan_review, "PlanReview did not open")
-  end
-
-  ---Completes the `index`th answer request with `body`, storing the reply as the host would.
-  ---@param index integer
-  ---@param body string
-  function host.answer(index, body)
-    local pending = assert(host.answers[index], "no answer request " .. index)
-    for _, annotation in ipairs(host.annotation) do
-      if tostring(annotation.id) == pending.question_id then
-        annotation.reply = { question_body = annotation.source.body, body = body, duration_ms = 1000 }
-      end
-    end
-    pending.callback({ annotation = vim.deepcopy(host.annotation) })
   end
 
   ---Answers the `index`th visibility toggle as the host would, rejecting an input captured at an
@@ -219,12 +203,6 @@ function plan_review_host.start(options)
     return host.plan
   end
 
-  ---Fails the `index`th answer request with `message`.
-  ---@param index integer
-  ---@param message string
-  function host.fail(index, message)
-    assert(host.answers[index], "no answer request " .. index).callback(nil, message)
-  end
 
   return host
 end
