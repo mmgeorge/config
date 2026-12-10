@@ -900,9 +900,9 @@ impl MarkdownRenderer {
                     heading_background = Some(background);
                     foreground
                 }
-                Event::Start(Tag::Emphasis) => "@markup.italic",
-                Event::Start(Tag::Strong) => "@markup.strong",
-                Event::Start(Tag::Strikethrough) => "@markup.strikethrough",
+                Event::Start(Tag::Emphasis) => "@markup.italic.markdown_inline",
+                Event::Start(Tag::Strong) => "@markup.strong.markdown_inline",
+                Event::Start(Tag::Strikethrough) => "@markup.strikethrough.markdown_inline",
                 Event::Start(Tag::CodeBlock(kind)) => {
                     if labels
                         && let CodeBlockKind::Fenced(info) = kind
@@ -1224,9 +1224,11 @@ impl MarkdownRenderer {
                             heading_start = state.row.len() - 1;
                             state.capture.push(heading_highlights(level).0);
                         }
-                        Tag::Emphasis => state.capture.push("@markup.italic"),
-                        Tag::Strong => state.capture.push("@markup.strong"),
-                        Tag::Strikethrough => state.capture.push("@markup.strikethrough"),
+                        Tag::Emphasis => state.capture.push("@markup.italic.markdown_inline"),
+                        Tag::Strong => state.capture.push("@markup.strong.markdown_inline"),
+                        Tag::Strikethrough => {
+                            state.capture.push("@markup.strikethrough.markdown_inline")
+                        }
                         Tag::CodeBlock(kind) => {
                             state.break_row(false)?;
                             let language = match kind {
@@ -2386,7 +2388,7 @@ mod tests {
             MarkdownRenderer::render(BlockId("inline".into()), source, &WidthProfile::default())?;
         let block = rendered.block;
         assert_eq!(block.text.row(0), Some("the diff * 3 * 5 and x*y"));
-        for capture in ["@markup.strong", "RenderMarkdownLink"] {
+        for capture in ["@markup.strong.markdown_inline", "RenderMarkdownLink"] {
             assert!(
                 block.metadata.decoration.iter().any(|span| {
                     span.capture == capture && span.range == row_range(0, 0, "the diff".len())
@@ -2405,11 +2407,9 @@ mod tests {
         )?
         .expect("missing styled thought");
         assert_eq!(thought.block.text.row(0), Some("Checking the diff now."));
-        assert!(
-            thought.block.metadata.decoration.iter().any(|span| {
-                span.capture == "@markup.strong" && span.range == row_range(0, 9, 17)
-            })
-        );
+        assert!(thought.block.metadata.decoration.iter().any(|span| {
+            span.capture == "@markup.strong.markdown_inline" && span.range == row_range(0, 9, 17)
+        }));
         Ok(())
     }
 

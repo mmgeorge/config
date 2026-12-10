@@ -95,7 +95,7 @@
                 "column": 100
               }
             },
-            "capture": "@markup.strong",
+            "capture": "@markup.strong.markdown_inline",
             "priority": 110
           },
           {

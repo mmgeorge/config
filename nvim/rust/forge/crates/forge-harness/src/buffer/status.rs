@@ -1547,7 +1547,7 @@ mod tests {
         assert_eq!(root.start.column, 0);
         assert_eq!(root.end.column, "Waiting on the explorers.".len());
         assert!(block.metadata.decoration.iter().any(|decoration| {
-            decoration.capture == "@markup.strong" && &decoration.range == thought
+            decoration.capture == "@markup.strong.markdown_inline" && &decoration.range == thought
         }));
         let spinners = block
             .metadata

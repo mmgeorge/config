@@ -1,15 +1,41 @@
 use std::io::{Read, Write};
+use std::num::NonZeroU32;
 
 use anyhow::{Context, Result};
 use merman::{
     MermaidEngine, OperationControl, ParseOptions, PngRequest, RenderOutput, RenderRequest,
     Renderer, SourcePresentationConfig, SvgRequest,
-    svg::export::{NativeFontOptions, RasterOptions},
+    svg::export::{NativeFontOptions, RasterFitBox, RasterOptions},
 };
 use serde_json::json;
+use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
+
+pub(super) struct InlineGrid {
+    cell_width: NonZeroU32,
+    cell_height: NonZeroU32,
+    max_width: u32,
+}
+
+impl InlineGrid {
+    pub(super) fn new(width: NonZeroU32, height: NonZeroU32, columns: NonZeroU32) -> Result<Self> {
+        let max_width = width
+            .get()
+            .checked_mul(columns.get())
+            .context("Inline width overflow")?;
+        Ok(Self {
+            cell_width: width,
+            cell_height: height,
+            max_width,
+        })
+    }
+}
 
 /// Render one UTF-8 Mermaid flow and write a complete PNG after rendering succeeds.
-pub(super) fn write(mut input: impl Read, mut output: impl Write) -> Result<()> {
+pub(super) fn write(
+    mut input: impl Read,
+    mut output: impl Write,
+    grid: Option<InlineGrid>,
+) -> Result<()> {
     let mut source = String::new();
     input.read_to_string(&mut source)?;
     let control = OperationControl::new();
@@ -49,6 +75,9 @@ pub(super) fn write(mut input: impl Read, mut output: impl Write) -> Result<()> 
         },
         options: RasterOptions {
             matte: Some("#000000".into()),
+            fit_to: grid
+                .as_ref()
+                .map(|grid| RasterFitBox::width(grid.max_width)),
             ..RasterOptions::default()
         },
     };
@@ -58,7 +87,56 @@ pub(super) fn write(mut input: impl Read, mut output: impl Write) -> Result<()> 
     else {
         anyhow::bail!("Expected a Mermaid plan flow");
     };
-    output
-        .write_all(image.bytes())
-        .context("Write plan flow PNG")
+    let plan = image.plan();
+    let png = match grid {
+        Some(grid) => align_to_grid(image.into_bytes(), plan.width_px, plan.height_px, &grid)?,
+        None => image.into_bytes(),
+    };
+    output.write_all(&png).context("Write plan flow PNG")
+}
+
+fn align_to_grid(png: Vec<u8>, width: u32, height: u32, grid: &InlineGrid) -> Result<Vec<u8>> {
+    let padded_width = width
+        .checked_next_multiple_of(grid.cell_width.get())
+        .context("Padded width overflow")?;
+    let padded_height = height
+        .checked_next_multiple_of(grid.cell_height.get())
+        .context("Padded height overflow")?;
+    if (padded_width, padded_height) == (width, height) {
+        return Ok(png);
+    }
+
+    let image = Pixmap::decode_png(&png).context("Decode diagram PNG for padding")?;
+    let mut canvas = Pixmap::new(padded_width, padded_height).context("Allocate padded diagram")?;
+    canvas.fill(Color::BLACK);
+    canvas.draw_pixmap(
+        0,
+        0,
+        image.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    canvas.encode_png().context("Encode padded diagram PNG")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_padding_preserves_pixels() -> Result<()> {
+        let grid = InlineGrid::new(12.try_into()?, 24.try_into()?, 2.try_into()?)?;
+        let mut image = Pixmap::new(17, 25).context("Create test diagram")?;
+        image.fill(Color::from_rgba8(163, 163, 163, 255));
+        let png = align_to_grid(image.encode_png()?, image.width(), image.height(), &grid)?;
+        let padded = Pixmap::decode_png(&png)?;
+        assert_eq!((padded.width(), padded.height()), (24, 48));
+        assert_eq!(padded.pixel(16, 24), image.pixel(16, 24));
+        let black = Some(Color::BLACK.premultiply().to_color_u8());
+        assert_eq!(padded.pixel(17, 24), black);
+        assert_eq!(padded.pixel(16, 25), black);
+        assert_eq!(align_to_grid(png.clone(), 24, 48, &grid)?, png);
+        Ok(())
+    }
 }

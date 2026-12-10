@@ -300,7 +300,7 @@ mod tests {
             }]
         );
         assert!(thought.metadata.decoration.iter().any(|decoration| {
-            decoration.capture == "@markup.strong"
+            decoration.capture == "@markup.strong.markdown_inline"
                 && &row[decoration.range.start.column..decoration.range.end.column] == "界"
         }));
 

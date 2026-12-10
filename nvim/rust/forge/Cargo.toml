@@ -133,6 +133,7 @@ forge-text = { workspace = true }
 merman = { version = "=0.11.0", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-state", "png", "system-fonts"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tiny-skia = "0.12.0"
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 

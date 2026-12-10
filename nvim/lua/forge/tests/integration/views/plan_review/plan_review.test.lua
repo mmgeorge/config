@@ -22,7 +22,7 @@ local function respond(responses, options)
     { unrecorded = { ["markdown.preview"] = true } }))
 end
 
-local function start_directory_plan()
+local function start_directory_plan(flow_lines)
   local started = host.start({ config = true })
   local workspace = temp.directory("planning-workspace")
   vim.fn.writefile({ '{"checks":[]}' }, workspace .. "/.forge.json")
@@ -47,7 +47,27 @@ local function start_directory_plan()
     return result
   end
   request("session.prompt.submit", { operation_id = "planning-access", text = "/yolo" })
+  if flow_lines then
+    request("session.provider.mock_response", { operation = "script", script = { steps = {
+      { kind = "barrier", id = "flow-preparation" },
+    }, terminal = "completed" } })
+  end
   request("session.prompt.submit", { operation_id = "planning-draft", text = "/plan Add an isolated callable" })
+  if flow_lines then
+    request("session.provider.mock_response", { operation = "wait", id = "flow-preparation" })
+    local draft_id = state.session.active_task.plan.artifact.id
+    local directory = vim.fn.glob(vim.fs.joinpath(started.data, "**", "plan-workspaces", state.session.id, draft_id), true, true)[1]
+    assert(directory, "the plan has no authoring directory")
+    request("session.provider.mock_response", { operation = "script", script = { steps = {
+      { kind = "file_write", path = vim.fs.joinpath(directory, "docs", "overview.md"), text = "# Review the request\n\nReview the request flow.\n" },
+      { kind = "file_write", path = vim.fs.joinpath(directory, "docs", "flows.md"), text = table.concat(flow_lines, "\n") .. "\n" },
+      { kind = "tool_call", name = "plan_submit", arguments = { plan_id = draft_id } },
+    }, terminal = "completed" } })
+    request("session.provider.mock_response", { operation = "release", id = "flow-preparation" })
+    local busy = require("forge.views.harness.activity").busy
+    wait_until(function() return not busy(state) end, "the draft preparation did not finish", { errors = errors })
+    request("session.prompt.submit", { operation_id = "planning-flow", text = "Submit the draft with the flow" })
+  end
   local plan
   wait_until(function()
     local task = state.session.active_task
@@ -64,6 +84,54 @@ local function start_directory_plan()
   end
   return { started = started, workspace = workspace, state = state, plan = plan, errors = errors,
     request = request, open_review = open_review }
+end
+
+-- requires-forge-host
+T["the cursor crosses a rendered flow in both directions"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local fixture = start_directory_plan({ "## A sequence", "Explains the request.", "", "```mermaid",
+    "sequenceDiagram", "A->>B: Request", "B-->>A: Reply", "```" })
+  stub(require("forge.builder"), "binary_path", function() return fixture.started.executable end)
+  local terminal = require("forge.render.terminal_image")
+  stub(terminal, "probe", function(callback) callback(true) end)
+  stub(terminal, "measure", function(callback) callback(8, 16) end)
+  local placed
+  stub(terminal, "place", function() placed = true end)
+  local system = vim.system
+  stub(vim, "system", function(command, options, callback)
+    if command[2] ~= "render-plan-flow" then return system(command, options, callback) end
+    callback({ code = 0, stdout = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 0, 32) })
+    return {}
+  end)
+  local review = fixture.open_review()
+  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "A sequence"), "the submitted flow is missing"), 0 })
+  keymap.invoke("<Tab>", { buffer = review.buf })
+  wait_until(function() return placed end, "the diagram was not placed", { errors = fixture.errors })
+  local anchor = assert(buffer.find_row(review.buf, "sequenceDiagram"))
+  local above, below = anchor - 2, assert(buffer.find_row(review.buf, "B-->>A: Reply")) + 2
+  local function move(keys, row)
+    vim.cmd.normal({ args = { keys }, bang = true })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
+    MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win)[1], row)
+  end
+  vim.api.nvim_win_set_cursor(review.win, { above, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
+  move("gj", anchor)
+  move("j", below)
+  move("gk", anchor)
+  move("k", above)
+
+  vim.cmd.normal({ args = { "V" }, bang = true })
+  move("j", anchor)
+  move("j", below)
+  MiniTest.expect.equality(vim.fn.getpos("v")[2], above)
+  vim.cmd.normal({ args = { "\27" }, bang = true })
+
+  vim.cmd.ForgePlanDiagramSource()
+  local namespace = vim.api.nvim_get_namespaces()["forge.plan_review.diagrams"]
+  wait_until(function() return #vim.api.nvim_buf_get_extmarks(review.buf, namespace, 0, -1, {}) == 0 end,
+    "source mode retained diagram decorations")
+  move("k", below - 1)
 end
 
 -- requires-forge-host
@@ -350,7 +418,7 @@ T["review_answer_reasoning_preview"] = function()
       local marks = vim.api.nvim_buf_get_extmarks(review.buf, -1, { row - 1, 0 }, { row - 1, -1 },
         { details = true })
       MiniTest.expect.equality(vim.iter(marks):any(function(mark)
-        return mark[3] == first - 1 and (mark[4].end_col or 0) >= last and mark[4].hl_group == "@markup.strong"
+        return mark[3] == first - 1 and (mark[4].end_col or 0) >= last and mark[4].hl_group == "@markup.strong.markdown_inline"
       end), true)
     end
     barrier("release", stage[1])
@@ -1253,7 +1321,7 @@ T["expanded answer paints fenced Rust inside the card borders"] = function()
     lines = { "Original source" },
     preview = function(body)
       if body == source then return { "Show both versions." }, { decoration = {
-        strong(0, 5, 4, "@markup.strong"),
+        strong(0, 5, 4, "@markup.strong.markdown_inline"),
       } } end
       if body == answer then return { "Current code", "", code }, { visible_decoration = {
         strong(2, 0, 3, "@keyword.import.rust"),
@@ -1278,7 +1346,7 @@ T["expanded answer paints fenced Rust inside the card borders"] = function()
       return mark[3] == column and mark[4].end_col == end_col and mark[4].hl_group == capture
     end)
   end
-  MiniTest.expect.equality(has_span("Show both versions.", "@markup.strong", 5, 9), true)
+  MiniTest.expect.equality(has_span("Show both versions.", "@markup.strong.markdown_inline", 5, 9), true)
   MiniTest.expect.equality(has_span(code, "@keyword.import.rust", 0, 3), true)
   MiniTest.expect.equality(require("forge.draft_comments").capture(review.buf)[1].source.body, source)
 end
@@ -1336,8 +1404,10 @@ T["focused question keeps authored delimiters beside the rendered reply"] = func
 end
 
 T["flow titles fold independently and b browses the flow under the cursor"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.infra.config").options.text_correction, "enabled", false)
   local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local lines = { "Flows", "## First & <flow>", "First description.", "```mermaid", "flowchart TD", "a --> b", "```", "",
+  local lines = { "Flows", "## First & <flow>", "First description.", "```mermaid", "sequenceDiagram", "A->>B: Start", "```", "",
     "## Second flow", "Second description.", "```mermaid", "flowchart TD", "b --> c", "```", "Next section" }
   local section, metadata = {}, {}
   for index in ipairs(lines) do
@@ -1375,7 +1445,7 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   end
   vim.system = function(command, options, callback)
     MiniTest.expect.equality(command[2], "render-plan-flow")
-    rendered[#rendered + 1] = options.stdin
+    rendered[#rendered + 1] = { source = options.stdin, inline = command[3] == "--cell-width" }
     callback({ code = 0, stdout = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 0, 32) })
     return {}
   end
@@ -1412,25 +1482,31 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   MiniTest.expect.equality(buffer.find_row(review.buf, "First description."), nil)
   on("First & <flow>", "<Tab>")
   on("First description.", "b")
-  on("a --> b", "b")
+  on("A->>B: Start", "b")
   MiniTest.expect.equality(#opened, 3)
   on("Second description.", "b")
   wait_until(function() return #opened == 4 end, "b inside the second flow did not open its diagram")
   assert(opened[4]:find("<title>Second flow</title>", 1, true))
-  MiniTest.expect.equality(rendered, { "flowchart TD\na --> b", "flowchart TD\nb --> c" })
+  MiniTest.expect.equality(rendered, {
+    { source = "sequenceDiagram\nA->>B: Start", inline = false },
+    { source = "flowchart TD\nb --> c", inline = false },
+  })
   on("Next section", "b")
   MiniTest.expect.equality(#opened, 4)
 
   local terminal = require("forge.render.terminal_image")
-  local placed = false
+  local placed
+  stub(vim.api, "nvim_ui_send", function(bytes)
+    if bytes:find("\027_Ga=p,", 1, true) then placed = bytes end
+  end)
   terminal.probe = function(callback) callback(true) end
   terminal.measure = function(callback) callback(8, 16) end
-  terminal.place = function() placed = true end
-  terminal.remove = function() end
   vim.api.nvim_win_set_cursor(review.win, { 1, 0 })
   vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgePlanDiagrams" .. review.buf })
-  wait_until(function() return placed end, "the cached diagram did not render inline")
-  local body = assert(buffer.find_row(review.buf, "flowchart TD"))
+  wait_until(function() return placed ~= nil end, "the cell-sized diagram did not reach the terminal")
+  MiniTest.expect.equality(rendered[3], { source = "sequenceDiagram\nA->>B: Start", inline = true })
+  MiniTest.expect.equality(placed:find(",c=8,r=2,", 1, true) ~= nil, true)
+  local body = assert(buffer.find_row(review.buf, "sequenceDiagram"))
   vim.api.nvim_win_set_cursor(review.win, { body, 0 })
   vim.cmd.redraw({ bang = true })
   local screen_row = vim.fn.screenpos(review.win, body, 1).row
@@ -1438,8 +1514,8 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   for column = 1, vim.api.nvim_win_get_width(review.win) do
     cells[column] = vim.fn.screenstring(screen_row, column)
   end
-  MiniTest.expect.equality(table.concat(cells):find("flowchart TD", 1, true), nil)
-  on("flowchart TD", "b")
+  MiniTest.expect.equality(table.concat(cells):find("sequenceDiagram", 1, true), nil)
+  on("sequenceDiagram", "b")
   MiniTest.expect.equality(#opened, 5)
   assert(opened[5]:find("<title>First &amp; &lt;flow&gt;</title>", 1, true))
 end

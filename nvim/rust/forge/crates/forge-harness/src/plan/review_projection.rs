@@ -755,7 +755,7 @@ pub(super) fn narrative_rows(
                     item.range.start.row = offset;
                     item.range.end.row = offset;
                     if row.id.0.starts_with("plan:metadata:decisions:")
-                        && item.capture == "@markup.strong"
+                        && item.capture == "@markup.strong.markdown_inline"
                     {
                         item.capture = "ForgeStatusHeader".into();
                     }

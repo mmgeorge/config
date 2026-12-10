@@ -1,5 +1,29 @@
 local M = {}
 local terminal = require("forge.render.terminal_image")
+---@alias ForgePlanDiagramRedraw fun(window: integer)
+---@type table<integer, fun(window: integer): ForgePlanDiagramRedraw?>
+local before_redraw = {}
+---@type table<integer, ForgePlanDiagramRedraw>
+local redraw_window = {}
+
+vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace("forge.plan_review.diagrams.redraw"), {
+  on_win = function(_, window, buffer)
+    local callback = before_redraw[buffer]
+    if callback then redraw_window[window] = callback(window) end
+    return false
+  end,
+  on_end = function()
+    for window, callback in pairs(redraw_window) do
+      redraw_window[window] = nil
+      callback(window)
+    end
+  end,
+})
+
+---@class ForgePlanDiagramGrid
+---@field cell_width integer Cell width in pixels
+---@field cell_height integer Cell height in pixels
+---@field max_columns integer Available text columns
 
 ---@class ForgePlanDiagram
 ---@field id string Flow heading's source block id
@@ -12,7 +36,9 @@ local terminal = require("forge.render.terminal_image")
 ---@field anchor_column? integer Byte length of the first diagram body row
 ---@field last_column? integer Byte length of the closing fence row
 ---@field image? ForgeTerminalImage
----@field failed? boolean
+---@field image_grid? ForgePlanDiagramGrid
+---@field failed_grid? ForgePlanDiagramGrid
+---@field browser_png? string Natural-size PNG for the browser
 ---@field columns? integer Columns reserved for the image
 ---@field rows? integer Rows reserved for the image
 ---@field placement table<integer, ForgeTerminalPlacement> Screen placements by window
@@ -58,6 +84,18 @@ local function png_size(png)
     return ((first * 256 + second) * 256 + third) * 256 + fourth
   end
   return dimension_at(17), dimension_at(21)
+end
+
+---@param diagram ForgePlanDiagram
+---@param grid ForgePlanDiagramGrid
+local function fits_grid(diagram, grid)
+  local image, previous = diagram.image, diagram.image_grid
+  if not (image and previous) or previous.cell_width ~= grid.cell_width or previous.cell_height ~= grid.cell_height then
+    return false
+  end
+  local columns = image.width / grid.cell_width
+  -- An image at the previous limit may have been fitted down and can grow in a wider window.
+  return columns <= grid.max_columns and (grid.max_columns <= previous.max_columns or columns < previous.max_columns)
 end
 
 --- Find the Flows section's authored fences and map complete blocks into the review buffer.
@@ -109,12 +147,17 @@ function M.attach(buffer, notice)
   local diagrams = {}
   local showing, supported, closed = true, nil, false
   local dirty, scheduled = false, false
-  local cell_width, cell_height = 8, 16
-  local active, probe_request
+  local cell_width, cell_height
+  local active, probe_request, measurement
+  ---@type ForgePlanDiagramGrid?
+  local grid
   local queue_refresh
+  local drawn_viewports = {}
+  ---@type table<integer, integer>
+  local cursor_row_by_window = {}
 
   local function browse(diagram)
-    local failure = require("forge.views.plan_review.flow_browser").open(diagram.title, diagram.image.png)
+    local failure = require("forge.views.plan_review.flow_browser").open(diagram.title, diagram.browser_png)
     if failure and notice then notice(failure) end
   end
 
@@ -123,26 +166,100 @@ function M.attach(buffer, notice)
     diagram.placement = {}
   end
 
-  local function render(diagram)
+  local function suspend_window(window)
+    drawn_viewports[window] = nil
+    for _, diagram in pairs(diagrams) do
+      if diagram.placement[window] then
+        terminal.remove(diagram.image, window)
+        diagram.placement[window] = nil
+      end
+    end
+  end
+
+  local function paint_window(window, view)
+    for _, diagram in pairs(diagrams) do
+      local visible = diagram.rows and grid and fits_grid(diagram, grid) and placement(window, view, diagram)
+        or nil
+      local previous = diagram.placement[window]
+      if not vim.deep_equal(previous, visible) then
+        if previous then terminal.remove(diagram.image, window) end
+        if visible then terminal.place(diagram.image, window, visible) end
+        diagram.placement[window] = visible
+      end
+    end
+    drawn_viewports[window] = view
+    cursor_row_by_window[window] = cursor_row_by_window[window] or view.saved.lnum - 1
+  end
+
+  local function paint_redrawn_window(window)
+    paint_window(window, viewport(window))
+  end
+
+  local function skip_concealed_rows()
+    local window = vim.api.nvim_get_current_win()
+    local cursor = vim.fn.getcurpos()
+    local row = cursor[2] - 1
+    local previous = cursor_row_by_window[window]
+    cursor_row_by_window[window] = row
+    if not (showing and supported and drawn_viewports[window] and vim.wo[window].conceallevel >= 2) then return end
+    local mode = vim.fn.mode()
+    if mode == "V" or mode == "\22" then mode = "v" end
+    if not vim.wo[window].concealcursor:find(mode, 1, true) then return end
+
+    for _, diagram in pairs(diagrams) do
+      local first, last, anchor = diagram.first, diagram.last, diagram.anchor
+      if diagram.rows and first and last and anchor and row >= first and row <= last and row ~= anchor then
+        -- The body anchor is the visible row for this image. Enter it once, then leave the fence
+        -- on the same side as the next movement. Keep it reachable when scrolling a tall image.
+        local destination = anchor
+        if previous == anchor then
+          local outside = row < anchor and first - 1 or last + 1
+          if outside >= 0 and outside < vim.api.nvim_buf_line_count(buffer) then destination = outside end
+        end
+        local column = math.max(1, vim.fn.virtcol2col(window, destination + 1, cursor[5]))
+        vim.fn.cursor({ destination + 1, column, 0, cursor[5] })
+        cursor_row_by_window[window] = destination
+        return
+      end
+    end
+  end
+
+  ---@param diagram ForgePlanDiagram
+  ---@param target? ForgePlanDiagramGrid Inline geometry, or nil for the browser
+  local function render(diagram, target)
     local function complete(png, failure)
       active = nil
       if closed then return end
-      if diagrams[diagram.id] ~= diagram then queue_refresh() return end
+      if diagrams[diagram.id] ~= diagram or (target and target ~= grid) then queue_refresh() return end
       local width, height
       if png then width, height = png_size(png) end
-      if width and width > 0 and height > 0 then
-        diagram.image = { png = png, width = width, height = height }
-        dirty = true
-        if diagram.browse_requested then browse(diagram) end
+      if not target then diagram.browse_requested = nil end
+      if width and height and width > 0 and height > 0
+        and (not target or (width % target.cell_width == 0 and height % target.cell_height == 0
+          and width / target.cell_width <= target.max_columns)) then
+        if target then
+          clear(diagram)
+          diagram.image = { png = png, width = width, height = height }
+          diagram.image_grid = target
+          dirty = true
+        else
+          diagram.browser_png = png
+          browse(diagram)
+        end
       else
-        diagram.failed = true
-        if notice then notice("Mermaid diagram: " .. (failure and failure ~= "" and failure or "renderer did not return a PNG")) end
+        if target then diagram.failed_grid = target end
+        local reason = width and "renderer returned an invalid diagram size" or "renderer did not return a PNG"
+        if notice then notice("Mermaid diagram: " .. (failure and failure ~= "" and failure or reason)) end
       end
-      diagram.browse_requested = nil
       queue_refresh()
     end
     local executable = require("forge.builder").binary_path()
-    local ok, process = pcall(vim.system, { executable, "render-plan-flow" }, {
+    local command = { executable, "render-plan-flow" }
+    if target then
+      vim.list_extend(command, { "--cell-width", tostring(target.cell_width), "--cell-height", tostring(target.cell_height),
+        "--max-columns", tostring(target.max_columns) })
+    end
+    local ok, process = pcall(vim.system, command, {
       stdin = diagram.source, stdout = true, stderr = true,
     }, function(result)
       vim.schedule(function() complete(result.code == 0 and result.stdout or nil, vim.trim(result.stderr or "")) end)
@@ -152,8 +269,13 @@ function M.attach(buffer, notice)
 
   local function measure()
     if not supported then return end
+    local request = {}
+    measurement = request
     terminal.measure(function(width, height)
-      if closed or not supported or (width == cell_width and height == cell_height) then return end
+      if closed or measurement ~= request then return end
+      measurement = nil
+      width, height = width or cell_width or 8, height or cell_height or 16
+      if width == cell_width and height == cell_height then return end
       cell_width, cell_height, dirty = width, height, true
       queue_refresh()
     end)
@@ -168,6 +290,7 @@ function M.attach(buffer, notice)
     end
     if not showing or not next(diagrams) then
       for _, diagram in pairs(diagrams) do clear(diagram) end
+      drawn_viewports = {}
       if dirty then vim.api.nvim_buf_clear_namespace(buffer, namespace, 0, -1) dirty = false end
       return
     end
@@ -194,21 +317,27 @@ function M.attach(buffer, notice)
         columns = math.min(columns, view.columns)
       end
     end
-    if not next(windows) then
-      for _, diagram in pairs(diagrams) do clear(diagram) end
-      return
+    for window in pairs(drawn_viewports) do
+      if not windows[window] then suspend_window(window) end
+    end
+    if not next(windows) or not cell_width or not cell_height then return end
+    if not grid or grid.cell_width ~= cell_width or grid.cell_height ~= cell_height or grid.max_columns ~= columns then
+      grid = { cell_width = cell_width, cell_height = cell_height, max_columns = columns }
     end
     local needed
     for _, diagram in pairs(diagrams) do
-      local image = diagram.image
       local width, height
       if diagram.first and columns > 0 then
-        if image then
-          width = math.min(columns, math.ceil(image.width / cell_width))
-          height = math.ceil(width * cell_width * image.height / image.width / cell_height)
-        elseif not (active or diagram.failed) and (not needed or diagram.first < needed.first) then
-          for _, view in pairs(windows) do
-            if view.top <= diagram.last and view.bottom >= diagram.first then needed = diagram break end
+        if fits_grid(diagram, grid) then
+          width = diagram.image.width / cell_width
+          height = diagram.image.height / cell_height
+        elseif diagram.failed_grid ~= grid then
+          -- Keep the scroll position inside the virtual rows while their replacement renders.
+          width, height = diagram.columns, diagram.rows
+          if not active and (not needed or diagram.first < needed.first) then
+            for _, view in pairs(windows) do
+              if view.top <= diagram.last and view.bottom >= diagram.first then needed = diagram break end
+            end
           end
         end
       end
@@ -217,6 +346,7 @@ function M.attach(buffer, notice)
     end
 
     if dirty then
+      for window in pairs(drawn_viewports) do suspend_window(window) end
       vim.api.nvim_buf_clear_namespace(buffer, namespace, 0, -1)
       for _, diagram in pairs(diagrams) do
         if diagram.rows then
@@ -239,28 +369,11 @@ function M.attach(buffer, notice)
       -- Read geometry after Neovim has applied the new virtual lines.
       vim.cmd.redraw()
       for window in pairs(windows) do windows[window] = viewport(window) end
+      if not needed and not active then queue_refresh() end
     end
 
-    for _, diagram in pairs(diagrams) do
-      local painted = {}
-      if diagram.rows then
-        for window, view in pairs(windows) do
-          local visible = placement(window, view, diagram)
-          if visible then
-            if not vim.deep_equal(diagram.placement[window], visible) then
-              if diagram.placement[window] then terminal.remove(diagram.image, window) end
-              terminal.place(diagram.image, window, visible)
-            end
-            painted[window] = visible
-          end
-        end
-      end
-      for window in pairs(diagram.placement) do
-        if not painted[window] then terminal.remove(diagram.image, window) end
-      end
-      if not next(painted) then clear(diagram) else diagram.placement = painted end
-    end
-    if needed then render(needed) end
+    for window, view in pairs(windows) do paint_window(window, view) end
+    if needed then render(needed, grid) end
   end
 
   queue_refresh = function()
@@ -275,6 +388,7 @@ function M.attach(buffer, notice)
   local function close()
     if closed then return end
     closed = true
+    before_redraw[buffer] = nil
     if active then pcall(active.kill, active, 15) end
     for _, diagram in pairs(diagrams) do clear(diagram) end
     vim.api.nvim_del_augroup_by_id(group)
@@ -284,13 +398,32 @@ function M.attach(buffer, notice)
     end
   end
 
-  vim.api.nvim_create_autocmd({ "WinScrolled", "WinClosed", "WinEnter", "TabEnter", "BufWinLeave", "BufWinEnter" }, {
+  before_redraw[buffer] = function(window)
+    local previous = drawn_viewports[window]
+    if not previous then return end
+    local current = viewport(window)
+    local reflow = dirty or current.rows ~= previous.rows or current.columns ~= previous.columns
+    if reflow or current.top ~= previous.top or current.fill ~= previous.fill or current.skip ~= previous.skip
+      or current.row ~= previous.row or current.column ~= previous.column then
+      -- WezTerm moves image cells during the redraw and deletes them at their original coordinates.
+      suspend_window(window)
+      if reflow then queue_refresh() else return paint_redrawn_window end
+    end
+  end
+
+  vim.api.nvim_create_autocmd("CursorMoved", { group = group, buffer = buffer, callback = skip_concealed_rows })
+  vim.api.nvim_create_autocmd("WinClosed", { group = group, callback = function(event)
+    local window = tonumber(event.match)
+    if window then cursor_row_by_window[window] = nil end
+    queue_refresh()
+  end })
+  vim.api.nvim_create_autocmd({ "WinScrolled", "WinEnter", "TabEnter", "BufWinLeave", "BufWinEnter" }, {
     group = group, callback = queue_refresh,
   })
   vim.api.nvim_create_autocmd("VimResized", { group = group, callback = function() measure() queue_refresh() end })
   vim.api.nvim_create_autocmd({ "UIEnter", "UILeave" }, { group = group, callback = function()
     for _, diagram in pairs(diagrams) do clear(diagram) end
-    supported, probe_request, dirty = nil, nil, true
+    supported, probe_request, measurement, grid, cell_width, cell_height, dirty = nil, nil, nil, nil, nil, nil, true
     queue_refresh()
   end })
   vim.api.nvim_create_autocmd("BufWipeout", { group = group, buffer = buffer, callback = close })
@@ -298,7 +431,7 @@ function M.attach(buffer, notice)
   vim.api.nvim_buf_create_user_command(buffer, "ForgePlanDiagramSource", function()
     showing, dirty = not showing, true
     if showing then
-      for _, diagram in pairs(diagrams) do diagram.failed = nil end
+      for _, diagram in pairs(diagrams) do diagram.failed_grid = nil end
     end
     queue_refresh()
   end, { desc = "Toggle Mermaid source in PlanReview" })
@@ -313,7 +446,7 @@ function M.attach(buffer, notice)
     open = function(fold_id)
       local diagram = diagrams[fold_id]
       if not diagram then return end
-      if diagram.image then browse(diagram) else diagram.browse_requested = true queue_refresh() end
+      if diagram.browser_png then browse(diagram) else diagram.browse_requested = true queue_refresh() end
     end,
     close = close,
   }

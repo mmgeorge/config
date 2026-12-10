@@ -771,7 +771,7 @@ mod tests {
                     .metadata
                     .decoration
                     .iter()
-                    .any(|span| span.capture == "@markup.strong")
+                    .any(|span| span.capture == "@markup.strong.markdown_inline")
             );
         }
         Ok(())

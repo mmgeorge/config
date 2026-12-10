@@ -1908,11 +1908,13 @@ The agent writes flows in `plan:flows.md`, with one heading per
 independent flow, a short description, and a fenced
 Mermaid diagram. A `sequenceDiagram` shows a flow that crosses ownership
 boundaries, a `flowchart` shows branching inside one owner, and a
-`stateDiagram-v2` shows a lifecycle. PlanReview displays the diagram inline
-with a black background in terminals that support Kitty graphics. The source
-stays visible while rendering, on render failure, and in other terminals.
+`stateDiagram-v2` shows a lifecycle. PlanReview displays diagrams inline with
+a black background in terminals that support Kitty graphics. When inline
+display is unavailable or rendering fails, the expanded flow shows its
+Mermaid source.
 Flows start collapsed. Press `Tab` on a flow title to unfold or fold its
-description and diagram.
+description and diagram. Moving up or down stops once at the inline image and
+passes over the hidden Mermaid lines.
 Press `b` on a flow title or inside the flow to open the diagram in your
 default browser. The page fits the diagram to the window and has an
 **Actual size** toggle.

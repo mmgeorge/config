@@ -461,7 +461,7 @@ T["questions"] = function()
   pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
     service_tier = "ultrafast", activity = { elapsed_ms = 4200, successful_tools = 4, total_tools = 5 },
     thought = { id = "thought", text = { thought }, metadata = { decoration = {
-      { capture = "@markup.strong", priority = 110, range = {
+      { capture = "@markup.strong.markdown_inline", priority = 110, range = {
         start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #thought },
       } },
     } } } })
@@ -471,7 +471,7 @@ T["questions"] = function()
   local first, last = assert(line:find(thought, 1, true))
   local marks = vim.api.nvim_buf_get_extmarks(buffer, -1, { row, 0 }, { row, -1 }, { details = true })
   assert(vim.iter(marks):any(function(mark)
-    return mark[3] == first - 1 and mark[4].end_col == last and mark[4].hl_group == "@markup.strong"
+    return mark[3] == first - 1 and mark[4].end_col == last and mark[4].hl_group == "@markup.strong.markdown_inline"
   end), "the thought lost its native emphasis span")
   local function response(question, answer)
     return { annotation = { { id = question_id, kind = "question", source = { start_line = 1, end_line = 1, body = question },
@@ -798,6 +798,7 @@ T["saved_follow_up_draws_its_block_like_the_others"] = function()
 end
 
 T["inline flows clip to the viewport and preserve their Markdown source"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local wait = dofile("nvim/lua/forge/tests/support/wait.lua")
   local terminal = require("forge.render.terminal_image")
   local window = vim.api.nvim_get_current_win()
@@ -806,18 +807,34 @@ T["inline flows clip to the viewport and preserve their Markdown source"] = func
   vim.api.nvim_win_set_buf(window, buffer)
   vim.wo[window].conceallevel = 3
   vim.wo[window].winbar = "PlanReview"
-  local placed, removed, render, error_message
+  local render, error_message
+  local sent = {}
+  local png = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 72, 0, 0, 6, 0)
   local expected_source = "flowchart TD\na --> b"
+  local cell_report = "14.4;7.2;1.7"
+  local cell_width, cell_height = 12, 24
   terminal.probe = function(callback) callback(true) end
-  terminal.measure = function(callback) callback(8, 16) end
-  terminal.place = function(_, _, area) placed = area end
-  terminal.remove = function() removed = true end
-  vim.system = function(command, options, callback)
+  stub(vim.tty, "request", function(payload, _, reply)
+    eq(payload:find("\027]1337;ReportCellSize\027\\", 1, true) ~= nil, true)
+    eq(reply("\027]1337;ReportCellSize=" .. cell_report), true)
+  end)
+  stub(vim.api, "nvim_ui_send", function(bytes)
+    local control = bytes:match("\027_G([^;\027]+)")
+    if not control then return end
+    local fields = {}
+    for key, value in control:gmatch("(%w+)=(%-?%w+)") do fields[key] = tonumber(value) or value end
+    fields.row = tonumber(bytes:match("\027%[(%d+);%d+H"))
+    sent[#sent + 1] = fields
+  end)
+  stub(vim, "system", function(command, options, callback)
     eq(command[2], "render-plan-flow")
+    eq(vim.list_slice(command, 3, 7),
+      { "--cell-width", tostring(cell_width), "--cell-height", tostring(cell_height), "--max-columns" })
+    eq(tonumber(command[8]), vim.fn.getwininfo(window)[1].width - vim.fn.getwininfo(window)[1].textoff - 2)
     eq(options.stdin, expected_source)
     render = callback
     return {}
-  end
+  end)
   local diagrams = require("forge.views.plan_review.diagrams").attach(buffer, function(message) error_message = message end)
   MiniTest.finally(diagrams.close)
   local source, records = {}, {}
@@ -827,29 +844,51 @@ T["inline flows clip to the viewport and preserve their Markdown source"] = func
   end
   diagrams.update(source, { source_record_list = records, line_list = lines })
   wait(function() return render ~= nil end, "the visible fence never requested a render")
-  eq(placed, nil)
-  render({ code = 0, stdout = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 4, 0) })
-  wait(function() return placed ~= nil end, "the rendered diagram never received a placement")
-  eq(placed.columns, 8)
-  eq(placed.rows, 64)
-  eq(placed.clip_above, 0)
+  eq(sent, {})
+  render({ code = 0, stdout = png })
+  wait(function() return #sent == 2 end, "the diagram was not uploaded and placed")
+  local upload, first = unpack(sent)
+  eq({ upload.a, first.a, first.i }, { "t", "p", upload.i })
+  eq({ first.x, first.y, first.w, first.h }, { 0, 0, 72, first.r * 24 })
+  eq(first.c, 6)
+  assert(first.h < 1536, "a tall diagram extended outside the viewport")
   eq(error_message, nil)
-  eq(placed.row, vim.fn.screenpos(window, 3, 1).row + 1)
-  assert(placed.visible_rows < placed.rows, "a tall image extended outside the window")
-
-  vim.api.nvim_win_call(window, function()
-    vim.fn.winrestview({ lnum = 5, col = 0, topline = 5, topfill = 12 })
-  end)
+  eq(first.row, vim.fn.screenpos(window, 3, 1).row + 1)
   vim.cmd.redraw()
-  vim.api.nvim_exec_autocmds("WinScrolled", { pattern = tostring(window) })
-  wait(function() return placed.clip_above == 52 end, "the image did not crop from the top")
-  eq(placed.visible_rows, 12)
+  eq(#sent, 2, { fail_reason = "an unchanged viewport replaced its image" })
+
+  local function scroll(topfill)
+    vim.api.nvim_win_call(window, function()
+      vim.fn.winrestview({ lnum = 5, col = 0, topline = 5, topfill = topfill })
+    end)
+    vim.cmd.redraw()
+    vim.api.nvim_exec_autocmds("WinScrolled", { pattern = tostring(window) })
+  end
+  scroll(13)
+  eq(#sent, 4, { fail_reason = "the redraw did not remove and then place the image" })
+  eq({ sent[3].a, sent[3].i, sent[3].p }, { "d", upload.i, window })
+  eq({ sent[4].a, sent[4].i, sent[4].y, sent[4].h, sent[4].r }, { "p", upload.i, 51 * 24, 13 * 24, 13 })
+  scroll(12)
+  eq(#sent, 6)
+  eq({ sent[5].a, sent[6].a, sent[6].i, sent[6].y, sent[6].h, sent[6].r },
+    { "d", "p", upload.i, 52 * 24, 12 * 24, 12 })
+
+  render = nil
+  cell_report, cell_width, cell_height = "12.0;6.0;1.7", 10, 20
+  vim.api.nvim_exec_autocmds("VimResized", { group = "ForgePlanDiagrams" .. buffer })
+  wait(function() return render ~= nil end, "the changed cell size did not request a new diagram")
+  png = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 70, 0, 0, 5, 0)
+  render({ code = 0, stdout = png })
+  wait(function() return sent[#sent].a == "p" and sent[#sent].i ~= upload.i end, "the new bitmap was not placed")
+  local resized = sent[#sent]
+  eq({ resized.c, resized.w, resized.h }, { 7, 70, resized.r * 20 })
 
   vim.cmd.ForgePlanDiagramSource()
   local namespace = vim.api.nvim_get_namespaces()["forge.plan_review.diagrams"]
   wait(function()
-    return removed and #vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}) == 0
+    return sent[#sent].d == "I" and #vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}) == 0
   end, "source mode retained image decorations")
+  eq({ sent[#sent].a, sent[#sent].d, sent[#sent].i }, { "d", "I", resized.i })
   eq(buffer_support.lines(buffer), lines)
 
   expected_source = "flowchart TD\na --> ["

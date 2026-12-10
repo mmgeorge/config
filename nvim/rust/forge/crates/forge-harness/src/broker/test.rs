@@ -4918,7 +4918,7 @@ async fn session_preview_preserves_structured_history() {
             .any(|span| {
                 let start = span.range.start;
                 let end = span.range.end;
-                span.capture == "@markup.strong"
+                span.capture == "@markup.strong.markdown_inline"
                     && start.row == end.row
                     && block
                         .text

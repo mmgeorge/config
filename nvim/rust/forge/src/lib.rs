@@ -10,6 +10,7 @@ mod shutdown;
 
 use anyhow::Result;
 use clap::Subcommand;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 #[derive(Subcommand)]
@@ -21,7 +22,17 @@ pub enum Command {
     Mcp,
     /// Read one Mermaid plan flow from stdin and write its PNG to stdout.
     #[command(hide = true)]
-    RenderPlanFlow,
+    RenderPlanFlow {
+        /// Terminal cell width in pixels for an inline render.
+        #[arg(long, requires_all = ["cell_height", "max_columns"])]
+        cell_width: Option<NonZeroU32>,
+        /// Terminal cell height in pixels for an inline render.
+        #[arg(long, requires = "cell_width")]
+        cell_height: Option<NonZeroU32>,
+        /// Available text columns for an inline render.
+        #[arg(long, requires = "cell_width")]
+        max_columns: Option<NonZeroU32>,
+    },
     /// Delete unlocked Harness state versions while retaining settings and reporting locked versions.
     HistoryClear {
         /// Harness data directory, separate from repository files and permissions.
@@ -36,13 +47,25 @@ pub enum Command {
 /// The diagnostic flag skips repository line statistics in Neovim mode.
 /// Returns service, initialization, or shutdown errors to the process entry point.
 pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
-    if matches!(command, Command::RenderPlanFlow) {
-        return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock());
+    if let Command::RenderPlanFlow {
+        cell_width,
+        cell_height,
+        max_columns,
+    } = command
+    {
+        let grid = match (cell_width, cell_height, max_columns) {
+            (Some(width), Some(height), Some(columns)) => {
+                Some(plan_flow_image::InlineGrid::new(width, height, columns)?)
+            }
+            (None, None, None) => None,
+            _ => anyhow::bail!("An inline diagram requires cell width, cell height, and columns"),
+        };
+        return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock(), grid);
     }
     forge_harness::trace::install()?;
     shutdown::run(async {
         match command {
-            Command::RenderPlanFlow => unreachable!("rendering does not start a Forge host"),
+            Command::RenderPlanFlow { .. } => unreachable!("rendering does not start a Forge host"),
             Command::HistoryClear { data_root } => {
                 let report = forge_harness::storage::state::clear(&data_root)?;
                 println!("{}", serde_json::to_string(&report)?);

@@ -93,7 +93,7 @@ T["clipped_thought_preserves_inline_styles"] = function()
   local root = block.metadata.thought[2]
   block.text[6] = "界ting on the explorers."
   block.metadata.decoration[#block.metadata.decoration + 1] = {
-    range = root, priority = 110, capture = "@markup.italic",
+    range = root, priority = 110, capture = "@markup.italic.markdown_inline",
   }
   local child = block.metadata.thought[1]
   block.text[3] = block.text[3]:sub(1, child.start.column) .. "界" .. block.text[3]:sub(child.start.column + 4)
@@ -112,8 +112,8 @@ T["clipped_thought_preserves_inline_styles"] = function()
     end
   end
   MiniTest.expect.equality(style, {
-    { 0, #phase, #content.lines[1], "@markup.italic", 110 },
-    { 2, #head, #head + #"界", "@markup.strong", 110 },
+    { 0, #phase, #content.lines[1], "@markup.italic.markdown_inline", 110 },
+    { 2, #head, #head + #"界", "@markup.strong.markdown_inline", 110 },
   })
 end
 

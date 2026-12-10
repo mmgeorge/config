@@ -87,7 +87,7 @@
               "start": { "row": 5, "column": 49 },
               "end": { "row": 5, "column": 58 }
             },
-            "capture": "@markup.strong",
+            "capture": "@markup.strong.markdown_inline",
             "priority": 110
           }
         ],
