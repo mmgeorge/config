@@ -157,6 +157,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
     local node = location and session.sequence.node[location.block]
     if not location or not node then return end
     local relative = location.position.row
+    local visual_highlight = window == visual_window and row >= visual_first and row <= visual_last and "Visual" or nil
     if relative == 0 and session.source_entry then
       local header = session.source_entry[node.id]
       if header and header.compact then
@@ -176,8 +177,14 @@ vim.api.nvim_set_decoration_provider(namespace, {
       local header = session.source_entry[node.id]
       local model = header and header.kind == "file" and session.file[header.file]
       if model and model.count and #model.count > 0 and model.record.stats.state == "unknown" then
+        local chunks = session.count_heading(model)
+        if visual_highlight then
+          chunks = vim.tbl_map(function(chunk)
+            return { chunk[1], { chunk[2], visual_highlight } }
+          end, chunks)
+        end
         vim.api.nvim_buf_set_extmark(buffer, namespace, row, location.display_indent or 0, {
-          virt_text = session.count_heading(model), virt_text_pos = "overlay", ephemeral = true,
+          virt_text = chunks, virt_text_pos = "overlay", ephemeral = true,
         })
       end
     end
@@ -201,11 +208,10 @@ vim.api.nvim_set_decoration_provider(namespace, {
       require("forge.content_layout").draw_fold(window, buffer, namespace, row,
         node.entry.metadata.layout, require("forge.nodes").display(node.entry))
     end
-    local padding_highlight = window == visual_window and row >= visual_first and row <= visual_last and "Visual" or nil
     if indent > 0 then
-      emit(node.entry.row_background, buffer, row, relative, prefix, indent, continuation, padding_highlight)
+      emit(node.entry.row_background, buffer, row, relative, prefix, indent, continuation, visual_highlight)
     end
-    emit(node.entry.visible_decoration, buffer, row, relative, prefix, indent, continuation, padding_highlight)
+    emit(node.entry.visible_decoration, buffer, row, relative, prefix, indent, continuation, visual_highlight)
     local source_overlay = node.entry.source_overlay_row[relative]
     if source_overlay or node.entry.source_highlight then
       local mode = vim.api.nvim_get_mode().mode:sub(1, 1):lower()
@@ -218,7 +224,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
       end
       local reveal = vim.wo[window].conceallevel == 0
         or (selected and not vim.wo[window].concealcursor:find(mode, 1, true))
-      if not reveal then emit(node.entry.source_highlight, buffer, row, relative, prefix, indent, nil, padding_highlight) end
+      if not reveal then emit(node.entry.source_highlight, buffer, row, relative, prefix, indent, nil, visual_highlight) end
       for _, overlay in ipairs(source_overlay or {}) do
         local right_aligned = overlay.capture == "ForgeRightAlignedOwner"
         if not reveal or right_aligned then

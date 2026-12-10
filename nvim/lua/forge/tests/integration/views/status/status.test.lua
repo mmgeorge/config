@@ -519,6 +519,52 @@ local function await_status_host(client)
   MiniTest.expect.equality(failure, nil)
 end
 
+T["visual_line_highlights_file_path_and_counts"] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start({ "-u", "NONE", "-i", "NONE" })
+  MiniTest.finally(function() pcall(child.stop) end)
+  child.api.nvim_ui_attach(80, 16, { rgb = true })
+  child.lua([[
+    vim.opt.runtimepath:prepend(...)
+    vim.api.nvim__inspect_cell(1, 0, 0)
+    local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+    local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
+    local render = require("forge.status_render")
+    local replica = render.open("status-visual-heading")
+    vim.api.nvim_set_current_buf(replica.buffer)
+    vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
+    vim.api.nvim_set_hl(0, "ForgeStatusPath", { fg = 0xffffff, bg = 0x202020 })
+    vim.api.nvim_set_hl(0, "ForgeAddRange", { fg = 0x00ff00, bg = 0x002800 })
+    local snapshot = fixture.snapshot(replica.document)
+    snapshot.cursor_counts = true
+    assert(render.apply_snapshot(replica, snapshot).kind == "Applied")
+    replica.file[1].count = { { " ", "ForgeStatusPath" }, { "+1", "ForgeAddRange" } }
+    local row = assert(buffer.find_row(replica.buffer, "Modified source.txt"))
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")) })
+
+  local function heading_cells()
+    return child.lua([[
+      vim.cmd("redraw")
+      local position = vim.fn.screenpos(0, vim.fn.line("."), 1)
+      local function cell(offset)
+        local column = position.col + offset
+        local highlight = vim.api.nvim__inspect_cell(1, position.row - 1, column - 1)[2]
+        return { vim.fn.screenstring(position.row, column), highlight.foreground, highlight.background }
+      end
+      return { cell(#"Modified "), cell(#"Modified source.txt ") }
+    ]])
+  end
+
+  local normal = { { "s", 0xffffff, 0x202020 }, { "+", 0x00ff00, 0x002800 } }
+  local selected = { { "s", 0xffffff, 0x123456 }, { "+", 0x00ff00, 0x123456 } }
+  MiniTest.expect.equality(heading_cells(), normal)
+  child.type_keys("V")
+  MiniTest.expect.equality(heading_cells(), selected)
+  child.type_keys("<Esc>")
+  MiniTest.expect.equality(heading_cells(), normal)
+end
+
 local function count_columns(row)
   vim.api.nvim_win_set_cursor(0, { row, 0 })
   vim.cmd.redraw({ bang = true })
@@ -1272,7 +1318,8 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
   vim.cmd("stopinsert")
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { question })
   keymap.invoke("<CR>", { buffer = composer })
-  MiniTest.expect.equality(vim.api.nvim_get_current_win(), window)
+  wait_until(function() return vim.api.nvim_get_current_win() == window end,
+    "Submitting the diff question did not return focus to Status", { errors = diagnostics })
   mock({ operation = "wait", id = "diff-question" })
 
   assert(buffer.find_row(buf, question), "The question isn't selectable Status buffer text")
