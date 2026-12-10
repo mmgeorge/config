@@ -190,15 +190,25 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
     )?;
     assert_eq!(opening_id, original);
     assert_eq!(
-        find_snapshot(store.connection(), tool, &call, true)?.context("saved tool")?.tool.title,
+        find_snapshot(store.connection(), tool, &call, true)?
+            .context("saved tool")?
+            .tool
+            .title,
         "late heading"
     );
     assert_eq!(
-        find_snapshot(store.connection(), tool, &call, true)?.context("saved tool")?.tool.state(),
+        find_snapshot(store.connection(), tool, &call, true)?
+            .context("saved tool")?
+            .tool
+            .state(),
         ToolState::Completed
     );
-    assert!(find_snapshot(store.connection(), tool, &call, true)?
-        .context("saved tool")?
-        .tool.output.is_empty());
+    assert!(
+        find_snapshot(store.connection(), tool, &call, true)?
+            .context("saved tool")?
+            .tool
+            .output
+            .is_empty()
+    );
     Ok(())
 }

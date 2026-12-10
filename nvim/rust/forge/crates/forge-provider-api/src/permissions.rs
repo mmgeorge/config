@@ -104,7 +104,7 @@ pub enum PermissionTarget {
     Tool {
         target: String,
     },
-    /// Identify a host-owned canonical tool independently of its advertised native alias.
+    /// Report a canonical host-tool candidate for verification against the invocation's catalog.
     HostTool {
         name: String,
     },

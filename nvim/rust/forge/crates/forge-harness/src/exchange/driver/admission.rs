@@ -368,12 +368,6 @@ impl ExchangeDriver {
         admission.start_command |=
             stop_active_command && bypass_stop.is_some() && !facts.storage_failed;
         admission.bypass_stop = bypass_stop;
-        if self.pending_plan_acceptance.is_some() {
-            admission.start_turn = false;
-            admission.run_automatic_checks = false;
-            admission.start_approval_timeout = false;
-            admission.task_delivery = TaskDeliveryGate::Waiting;
-        }
         admission
     }
 }

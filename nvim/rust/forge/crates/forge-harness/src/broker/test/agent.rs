@@ -1340,10 +1340,19 @@ async fn foreground_message_settles_against_child_inbox() -> Result<()> {
         anyhow::bail!("expected the steering completion");
     };
     assert!(result.is_err(), "fixture has no active child provider turn");
-    broker.commit_foreground_agent_message(&mut transaction, request, recipient, receipt, result)?;
+    broker.commit_foreground_agent_message(
+        &mut transaction,
+        request,
+        recipient,
+        receipt,
+        result,
+    )?;
     assert_eq!(reply.await??["delivery"], "queued");
     let child = broker.agent_coordinator.resolve(&child.agent.id)?;
-    assert_eq!(child.inbox[0].message.as_str(), "Check the entry point first");
+    assert_eq!(
+        child.inbox[0].message.as_str(),
+        "Check the entry point first"
+    );
     Ok(())
 }
 
@@ -3589,7 +3598,8 @@ async fn managed_child_content_publishes_item_patches() -> Result<()> {
         Some(37)
     );
     assert_eq!(
-        resident_turn.provider_message(&ItemId::new("prose")?)
+        resident_turn
+            .provider_message(&ItemId::new("prose")?)
             .context("resident child message missing")?
             .text(),
         "prefix suffix after backlog"

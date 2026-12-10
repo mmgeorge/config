@@ -450,6 +450,13 @@ offset and renders the accumulated Markdown with its earlier context.
 
 Task notices keep their timestamp and session-local identity. A terminal disposition updates the notice by that key or retires it. Rollback retires notices at the opening timestamp of the first removed exchange. Live updates and reopened history share notice identities. If a loaded notice is retired, the owner removes that identity in a document revision.
 
+A `plan_complete` acknowledgement records a request, not a completed
+implementation. The implementation report and completion row belong to the
+exchange that commits the result. When the report is present, the completion row
+anchors after it in both the live transcript and reopened history. If the final
+source comparison refuses completion, the accepted revision stays active and an
+eligible successor carries the refusal reason.
+
 Assistant prose streams from the resident message. A completed item saves its
 full body once. A successful turn completion can supply the boundary for a
 message that is still streaming. If the final write fails, the owner restores

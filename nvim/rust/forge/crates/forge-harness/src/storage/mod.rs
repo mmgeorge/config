@@ -1293,7 +1293,9 @@ pub(crate) mod test {
                 unreachable!("fixture completion is native");
             };
             let completion = exchange.observe_provider_evidence(scope, event, 31, Vec::new())?;
-            assert!(store.save_addressed_message_lifecycle(&exchange, completion.message.as_ref())?);
+            assert!(
+                store.save_addressed_message_lifecycle(&exchange, completion.message.as_ref())?
+            );
         }
         let mut checkpoint = CheckpointRecord {
             id: "initial".into(),

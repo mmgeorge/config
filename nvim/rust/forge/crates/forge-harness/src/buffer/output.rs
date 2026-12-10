@@ -147,8 +147,7 @@ mod tests {
     fn resident_output_snapshot_keeps_utf8_rows_and_the_captured_end() -> Result<()> {
         let long_row = "a".repeat(65535);
         let saved = format!("first\n{long_row}\u{1b}[31mé\u{1b}[0m\nlast\n");
-        let mut output =
-            ToolOutputView::new(crate::buffer::identity::DisplayId::test(), &saved);
+        let mut output = ToolOutputView::new(crate::buffer::identity::DisplayId::test(), &saved);
         let mut snapshot = output.complete_snapshot();
         snapshot.expand();
         output.append("later output\n")?;

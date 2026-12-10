@@ -424,7 +424,9 @@ mod tests {
             "CREATE TEMP TRIGGER reject_close_task BEFORE UPDATE OF task ON session
              BEGIN SELECT RAISE(ABORT, 'task close rejected'); END;",
         )?;
-        let failure = store.save_foreground_task_close(&first, None).unwrap_err();
+        let failure = store
+            .exchange_close_commit(&first, None, None, None)
+            .unwrap_err();
         assert!(format!("{failure:#}").contains("task close rejected"));
         assert_eq!(charged(&store)?.0, 0);
         assert_eq!(
@@ -436,7 +438,7 @@ mod tests {
             .connection
             .execute_batch("DROP TRIGGER reject_close_task")?;
         assert_eq!(
-            store.save_foreground_task_close(&first, None)?,
+            store.exchange_close_commit(&first, None, None, None)?,
             Some(TaskKind::Goal)
         );
         assert_eq!(close_reference(&store, &first)?, Some((5, None)));
@@ -447,7 +449,11 @@ mod tests {
         drop(store);
         let mut store = SqliteStore::open(directory.path())?;
         store.lock_session(&session.id, "replacement-owner")?;
-        assert!(store.save_foreground_task_close(&first, None)?.is_none());
+        assert!(
+            store
+                .exchange_close_commit(&first, None, None, None)?
+                .is_none()
+        );
         let (count, retained) = charged(&store)?;
         assert_eq!(count, 1);
         assert_eq!(retained.context("retained successor")?.id, successor.id);

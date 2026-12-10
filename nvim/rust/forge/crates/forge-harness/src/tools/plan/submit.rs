@@ -130,7 +130,7 @@ async fn submit(
                     },
                 )
                 .await?;
-            let message = if response["plan_state"] == "accepted" {
+            let message = if response["approved_for_close"] == true {
                 format!(
                     "Submitted revision {}. Automatic acceptance recorded the decision. End this turn.",
                     response["submitted_revision"]

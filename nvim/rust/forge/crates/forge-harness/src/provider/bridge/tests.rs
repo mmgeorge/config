@@ -1111,8 +1111,9 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     let bound = host.initialized.get().unwrap();
     let scope = forge_provider_api::InvocationScope::new(owner.clone(), "settled-test-turn");
     let (sink, _control_stream) = crate::provider::events::channel(scope.clone());
+    let definitions = crate::tools::ControlToolRegistry.definition_list();
     let endpoint = Arc::new(crate::tools::control_session::ControlSession::new(
-        crate::tools::ControlToolRegistry.definition_list(),
+        definitions.clone(),
     ));
     let mut context = crate::tools::ControlTurnContext::inactive(super::super::PromptMode::Chat);
     let (_task_root, _task_store, task_controller) =
@@ -1121,7 +1122,8 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     let (live, mut live_receiver) = crate::provider::LiveHostEffectSender::channel();
     context.live_host_effects = Some(live);
     let permissions = Arc::new(
-        crate::permissions::provider::ProviderPermissionContext::new(bridge.permissions.clone()),
+        crate::permissions::provider::ProviderPermissionContext::new(bridge.permissions.clone())
+            .with_host_tools(&definitions),
     );
     permissions.configure(
         owner.clone(),
@@ -1141,7 +1143,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
         scope.clone(),
         &provider_request(root.path()),
         context,
-        &crate::tools::ControlToolRegistry.definition_list(),
+        &definitions,
         crate::provider::host_invocation::HostInvocationResources {
             provider_closed: bridge.closed.clone(),
             provider_id: bridge.descriptor.kind.clone(),

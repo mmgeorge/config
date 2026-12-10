@@ -73,8 +73,17 @@ pub fn permission_from_copilot(
                 .get("toolName")
                 .and_then(Value::as_str)
                 .filter(|name| !name.trim().is_empty())
-                .map_or(PermissionTarget::Unknown, |name| PermissionTarget::Tool {
-                    target: name.to_owned(),
+                .map_or(PermissionTarget::Unknown, |name| {
+                    if kind == "custom-tool" {
+                        // Harness verifies this candidate against the invocation's host catalog.
+                        PermissionTarget::HostTool {
+                            name: name.to_owned(),
+                        }
+                    } else {
+                        PermissionTarget::Tool {
+                            target: name.to_owned(),
+                        }
+                    }
                 }),
         ],
         _ => normalize_permission_payload(&params),

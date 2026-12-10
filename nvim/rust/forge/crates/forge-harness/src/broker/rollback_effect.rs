@@ -227,9 +227,9 @@ impl HarnessBroker {
                         |exchange| (exchange, ExchangeCheckpointRole::Closing),
                     );
                 if matches!(target_role, ExchangeCheckpointRole::Closing) {
-                    crate::exchange::rollback::require_workspace_checkpoints(std::slice::from_ref(
-                        target_exchange,
-                    ))?;
+                    crate::exchange::rollback::require_workspace_checkpoints(
+                        std::slice::from_ref(target_exchange),
+                    )?;
                 }
                 let target = self
                     .store

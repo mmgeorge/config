@@ -33,6 +33,17 @@ pub(crate) struct ReviewCommentSnapshot {
     annotation: Vec<ReviewAnnotation>,
 }
 
+impl ReviewCommentSnapshot {
+    /// Check for a saved comment that the planner has not received.
+    pub(crate) fn has_undelivered_comment(&self, delivery: &ReviewDelivery) -> bool {
+        self.annotation.iter().any(|annotation| {
+            annotation.kind == ReviewAnnotationKind::Comment
+                && (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
+                && !delivery.comment_ids.contains(&annotation.id)
+        })
+    }
+}
+
 impl PlanFileStore {
     fn review_delivery_path(&self, plan: &PlanRecord) -> std::path::PathBuf {
         self.plan_dir(&plan.session_id, &plan.id)

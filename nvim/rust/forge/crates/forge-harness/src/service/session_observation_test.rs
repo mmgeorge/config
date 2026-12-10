@@ -1364,7 +1364,8 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
                 let presentation = fixture.controller.presentation.lock().unwrap();
                 if let Some(exchange) = presentation.resident_exchange(first.exchange_id.as_str())
                     && let Some((_, tool)) = exchange.tools().find(|(_, tool)| {
-                        tool.title == "terminal-b" && tool.state() == crate::turn::ToolState::Completed
+                        tool.title == "terminal-b"
+                            && tool.state() == crate::turn::ToolState::Completed
                     })
                 {
                     break tool.output.clone();
@@ -1372,7 +1373,9 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
             }
             tokio::task::yield_now().await;
         }
-    }).await.context("late terminal completion did not reach its resident owner")?;
+    })
+    .await
+    .context("late terminal completion did not reach its resident owner")?;
     assert_eq!(live_output, "BEGIN\nLATE\n");
     fixture.finish().await
 }

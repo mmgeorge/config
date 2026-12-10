@@ -48,7 +48,6 @@ struct PublishedAdmission {
     exchange: HashMap<String, bool>,
     runtime: Arc<RuntimeSnapshot>,
     task_generation: u64,
-    pending_acceptance: HashMap<String, String>,
     plan_artifact_changes: HashMap<String, Option<crate::plan::ArtifactSummary>>,
     task_notices: ResidentTaskNotices,
     retired_task_notices: std::collections::BTreeSet<i64>,
@@ -288,18 +287,6 @@ impl SessionAdmission {
             runtime.plan_lifecycle.commit(plan, record);
         }
         Ok(())
-    }
-
-    /// Check whether the live owner has recorded a pending acceptance for this task.
-    pub(crate) fn acceptance_pending(&self, task: &crate::task::TaskId) -> Result<bool> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
-        Ok(state
-            .pending_acceptance
-            .values()
-            .any(|owner| owner == task.as_str()))
     }
 
     /// Check whether the owning exchange has committed the selected turn's close.
@@ -572,7 +559,6 @@ impl PublishedAdmission {
         id: &str,
         detail: Option<crate::timeline::SessionEventKind>,
     ) {
-        self.pending_acceptance.remove(id);
         let item = format!("{session_id}:terminal:{id}");
         let Some(owner) = self.task_notices.terminal_owner.get(&item) else {
             return;
@@ -660,7 +646,6 @@ impl AdmissionRegistry {
                 exchange,
                 runtime: Arc::new(runtime),
                 task_generation: 0,
-                pending_acceptance: HashMap::new(),
                 plan_artifact_changes: HashMap::new(),
                 task_notices: ResidentTaskNotices::default(),
                 retired_task_notices: std::collections::BTreeSet::new(),
@@ -775,12 +760,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Publish an acceptance request and its prepared notice after committing both.
+    /// Publish a terminal request and its prepared notice after committing both.
     pub(super) fn publish_terminal_request(
         &self,
         session_id: &str,
-        id: &str,
-        task: Option<&str>,
         event: Option<crate::timeline::SessionEventRecord>,
     ) -> Result<()> {
         let admission = self.session_admission(session_id)?;
@@ -788,13 +771,6 @@ impl SqliteStore {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("admission state lock poisoned"))?;
-        if id.starts_with("plan_acceptance:")
-            && let Some(task) = task
-        {
-            state
-                .pending_acceptance
-                .insert(id.to_owned(), task.to_owned());
-        }
         if let Some(event) = event {
             state.insert_task_notice(event);
         }

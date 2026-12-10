@@ -15,16 +15,16 @@ pub(crate) use installation::{TaskInstallation, TaskInstallationWork};
 mod state;
 pub use active::{
     ExecutionEntry, ExecutionSnapshot, GoalSnapshot, PlanExecutionChoice, PlanSnapshot, Task,
-    TaskContinuation, TaskDecision, TaskEntry, TaskId, TaskInputDelivery, TaskInputId,
-    TaskInputIdentityError, TaskOutcome, TaskOutcomeState, TaskPermit, TaskRevision, TaskTurn,
-    TaskTurnId, TaskWork, WorkflowSnapshot,
+    TaskContinuation, TaskEntry, TaskId, TaskInputDelivery, TaskInputId, TaskInputIdentityError,
+    TaskOutcome, TaskOutcomeState, TaskPermit, TaskRevision, TaskTurn, TaskTurnId, TaskWork,
+    WorkflowSnapshot,
 };
-pub(crate) use active::{StaleTask, TaskContinuationNotice};
+pub(crate) use active::{StaleTask, SubmittedApproval, TaskContinuationNotice};
 pub(crate) use active::{TaskReceiptInput, TaskReceiptPermit, TaskSnapshot};
-pub(crate) use close::settle_automatic_exchange;
+pub(crate) use close::{ApprovedPlanClose, PreparedPhaseClose, task_outcome_apply};
 pub(crate) use controller::TaskChange;
 pub(crate) use controller::{
-    OwnerTaskCommit, SessionTaskController, latest_turn_completed_normally,
+    OwnerTaskCommit, SessionTaskController, latest_turn_completed_normally, turn_completed_normally,
 };
 pub(crate) use event::TaskEvent;
 pub(crate) use state::TaskNextAction;

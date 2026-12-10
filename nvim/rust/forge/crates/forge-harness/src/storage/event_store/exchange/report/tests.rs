@@ -88,6 +88,7 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
             "source",
             &history,
             i64::from(revision),
+            false,
         )?;
         let notices = notice::current_for_exchanges(&transaction, &[1])?;
         let [saved] = notices.as_slice() else {
@@ -103,6 +104,7 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
             "source",
             &history,
             i64::from(revision),
+            false,
         )?;
         assert_eq!(notice::current_for_exchanges(&transaction, &[1])?, notices);
     }

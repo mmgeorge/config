@@ -33,6 +33,7 @@ pub(in crate::storage) fn record(
     session: &str,
     history: &ImplementationReportHistory<'_>,
     now: i64,
+    closing: bool,
 ) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
@@ -72,7 +73,7 @@ pub(in crate::storage) fn record(
     let details = serde_json::to_string(reference)?;
     let notice_id = format!("{id}:{}", history.turn_id);
     let exchange_id = row_id(&exchange.id)?;
-    if exchange.is_finished() {
+    if exchange.is_finished() && !closing {
         let previous: Option<String> = connection.query_row(
             "SELECT detail_json FROM notice WHERE session_id = ?1 AND exchange_id = ?2 AND item_id = ?3",
             params![session, exchange_id, notice_id],

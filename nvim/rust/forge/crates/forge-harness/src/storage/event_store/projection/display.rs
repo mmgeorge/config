@@ -1399,8 +1399,16 @@ fn open_checklist_heading(
 ) -> Result<Option<String>> {
     let checklist = saved_checklist::read(connection, exchange_id, checklist_id)?
         .context("open exchange has no saved Checklist version")?;
-    let completed = checklist.items.iter().filter(|item| item.state == crate::provider::ChecklistStatus::Completed).count();
-    let superseded = checklist.items.iter().filter(|item| item.state == crate::provider::ChecklistStatus::Superseded).count();
+    let completed = checklist
+        .items
+        .iter()
+        .filter(|item| item.state == crate::provider::ChecklistStatus::Completed)
+        .count();
+    let superseded = checklist
+        .items
+        .iter()
+        .filter(|item| item.state == crate::provider::ChecklistStatus::Superseded)
+        .count();
     Ok(retained_checklist_label(
         checklist.items.len() - superseded,
         completed,

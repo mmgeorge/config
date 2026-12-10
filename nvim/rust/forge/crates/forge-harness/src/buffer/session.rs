@@ -1931,9 +1931,13 @@ impl SessionPresentation {
         status: &SessionPhase,
         status_thoughts: bool,
     ) -> Result<Option<TimelinePatch>> {
-        let committed = self
-            .timeline
-            .publish_parked_steering(scope, source, source_start, status, status_thoughts)?;
+        let committed = self.timeline.publish_parked_steering(
+            scope,
+            source,
+            source_start,
+            status,
+            status_thoughts,
+        )?;
         if let Some(patch) = &committed {
             self.project_patch(patch);
         }
@@ -9961,10 +9965,8 @@ mod tests {
             assert!(replay.operation.is_empty());
             patch
         } else {
-            presentation.update_resident_tool_output(
-                call,
-                &TextUpdate::Replace("ν replacement\n".into()),
-            )?
+            presentation
+                .update_resident_tool_output(call, &TextUpdate::Replace("ν replacement\n".into()))?
         }
         .context("replacement timeline patch")?;
         assert!(matches!(

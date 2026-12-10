@@ -569,7 +569,6 @@ pub(crate) struct HostEffectOutput {
     pub(crate) awaiting_input: bool,
     pub(crate) publication_drained: bool,
     pub(crate) plan_document: Option<(String, u64, String)>,
-    pub(crate) continuing: Option<bool>,
     pub(crate) plan_record: Option<crate::plan::PlanRecord>,
 }
 
@@ -632,7 +631,6 @@ impl HostEffectGuard {
                 awaiting_input: false,
                 publication_drained: true,
                 plan_document: None,
-                continuing: None,
                 plan_record,
             }))),
         );
@@ -5117,7 +5115,6 @@ mod tests {
             awaiting_input: false,
             publication_drained: false,
             plan_document: None,
-            continuing: Some(false),
             plan_record: None,
         };
         cell.reconcile_terminal_effect(id, Some(output.clone()))?;

@@ -307,7 +307,10 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
         Ok((text, end as u64, end < bytes.len()))
     };
     let page = match case_output {
-        Some(case) => case.output.as_deref().map(|output| read_page(output.as_bytes())),
+        Some(case) => case
+            .output
+            .as_deref()
+            .map(|output| read_page(output.as_bytes())),
         None => command.live_output.read(request.stream, read_page),
     };
     let unavailable = page.is_none();
@@ -342,15 +345,18 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
         && text.is_empty()
         && !more
         && (command.started_at_ms.is_some() || command.reused_from.is_some());
-    let note = if unavailable && !command.live_output.available() && (command.started_at_ms.is_some() || command.reused_from.is_some()) {
+    let note = if unavailable
+        && !command.live_output.available()
+        && (command.started_at_ms.is_some() || command.reused_from.is_some())
+    {
         Some("Raw output is available only from the live run.".to_owned())
     } else {
         silent.then(|| {
-        super::model::printed_nothing(match request.stream {
-            OutputStream::Stdout => "standard output",
-            OutputStream::Stderr => "standard error",
-            OutputStream::Combined => "standard output or standard error",
-        })
+            super::model::printed_nothing(match request.stream {
+                OutputStream::Stdout => "standard output",
+                OutputStream::Stderr => "standard error",
+                OutputStream::Combined => "standard output or standard error",
+            })
         })
     };
     let mut page = json!({

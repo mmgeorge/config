@@ -443,8 +443,10 @@ impl Turn {
                 kind: message.kind(),
                 classification: message.classification(),
                 bytes,
-                body: (matches!(result.outcome(), forge_provider_api::turn::TurnOutcome::Completed { .. })
-                    && message.kind() != MessageKind::User)
+                body: (matches!(
+                    result.outcome(),
+                    forge_provider_api::turn::TurnOutcome::Completed { .. }
+                ) && message.kind() != MessageKind::User)
                     .then(|| message.text().to_owned()),
                 append_sequence: message.append_sequence,
                 settled_role,

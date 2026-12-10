@@ -1242,7 +1242,10 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         drop(controller.broker.lock().await);
         let snapshot = controller.coordinator.submissions.snapshot()?;
         assert!(snapshot.messages.iter().all(|message| {
-            !matches!(message.text.as_str(), "before interrupt" | "during interrupt")
+            !matches!(
+                message.text.as_str(),
+                "before interrupt" | "during interrupt"
+            )
         }));
         assert!(
             controller

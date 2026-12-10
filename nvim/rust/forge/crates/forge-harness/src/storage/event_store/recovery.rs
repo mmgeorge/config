@@ -575,7 +575,14 @@ mod tests {
         )?;
         assert_eq!(kept, Some((103, original)));
         for (session_id, exchange_id, turn_id, observed, finished, cause) in [
-            ("session", "1", "2", Some(12), 117, InterruptionCause::OwnerLost),
+            (
+                "session",
+                "1",
+                "2",
+                Some(12),
+                117,
+                InterruptionCause::OwnerLost,
+            ),
             ("child", "2", "3", None, 104, InterruptionCause::Stopped),
         ] {
             let terminal = turn::record::retained_finish(
@@ -634,7 +641,10 @@ mod tests {
                 ))
             },
         )?;
-        assert_eq!(original_row, (ExchangeState::Failed, 117, baseline_id, None, 17));
+        assert_eq!(
+            original_row,
+            (ExchangeState::Failed, 117, baseline_id, None, 17)
+        );
         assert_eq!(
             store
                 .connection()

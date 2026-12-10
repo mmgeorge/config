@@ -258,7 +258,10 @@ pub(in crate::storage) fn commit_resident_usage(
     connection: &Connection,
     exchange: &Exchange,
 ) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "resident usage requires a transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "resident usage requires a transaction"
+    );
     let mut reports = BTreeMap::new();
     for (position, address, report) in exchange.metrics.usage_records() {
         ensure!(

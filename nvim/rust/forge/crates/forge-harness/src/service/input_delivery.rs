@@ -219,7 +219,7 @@ impl SessionController {
             self.exchange_owner.input_ready(sink.clone()).await?;
         }
         if matches!(
-            self.recover_automatic_plan_acceptance(sink).await?,
+            self.recover_recorded_plan_acceptance(sink).await?,
             AutomaticAcceptanceRecovery::Applied
         ) {
             return Ok(InputProgress::Started);
@@ -318,8 +318,8 @@ impl SessionController {
         })
     }
 
-    /// Schedule an eligible immutable ExecutePlan intent; the owner revalidates approval and dispatch.
-    async fn recover_automatic_plan_acceptance(
+    /// Resume a reviewer's recorded decision. New automatic approvals are applied at exchange close.
+    async fn recover_recorded_plan_acceptance(
         &self,
         sink: &MessageSender,
     ) -> Result<AutomaticAcceptanceRecovery> {
@@ -342,7 +342,7 @@ impl SessionController {
                 && message.is_direct_prompt()
                 && message.delivery() == InputDelivery::Queued
                 && message.reservation().is_none()
-        }) && crate::task::command::SessionCommand::approved_revision(&task)?.is_some()
+        }) && crate::task::command::SessionCommand::recorded_acceptance(&task).is_some()
         {
             task.permit()
                 .validate(self.task_controller.current()?.as_ref())?;
@@ -350,8 +350,8 @@ impl SessionController {
                 .task_controller
                 .current()?
                 .context("planning task is missing")?;
-            let Some(mut command) =
-                crate::task::command::SessionCommand::approved_revision(&current)?
+            let Some(command) =
+                crate::task::command::SessionCommand::recorded_acceptance_command(&current)
             else {
                 return Ok(AutomaticAcceptanceRecovery::Unchanged);
             };
@@ -363,22 +363,13 @@ impl SessionController {
             if let Some(record) = self.exchange_owner.command_status(id).await? {
                 if record.completion().is_some()
                     && let Some(current) = self.task_controller.current()?
-                    && crate::task::command::SessionCommand::approved_revision(&current)?
+                    && crate::task::command::SessionCommand::recorded_acceptance_command(&current)
                         .is_some_and(|eligible| eligible.operation_id == command.operation_id)
                 {
                     self.report_stopped_plan_acceptance(&command.operation_id, sink)
                         .await;
                 }
                 return Ok(AutomaticAcceptanceRecovery::Unchanged);
-            }
-            if crate::task::command::SessionCommand::recorded_acceptance(&current).is_none()
-                && let crate::task::command::SessionAction::Execute { selection } =
-                    &mut command.action
-            {
-                let session = crate::storage::HistoryReader::current(&self.data_root)?
-                    .load_session(self.observer.session_id())?
-                    .context("session is missing")?;
-                selection.approval_mode = Some(session.approval_mode);
             }
             super::task_state::apply_command(
                 self,

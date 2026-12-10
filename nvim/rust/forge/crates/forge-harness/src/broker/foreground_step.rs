@@ -179,7 +179,6 @@ impl HarnessBroker {
                     | ForegroundSignal::PlanQuestionCompleted(_)
                     | ForegroundSignal::GoalProgressCompleted(_)
                     | ForegroundSignal::ExecutionProgressCompleted(_)
-                    | ForegroundSignal::TerminalWorkspaceCompleted(_)
                     | ForegroundSignal::PlanTerminalPublished(_)
                     | ForegroundSignal::ClarificationPublished(_)
                     | ForegroundSignal::CheckRepairPublished(_)
@@ -343,7 +342,13 @@ impl HarnessBroker {
                 recipient,
                 receipt,
                 result,
-            } => self.commit_foreground_agent_message(transaction, request, recipient, receipt, result),
+            } => self.commit_foreground_agent_message(
+                transaction,
+                request,
+                recipient,
+                receipt,
+                result,
+            ),
             ForegroundSignal::ExecutionControl(control) => {
                 Ok(self.prepare_foreground_control(transaction, control))
             }
@@ -578,7 +583,6 @@ impl HarnessBroker {
             | ForegroundSignal::FinalResponsePublished(_)
             | ForegroundSignal::FinalizeChecksRequested
             | ForegroundSignal::FinalizeCheckContinuationRequested
-            | ForegroundSignal::TerminalWorkspaceCompleted(_)
             | ForegroundSignal::FinalizeEffectsRequested
             | ForegroundSignal::PublicationDrained
             | ForegroundSignal::AutomaticCheckRefreshed(_)

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::{CheckOwner, CheckRunState, CheckState, ExchangeOwner, INVOCATION, FINDING};
+use super::{CheckOwner, CheckRunState, CheckState, ExchangeOwner, FINDING, INVOCATION};
 use crate::{
     checks::CheckRun,
     storage::{
@@ -421,16 +421,36 @@ pub(super) fn stored_run(
     objects: &ObjectStore,
     id: &str,
 ) -> Result<CheckRun> {
-    let references = reference_list(connection, ReferenceScope { owner_kind: "check", owner_id: id, role: INVOCATION })?;
+    let references = reference_list(
+        connection,
+        ReferenceScope {
+            owner_kind: "check",
+            owner_id: id,
+            role: INVOCATION,
+        },
+    )?;
     let [invocation] = references.as_slice() else {
         anyhow::bail!("check {id} requires one saved invocation");
     };
     let mut run: CheckRun = crate::codec::from_slice(&invocation.artifact.read(objects, None)?)?;
-    for finding in reference_list(connection, ReferenceScope { owner_kind: "check", owner_id: id, role: FINDING })? {
-        let command = run.commands.get_mut(usize::try_from(finding.ordinal)?)
+    for finding in reference_list(
+        connection,
+        ReferenceScope {
+            owner_kind: "check",
+            owner_id: id,
+            role: FINDING,
+        },
+    )? {
+        let command = run
+            .commands
+            .get_mut(usize::try_from(finding.ordinal)?)
             .context("check finding has no admitted command")?;
-        let evidence: crate::checks::CommandCheck = crate::codec::from_slice(&finding.artifact.read(objects, None)?)?;
-        ensure!(command.id == evidence.id && evidence.completed_at_ms.is_some(), "check finding has the wrong command identity");
+        let evidence: crate::checks::CommandCheck =
+            crate::codec::from_slice(&finding.artifact.read(objects, None)?)?;
+        ensure!(
+            command.id == evidence.id && evidence.completed_at_ms.is_some(),
+            "check finding has the wrong command identity"
+        );
         *command = evidence;
     }
     Ok(run)
@@ -552,7 +572,6 @@ mod tests {
 
     #[test]
     fn interrupted_collection_saves_a_display_result_without_delivery_authority() -> Result<()> {
-
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
         let objects = ObjectStore::open(directory.path())?;

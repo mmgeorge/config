@@ -26,10 +26,7 @@ pub(in crate::storage::event_store) struct QuestionText {
 
 impl QuestionText {
     /// Write immutable text under the unique stream address prepared by the owner.
-    pub(in crate::storage::event_store) fn write(
-        stream_id: String,
-        text: &str,
-    ) -> Result<Self> {
+    pub(in crate::storage::event_store) fn write(stream_id: String, text: &str) -> Result<Self> {
         Ok(Self {
             stream_id,
             byte_end: text.len(),
@@ -940,8 +937,7 @@ mod tests {
         wording.revision = 2;
         wording.question = "Which changed files?".into();
         revise(&transaction, "source", &primary, &wording)?;
-        let clarification =
-            QuestionText::write("clarification".into(), "Only touched files?")?;
+        let clarification = QuestionText::write("clarification".into(), "Only touched files?")?;
         discuss(
             &transaction,
             "source",
@@ -983,8 +979,7 @@ mod tests {
                 opening_exchange_id: None,
             },
         )?;
-        let other_answer =
-            QuestionText::write("opening:2:other".into(), "Focus on tests")?;
+        let other_answer = QuestionText::write("opening:2:other".into(), "Focus on tests")?;
         discuss(
             &transaction,
             "source",

@@ -4,8 +4,8 @@ use rusqlite::Connection;
 use crate::checkpoint::CheckpointRecord;
 use crate::exchange::Exchange;
 
-use super::{ForegroundCloseCheckpoint, SqliteStore};
 use super::event_store::checkpoint::{ClosingCapture, capture_final};
+use super::{ForegroundCloseCheckpoint, SqliteStore};
 
 impl SqliteStore {
     /// Write the closing checkpoint and exchange through the caller's transaction.

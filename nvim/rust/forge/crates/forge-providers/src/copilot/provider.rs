@@ -5195,6 +5195,83 @@ mod callback_tests {
             .unwrap();
         router.callbacks(scope).await.unwrap().generation
     }
+
+    /// Forward custom-tool identities for Harness to verify without treating hooks as host tools.
+    #[tokio::test]
+    async fn copilot_forwards_custom_tool_approval_to_harness() {
+        use forge_provider_api::permissions::PermissionTarget;
+
+        struct Policy;
+
+        #[async_trait]
+        impl ProviderPermissions for Policy {
+            async fn authorize(
+                &self,
+                _: &forge_provider_api::InvocationScope,
+                request: PermissionRequest,
+            ) -> PermissionResponse {
+                let target = match request.target_list.as_slice() {
+                    [PermissionTarget::HostTool { name }] => format!("host candidate: {name}"),
+                    [PermissionTarget::Tool { target }] => format!("ordinary tool: {target}"),
+                    targets => panic!("unexpected targets: {targets:?}"),
+                };
+                PermissionResponse::Deny {
+                    reason: Some(target),
+                }
+            }
+
+            async fn before_tool(
+                &self,
+                _: &forge_provider_api::InvocationScope,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+        }
+
+        let router = Arc::new(CallbackRouter::default());
+        let scope = forge_provider_api::InvocationScope::new(
+            forge_provider_api::testing::root_thread("host-approval"),
+            "turn",
+        );
+        install_with(&router, &scope, Arc::new(Policy)).await;
+        router.bind_native_call("call", &scope).await.unwrap();
+        let handler = super::super::permission::handler(router);
+
+        for (kind, name, expected) in [
+            (
+                "custom-tool",
+                "fixture_tool",
+                "host candidate: fixture_tool",
+            ),
+            (
+                "custom-tool",
+                "external_tool",
+                "host candidate: external_tool",
+            ),
+            ("hook", "fixture_tool", "ordinary tool: fixture_tool"),
+        ] {
+            let result = handler
+                .handle(
+                    github_copilot_sdk::SessionId::new("native"),
+                    github_copilot_sdk::RequestId::new("permission"),
+                    serde_json::from_value(
+                        json!({"kind": kind, "toolName": name, "toolCallId": "call"}),
+                    )
+                    .unwrap(),
+                )
+                .await;
+            let github_copilot_sdk::handler::PermissionResult::Decision { decision, .. } = result
+            else {
+                panic!("native callback omitted its decision");
+            };
+            assert_eq!(
+                serde_json::to_value(decision).unwrap(),
+                json!({
+                    "kind": "reject", "feedback": expected,
+                })
+            );
+        }
+    }
 }
 
 #[cfg(test)]

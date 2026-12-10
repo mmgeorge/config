@@ -3141,12 +3141,7 @@ async fn historical_read_rows_patch_only_the_original_turn_without_hydration() -
             &mut prior,
             Some((&mut address, "prior-prose")),
         )?;
-        complete_indexed_fixture_message(
-            &mut broker.store,
-            &mut prior,
-            &address,
-            "prior-prose",
-        )?;
+        complete_indexed_fixture_message(&mut broker.store, &mut prior, &address, "prior-prose")?;
         let tool = prior.observe_provider_evidence(
             &address.scope.clone().into(),
             &ProviderEvent::Item {
@@ -3367,11 +3362,15 @@ fn checklist_tool_output_stays_resident_until_settlement() -> Result<()> {
     runtime.checklist = checklist;
     broker.present_admitted_interaction(exchange.clone())?;
 
-    fn deny_history_observation(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
+    fn deny_history_observation(
+        context: rusqlite::hooks::AuthContext<'_>,
+    ) -> rusqlite::hooks::Authorization {
         use rusqlite::hooks::{AuthAction, Authorization};
 
         match context.action {
-            AuthAction::Select | AuthAction::Insert { .. } | AuthAction::Update { .. }
+            AuthAction::Select
+            | AuthAction::Insert { .. }
+            | AuthAction::Update { .. }
             | AuthAction::Delete { .. } => Authorization::Deny,
             _ => Authorization::Allow,
         }
@@ -3397,30 +3396,58 @@ fn checklist_tool_output_stays_resident_until_settlement() -> Result<()> {
         .tool_history_record(&call)
         .context("resident attributed tool")?;
     assert_eq!(tool.output, "replacement suffix");
-    let attribution = tool.checklist_item_id.clone().context("resident attribution")?;
+    let attribution = tool
+        .checklist_item_id
+        .clone()
+        .context("resident attribution")?;
     assert!(!runtime.retraction_eligibility.is_output_free());
-    assert_eq!(exchange.checklist.as_ref(), Some(runtime.checklist.snapshot()));
+    assert_eq!(
+        exchange.checklist.as_ref(),
+        Some(runtime.checklist.snapshot())
+    );
 
-    writer.connection()?.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>)?;
-    owner_fixture_connection(&broker).authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>)?;
+    writer.connection()?.authorizer(
+        None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+    )?;
+    owner_fixture_connection(&broker).authorizer(
+        None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+    )?;
     assert!(
-        broker.store.load_exchange(&exchange.id)?
-            .context("unsettled exchange")?.checklist.is_none()
+        broker
+            .store
+            .load_exchange(&exchange.id)?
+            .context("unsettled exchange")?
+            .checklist
+            .is_none()
     );
     let receipt = crate::provider::test_support::completed_turn(
         address.scope.clone(),
         forge_provider_api::TurnResult::new(
-            crate::turn::TurnOutcome::Interrupted, 81, None, vec![], vec![], None,
+            crate::turn::TurnOutcome::Interrupted,
+            81,
+            None,
+            vec![],
+            vec![],
+            None,
         )?,
     )?;
-    let terminal = exchange.prepare_terminal_turn(&address, &receipt, 81)?
+    let terminal = exchange
+        .prepare_terminal_turn(&address, &receipt, 81)?
         .context("resident terminal evidence")?;
     broker.store.save_terminal_turn(&exchange, &terminal, &[])?;
 
-    let reopened = broker.store.load_exchange(&exchange.id)?.context("settled checklist owner")?;
-    let (_, retained_tool, _) = reopened.tool_history_record(&call).context("settled tool")?;
+    let reopened = broker
+        .store
+        .load_exchange(&exchange.id)?
+        .context("settled checklist owner")?;
+    let (_, retained_tool, _) = reopened
+        .tool_history_record(&call)
+        .context("settled tool")?;
     assert!(retained_tool.output.is_empty());
-    assert_eq!(retained_tool.checklist_item_id.as_deref(), Some(attribution.as_str()));
+    assert_eq!(
+        retained_tool.checklist_item_id.as_deref(),
+        Some(attribution.as_str())
+    );
     assert_eq!(reopened.checklist, exchange.checklist);
     Ok(())
 }
@@ -3739,12 +3766,7 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
             &mut settled,
             Some((&mut address, "usage-prose")),
         )?;
-        complete_indexed_fixture_message(
-            &mut broker.store,
-            &mut settled,
-            &address,
-            "usage-prose",
-        )?;
+        complete_indexed_fixture_message(&mut broker.store, &mut settled, &address, "usage-prose")?;
         let clock = settled.clock;
         settled.pause_for_restart(3)?;
         broker.store.save_event_restart_pause(&settled, clock, 3)?;
@@ -4023,9 +4045,12 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
             }))?)?;
             snapshot = presentation.snapshot(&document)?;
         }
-        assert!(snapshot.block.iter().all(|block| {
-            block.text.rows().all(|row| !row.contains("START"))
-        }));
+        assert!(
+            snapshot
+                .block
+                .iter()
+                .all(|block| { block.text.rows().all(|row| !row.contains("START")) })
+        );
     }
     let completion = |outcome| {
         ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
@@ -4062,9 +4087,12 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
     {
         let mut presentation = broker.presentation.lock().unwrap();
         let snapshot = presentation.snapshot(&document)?;
-        assert!(snapshot.block.iter().all(|block| {
-            block.text.rows().all(|row| !row.contains('λ'))
-        }));
+        assert!(
+            snapshot
+                .block
+                .iter()
+                .all(|block| { block.text.rows().all(|row| !row.contains('λ')) })
+        );
         let tools = snapshot
             .block
             .iter()

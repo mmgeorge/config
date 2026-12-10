@@ -149,8 +149,15 @@ fn session_name_uses_only_saved_exchange_summaries() -> Result<()> {
         ExchangeState::Complete,
     )?;
     let turn_id = turn(&transaction, completed)?;
-    text(&transaction, completed, turn_id, "answer", "Final answer plus extra text", 3,
-         TextKind::EarlierAnswer)?;
+    text(
+        &transaction,
+        completed,
+        turn_id,
+        "answer",
+        "Final answer plus extra text",
+        3,
+        TextKind::EarlierAnswer,
+    )?;
     summary(
         &transaction,
         completed,

@@ -249,7 +249,10 @@ fn search_respects_workspace_read_boundary_and_explicit_denials() -> Result<()> 
 /// Show completed commentary while its turn still runs.
 #[test]
 fn running_exchange_reports_only_completed_commentary() -> Result<()> {
-    use crate::{provider::events::HarnessEvent, turn::test_support::{message, message_completed}};
+    use crate::{
+        provider::events::HarnessEvent,
+        turn::test_support::{message, message_completed},
+    };
     let fixture = Fixture::new()?;
     let mut store = SqliteStore::open(fixture.root.path())?;
     let mut running = exchange(&fixture.scope.session, "running", "Fix the build");
@@ -312,12 +315,8 @@ fn running_exchange_reports_only_completed_commentary() -> Result<()> {
     let HarnessEvent::Native { event, .. } = completion else {
         anyhow::bail!("fixture completion must be a native observation");
     };
-    let observed = running.observe_provider_evidence(
-        &address.scope.clone().into(),
-        &event,
-        4,
-        Vec::new(),
-    )?;
+    let observed =
+        running.observe_provider_evidence(&address.scope.clone().into(), &event, 4, Vec::new())?;
     assert!(store.save_addressed_message_lifecycle(&running, observed.message.as_ref())?);
     assert_eq!(
         commentary(&running.id)?,

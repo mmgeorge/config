@@ -266,7 +266,12 @@ impl SqliteStore {
         show_token_usage: bool,
     ) -> Result<Option<ProjectedEntry>> {
         self.indexed_transcript_expansion_with_checks(
-            session_id, exchange_id, width, expanded, show_token_usage, None,
+            session_id,
+            exchange_id,
+            width,
+            expanded,
+            show_token_usage,
+            None,
         )
     }
 

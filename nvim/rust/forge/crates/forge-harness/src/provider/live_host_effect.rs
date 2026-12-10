@@ -28,6 +28,8 @@ impl LiveHostEffect {
 /// in the commit step itself, so the acknowledgment carries no authority of its own.
 pub(crate) enum LiveHostCommit {
     Committed,
+    /// A validated plan revision was submitted and approved by the current task policy.
+    PlanApproved(u32),
     ResolutionTimedOut,
 }
 

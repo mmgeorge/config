@@ -606,15 +606,14 @@ impl NativeCommandRun {
                         } else {
                             self.selected.as_ref()
                         };
-                        let eligible = match selected
-                            .map(|selected| broker.owner_resume_selected(selected))
-                        {
-                            Some(Ok(eligible)) => eligible,
-                            Some(Err(error)) => {
-                                return self.replacement_failed(broker, services, error);
-                            }
-                            None => false,
-                        };
+                        let eligible =
+                            match selected.map(|selected| broker.owner_resume_selected(selected)) {
+                                Some(Ok(eligible)) => eligible,
+                                Some(Err(error)) => {
+                                    return self.replacement_failed(broker, services, error);
+                                }
+                                None => false,
+                            };
                         let Some(prompt) = prompt.filter(|_| eligible) else {
                             self.stage =
                                 NativeCommandStage::Ready(InvocationDisposition::COMMITTED);

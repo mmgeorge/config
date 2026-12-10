@@ -219,15 +219,14 @@ fn retain_exchange(
     pending: &mut PendingHistory,
     id: i64,
 ) -> Result<()> {
-    let (session, parent, prompt): (String, Option<i64>, Option<i64>) =
-        connection
-            .query_row(
-                "SELECT session_id, assigning_exchange_id, opening_prompt_id
+    let (session, parent, prompt): (String, Option<i64>, Option<i64>) = connection
+        .query_row(
+            "SELECT session_id, assigning_exchange_id, opening_prompt_id
              FROM exchange WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .with_context(|| format!("retained exchange {id} is missing"))?;
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .with_context(|| format!("retained exchange {id} is missing"))?;
     pending.sessions.push_back(session);
     pending.exchanges.extend(parent);
     pending.prompts.extend(prompt);

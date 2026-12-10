@@ -219,14 +219,10 @@ impl BrokerObserver {
         status: crate::session::state_machine::SessionPhase,
     ) -> Result<crate::session::state_machine::SessionPhase> {
         use crate::session::state_machine::{SessionPhase, WorkflowActivity};
-        // A revision whose acceptance is already decided reaches review only for the instant
-        // before execution starts: either the acceptance command waits for the revision's turn
-        // to settle, or the reviewer's recorded decision runs as soon as the owner can issue
-        // it. That instant is the hand-off to execution, not a review the user must act on.
+        // A reviewer's recorded execution decision is the hand-off to implementation.
         if matches!(status, SessionPhase::AwaitingPlanReview { .. })
             && let Some(task) = task
-            && (crate::task::command::SessionCommand::recorded_acceptance(task).is_some()
-                || self.admission.acceptance_pending(&task.id)?)
+            && crate::task::command::SessionCommand::recorded_acceptance(task).is_some()
         {
             return Ok(SessionPhase::Working {
                 duration_ms: 0,

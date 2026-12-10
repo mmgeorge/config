@@ -625,7 +625,6 @@ impl HarnessBroker {
                         document.version,
                         crate::plan::digest(&serde_json::to_vec(&document)?),
                     )),
-                    continuing: None,
                     plan_record: Some(plan.clone()),
                 };
 
@@ -741,6 +740,7 @@ impl HarnessBroker {
                 // The new revision replaces the reviewed document: the review a prompt delivered
                 // retires with it, and what no prompt delivered stays pending on this revision.
                 let delivery = self.plan_file.review_delivery(&before)?;
+                let has_undelivered_comment = review_comments.has_undelivered_comment(&delivery);
                 let unplaced = self.plan_file.carry_review_comments(
                     &self.session.id,
                     &plan.id,
@@ -827,11 +827,30 @@ impl HarnessBroker {
                         ..Default::default()
                     }
                 };
+                let approval = if task.auto_accept_plan
+                    && !has_undelivered_comment
+                    && plan.manual_changes.is_empty()
+                    && plan.unplaced_review_comments.is_empty()
+                    && document.design.is_some()
+                {
+                    Some(crate::task::SubmittedApproval {
+                        scope: scope.clone(),
+                        digest: plan
+                            .review_digest
+                            .clone()
+                            .context("submitted plan digest is missing")?,
+                    })
+                } else {
+                    None
+                };
                 self.task_controller.apply_with_plan_document(
                     &mut self.store,
                     permit,
                     self.plan_file.guard_working_document(&document),
-                    crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan.clone())),
+                    crate::task::TaskEvent::PlanSubmitted {
+                        artifact: Box::new(plan.clone()),
+                        approval,
+                    },
                     effects,
                     now_ms,
                 )?;
@@ -855,7 +874,6 @@ impl HarnessBroker {
                         document.version,
                         crate::plan::digest(&serde_json::to_vec(&document)?),
                     )),
-                    continuing: None,
                     plan_record: Some(plan.clone()),
                 })?;
                 *current = plan;

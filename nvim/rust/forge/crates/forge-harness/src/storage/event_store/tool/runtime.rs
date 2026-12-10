@@ -13,15 +13,11 @@ use crate::{
         tool_output::SettledToolUpdate,
         writer::{HistoryTransaction, WriteScope},
     },
-    turn::{
-        ToolAddress, ToolCall, ToolExecution, ToolInstant, ToolKind,
-        ToolOutputText,
-    },
+    turn::{ToolAddress, ToolCall, ToolExecution, ToolInstant, ToolKind, ToolOutputText},
 };
 
 use super::super::{
-    admission::row_id, exchange::ExchangeOwner,
-    pending_messages::PendingInbox, turn::TurnOwner,
+    admission::row_id, exchange::ExchangeOwner, pending_messages::PendingInbox, turn::TurnOwner,
 };
 use super::{ToolFinish, ToolOpening, ToolOwner, descriptor_shell};
 
@@ -249,8 +245,7 @@ impl SqliteStore {
                 );
                 return Ok(SettledToolUpdate::Ignored);
             };
-            if let Some((_, changes)) = super::changes::current(transaction, owner)?
-            {
+            if let Some((_, changes)) = super::changes::current(transaction, owner)? {
                 previous.tool.change = changes;
             }
             let exchange = ExchangeOwner {
@@ -285,7 +280,6 @@ impl SqliteStore {
             })
         })
     }
-
 }
 
 fn turn_owner<'call>(session_id: &'call str, call: &'call ToolAddress) -> Result<TurnOwner<'call>> {
@@ -331,7 +325,11 @@ fn retain_final_details(
     Ok(())
 }
 
-fn retain_input(connection: &Connection, owner: ToolOwner<'_>, input: &ToolOutputText) -> Result<()> {
+fn retain_input(
+    connection: &Connection,
+    owner: ToolOwner<'_>,
+    input: &ToolOutputText,
+) -> Result<()> {
     let address = owner.display_owner()?;
     let input = (!input.is_empty()).then_some(&**input);
     connection.execute(
@@ -556,10 +554,7 @@ fn persist_snapshot(
             duration,
         ],
     )?;
-    ensure!(
-        changed == 1,
-        "tool update has no matching committed owner"
-    );
+    ensure!(changed == 1, "tool update has no matching committed owner");
     if let Some(outcome) = &execution.outcome {
         owner.finish(
             connection,

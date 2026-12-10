@@ -48,10 +48,21 @@ pub(crate) struct LiveHostState {
         tokio::sync::oneshot::Sender<Result<crate::provider::LiveHostCommit, ProviderError>>,
     >,
     committed: bool,
+    approved_revision: Option<u32>,
     plan: Option<PlanRecord>,
     permit: Option<crate::task::TaskPermit>,
     entry: Option<crate::task::TaskInputId>,
     id: crate::provider::session_execution::HostEffectId,
+}
+
+impl LiveHostState {
+    /// Get the reply for the committed callback.
+    fn commit_result(&self) -> crate::provider::LiveHostCommit {
+        self.approved_revision.map_or(
+            crate::provider::LiveHostCommit::Committed,
+            crate::provider::LiveHostCommit::PlanApproved,
+        )
+    }
 }
 
 impl HarnessBroker {
@@ -120,6 +131,7 @@ impl HarnessBroker {
                 batch: request.batch,
                 reply: Some(request.reply),
                 committed: true,
+                approved_revision: None,
                 plan: None,
                 permit: None,
                 entry: None,
@@ -232,6 +244,7 @@ impl HarnessBroker {
                     batch: request.batch,
                     reply: Some(request.reply),
                     committed: false,
+                    approved_revision: None,
                     plan: Some(plan),
                     permit: Some(permit),
                     entry: transaction.dispatched_entry_id.clone(),
@@ -297,6 +310,14 @@ impl HarnessBroker {
             .current()?
             .context("live plan task disappeared")?;
         permit.validate_observation(Some(&task))?;
+        if let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
+            && task.submitted_approval.as_ref().is_some_and(|approval| {
+                approval.scope == live.scope
+                    && plan.artifact.review_digest.as_deref() == Some(approval.digest.as_str())
+            })
+        {
+            live.approved_revision = Some(plan.artifact.model_revision);
+        }
         transaction.dispatched_task_permit = Some(task.permit());
         // Adopt the committed revision before this step ends, so a later owner step that seals
         // this invocation, such as an acceptance of the revision just submitted, validates against
@@ -385,7 +406,7 @@ impl HarnessBroker {
             .expect("committed live mutation retains its reply");
         self.trace_live_host(&live, "replied", "committed");
         if let Some(reply) = live.reply.take() {
-            let _ = reply.send(Ok(crate::provider::LiveHostCommit::Committed));
+            let _ = reply.send(Ok(live.commit_result()));
         }
         Ok(ForegroundAction::Wait)
     }
@@ -408,7 +429,7 @@ impl HarnessBroker {
             Ok(_) => {
                 self.trace_live_host(&live, "replied", "committed");
                 if let Some(reply) = live.reply.take() {
-                    let _ = reply.send(Ok(crate::provider::LiveHostCommit::Committed));
+                    let _ = reply.send(Ok(live.commit_result()));
                 }
                 Ok(ForegroundAction::Wait)
             }
@@ -424,7 +445,7 @@ impl HarnessBroker {
                 );
                 if let Some(reply) = live.reply.take() {
                     let _ = reply.send(if live.committed {
-                        Ok(crate::provider::LiveHostCommit::Committed)
+                        Ok(live.commit_result())
                     } else {
                         Err(ProviderError::MutationUnconfirmed)
                     });
@@ -464,7 +485,7 @@ impl ForegroundTransaction {
                 "batch_revision":live.batch.revision,"stage":"replied",
                 "outcome":if live.committed { "committed_publication_pending" } else { "recovery_required" }}));
             let _ = reply.send(if live.committed {
-                Ok(crate::provider::LiveHostCommit::Committed)
+                Ok(live.commit_result())
             } else {
                 Err(ProviderError::MutationUnconfirmed)
             });

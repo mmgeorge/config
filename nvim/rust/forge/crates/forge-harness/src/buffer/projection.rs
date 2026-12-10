@@ -2073,11 +2073,7 @@ pub(super) fn project_with_options(
                 .collect();
             projection.agent_group(identity, &delegates, closed, stop_started_ms)?;
         }
-        ProjectionSource::RetainedCheckGroup {
-            identity,
-            runs,
-            ..
-        } => {
+        ProjectionSource::RetainedCheckGroup { identity, runs, .. } => {
             projection.check_group(identity, runs.iter())?;
         }
     }

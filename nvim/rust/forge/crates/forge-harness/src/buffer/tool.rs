@@ -177,10 +177,16 @@ impl ToolOutputView {
                 {
                     bytes = &bytes[..error.valid_up_to()];
                 }
-                (format, String::from_utf8_lossy(bytes).into_owned(), complete)
+                (
+                    format,
+                    String::from_utf8_lossy(bytes).into_owned(),
+                    complete,
+                )
             })
         }) else {
-            self.saved = crate::turn::ToolOutputText::from("Raw output is available only from the live run.");
+            self.saved = crate::turn::ToolOutputText::from(
+                "Raw output is available only from the live run.",
+            );
             self.parsed.take();
             return;
         };

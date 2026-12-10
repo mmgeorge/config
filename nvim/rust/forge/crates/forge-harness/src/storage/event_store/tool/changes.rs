@@ -97,7 +97,9 @@ pub(super) fn record(
     _occurred_at_ms: i64,
     changes: &ProviderChangeSet,
 ) -> Result<i64> {
-    let body = (!changes.is_empty()).then(|| serde_json::to_string(changes)).transpose()?;
+    let body = (!changes.is_empty())
+        .then(|| serde_json::to_string(changes))
+        .transpose()?;
     let summary = ProviderDiffBuilder::build_changes(changes)
         .as_deref()
         .map(EditsSummary::from_patch);

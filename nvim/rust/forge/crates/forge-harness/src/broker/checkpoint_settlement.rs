@@ -274,7 +274,7 @@ impl HarnessBroker {
         captured: FinalCheckpointResult,
     ) -> Result<FinalCheckpointCommit> {
         let outcome = captured.outcome;
-        self.commit_final_checkpoint_as(interaction, captured, outcome, None)
+        self.commit_final_checkpoint_as(interaction, captured, outcome, None, None)
     }
 
     /// Commit the capture with the outcome established by final owner settlement.
@@ -284,8 +284,9 @@ impl HarnessBroker {
         captured: FinalCheckpointResult,
         outcome: crate::exchange::ExchangeOutcome,
         task_events: &mut Vec<SessionEvent>,
+        phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<FinalCheckpointCommit> {
-        self.commit_final_checkpoint_as(interaction, captured, outcome, Some(task_events))
+        self.commit_final_checkpoint_as(interaction, captured, outcome, Some(task_events), phase)
     }
 
     fn commit_final_checkpoint_as(
@@ -294,6 +295,7 @@ impl HarnessBroker {
         captured: FinalCheckpointResult,
         outcome: crate::exchange::ExchangeOutcome,
         task_events: Option<&mut Vec<SessionEvent>>,
+        phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<FinalCheckpointCommit> {
         let Some(captured) = self.stage_final_checkpoint(interaction, captured)? else {
             return Ok(FinalCheckpointCommit::Stale);
@@ -315,19 +317,30 @@ impl HarnessBroker {
             finalization_error: None,
         };
         let now = self.clock.now_ms();
-        let task_close = task_events.is_some() && self.task_owns_exchange_progress(interaction)?;
+        let approval = if task_events.is_some() {
+            self.approval_prepare(interaction, outcome)?
+        } else {
+            None
+        };
+        let task_close = (task_events.is_some()
+            && (phase.is_some()
+                || approval.is_some()
+                || self.task_owns_exchange_progress(interaction)?))
+            || self.task_owns_question_gate(interaction)?;
         self.capture_settled_child_measurements(interaction)?;
         let mut decision = None;
         fields.swap_into(interaction);
         let committed = interaction.commit_finish(outcome, now, |settled, _| {
             if task_close {
-                decision = self.store.save_foreground_task_close(
+                decision = self.store.exchange_close_commit(
                     settled,
                     Some(crate::storage::ForegroundCloseCheckpoint {
                         checkpoint: &captured.checkpoint,
                         previous_before: fields.before.as_deref(),
                         previous_after: fields.after.as_deref(),
                     }),
+                    approval,
+                    phase,
                 )?;
                 Ok(())
             } else {
@@ -343,6 +356,7 @@ impl HarnessBroker {
             fields.swap_into(interaction);
         }
         committed?;
+        self.review_approval_release(&interaction.id);
         self.remember_following_usage(interaction);
         self.resident_workspace_baseline.take();
         if !task_close {
@@ -361,29 +375,39 @@ impl HarnessBroker {
             .is_some_and(|task| task.owns_exchange_progress(&exchange.id)))
     }
 
+    /// Check whether the closing exchange owns a required answer for the current task.
+    pub(super) fn task_owns_question_gate(&self, exchange: &Exchange) -> Result<bool> {
+        Ok(self
+            .task_controller
+            .current()?
+            .is_some_and(|task| task.owns_question_gate(&exchange.id)))
+    }
+
     /// Close the root exchange and commit its task decision without a closing checkpoint.
     pub(super) fn close_foreground_without_checkpoint(
         &mut self,
         exchange: &mut crate::exchange::ActiveExchange,
         outcome: crate::exchange::ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
+        phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<()> {
         self.require_settled_resident_descendants(exchange)?;
         self.capture_settled_child_measurements(exchange)?;
-        let task_close = self.task_owns_exchange_progress(exchange)?;
+        let approval = self.approval_prepare(exchange, outcome)?;
+        let task_close =
+            phase.is_some() || approval.is_some() || self.task_owns_exchange_progress(exchange)?;
         let mut decision = None;
-        exchange.commit_finish(
-            outcome,
-            self.clock.now_ms(),
-            |closed, _| {
-                if task_close {
-                    decision = self.store.save_foreground_task_close(closed, None)?;
-                    Ok(())
-                } else {
-                    self.store.save_event_exchange_close(closed)
-                }
-            },
-        )?;
+        exchange.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
+            if task_close {
+                decision = self
+                    .store
+                    .exchange_close_commit(closed, None, approval, phase)?;
+                Ok(())
+            } else {
+                self.store.save_event_exchange_close(closed)
+            }
+        })?;
+        self.review_approval_release(&exchange.id);
         self.resident_workspace_baseline.take();
         self.remember_following_usage(exchange);
         self.publish_task_close(decision, events)

@@ -1468,7 +1468,9 @@ impl CheckSupervisor {
                     command.state = run.state;
                     command.completed_at_ms = Some(now_ms());
                     command.error = Some(format!("{error:#}"));
-                } else if command.state == CheckState::Pending && run.state != CheckState::Interrupted {
+                } else if command.state == CheckState::Pending
+                    && run.state != CheckState::Interrupted
+                {
                     command.state = CheckState::Skipped;
                     command.error = Some(format!("Not started: {error:#}"));
                 }
@@ -1583,7 +1585,8 @@ impl CheckSupervisor {
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
         let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
         writer.exclusive(|store| {
-            let pending = store.save_live_check_finding(ordinal, run, !cancellation.is_retired())?;
+            let pending =
+                store.save_live_check_finding(ordinal, run, !cancellation.is_retired())?;
             if let Some(message) = pending {
                 writer.publish_pending(message);
             }
@@ -2172,10 +2175,14 @@ impl CheckSupervisor {
         let (progress_sink, mut progress) = tokio::sync::watch::channel(None);
         let (setup_sink, mut setup) = tokio::sync::watch::channel(None);
         let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
-        let processes =
-            AdapterProcesses::new(command.category, stopped, deadline.instant(), scratch.path().to_owned())
-                .bind_output(run.commands[index].live_output.clone())
-                .owner_bind(Some(target.process_owner.clone()));
+        let processes = AdapterProcesses::new(
+            command.category,
+            stopped,
+            deadline.instant(),
+            scratch.path().to_owned(),
+        )
+        .bind_output(run.commands[index].live_output.clone())
+        .owner_bind(Some(target.process_owner.clone()));
         let workspace = dunce::canonicalize(&self.workspace)?;
         let context = ExecutionContext {
             adapter: AdapterContext {

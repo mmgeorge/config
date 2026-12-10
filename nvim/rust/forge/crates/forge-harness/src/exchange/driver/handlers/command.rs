@@ -374,66 +374,6 @@ impl ExchangeDriver {
                             }));
                         *command = Some(ActiveCommand::Task(run));
                     }
-                    Ok(TaskCommandProgress::AwaitingPlanning) => {
-                        let sealed = {
-                            let broker = broker.lock().await;
-                            match foreground.as_ref() {
-                                Some(runtime) => broker
-                                    .seal_plan_acceptance(&runtime.transaction, |owner| {
-                                        run.record_plan_acceptance(owner, services)
-                                    }),
-                                None => Err(anyhow::anyhow!(
-                                    "planning invocation disappeared before acceptance"
-                                )),
-                            }
-                        };
-                        match sealed {
-                            Ok((exchange, turn)) if self.pending_plan_acceptance.is_none() => {
-                                self.pending_plan_acceptance = Some(PendingPlanAcceptance {
-                                    run,
-                                    planning: PlanningSettlement::Sealed { exchange, turn },
-                                });
-                                publish_task_state(env, &id, step).await;
-                                trace.record(session_id, "plan.acceptance_pending", serde_json::json!({"command_id":id.as_str(),"update_step":step}));
-                            }
-                            Err(error) if crate::exchange::failure::storage_failure(&error) => {
-                                trace.record(session_id, "plan.acceptance_uncommitted", serde_json::json!({"command_id":id.as_str(),"reason":error.to_string(),"update_step":step}));
-                                self.commands.uncommitted(
-                                    run.command,
-                                    CommandJournalError::DomainCommit,
-                                    trace,
-                                    session_id,
-                                    step,
-                                );
-                            }
-                            // The planning invocation has not settled, and its authority cannot
-                            // seal it: the task changed under it, for example by its own
-                            // submission before it adopted the new revision, by `/plan accept on`,
-                            // or by the acceptance questions. The acceptance waits for the
-                            // invocation to settle and is then prepared again, so it is never
-                            // recorded as a finished failure that automatic recovery would only
-                            // find again.
-                            Err(error) if self.pending_plan_acceptance.is_none() => {
-                                trace.record(session_id, "plan.acceptance_deferred", serde_json::json!({"command_id":id.as_str(),"reason":error.to_string(),"update_step":step}));
-                                self.pending_plan_acceptance = Some(PendingPlanAcceptance {
-                                    run,
-                                    planning: PlanningSettlement::Unsealed,
-                                });
-                            }
-                            result => {
-                                trace.record(session_id, "plan.acceptance_rejected", serde_json::json!({"command_id":id.as_str(),"reason":result.err().map(|error| error.to_string()),"update_step":step}));
-                                self.commands.finish(
-                                    run.command,
-                                    Err(CommandFailure::Task(
-                                        crate::exchange::command::TaskCommandFailure::Changed,
-                                    )),
-                                    trace,
-                                    session_id,
-                                    step,
-                                );
-                            }
-                        }
-                    }
                     Ok(TaskCommandProgress::Waiting { events, input }) => {
                         publish_control(events, input.as_ref(), env.context(step), &id);
                         *command = Some(ActiveCommand::Task(run));
@@ -617,8 +557,7 @@ impl ExchangeDriver {
                         && self.commands.pending_stop().is_some()
                     {
                         *command = Some(ActiveCommand::NativeCommand(run));
-                        self.command_start(env, state, step, *closed, true, foreground_status)
-                            .await;
+                        self.command_start(env, state, step, *closed, true).await;
                         return WakeEnd::RestartStep;
                     }
                 }

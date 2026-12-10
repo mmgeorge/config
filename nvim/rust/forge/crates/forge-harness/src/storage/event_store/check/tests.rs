@@ -81,22 +81,34 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
     finding.commands[0].state = CheckState::Failed;
     finding.commands[0].completed_at_ms = Some(40);
     finding.commands[0].exit_code = Some(1);
-    store.connection.authorizer(Some(|context: AuthContext<'_>| {
-        if matches!(context.action, AuthAction::Select | AuthAction::Insert { table_name: "pending_messages" }) {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
-    }))?;
+    store
+        .connection
+        .authorizer(Some(|context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Select
+                    | AuthAction::Insert {
+                        table_name: "pending_messages"
+                    }
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))?;
     assert!(store.save_live_check_finding(0, &finding, true).is_err());
-    store.connection.authorizer(Some(|context: AuthContext<'_>| {
-        if matches!(context.action, AuthAction::Select) {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
-    }))?;
-    let early = store.save_live_check_finding(0, &finding, true)?.context("missing early failure")?;
+    store
+        .connection
+        .authorizer(Some(|context: AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Select) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))?;
+    let early = store
+        .save_live_check_finding(0, &finding, true)?
+        .context("missing early failure")?;
     assert_eq!(early.id, format!("check-result:{}:failure:0", run.id));
     finding.completed_at_ms = Some(50);
     let pending = store.finish_live_check(&finding, true)?;
@@ -251,12 +263,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     }));
     let folds = [FoldId(group)].into_iter().collect();
     let expanded = store
-        .indexed_transcript_expansion(
-            &exchange.session_id,
-            &exchange.id,
-            &width,
-            &folds,
-        )?
+        .indexed_transcript_expansion(&exchange.session_id, &exchange.id, &width, &folds)?
         .context("missing expanded check summary")?;
     assert!(expanded.entry.block.iter().any(|block| {
         block
@@ -265,19 +272,36 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .any(|row| row.contains("fixture check command"))
     }));
     let read_log = |entry: &crate::buffer::projection::ProjectedEntry| -> Result<Vec<String>> {
-        let mut log = entry.tool.values().next().context("saved check log row missing")?
+        let mut log = entry
+            .tool
+            .values()
+            .next()
+            .context("saved check log row missing")?
             .complete_snapshot();
         log.expand();
-        Ok(log.next_batch(10, 100)?.context("check log contains no rows")?.row)
+        Ok(log
+            .next_batch(10, 100)?
+            .context("check log contains no rows")?
+            .row)
     };
-    assert_eq!(read_log(&expanded)?, ["Raw output is available only from the live run."]);
+    assert_eq!(
+        read_log(&expanded)?,
+        ["Raw output is available only from the live run."]
+    );
 
     let run = std::sync::Arc::new(run);
     let live = crate::checks::ResidentCheckRuns::default();
     live.remember(&run);
-    let expanded = store.indexed_transcript_expansion_with_checks(
-        &exchange.session_id, &exchange.id, &width, &folds, true, Some(&live),
-    )?.context("missing expanded resident check summary")?;
+    let expanded = store
+        .indexed_transcript_expansion_with_checks(
+            &exchange.session_id,
+            &exchange.id,
+            &width,
+            &folds,
+            true,
+            Some(&live),
+        )?
+        .context("missing expanded resident check summary")?;
     assert_eq!(read_log(&expanded)?, ["fixture check output"]);
     let history = store
         .event_check_history(&exchange.session_id)?
@@ -346,7 +370,12 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
     assert_eq!(retained[0].state, CheckState::Failed);
     assert_eq!(retained[0].commands[0].exit_code, Some(1));
     assert_eq!(retained[0].commands[0].output_bytes, 12);
-    assert!(retained[0].commands[0].live_output.display(|_, _| ()).is_none());
+    assert!(
+        retained[0].commands[0]
+            .live_output
+            .display(|_, _| ())
+            .is_none()
+    );
     Ok(())
 }
 

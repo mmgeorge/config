@@ -16,8 +16,7 @@ mod delegation;
 mod execution;
 mod file_paths;
 pub(super) use execution::{
-    commit_message, commit_native_start, commit_resident_retained_terminal,
-    commit_terminal,
+    commit_message, commit_native_start, commit_resident_retained_terminal, commit_terminal,
 };
 mod exchange;
 mod exchange_summary;

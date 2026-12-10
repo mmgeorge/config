@@ -468,7 +468,6 @@ impl Message {
         self.text.clear();
         self.text.push_str(text);
     }
-
 }
 
 /// Preserve first-seen native item positions within one host turn.

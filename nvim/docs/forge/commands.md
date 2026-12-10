@@ -678,6 +678,8 @@ Saved denies, protected targets, malformed shell commands, and write-off remain
 authoritative in every approval mode. An out-of-scope file request can receive an
 explicit grant under `ask`, an automatic rejection under `deny`, or a once-only
 approval under `allow`. Automatic approval never saves a rule or directory grant.
+Built-in Harness tools do not require opt-in, even under `/deny`. Saved tool
+rules and the tool's own access and task checks still apply.
 
 Rejecting a Copilot tool request sends the model an explicit reason and states
 that the operation was not executed. The model can continue with permitted work
@@ -1985,7 +1987,9 @@ Every new Plan task starts with automatic acceptance off.
 Forge gives automated plan resolution one minute. If it expires, the agent receives a Harness bug diagnostic asking it to stop and report the error. Your draft stays available. Time spent reviewing a submitted revision is outside this limit.
 Use `/plan accept on` or `/plan accept off` at any time during a Plan or Implement task
 to change automatic acceptance without interrupting the agent. The winbar appends `pa`
-while it is on. Turning it on while a plan awaits review accepts that revision using
+while it is on. Turning it on leaves any revision already awaiting review unchanged.
+Use the review's explicit acceptance action for that revision. A later eligible submission
+records approval for its own revision. At normal exchange close, implementation uses
 the session's current tool approval mode. Automatic acceptance skips the tool approval
 mode picker. Turning it off restores manual review for future submissions.
 Successful full submissions check this task setting; drafts and

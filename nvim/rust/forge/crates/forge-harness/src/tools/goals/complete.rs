@@ -9,7 +9,7 @@ pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
         description: "Complete an active Goal task only when its objective and all required work are satisfied. Not for \
-                Execute tasks, which use plan_complete. This records a request; Harness evaluates it after this turn ends.",
+                Implement tasks, which use plan_complete. This records a request for Harness to resolve when the exchange closes.",
         input_schema: strict_object_input_schema(vec![("summary", string_schema())], &["summary"]),
     }
 }
@@ -29,7 +29,7 @@ pub(super) async fn execute(
     runtime.terminal = true;
     Ok(crate::tools::ControlToolResult {
         invocation: Some(invocation),
-        message: "Goal transition requested. Finish this turn; Harness will evaluate the request after it ends.".into(),
+        message: "Completion requested. Finish this turn so Harness can resolve the request at exchange close.".into(),
     })
 }
 

@@ -469,10 +469,18 @@ impl SlowCollectionFixture {
     async fn stop_echoed_prompt(&self) -> Result<String> {
         // Turn accounting follows the completed user echo through the same invocation.
         let exchange_id = loop {
-            let echoed = self.controller.presentation.lock().unwrap().unfinished_exchange()
-                .filter(|exchange| exchange.turn.iter().any(|turn| {
-                    turn.usage().is_some_and(|usage| usage.input == Some(ECHO_INPUT_TOKENS))
-                }))
+            let echoed = self
+                .controller
+                .presentation
+                .lock()
+                .unwrap()
+                .unfinished_exchange()
+                .filter(|exchange| {
+                    exchange.turn.iter().any(|turn| {
+                        turn.usage()
+                            .is_some_and(|usage| usage.input == Some(ECHO_INPUT_TOKENS))
+                    })
+                })
                 .map(|exchange| exchange.id.clone());
             if let Some(exchange_id) = echoed {
                 break exchange_id;
@@ -745,7 +753,9 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(3),
         super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1),
-    ).await.context("the first exchange did not settle")??;
+    )
+    .await
+    .context("the first exchange did not settle")??;
     let control = fixture.control()?;
     let boundary = if activity == OpeningActivity::HeldWithSteer {
         let held = control
@@ -815,7 +825,9 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(3),
         control.dispatch(&fixture.session, MockResponseCommand::Wait { id: boundary }),
-    ).await.context("the provider did not reach the opening barrier")??;
+    )
+    .await
+    .context("the provider did not reach the opening barrier")??;
     if activity == OpeningActivity::HeldWithSteer {
         tokio::time::timeout(Duration::from_secs(2), async {
             while !fixture.controller.parent_input.is_active() {
@@ -874,13 +886,16 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
                     if let Some(exchange) = presentation.unfinished_exchange()
                         && exchange.input_message_id.as_deref() == Some("stopped-opening")
                         && (activity == OpeningActivity::HeldWithSteer
-                            || exchange.turn.iter().flat_map(|turn| turn.messages()).any(|message| {
-                                message.kind() == if reasoning_only {
-                                    crate::turn::MessageKind::ReasoningSummary
-                                } else {
-                                    crate::turn::MessageKind::Assistant
-                                }
-                            }))
+                            || exchange.turn.iter().flat_map(|turn| turn.messages()).any(
+                                |message| {
+                                    message.kind()
+                                        == if reasoning_only {
+                                            crate::turn::MessageKind::ReasoningSummary
+                                        } else {
+                                            crate::turn::MessageKind::Assistant
+                                        }
+                                },
+                            ))
                     {
                         return Ok::<_, anyhow::Error>(exchange.id.clone());
                     }
@@ -2934,7 +2949,10 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
             Ok(saved.displays_node(node))
         };
         ensure!(
-            saved.turn.iter().flat_map(|turn| turn.messages())
+            saved
+                .turn
+                .iter()
+                .flat_map(|turn| turn.messages())
                 .all(|message| !message.text().contains("stops mid-wo")),
             "the stopped exchange saved its interrupted reply"
         );

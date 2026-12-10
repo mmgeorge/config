@@ -31,7 +31,13 @@ pub struct TurnInput {
     /// Current open questions captured when this message is submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open_questions: Option<PendingQuestions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_completion_refusal: Option<Box<PlanCompletionRefusal>>,
 }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+struct PlanCompletionRefusal(String);
 
 /// Why one turn happens.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -483,6 +489,7 @@ impl TurnInput {
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
             open_questions: None,
+            plan_completion_refusal: None,
         }
     }
 
@@ -501,6 +508,7 @@ impl TurnInput {
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
             open_questions: None,
+            plan_completion_refusal: None,
         })
     }
 
@@ -538,6 +546,11 @@ impl TurnInput {
     /// Get the side conditions this turn carries.
     pub fn notices(&self) -> &[Notice] {
         &self.notices
+    }
+
+    /// Explain why the previous exchange did not complete the accepted plan.
+    pub fn plan_completion_refusal_record(&mut self, reason: String) {
+        self.plan_completion_refusal = Some(Box::new(PlanCompletionRefusal(reason)));
     }
 
     /// Carry the review comments and edits still pending on the plan under review.
@@ -754,6 +767,11 @@ impl TurnInput {
         }
         for notice in &self.notices {
             parts.push(instructions::for_notice(notice));
+        }
+        if let Some(PlanCompletionRefusal(reason)) = self.plan_completion_refusal.as_deref() {
+            parts.push(format!(
+                "Harness refused the previous plan_complete request. Address the reason below before requesting completion again:\n{reason}"
+            ));
         }
         if !self.restarted_steering.is_empty() {
             parts.push("Apply the user's steering messages in order to the interrupted request. They may already have reached the previous turn; do not repeat completed actions.".into());

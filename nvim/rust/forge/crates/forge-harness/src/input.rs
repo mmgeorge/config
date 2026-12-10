@@ -888,7 +888,10 @@ impl SessionInputQueue {
     }
 
     /// Discard queued follow-ups and steers without interrupting a provider.
-    pub(crate) fn discard_idle_stop_inputs(&self, operation_id: &str) -> Result<Option<InputUpdate>> {
+    pub(crate) fn discard_idle_stop_inputs(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<InputUpdate>> {
         let mut state = self
             .state
             .lock()

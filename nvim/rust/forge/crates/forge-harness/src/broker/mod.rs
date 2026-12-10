@@ -737,7 +737,6 @@ pub(crate) enum ForegroundSignal {
     AdmissionRequested,
     AdmissionPrepared,
     FinalizeEffectsRequested,
-    TerminalWorkspaceCompleted(Result<Box<crate::checks::CheckReservation>>),
     PublicationDrained,
     QuestionCatalog(Result<Vec<crate::provider::ProviderModel>>),
     ProviderPrepared(Result<Arc<crate::provider::session_execution::SessionExecution>>),
@@ -873,7 +872,6 @@ impl ForegroundSignal {
             Self::AdmissionRequested => "AdmissionRequested",
             Self::AdmissionPrepared => "AdmissionPrepared",
             Self::FinalizeEffectsRequested => "FinalizeEffectsRequested",
-            Self::TerminalWorkspaceCompleted(..) => "TerminalWorkspaceCompleted",
             Self::PublicationDrained => "PublicationDrained",
             Self::QuestionCatalog(..) => "QuestionCatalog",
             Self::ProviderPrepared(..) => "ProviderPrepared",
@@ -1051,7 +1049,6 @@ pub(crate) enum ForegroundEffectDisposition {
 /// Own provider work that can run without retaining a broker guard.
 pub(crate) enum ForegroundJob {
     AdmissionWorkspace(foreground_workspace::AdmissionWorkspaceJob),
-    TerminalWorkspace(Box<execution::PlanCompletionWorkspace>),
     ProviderPrepare(foreground_dispatch::ProviderPrepareJob),
     QuestionCatalog(Box<foreground_dispatch::QuestionModelCatalogJob>),
     Publication(PendingProviderDelivery),
@@ -1171,7 +1168,6 @@ impl ForegroundJob {
     pub(crate) fn diagnostic_name(&self) -> &'static str {
         match self {
             Self::AdmissionWorkspace(..) => "AdmissionWorkspace",
-            Self::TerminalWorkspace(..) => "TerminalWorkspace",
             Self::ProviderPrepare(..) => "ProviderPrepare",
             Self::QuestionCatalog(..) => "QuestionCatalog",
             Self::Publication(..) => "Publication",
@@ -1242,8 +1238,7 @@ impl ForegroundJob {
             | Self::ExecutionProgress(_)
             | Self::PlanSubmission(_)
             | Self::PlanQuestion(_)
-            | Self::PlanMutation(_)
-            | Self::TerminalWorkspace(_) => ForegroundEffectDisposition::Settlement,
+            | Self::PlanMutation(_) => ForegroundEffectDisposition::Settlement,
             Self::AdmissionWorkspace(_)
             | Self::ProviderPrepare(_)
             | Self::QuestionCatalog(_)
@@ -1326,9 +1321,6 @@ impl ForegroundJob {
                     receipts.acknowledge().map(|()| events),
                 ))
             }
-            Self::TerminalWorkspace(job) => Ok(ForegroundSignal::TerminalWorkspaceCompleted(
-                job.run().await.map(Box::new),
-            )),
             Self::AdmissionWorkspace(job) => Ok(ForegroundSignal::AdmissionWorkspaceCompleted(
                 Box::new(job.run().await),
             )),
@@ -2619,6 +2611,7 @@ pub struct HarnessBroker {
     resident_task_checkpoint: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     /// Keep the acknowledged Stop until its child work and workspace boundary settle.
     stopped_exchange: Option<Box<Exchange>>,
+    recorded_plan_approval: Option<Box<acceptance::RecordedPlanApproval>>,
     /// Cumulative usage inherited by the next root exchange, keyed by its predecessor.
     following_usage: Option<(String, Vec<crate::exchange::ThreadUsageBaseline>)>,
     cold_check_setup: Option<(crate::checks::CheckSetupState, i64)>,
@@ -3219,6 +3212,7 @@ impl HarnessBroker {
             resident_workspace_baseline: None,
             resident_task_checkpoint,
             stopped_exchange: None,
+            recorded_plan_approval: None,
             following_usage,
             cold_check_setup,
             host_settlement: Default::default(),
@@ -4090,40 +4084,6 @@ impl HarnessBroker {
 
     fn current_execution(&self) -> Result<Option<PlanExecutionRecord>> {
         Ok(self.capture_execution()?.map(|capture| capture.record))
-    }
-
-    fn reserve_execution_continuation(&mut self, completed: crate::task::TaskTurnId) -> Result<()> {
-        let Some(task) = self.task_controller.current()? else {
-            return Ok(());
-        };
-        let crate::task::WorkflowSnapshot::Implement { .. } = &task.workflow else {
-            return Ok(());
-        };
-        if matches!(
-            task.next_action(),
-            crate::task::TaskNextAction::Wait | crate::task::TaskNextAction::Finished
-        ) {
-            return Ok(());
-        }
-        let now_ms = self.clock.now_ms();
-        {
-            let goal = self.active_goal()?;
-            let prompt = self
-                .plan_goal_prompt(&goal, PlanExecutionPromptKind::Continue)?
-                .context("execution continuation has no accepted plan")?;
-            self.task_controller.reserve_continuation(
-                &mut self.store,
-                &task.permit(),
-                completed,
-                prompt,
-                crate::task::TaskContinuationNotice {
-                    reason: "The accepted plan requires another execution phase".into(),
-                    display: None,
-                },
-                now_ms,
-            )?;
-        }
-        Ok(())
     }
 
     fn current_task_is_plan(&self) -> Result<bool> {
@@ -7002,48 +6962,13 @@ impl HarnessBroker {
         admission: Option<ExchangeAdmission>,
     ) -> Result<(Value, Vec<SessionEvent>)> {
         let text = input.text();
-        let setup_task = self.task_controller.current()?.filter(|task| {
-            matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
-                if plan.artifact.state == PlanState::ConfiguringChecks)
-        });
-        let setup_digest = setup_task
-            .as_ref()
-            .and_then(|_| {
-                crate::checks::ConfigSnapshot::load(Path::new(&self.session.workspace)).ok()
-            })
-            .map(|snapshot| snapshot.digest);
         let result = self
             .run_interaction_input(text, mode, admission, input)
             .await?;
         if mode == PromptMode::Chat && !self.question_discussion {
             self.advance_configured_plan_now(None)?;
-            if let Some(original) = setup_task
-                && let Some(current) = self.task_controller.current()?
-                && original
-                    .permit()
-                    .validate_observation(Some(&current))
-                    .is_ok()
-                && current.kind() == crate::task::TaskKind::Plan
-            {
-                let after = crate::checks::ConfigSnapshot::load(Path::new(&self.session.workspace))
-                    .ok()
-                    .map(|snapshot| snapshot.digest);
-                let exchange = self
-                    .store
-                    .latest_exchange(&self.session.id)?
-                    .context("check setup source disappeared")?;
-                self.task_controller.observe_plan_response(
-                    &mut self.store,
-                    &current.permit(),
-                    &exchange,
-                    after != setup_digest,
-                    self.clock.now_ms(),
-                )?;
-            }
-            Ok(result)
-        } else {
-            Ok(result)
         }
+        Ok(result)
     }
 
     async fn run_planning_interaction(
@@ -8711,9 +8636,7 @@ impl HarnessBroker {
                 call_ref,
                 offset,
                 limit,
-            } => {
-                self.read_resident_agent_tool_output(&call_ref, offset, limit)
-            }
+            } => self.read_resident_agent_tool_output(&call_ref, offset, limit),
             _ => anyhow::bail!("agent operation is not an inspection"),
         }
     }
@@ -8759,7 +8682,13 @@ impl HarnessBroker {
             .find(|tool| tool.id == reference.tool_id)
             .context("tool reference does not identify a resident call")?;
         let total_chars = tool.output.characters();
-        let output: String = tool.output.chunks().flat_map(str::chars).skip(offset).take(limit).collect();
+        let output: String = tool
+            .output
+            .chunks()
+            .flat_map(str::chars)
+            .skip(offset)
+            .take(limit)
+            .collect();
         let end = offset.saturating_add(limit);
         let next_offset = (end < total_chars).then_some(end);
         Ok(json!({
@@ -10292,12 +10221,8 @@ impl HarnessBroker {
                 let pending = self
                     .check_runner
                     .pending_response_checks(interaction, event)?;
-                let observed = interaction.observe_provider_evidence(
-                    scope,
-                    event,
-                    observed_at_ms,
-                    pending,
-                )?;
+                let observed =
+                    interaction.observe_provider_evidence(scope, event, observed_at_ms, pending)?;
                 if observed.turn_start.is_some() {
                     interaction
                         .turn
@@ -11889,6 +11814,7 @@ impl HarnessBroker {
         closure: ParkedClosure,
         now_ms: i64,
     ) -> Result<ParkedDisposition> {
+        self.review_approval_reject(&exchange.id, "planning exchange was displaced")?;
         if exchange.is_output_free_continuation() {
             self.store
                 .retract_resident_exchange(exchange, now_ms, &[])?;
@@ -11917,8 +11843,14 @@ impl HarnessBroker {
         if exchange.checkpoint_before.is_some() {
             self.persist_finalization_entry(exchange, outcome, now_ms)?;
         } else {
+            let task_close = self.task_owns_question_gate(exchange)?;
             exchange.commit_finish(outcome, now_ms, |closed, _| {
-                self.store.save_event_exchange_close(closed)
+                if task_close {
+                    self.store.exchange_close_commit(closed, None, None, None)?;
+                    Ok(())
+                } else {
+                    self.store.save_event_exchange_close(closed)
+                }
             })?;
             self.remember_following_usage(exchange);
         }

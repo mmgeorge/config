@@ -39,7 +39,7 @@ pub(crate) enum TaskCommand {
     /// Collect task work and remove its authority while retaining historical records.
     Clear(TaskSelection),
     /// Change whether eligible plan submissions may execute automatically.
-    /// Any resulting execution is separately scheduled after this policy commit.
+    /// Existing submissions stay in review when this policy changes.
     SetAutoAccept(PlanAcceptancePolicy),
 }
 

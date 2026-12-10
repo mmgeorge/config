@@ -2,9 +2,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    exchange::{
-        ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange,
-    },
+    exchange::{ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange},
     provider::{ProviderChecklistUpdate, TurnAddress},
     storage::{CommittedChecklist, SqliteStore},
 };
@@ -102,11 +100,19 @@ pub(super) fn attribute(
         "checklist attribution changed its original turn"
     );
     ensure!(
-        attribution.snapshot.current.iter().chain(&attribution.snapshot.superseded)
+        attribution
+            .snapshot
+            .current
+            .iter()
+            .chain(&attribution.snapshot.superseded)
             .any(|item| item.id == attribution.target && item.attributed),
         "tool has no checklist item to attribute"
     );
-    record::save(transaction, row_id(turn.exchange_id)?, &attribution.snapshot)
+    record::save(
+        transaction,
+        row_id(turn.exchange_id)?,
+        &attribution.snapshot,
+    )
 }
 
 /// Retain the latest resident checklist with its exchange settlement.

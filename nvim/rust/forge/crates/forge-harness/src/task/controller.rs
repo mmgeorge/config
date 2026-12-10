@@ -156,6 +156,14 @@ impl SessionTaskController {
         now_ms: i64,
     ) -> Result<()> {
         match event {
+            super::TaskEvent::PlanSubmitted { artifact, approval } => {
+                Self::apply_event(
+                    task,
+                    super::TaskEvent::PlanArtifactUpdated(artifact),
+                    now_ms,
+                )?;
+                task.submitted_approval = approval;
+            }
             super::TaskEvent::PlanArtifactUpdated(artifact) => {
                 let WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
                     anyhow::bail!("plan update requires the current planning task");
@@ -473,6 +481,70 @@ impl SessionTaskController {
         })
     }
 
+    /// Attach timeout feedback to an existing continuation without changing its identity.
+    pub(crate) fn continuation_timeout_record(
+        &self,
+        store: &mut SqliteStore,
+        permit: &TaskPermit,
+        source: &super::TaskTurnId,
+        feedback: String,
+        display: String,
+        now_ms: i64,
+    ) -> Result<bool> {
+        self.mutate(store, permit, now_ms, |task| {
+            let Some(continuation) = task
+                .turn
+                .as_mut()
+                .filter(|turn| &turn.id == source)
+                .and_then(|turn| turn.continuation.as_mut())
+                .filter(|continuation| continuation.delivery == super::TaskInputDelivery::Pending)
+            else {
+                return Ok(false);
+            };
+            let super::TaskWork::Provider { instruction } = &mut continuation.work;
+            instruction
+                .push_notice(forge_provider_api::forge::Notice::PermissionTimeout { feedback });
+            continuation.display = Some(display);
+            Ok(true)
+        })
+    }
+
+    /// Retain a required answer gate on the task that owns the exchange.
+    pub(crate) fn question_gate_record(
+        &self,
+        store: &mut SqliteStore,
+        permit: &TaskPermit,
+        exchange_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.mutate(store, permit, now_ms, |task| {
+            super::close::question_gate_record(task, exchange_id);
+            Ok(())
+        })
+    }
+
+    /// Retain a completion refusal only while the requesting implementation still owns the exchange.
+    pub(crate) fn phase_refusal_record(
+        &self,
+        store: &mut SqliteStore,
+        permit: &TaskPermit,
+        exchange_id: &str,
+        now_ms: i64,
+        reason: &str,
+    ) -> Result<()> {
+        if self.current()?.as_ref().is_some_and(|task| {
+            task.kind() == TaskKind::Implement
+                && permit.validate(Some(task)).is_ok()
+                && task.owns_exchange_progress(exchange_id)
+        }) {
+            self.mutate(store, permit, now_ms, |task| {
+                super::close::exchange_progress_record(task, exchange_id, false, Some(reason));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Commits dependent artifacts and task mutation under one revision fence.
     pub(super) fn update_with_effects<'exchange, Output>(
         &self,
@@ -719,7 +791,7 @@ impl SessionTaskController {
         now_ms: i64,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
         let turn = (completed_turn, TimelineOwner::session(&self.session_id));
-        self.observe_goal_report(store, permit, turn, evidence, now_ms, None, None)
+        self.task_turn_record(store, permit, turn, evidence, now_ms, None, None)
     }
 
     /// Commit the captured workspace and ordinary Goal accounting together.
@@ -732,7 +804,7 @@ impl SessionTaskController {
         evidence: crate::goal::TurnEvidence,
         now_ms: i64,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
-        self.observe_goal_report(store, permit, turn, evidence, now_ms, None, workspace)
+        self.task_turn_record(store, permit, turn, evidence, now_ms, None, workspace)
     }
 
     /// Settle a terminal Goal request and its explanation in one observation commit.
@@ -745,7 +817,7 @@ impl SessionTaskController {
         evidence: crate::goal::TurnEvidence,
         now_ms: i64,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
-        self.observe_goal_report(
+        self.task_turn_record(
             store,
             &control.permit,
             turn,
@@ -756,12 +828,12 @@ impl SessionTaskController {
         )
     }
 
-    /// Apply evidence and an optional terminal explanation under the observation fence.
+    /// Record a turn's workspace changes and any request for the exchange to resolve.
     #[expect(
         clippy::too_many_arguments,
         reason = "Commit the captured turn, workspace, and optional terminal control under one task fence."
     )]
-    fn observe_goal_report(
+    fn task_turn_record(
         &self,
         store: &mut SqliteStore,
         permit: &TaskPermit,
@@ -812,16 +884,20 @@ impl SessionTaskController {
                     );
                     goal.observed_checkpoint = checkpoint_identity;
                 }
-                let deferred = exchange_id
-                    .as_deref()
-                    .filter(|_| !evidence.structured_complete && !evidence.structured_blocked);
+                let deferred = exchange_id.as_deref().filter(|_| {
+                    control.is_some()
+                        || (!evidence.structured_complete && !evidence.structured_blocked)
+                });
                 let decision = if let Some(exchange_id) = deferred {
-                    super::close::retain_progress(
+                    super::close::exchange_progress_record(
                         task,
                         exchange_id,
                         evidence.workspace_changed,
                         control.and_then(|control| control.refusal.as_deref()),
                     );
+                    if let Some(control) = control {
+                        super::close::goal_request_record(task, &completed_turn, control);
+                    }
                     crate::goal::ContinuationDecision::Continue
                 } else {
                     match &mut task.workflow {
@@ -946,7 +1022,7 @@ impl SessionTaskController {
                 if let Some((checkpoint, _)) = workspace {
                     effects.checkpoint.push(checkpoint);
                 }
-                if let Some(control) = control {
+                if let Some(control) = control.filter(|_| deferred.is_none()) {
                     effects.terminal_commit = Some(crate::storage::TerminalCommit {
                         id: control.request_id.clone(),
                         result: serde_json::to_value((
@@ -992,7 +1068,7 @@ impl SessionTaskController {
                     .is_none_or(|observed| observed < &completed)
             {
                 task.edit(|task| {
-                    super::close::retain_progress(task, &exchange.id, progressed, None);
+                    super::close::exchange_progress_record(task, &exchange.id, progressed, None);
                     task.observed_turn = Some(completed);
                     task.updated_at_ms = now_ms;
                     Ok(())
@@ -1001,55 +1077,6 @@ impl SessionTaskController {
             Ok(((), crate::storage::TaskEffects::default()))
         })?;
         Ok(())
-    }
-
-    /// Observe the closed checks-configuration exchange in the legacy command path.
-    pub(crate) fn observe_plan_response(
-        &self,
-        store: &mut SqliteStore,
-        permit: &TaskPermit,
-        exchange: &crate::exchange::Exchange,
-        canonical_progress: bool,
-        now_ms: i64,
-    ) -> Result<Option<(crate::plan::PlanRecord, bool)>> {
-        if exchange.state() != crate::exchange::ExchangeState::Complete
-            || !latest_turn_completed_normally(exchange)
-        {
-            return Ok(None);
-        }
-        let completed = super::TaskTurnId {
-            exchange_ordinal: exchange.ordinal,
-            turn_ordinal: exchange.turn.len(),
-        };
-        store
-            .commit_task_effects(
-                &self.session_id,
-                Some(permit.revision()),
-                now_ms,
-                |active| {
-                    let task = active.as_mut().context("session has no active task")?;
-                    permit.validate(Some(task))?;
-                    if !task.entry_accepted()
-                        || task
-                            .observed_turn
-                            .as_ref()
-                            .is_some_and(|observed| observed >= &completed)
-                    {
-                        return Ok((None, crate::storage::TaskEffects::default()));
-                    }
-                    let (artifact, continuing, effects) = task.edit(|task| {
-                        apply_plan_observation(
-                            task,
-                            &completed,
-                            exchange,
-                            canonical_progress,
-                            now_ms,
-                        )
-                    })?;
-                    Ok((Some((artifact, continuing)), effects))
-                },
-            )?
-            .context("planning observation unexpectedly reused a command")
     }
 
     /// Records provider acceptance even if later user input cancelled the unsent intent.
@@ -2001,12 +2028,6 @@ impl SessionTaskController {
                     ),
                     "plan acceptance requires a Plan or Execute task"
                 );
-                // Each enablement is a new acceptance decision with its own operation identity;
-                // repeating `/plan accept on` while it is on keeps the identity unchanged.
-                if enabled && !task.auto_accept_plan {
-                    task.plan_acceptance_enablement =
-                        task.plan_acceptance_enablement.saturating_add(1);
-                }
                 task.auto_accept_plan = enabled;
                 // Turning automatic acceptance off withdraws an acceptance still waiting for
                 // its execution answers, so no question the user never asked for stays
@@ -2190,11 +2211,13 @@ pub(super) fn validate_execution_update(
 /// planning or check setup. Running, interrupted, failed, limited, and refused turns leave the plan
 /// where it stands, so a user stop never starts the retained planning request on its own.
 pub(crate) fn latest_turn_completed_normally(exchange: &crate::exchange::Exchange) -> bool {
+    exchange.turn.last().is_some_and(turn_completed_normally)
+}
+
+/// Check the outcome of the exact turn that supplied a task request.
+pub(crate) fn turn_completed_normally(response: &crate::turn::Turn) -> bool {
     use crate::turn::{TurnOutcome, TurnState};
 
-    let Some(response) = exchange.turn.last() else {
-        return false;
-    };
     match response.state() {
         TurnState::Finished {
             outcome:
@@ -2249,7 +2272,7 @@ fn clear_effect(
     }
 }
 
-fn outcome_effect(
+pub(super) fn outcome_effect(
     owner: TimelineOwner,
     task: &super::active::TaskSnapshot,
     outcome: super::TaskOutcome,
@@ -2291,123 +2314,6 @@ fn outcome_effect(
     effects
 }
 
-/// Apply the accumulated planning progress and choose one successor for a closed exchange.
-pub(super) fn apply_plan_observation(
-    task: &mut super::TaskSnapshot,
-    completed_turn: &super::TaskTurnId,
-    exchange: &crate::exchange::Exchange,
-    canonical_progress: bool,
-    now_ms: i64,
-) -> Result<(
-    crate::plan::PlanRecord,
-    bool,
-    crate::storage::TaskEffects<'static>,
-)> {
-    let anchor = crate::plan::ExchangeAnchor::capture(exchange);
-    let session_id = &exchange.session_id;
-    let mut effects = crate::storage::TaskEffects::default();
-    let WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-        anyhow::bail!("planning progress requires an active plan");
-    };
-    ensure!(!plan.paused, "planning task is paused");
-    if canonical_progress {
-        plan.artifact.generation.canonical_revision = plan
-            .artifact
-            .generation
-            .canonical_revision
-            .saturating_add(1);
-    }
-    let budget_allows = plan.artifact.generation.observe(canonical_progress);
-    let generating = matches!(
-        plan.artifact.state,
-        crate::plan::PlanState::ConfiguringChecks
-            | crate::plan::PlanState::Generating
-            | crate::plan::PlanState::Revising
-    );
-    if generating && !budget_allows {
-        match plan.artifact.state {
-            crate::plan::PlanState::ConfiguringChecks => plan.paused = true,
-            // A revision of a submitted plan that ends without resubmitting
-            // returns to review at the last submitted revision; the user's
-            // comments stay keyed to that unchanged working document.
-            crate::plan::PlanState::Revising
-                if plan.artifact.model_revision > 0 && plan.artifact.review_digest.is_some() =>
-            {
-                crate::plan::state_machine::PlanStateMachine::apply(
-                    &mut plan.artifact,
-                    crate::plan::state_machine::PlanEvent::RevisionAbandoned,
-                    now_ms,
-                )?;
-                plan.artifact.generation.reset_no_progress();
-                effects.lifecycle.push(crate::plan::PlanLifecycleRecord {
-                    title: plan.artifact.title.clone(),
-                    anchor: Some(anchor.clone()),
-                    id: uuid::Uuid::new_v4().to_string(),
-                    session_id: session_id.clone(),
-                    plan_id: plan.artifact.id.clone(),
-                    kind: crate::plan::PlanLifecycleKind::RevisionStopped,
-                    model_revision: plan.artifact.model_revision,
-                    user_revision: plan.artifact.user_revision,
-                    overall_comment: Some(
-                        "The planner completed its allowance without resubmitting, so the plan returned to review unchanged."
-                            .into(),
-                    ),
-                    annotation: Vec::new(),
-                    question: None,
-                    answer: None,
-                    created_at_ms: now_ms,
-                });
-            }
-            _ => crate::plan::state_machine::PlanStateMachine::apply(
-                &mut plan.artifact,
-                crate::plan::state_machine::PlanEvent::TransitionFailed,
-                now_ms,
-            )?,
-        }
-    }
-    let continuing = generating && budget_allows;
-    let artifact = plan.artifact.clone();
-    let reserved = task
-        .turn
-        .as_ref()
-        .filter(|turn| turn.id.exchange_ordinal == completed_turn.exchange_ordinal)
-        .and_then(|turn| turn.continuation.clone())
-        .filter(|input| input.delivery == super::TaskInputDelivery::Pending);
-    task.observed_turn = Some(completed_turn.clone());
-    task.turn = Some(super::TaskTurn {
-        id: completed_turn.clone(),
-        continuation: if continuing {
-            reserved.or_else(|| {
-                Some(super::TaskContinuation {
-                    display: None,
-                    id: super::TaskInputId::fresh(),
-                    work: super::TaskWork::Provider {
-                        instruction: if artifact.state == crate::plan::PlanState::ConfiguringChecks
-                        {
-                            crate::plan::PlanPrompt::checks_setup(&artifact.request)
-                        } else {
-                            crate::plan::PlanPrompt::continuation(
-                                artifact.generation.budget.turn_count + 1,
-                                artifact.generation.budget.max_turn_count,
-                            )
-                        },
-                    },
-                    reason: "The planning exchange ended without submitting a plan".into(),
-                    delivery: super::TaskInputDelivery::Pending,
-                })
-            })
-        } else {
-            None
-        },
-    });
-    if generating && !budget_allows {
-        task.renew(now_ms);
-    } else {
-        task.updated_at_ms = now_ms;
-    }
-    Ok((artifact, continuing, effects))
-}
-
 /// Explain why a Goal or Execute task stopped continuing and what the user can do next.
 ///
 /// The winbar only reads `blocked`, so the transcript row carries the cause: the model's own
@@ -2437,7 +2343,7 @@ pub(super) fn blocked_notice(
     ))
 }
 
-fn goal_view(task: &super::active::TaskSnapshot) -> Result<super::GoalSnapshot> {
+pub(super) fn goal_view(task: &super::active::TaskSnapshot) -> Result<super::GoalSnapshot> {
     Ok(match &task.workflow {
         WorkflowSnapshot::Goal { goal } => goal.clone(),
         WorkflowSnapshot::Implement { execution } => super::GoalSnapshot {
@@ -2507,25 +2413,51 @@ mod tests {
     fn approval_timeout_continuation_retains_display_separately_after_reload() -> Result<()> {
         let (_root, mut store, controller) = SessionTaskController::test_goal();
         let task = controller.current()?.unwrap();
-        let instruction = forge_provider_api::forge::TurnInput::new(
-            forge_provider_api::forge::TurnKind::PermissionTimeout {
-                feedback: "Continue authorized work".into(),
-            },
-        );
+        let source = super::super::TaskTurnId {
+            exchange_ordinal: 1,
+            turn_ordinal: 1,
+        };
         let display = "Request\n  Inspect files\n\nAction\n  Read path\n    /workspace";
+        assert!(!controller.continuation_timeout_record(
+            &mut store,
+            &task.permit(),
+            &source,
+            "No successor exists yet".into(),
+            display.into(),
+            2,
+        )?);
+        let instruction = crate::plan::task_step(forge_provider_api::forge::TaskStep::GoalContinue);
         assert!(controller.reserve_continuation(
             &mut store,
             &task.permit(),
-            super::super::TaskTurnId {
-                exchange_ordinal: 1,
-                turn_ordinal: 1
-            },
+            source.clone(),
             instruction.clone(),
             super::super::TaskContinuationNotice {
-                reason: "An approval timed out".into(),
-                display: Some(display.into()),
+                reason: "Goal remains active".into(),
+                display: None,
             },
-            2,
+            3,
+        )?);
+        let task = controller.current()?.unwrap();
+        let original = task.turn.as_ref().unwrap().continuation.as_ref().unwrap();
+        assert!(!controller.continuation_timeout_record(
+            &mut store,
+            &task.permit(),
+            &super::super::TaskTurnId {
+                exchange_ordinal: 2,
+                turn_ordinal: 1,
+            },
+            "An unrelated exchange".into(),
+            display.into(),
+            4,
+        )?);
+        assert!(controller.continuation_timeout_record(
+            &mut store,
+            &task.permit(),
+            &source,
+            "Continue authorized work".into(),
+            display.into(),
+            5,
         )?);
         let reloaded = store.load_session("session")?.unwrap().active_task.unwrap();
         let continuation = reloaded
@@ -2536,8 +2468,13 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(continuation.display.as_deref(), Some(display));
-        assert_eq!(continuation.work.instruction(), Some(&instruction));
-        assert_eq!(continuation.reason, "An approval timed out");
+        assert_eq!(continuation.id, original.id);
+        assert_eq!(continuation.reason, original.reason);
+        let mut expected = instruction;
+        expected.push_notice(forge_provider_api::forge::Notice::PermissionTimeout {
+            feedback: "Continue authorized work".into(),
+        });
+        assert_eq!(continuation.work.instruction(), Some(&expected));
         Ok(())
     }
 

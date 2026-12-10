@@ -523,7 +523,7 @@ impl HostInvocation {
         &self,
         call_id: forge_provider_api::control::ToolCallId,
         batch: super::HostEffectBatch,
-        message: ToolReply,
+        mut message: ToolReply,
     ) -> HostCallPublication {
         let owner = self.live_host_effects.clone();
         let scope = self.scope.clone();
@@ -546,6 +546,14 @@ impl HostInvocation {
                 // step itself, before this reply can be observed.
                 match owner.commit(scope, call_id, batch).await? {
                     super::LiveHostCommit::Committed => {}
+                    super::LiveHostCommit::PlanApproved(revision) => {
+                        let (_, warnings) = message.text.split_once('\n').unwrap_or(("", ""));
+                        message.text = if warnings.is_empty() {
+                            format!("Approved revision {revision}. End this turn.")
+                        } else {
+                            format!("Approved revision {revision}. End this turn.\n{warnings}")
+                        };
+                    }
                     super::LiveHostCommit::ResolutionTimedOut => {
                         return Ok(ToolReply::failed(
                             crate::plan::resolution_deadline::ResolutionTimeout.to_string(),

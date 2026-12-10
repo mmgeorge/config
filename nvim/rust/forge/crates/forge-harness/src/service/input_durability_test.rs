@@ -2073,7 +2073,11 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
         "the two-turn exchange charged more than one allowance"
     );
     let mut store = SqliteStore::open(&controller.data_root)?;
-    assert!(store.save_foreground_task_close(&closed, None)?.is_none());
+    assert!(
+        store
+            .exchange_close_commit(&closed, None, None, None)?
+            .is_none()
+    );
     assert_eq!(
         budget()?.0,
         1,
@@ -2083,6 +2087,191 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     fixture
         .control(MockResponseCommand::Cancel { id: successor })
         .await?;
+    fixture.finish().await
+}
+
+/// Apply a blocked request at the owning exchange's close without reserving more work.
+#[tokio::test]
+async fn goal_disposition_and_successor_commit_at_exchange_close() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestHoldId, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
+
+    let fixture = DelegatingSession::start("goal-close").await?;
+    let controller = &fixture.controller;
+    let session = &fixture.session;
+    fixture
+        .control(MockResponseCommand::Script {
+            script: TestPromptScript {
+                acceptance: TestInputAcceptance::BeforeResponse,
+                steps: vec![
+                    TestPromptStep::ToolCall {
+                        name: "goal_blocked".into(),
+                        arguments: json!({"reason":"The reviewer must supply the missing input"}),
+                    },
+                    TestPromptStep::CollectionBarrier {
+                        id: TestHoldId::new("goal-close")?,
+                    },
+                ],
+                terminal: TestPromptTerminal::Completed,
+            },
+        })
+        .await?;
+    let request = forge_protocol::message::Request {
+        id: 2,
+        method: "session.goal.set".into(),
+        params: json!({"operation_id":"goal-close","objective":"Review the input"}),
+    };
+    assert!(super::task_state::apply(controller, session, &request, 30, &fixture.sink).await?);
+    fixture
+        .control(MockResponseCommand::Wait {
+            id: "goal-close".into(),
+        })
+        .await?;
+    let task = controller
+        .task_controller
+        .current()?
+        .context("active Goal")?;
+    assert_eq!(task.status(), crate::task::TaskStatus::Running);
+    fixture
+        .control(MockResponseCommand::Release {
+            id: "goal-close".into(),
+        })
+        .await?;
+    let exchanges = fixture.settled_exchanges(1).await?;
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(
+        exchanges[0].state(),
+        crate::exchange::ExchangeState::Complete
+    );
+    let task = controller
+        .task_controller
+        .current()?
+        .context("blocked Goal")?;
+    assert_eq!(task.status(), crate::task::TaskStatus::Blocked);
+    assert!(
+        task.turn
+            .as_ref()
+            .is_none_or(|turn| turn.continuation.is_none())
+    );
+    assert!(
+        task.blocked_cause()
+            .is_some_and(|cause| cause.contains("missing input"))
+    );
+    fixture.finish().await
+}
+
+/// Deliver a required answer once without reserving a successor while the question is open.
+#[tokio::test]
+async fn required_answer_releases_one_exchange_successor() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestHoldId, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
+
+    let fixture = DelegatingSession::start("required-answer").await?;
+    let controller = &fixture.controller;
+    let script = |steps| MockResponseCommand::Script {
+        script: TestPromptScript {
+            acceptance: TestInputAcceptance::BeforeResponse,
+            steps,
+            terminal: TestPromptTerminal::Completed,
+        },
+    };
+    fixture
+        .control(script(vec![TestPromptStep::ToolCall {
+            name: "question_ask".into(),
+            arguments: json!({"wait":true,"questions":[{"header":"Scope","question":"Which scope should I use?",
+                "options":[{"label":"Workspace","description":"Use the current workspace."}]}]}),
+        }]))
+        .await?;
+    let request = forge_protocol::message::Request {
+        id: 2,
+        method: "session.goal.set".into(),
+        params: json!({"operation_id":"goal-required-answer","objective":"Review the input"}),
+    };
+    assert!(
+        super::task_state::apply(controller, &fixture.session, &request, 30, &fixture.sink).await?
+    );
+    let question = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = controller.questions.snapshot()?;
+            if let Some(question) = snapshot
+                .questions
+                .into_iter()
+                .find(|question| question.pending())
+            {
+                break Ok::<_, anyhow::Error>(question);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the required question did not reach the owner")??;
+    let task = controller
+        .task_controller
+        .current()?
+        .context("active Goal")?;
+    assert!(
+        task.turn
+            .as_ref()
+            .is_none_or(|turn| turn.continuation.is_none())
+    );
+    fixture
+        .control(script(vec![
+            TestPromptStep::Barrier {
+                id: TestHoldId::new("answer-successor")?,
+            },
+            TestPromptStep::ToolCall {
+                name: "goal_blocked".into(),
+                arguments: json!({"reason":"Scope received"}),
+            },
+        ]))
+        .await?;
+    let answer = || {
+        crate::exchange::QuestionChange::user(crate::question::QuestionCommand {
+            operation_id: "answer-required-scope".into(),
+            attachments: Vec::new(),
+            question_id: question.id.clone(),
+            revision: question.content.revision,
+            action: crate::question::QuestionAction::Answer {
+                answer: crate::question::QuestionAnswer::Other {
+                    text: "Workspace".into(),
+                },
+            },
+        })
+    };
+    let questions = controller.exchange_owner.question_events();
+    questions.change(answer()?).await?;
+    questions.change(answer()?).await?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.control(MockResponseCommand::Wait {
+            id: "answer-successor".into(),
+        }),
+    )
+    .await
+    .context("the answered Goal did not reach its successor")??;
+    fixture
+        .control(MockResponseCommand::Release {
+            id: "answer-successor".into(),
+        })
+        .await?;
+    let exchanges = fixture.settled_exchanges(1).await?;
+    assert_eq!(
+        exchanges
+            .iter()
+            .map(|exchange| exchange.turn.len())
+            .sum::<usize>(),
+        2,
+        "replaying the answer must not start a second successor"
+    );
+    let task = controller
+        .task_controller
+        .current()?
+        .context("blocked Goal")?;
+    assert_eq!(task.status(), crate::task::TaskStatus::Blocked);
     fixture.finish().await
 }
 
@@ -2386,10 +2575,12 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     // Wait for the owner's native start, then synchronize the pending visual batch.
     let live = loop {
         let broker = controller.broker.lock().await;
-        let started = history.load_exchange(&original.id)?.is_some_and(|exchange| {
-            exchange.turn.len() == 2
-                && exchange.turn[1].state() == crate::turn::TurnState::Running
-        });
+        let started = history
+            .load_exchange(&original.id)?
+            .is_some_and(|exchange| {
+                exchange.turn.len() == 2
+                    && exchange.turn[1].state() == crate::turn::TurnState::Running
+            });
         if started {
             let mut presentation = presentation.lock().expect("transcript lock");
             presentation.flush_document()?;

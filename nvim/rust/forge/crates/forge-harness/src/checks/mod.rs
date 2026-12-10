@@ -44,10 +44,10 @@ pub use config::{
     ConfigSnapshot,
 };
 pub use inputs::{CheckInput, CheckInputMap, CheckInputSource, CheckInputType, CheckInputValues};
-pub(crate) use model::{LiveCheckOutput, PreparedCheckRun, ResidentCheckRuns};
 pub use model::{
     CheckEvent, CheckEventKind, CheckPurpose, CheckRun, CheckSetupState, CheckState, CommandCheck,
 };
+pub(crate) use model::{LiveCheckOutput, PreparedCheckRun, ResidentCheckRuns};
 pub use planned::{PlannedTestExecution, SubmissionWarnings};
 pub use preview::CheckPreview;
 pub(crate) use preview::plan as preview_plan;

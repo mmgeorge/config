@@ -1119,6 +1119,7 @@ impl ProviderBridge {
         };
         let permissions = Arc::new(
             crate::permissions::provider::ProviderPermissionContext::new(self.permissions.clone())
+                .with_host_tools(&tools)
                 .track_tool_work(context.tool_watchdog.clone()),
         );
         permissions

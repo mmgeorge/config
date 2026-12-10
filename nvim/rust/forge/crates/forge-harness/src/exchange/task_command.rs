@@ -76,35 +76,6 @@ impl TaskCommandRun {
         }))
     }
 
-    /// Start an acceptance that a planning invocation could not seal again from its first stage,
-    /// once that invocation has settled. It recorded nothing, so it is prepared exactly as the
-    /// same command arriving after the settle would be, against the task and plan it finds then.
-    pub(super) fn retry_after_planning(&mut self, services: &OwnerServices) {
-        debug_assert!(matches!(self.stage, TaskStage::AwaitingPlanning(_)));
-        self.control = None;
-        self.transition = None;
-        self.outcome_owner = None;
-        self.stage = Self::first_stage(&self.command, services);
-    }
-
-    /// Persist the selected revision and resolved authorization before sealing its invocation.
-    pub(super) fn record_plan_acceptance(
-        &mut self,
-        owner: crate::timeline::TimelineOwner,
-        services: &OwnerServices,
-    ) -> anyhow::Result<()> {
-        let TaskStage::AwaitingPlanning(TaskCollection::Execution {
-            selection,
-            validated,
-            ..
-        }) = &self.stage
-        else {
-            anyhow::bail!("plan acceptance is not pending");
-        };
-        self.outcome_owner = self.record_acceptance(selection, validated, Some(owner), services)?;
-        Ok(())
-    }
-
     fn record_acceptance(
         &self,
         selection: &super::command::PlanExecutionSelection,
@@ -118,7 +89,7 @@ impl TaskCommandRun {
             "plan_acceptance:{}",
             self.command.record.request.id.as_str()
         );
-        let waiting_for_turn = owner.is_some();
+        let waiting_for_exchange = owner.is_some();
         let owner = {
             match owner {
                 Some(owner) => Some(owner),
@@ -131,8 +102,8 @@ impl TaskCommandRun {
             .and_then(|owner| owner.exchange_id())
             .map(str::to_owned);
         let event = if let Some(owner) = owner.as_ref() {
-            let message = if waiting_for_turn {
-                "Plan approved. Execution is waiting for the planning turn to finish"
+            let message = if waiting_for_exchange {
+                "Plan review decision recorded. Waiting for the planning exchange to close"
             } else {
                 "Plan approved. Execution is waiting to start"
             };
@@ -193,29 +164,6 @@ impl TaskCommandRun {
         Ok(())
     }
 
-    /// Join only an identical selected revision and execution authorization.
-    pub(super) fn matches_pending_acceptance(&self, command: &Command) -> bool {
-        matches!((&self.stage, command),
-            (TaskStage::AwaitingPlanning(TaskCollection::Execution { selection, .. }),
-             Command::Task(TaskCommand::ExecutePlan(other))) if selection.as_ref() == other)
-    }
-
-    /// Resume an approved revision only after its original planning invocation settles.
-    pub(super) fn resume_planning(
-        &mut self,
-        services: &OwnerServices,
-    ) -> Result<(), OperationFailure> {
-        let TaskStage::AwaitingPlanning(TaskCollection::Execution {
-            selection,
-            validated,
-            prior,
-        }) = std::mem::replace(&mut self.stage, TaskStage::Consumed)
-        else {
-            return Err(rejected(TaskCommandFailure::Changed));
-        };
-        self.prepare_execution(*selection, *validated, prior, services)
-    }
-
     /// Drain the collection fact for the foreground that this task operation owns.
     pub(super) fn take_collection_signal(&mut self) -> Option<crate::broker::ForegroundSignal> {
         self.transition
@@ -238,7 +186,6 @@ impl TaskCommandRun {
                 self.transition.is_some()
             }
             TaskStage::AcquiringDelivery(_)
-            | TaskStage::AwaitingPlanning(_)
             | TaskStage::AwaitingInput(_)
             | TaskStage::AwaitingDispatch { .. }
             | TaskStage::Ready(_)
@@ -537,9 +484,7 @@ impl TaskCommandRun {
                 task.await
                     .unwrap_or(Err(CommandFailure::OwnershipUnavailable)),
             ),
-            TaskStage::AwaitingPlanning(_) | TaskStage::AwaitingInput(_) => {
-                std::future::pending().await
-            }
+            TaskStage::AwaitingInput(_) => std::future::pending().await,
             TaskStage::AwaitingDispatch { deadline, .. } => {
                 tokio::time::sleep_until(*deadline).await;
                 TaskCommandEvent::DispatchDeadline
@@ -670,13 +615,6 @@ impl TaskCommandRun {
                             }
                             TaskCollection::Mutation { intent, prior } => {
                                 self.prepare_mutation(*intent, prior, services)?
-                            }
-                            TaskCollection::Execution {
-                                selection,
-                                validated,
-                                prior,
-                            } => {
-                                self.prepare_execution(*selection, *validated, prior, services)?;
                             }
                             TaskCollection::Control(permit) => {
                                 self.stage = TaskStage::Commit(TaskCommit::Control(permit));
@@ -1085,7 +1023,6 @@ impl TaskCommandRun {
             | TaskStage::Collecting(_)
             | TaskStage::SettlingFinalization { .. }
             | TaskStage::Commit(_)
-            | TaskStage::AwaitingPlanning(_)
             | TaskStage::AwaitingInput(_)
             | TaskStage::AwaitingDispatch { .. }
             | TaskStage::Ready(_)
@@ -1246,13 +1183,43 @@ impl TaskCommandRun {
                         self.prepare_execution(selection, *validated, prior, services)?;
                         return Ok(TaskCommandProgress::waiting());
                     }
-                    self.stage = TaskStage::AwaitingPlanning(TaskCollection::Execution {
-                        selection: Box::new(selection),
-                        validated,
-                        prior,
+                    let owner = broker
+                        .owner_task_outcome_notice()
+                        .map_err(OperationFailure::Domain)?
+                        .ok_or_else(|| rejected(TaskCommandFailure::Changed))?;
+                    let exchange_id = owner
+                        .exchange_id()
+                        .ok_or_else(|| rejected(TaskCommandFailure::Changed))?
+                        .to_owned();
+                    broker
+                        .review_approval_record(
+                            exchange_id,
+                            &self.command.record.request.id,
+                            &selection,
+                            &validated,
+                            || {
+                                self.record_acceptance(
+                                    &selection,
+                                    &validated,
+                                    Some(owner),
+                                    services,
+                                )
+                                .map(|_| ())
+                            },
+                        )
+                        .map_err(OperationFailure::Domain)?;
+                    self.stage = TaskStage::Consumed;
+                    return Ok(TaskCommandProgress::Finished {
+                        outcome: Ok(TaskCommandOutcome::ExecutionUpdated {
+                            task: super::command::TaskSelection::capture(
+                                current
+                                    .as_ref()
+                                    .ok_or_else(|| rejected(TaskCommandFailure::MissingTask))?,
+                            ),
+                            source: selection.source().clone(),
+                        }),
+                        events: Vec::new(),
                     });
-                    self.control.take();
-                    return Ok(TaskCommandProgress::AwaitingPlanning);
                 }
             }
         }
@@ -1871,8 +1838,6 @@ pub(super) enum TaskCommandProgress {
     },
     /// Install this exact claimed input in the existing owner delivery pipeline before publication.
     DeliverInput(Box<TaskInputStart>),
-    /// Release the command lane while retaining exact approval and the original native owner.
-    AwaitingPlanning,
     /// Persist the finite control result; this never represents the eventual task answer.
     Finished {
         outcome: Result<TaskCommandOutcome, CommandFailure>,
@@ -1906,7 +1871,6 @@ enum TaskStage {
         deadline: tokio::time::Instant,
     },
     Collecting(TaskCollection),
-    AwaitingPlanning(TaskCollection),
     Commit(TaskCommit),
     /// Settle the exchange a finite control left finalizing, then report the committed outcome.
     SettlingFinalization {
@@ -1927,11 +1891,6 @@ enum TaskStage {
 enum TaskCollection {
     Mutation {
         intent: Box<TaskCommand>,
-        prior: Option<crate::task::TaskPermit>,
-    },
-    Execution {
-        selection: Box<super::command::PlanExecutionSelection>,
-        validated: Box<crate::broker::ValidatedPlanExecution>,
         prior: Option<crate::task::TaskPermit>,
     },
     Control(crate::task::TaskPermit),

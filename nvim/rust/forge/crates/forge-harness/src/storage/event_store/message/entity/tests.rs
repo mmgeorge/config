@@ -1,5 +1,5 @@
-use anyhow::Context;
 use crate::storage::event_store::content;
+use anyhow::Context;
 use forge_provider_api::{
     AgentMessageStart, ItemCompletion, ItemEvent, ItemId, ItemStart, MessageCompletion,
     MessageOutcome,
@@ -42,9 +42,8 @@ fn message_writes_only_the_completed_body_without_selects() -> Result<()> {
     transaction.commit()?;
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
-    let partial: Option<String> = connection.query_row(
-        "SELECT body FROM exchange_text", [], |row| row.get(0),
-    )?;
+    let partial: Option<String> =
+        connection.query_row("SELECT body FROM exchange_text", [], |row| row.get(0))?;
     assert_eq!(partial, None);
 
     connection.authorizer(Some(deny_select))?;

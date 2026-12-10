@@ -834,14 +834,16 @@ Install Implement from the reviewed Plan artifact.
 - **Context:** Explicit existing session.
 - **Input:** plan_id, reviewed digest, saved_source_digest, approval_mode, plan_executor/executor, plan_compact/compact, comment, annotations, and operation_id as accepted by ExecuteSelection.
 - **Result and effects:** Returns a session snapshot with `command_result`. Commits the execution task and required artifact effects.
-- **Boundary:** Validate reviewed identity and digests atomically. Do not start provider execution inside acceptance. Preserve the shared task command contract and response variant.
+- **Boundary:** Validate the reviewed identity and digests before installing the task. A successful command does not certify implementation completion.
 - **Inspected source:** [task/command.rs](../../../rust/forge/crates/forge-harness/src/task/command.rs), [service/task_state.rs](../../../rust/forge/crates/forge-harness/src/service/task_state.rs).
 
 **Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
 
 ### Contract
 
-Accepts [ExecuteSelection](native-schemas.md#executeselection), including optional captured `plan_id`, `digest`, `saved_source_digest`, approval mode, executor/compaction controls, and comment. The special plan ID `last` is normalized to omitted selection. Supply a stable `operation_id` for retries. This is the `action = "execute"` form of [session.command.apply](#sessioncommandapply), defaulting to snapshot response with `command_result`. Acceptance validates the selected artifact and current review state before scheduling execution. If planning is active, the command remains pending while that invocation finishes normally and is collected; it does not request cancellation or reconfiguration. The timeline exposes the wait, and explicit cancellation or replacement supersedes it. Installation revalidates the exact reviewed revision and execution settings. Repeated acceptance of the same submitted content and caller settings observes the original committed decision without starting another execution; different revisions or settings do not reuse it. It does not report the execution finished. Stale digests, unavailable plans, invalid approval settings, and incompatible task transitions fail without selecting an unrelated plan.
+Accepts [ExecuteSelection](native-schemas.md#executeselection), including optional captured `plan_id`, `digest`, `saved_source_digest`, approval mode, executor/compaction controls, and comment. The special plan ID `last` is normalized to omitted selection. Supply a stable `operation_id` for retries. This is the `action = "execute"` form of [session.command.apply](#sessioncommandapply), defaulting to a snapshot response with `command_result`.
+
+If planning is active, the response acknowledges the recorded decision, not an installed Implement task. The owning exchange can apply it only at normal close, after checking the reviewed revision and sources again. Stop does not start implementation. When idle, acceptance can install the task immediately. Repeating the same decision does not start execution twice. A different revision or execution choice does not reuse that decision.
 
 Inline `annotations` are decoded as typed review ranges and validated against the
 captured source before preparing revision files. Nonempty feedback starts revision

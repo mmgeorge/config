@@ -4,6 +4,10 @@ use crate::plan::{PlanExecutionRecord, PlanRecord};
 #[derive(Clone, Debug)]
 pub(crate) enum TaskEvent {
     PlanArtifactUpdated(Box<PlanRecord>),
+    PlanSubmitted {
+        artifact: Box<PlanRecord>,
+        approval: Option<super::SubmittedApproval>,
+    },
     PlanGenerationFailed,
     ExecutionUpdated(Box<PlanExecutionRecord>),
     ExecutionBaselineCaptured(String),

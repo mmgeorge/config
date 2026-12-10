@@ -97,11 +97,11 @@ pub use opening::{ExchangeOpening, TaskStart};
 pub(crate) use record::ActiveExchange;
 pub(crate) use record::tool_event;
 pub(crate) use record::{
-    AcceptedInputSourceEdit, ApprovalObservationEdit,
-    ChildSettlementProjection, CommittedBackgroundTool, CommittedInputPlacement, MessageAppend,
-    MessageUpdate, NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart, PreparedInput,
-    ProjectedInput, TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate,
-    ToolMetadataUpdate, ToolOutputAppend, ToolOutputReplacement,
+    AcceptedInputSourceEdit, ApprovalObservationEdit, ChildSettlementProjection,
+    CommittedBackgroundTool, CommittedInputPlacement, MessageAppend, MessageUpdate,
+    NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart, PreparedInput, ProjectedInput,
+    TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate, ToolMetadataUpdate,
+    ToolOutputAppend, ToolOutputReplacement,
 };
 pub(crate) use record::{CompactionPredecessor, ExchangeActivity, ExchangeResumePredecessor};
 pub use record::{

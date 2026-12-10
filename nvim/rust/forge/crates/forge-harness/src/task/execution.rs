@@ -3,12 +3,14 @@ use anyhow::{Context, Result, ensure};
 use crate::exchange::Exchange;
 use crate::plan::{
     ExchangeAnchor, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanExecutionState,
-    PlanLifecycleKind, PlanLifecycleRecord, PlanPrompt, PlanRecord, PlanState,
-    execution::ExecutionRevision,
+    PlanPrompt, PlanRecord, PlanState, execution::ExecutionRevision,
 };
 use crate::storage::SqliteStore;
 
-use super::{SessionTaskController, TaskPermit, TaskRevision, TaskSnapshot, WorkflowSnapshot};
+use super::{
+    SessionTaskController, SubmittedApproval, TaskPermit, TaskRevision, TaskSnapshot,
+    WorkflowSnapshot,
+};
 
 /// Distinguish phase evidence from a contract revision requiring acceptance.
 pub(crate) enum ExecutionSettlementKind<'exchange> {
@@ -17,8 +19,7 @@ pub(crate) enum ExecutionSettlementKind<'exchange> {
         report: Option<&'exchange crate::exchange::ExchangeNode>,
     },
     RevisionSubmitted {
-        manual_verification: Vec<String>,
-        turn_id: &'exchange str,
+        scope: &'exchange crate::provider::InvocationScope,
         artifact: &'exchange crate::exchange::ArtifactChange,
     },
 }
@@ -50,7 +51,7 @@ impl SessionTaskController {
     ) -> Result<PlanExecutionRecord> {
         let ExecutionSettlement {
             mut record,
-            mut plan,
+            plan,
             exchange,
             kind,
             title,
@@ -58,31 +59,20 @@ impl SessionTaskController {
         } = settlement;
 
         self.settle_with_effects(store, permit, now_ms, true, |task| {
-            let (phase_completion, revised_manual, amendment_source, implementation_report) =
-                match kind {
-                    ExecutionSettlementKind::PhaseFinished { turn_id, report } => (
-                        true,
-                        None,
-                        None,
-                        report.filter(|_| true).map(|node| {
-                            crate::storage::ImplementationReportHistory {
-                                exchange,
-                                turn_id,
-                                node,
-                            }
-                        }),
-                    ),
-                    ExecutionSettlementKind::RevisionSubmitted {
-                        manual_verification,
+            let (phase_completion, amendment_source, implementation_report) = match kind {
+                ExecutionSettlementKind::PhaseFinished { turn_id, report } => (
+                    true,
+                    None,
+                    report.map(|node| crate::storage::ImplementationReportHistory {
+                        exchange,
                         turn_id,
-                        artifact,
-                    } => (
-                        false,
-                        Some(manual_verification),
-                        Some((turn_id, artifact)),
-                        None,
-                    ),
-                };
+                        node,
+                    }),
+                ),
+                ExecutionSettlementKind::RevisionSubmitted { scope, artifact } => {
+                    (false, Some((scope, artifact)), None)
+                }
+            };
             let WorkflowSnapshot::Implement {
                 execution: previous,
             } = &task.workflow
@@ -95,67 +85,45 @@ impl SessionTaskController {
                 unreachable!()
             };
             let anchor = ExchangeAnchor::capture(exchange);
-            let mut lifecycle = Vec::new();
-            if let Some(manual_verification) = revised_manual.filter(|_| task.auto_accept_plan) {
-                let digest = plan
-                    .review_digest
-                    .clone()
-                    .context("review digest is missing")?;
-                execution.record = record;
-                task.accept_execution_revision(
-                    &mut plan,
-                    digest,
-                    manual_verification,
-                    ExecutionRevisionApproval::Automatic,
-                    Some(anchor.clone()),
-                    now_ms,
-                )?;
+            if let Some((scope, _)) = amendment_source {
+                task.submitted_approval = if task.auto_accept_plan
+                    && plan.manual_changes.is_empty()
+                    && plan.unplaced_review_comments.is_empty()
                 {
-                    lifecycle.push(PlanLifecycleRecord {
-                        title: plan.title.clone(),
-                        anchor: Some(anchor),
-                        id: uuid::Uuid::new_v4().to_string(),
-                        session_id: plan.session_id.clone(),
-                        plan_id: plan.id.clone(),
-                        kind: PlanLifecycleKind::Accepted,
-                        model_revision: plan.model_revision,
-                        user_revision: plan.user_revision,
-                        overall_comment: None,
-                        annotation: Vec::new(),
-                        question: None,
-                        answer: None,
-                        created_at_ms: now_ms,
-                    });
-                }
-            } else {
-                if !phase_completion || record.state == PlanExecutionState::Complete {
-                    let event = if phase_completion {
-                        PlanExecutionLifecycleEvent::Completed {
-                            title: plan.title.clone(),
-                        }
-                    } else {
-                        PlanExecutionLifecycleEvent::Review {
-                            title,
-                            revision: plan.model_revision,
-                            state: record.state,
-                        }
-                    };
-                    record.append_lifecycle(anchor, now_ms, event);
-                }
-                execution.record = record;
+                    Some(SubmittedApproval {
+                        scope: scope.clone(),
+                        digest: plan
+                            .review_digest
+                            .clone()
+                            .context("review digest is missing")?,
+                    })
+                } else {
+                    None
+                };
             }
-            let WorkflowSnapshot::Implement { execution } = &task.workflow else {
-                unreachable!()
-            };
-            let record = execution.record.clone();
+            if !phase_completion || record.state == PlanExecutionState::Complete {
+                let event = if phase_completion {
+                    PlanExecutionLifecycleEvent::Completed {
+                        title: plan.title.clone(),
+                    }
+                } else {
+                    PlanExecutionLifecycleEvent::Review {
+                        title,
+                        revision: plan.model_revision,
+                        state: record.state,
+                    }
+                };
+                record.append_lifecycle(anchor, now_ms, event);
+            }
+            execution.record = record.clone();
             if phase_completion && record.state == PlanExecutionState::Active {
                 // A successful phase can leave model work pending. Let exchange close choose
                 // its successor using workspace evidence from every turn in the exchange.
-                super::close::retain_progress(task, &exchange.id, false, None);
+                super::close::exchange_progress_record(task, &exchange.id, false, None);
             }
-            let plan_amendment = if let Some((turn_id, artifact)) = amendment_source {
+            let plan_amendment = if let Some((scope, artifact)) = amendment_source {
                 Some(crate::storage::PlanAmendmentHistory {
-                    turn_id,
+                    turn_id: scope.turn_id.as_str(),
                     artifact,
                     execution_id: record.id.clone(),
                     lifecycle: record
@@ -173,7 +141,6 @@ impl SessionTaskController {
                     result: record.response(),
                 }),
                 plan: vec![plan],
-                lifecycle,
                 plan_amendment,
                 implementation_report,
                 borrowed_exchange: Some(exchange),
@@ -265,7 +232,8 @@ impl TaskSnapshot {
             );
         }
 
-        // The submitting turn may settle its exchange after the amendment becomes current.
+        // Adoption consumes the approval, including when a reviewer accepts a failed submission.
+        self.submitted_approval = None;
         self.observation_revision = TaskRevision::fresh();
         if resume {
             self.request_resume_entry(PlanPrompt::accepted(plan.model_revision, edits), now_ms)?;

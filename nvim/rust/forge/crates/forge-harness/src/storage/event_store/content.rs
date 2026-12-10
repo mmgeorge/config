@@ -17,7 +17,8 @@ pub(super) fn read_bytes(
     limit: usize,
 ) -> Result<ContentPage<Vec<u8>>> {
     ensure!(limit > 0, "content page must contain at least one byte");
-    let start = i64::try_from(offset)?.checked_add(1)
+    let start = i64::try_from(offset)?
+        .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("content offset exceeds SQLite integer range"))?;
     let (content, total) = connection
         .prepare_cached(
@@ -52,7 +53,10 @@ pub(super) fn read_characters(
     offset: usize,
     limit: usize,
 ) -> Result<ContentPage<String>> {
-    ensure!(limit > 0, "content page must contain at least one character");
+    ensure!(
+        limit > 0,
+        "content page must contain at least one character"
+    );
     let body = connection
         .prepare_cached("SELECT body FROM saved_body WHERE body_id = ?1")?
         .query_row([body_id], |row| row.get::<_, String>(0))

@@ -77,12 +77,19 @@ mod tests {
             ..Default::default()
         };
         exchange.checklist = Some(snapshot.clone());
-        let before = store.load_exchange(&exchange.id)?.context("owning exchange")?;
+        let before = store
+            .load_exchange(&exchange.id)?
+            .context("owning exchange")?;
         assert!(before.checklist.is_none());
         let receipt = crate::provider::test_support::completed_turn(
             address.scope.clone(),
             forge_provider_api::TurnResult::new(
-                crate::turn::TurnOutcome::Interrupted, 42, None, vec![], vec![], None,
+                crate::turn::TurnOutcome::Interrupted,
+                42,
+                None,
+                vec![],
+                vec![],
+                None,
             )?,
         )?;
         let terminal = exchange
@@ -90,7 +97,9 @@ mod tests {
             .context("checklist settlement requires live work")?;
         store.save_terminal_turn(&exchange, &terminal, &[])?;
         let reopened = super::super::SqliteStore::read_only(root.path())?;
-        let retained = reopened.load_exchange(&exchange.id)?.context("committed checklist")?;
+        let retained = reopened
+            .load_exchange(&exchange.id)?
+            .context("committed checklist")?;
         assert_eq!(retained.checklist, Some(snapshot));
         Ok(())
     }

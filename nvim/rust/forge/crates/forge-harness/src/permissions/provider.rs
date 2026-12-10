@@ -7,7 +7,7 @@ use crate::provider::{HarnessEventSink, ProviderError};
 use crate::session::ApprovalMode;
 use anyhow::Result;
 use async_trait::async_trait;
-use forge_provider_api::permissions::{PermissionResponse, ProviderPermissions};
+use forge_provider_api::permissions::{PermissionResponse, PermissionTarget, ProviderPermissions};
 use std::sync::{Arc, Mutex as StandardMutex};
 
 #[derive(Clone)]
@@ -32,6 +32,7 @@ enum PermissionOrigin {
 /// Own the authorization and checkpoint context used by native provider callbacks.
 pub(crate) struct ProviderPermissionContext {
     coordinator: Arc<PermissionCoordinator>,
+    host_tools: Box<[&'static str]>,
     state: StandardMutex<PermissionState>,
     provider_fence: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
     retired: tokio::sync::watch::Sender<bool>,
@@ -60,6 +61,7 @@ impl ProviderPermissionContext {
     pub(crate) fn new(coordinator: Arc<PermissionCoordinator>) -> Self {
         Self {
             coordinator,
+            host_tools: Box::new([]),
             provider_fence: std::sync::OnceLock::new(),
             retired: tokio::sync::watch::channel(false).0,
             approval_authority: Arc::new(ApprovalAuthority::default()),
@@ -75,6 +77,18 @@ impl ProviderPermissionContext {
                 event_sink: None,
             }),
         }
+    }
+
+    /// Bind host-tool identities from the catalog advertised for this invocation.
+    pub(crate) fn with_host_tools(
+        mut self,
+        definitions: &[forge_provider_api::control::ControlToolDefinition],
+    ) -> Self {
+        self.host_tools = definitions
+            .iter()
+            .map(|definition| definition.name)
+            .collect();
+        self
     }
 
     /// Attach the root foreground's permission settlement tracker before callbacks bind.
@@ -283,13 +297,22 @@ impl ProviderPermissionContext {
     async fn evaluate_request(
         &self,
         scope: &forge_provider_api::InvocationScope,
-        request: PermissionRequest,
+        mut request: PermissionRequest,
         origin: PermissionOrigin,
     ) -> RequestDecision {
         if !self.matches_scope(scope) {
             return RequestDecision::Respond(
                 Denial::unavailable("Provider session observation was retired.").response(None),
             );
+        }
+        for target in &mut request.target_list {
+            if let PermissionTarget::HostTool { name } = target
+                && !self.host_tools.contains(&name.as_str())
+            {
+                *target = PermissionTarget::Tool {
+                    target: std::mem::take(name),
+                };
+            }
         }
         let (approval_mode, execution_kind, event_sink, owner, task_authority, tool_free) =
             match self.state.lock() {
@@ -336,22 +359,19 @@ impl ProviderPermissionContext {
         };
         let mutating = origin != PermissionOrigin::SessionStorage
             && (request.target_list.is_empty()
-                || request.target_list.iter().any(|target| {
-                    use crate::permissions::matcher::PermissionTarget;
-                    match target {
-                        PermissionTarget::Read { .. } => false,
-                        PermissionTarget::UnknownFile { operation } => {
-                            *operation != crate::permissions::directory::DirectoryOperation::Read
-                        }
-                        PermissionTarget::HostTool { name } => !crate::tools::is_read_only(name),
-                        PermissionTarget::Unknown
-                        | PermissionTarget::Command { .. }
-                        | PermissionTarget::Write { .. }
-                        | PermissionTarget::Network { .. }
-                        | PermissionTarget::Mcp { .. }
-                        | PermissionTarget::Elevate { .. }
-                        | PermissionTarget::Tool { .. } => true,
+                || request.target_list.iter().any(|target| match target {
+                    PermissionTarget::Read { .. } => false,
+                    PermissionTarget::UnknownFile { operation } => {
+                        *operation != crate::permissions::directory::DirectoryOperation::Read
                     }
+                    PermissionTarget::HostTool { name } => !crate::tools::is_read_only(name),
+                    PermissionTarget::Unknown
+                    | PermissionTarget::Command { .. }
+                    | PermissionTarget::Write { .. }
+                    | PermissionTarget::Network { .. }
+                    | PermissionTarget::Mcp { .. }
+                    | PermissionTarget::Elevate { .. }
+                    | PermissionTarget::Tool { .. } => true,
                 }));
         if mutating
             && let Some(authority) = &task_authority
@@ -1304,6 +1324,77 @@ mod tests {
         assert!(background_denial(
             context.authorize(&scope, request()).await
         ));
+        Ok(())
+    }
+
+    /// Apply the same catalog and saved-rule checks to every provider's tool candidates.
+    #[tokio::test]
+    async fn harness_verifies_host_tool_approval_before_deny_mode() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let policy = root.path().join("permissions.json");
+        std::fs::write(
+            &policy,
+            r#"{"permission":{"tool":{"harness_config":"deny"}}}"#,
+        )?;
+        let coordinator = PermissionCoordinator::load(policy, root.path())?;
+        let owner = crate::provider::ThreadOwner::root("host-tool-approval");
+        let scope = forge_provider_api::InvocationScope::new(owner.clone(), "turn");
+        let definitions = crate::tools::ControlToolRegistry.definition_list();
+        let context = ProviderPermissionContext::new(coordinator).with_host_tools(&definitions);
+        let (sink, _stream) = crate::provider::events::channel(scope.clone());
+        context.configure(
+            owner,
+            ApprovalMode::Deny,
+            root.path().display().to_string(),
+            Some(sink),
+        )?;
+
+        for provider in ["copilot", "claude", "codex"] {
+            for (target, allowed) in [
+                (
+                    PermissionTarget::HostTool {
+                        name: "repository_status".into(),
+                    },
+                    true,
+                ),
+                (
+                    PermissionTarget::HostTool {
+                        name: "harness_config".into(),
+                    },
+                    false,
+                ),
+                (
+                    PermissionTarget::HostTool {
+                        name: "not_a_host_tool".into(),
+                    },
+                    false,
+                ),
+                (
+                    PermissionTarget::Tool {
+                        target: "repository_status".into(),
+                    },
+                    false,
+                ),
+            ] {
+                let response = context
+                    .authorize(
+                        &scope,
+                        PermissionRequest {
+                            id: "tool".into(),
+                            provider: forge_provider_api::ProviderId::new(provider)?,
+                            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+                            reason: None,
+                            target_list: vec![target.clone()],
+                        },
+                    )
+                    .await;
+                assert_eq!(
+                    matches!(response, PermissionResponse::Allow),
+                    allowed,
+                    "{provider} {target:?}: {response:?}",
+                );
+            }
+        }
         Ok(())
     }
 }

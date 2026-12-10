@@ -239,9 +239,15 @@ impl HarnessBroker {
     ) -> Result<PriorFinalizationAction> {
         self.require_settled_resident_descendants(&state.exchange)?;
         let now_ms = self.clock.now_ms();
+        let task_close = self.task_owns_question_gate(&state.exchange)?;
         {
             state.exchange.commit_finish(outcome, now_ms, |closed, _| {
-                self.store.save_event_exchange_close(closed)
+                if task_close {
+                    self.store.exchange_close_commit(closed, None, None, None)?;
+                    Ok(())
+                } else {
+                    self.store.save_event_exchange_close(closed)
+                }
             })?;
         }
         self.resident_workspace_baseline.take();

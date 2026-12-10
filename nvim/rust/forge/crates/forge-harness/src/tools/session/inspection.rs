@@ -216,9 +216,9 @@ impl HarnessInspectionScope {
                 "search query must not be empty"
             );
             ensure!(
-                input.search_in.as_ref().is_none_or(|fields| fields.iter().all(
-                    |field| matches!(field.as_str(), "messages" | "tool_inputs")
-                )),
+                input.search_in.as_ref().is_none_or(|fields| fields
+                    .iter()
+                    .all(|field| matches!(field.as_str(), "messages" | "tool_inputs"))),
                 "search_in accepts messages and tool_inputs"
             );
         }

@@ -154,66 +154,24 @@ impl SessionCommand {
             .filter(|request| request.approval_mode.is_some())
     }
 
-    /// Promote a current full submission when the task enables automatic acceptance.
-    pub(crate) fn approved_revision(task: &super::Task) -> Result<Option<Self>> {
+    /// Reconstruct an explicit reviewer's recorded decision for delivery.
+    pub(crate) fn recorded_acceptance_command(task: &super::Task) -> Option<Self> {
         let super::WorkflowSnapshot::Plan { plan } = &task.workflow else {
-            return Ok(None);
+            return None;
         };
-        if let Some(request) = Self::recorded_acceptance(task) {
-            return Ok(Some(Self {
-                operation_id: format!(
-                    "recorded-acceptance:{}:{}:{}",
-                    plan.artifact.id, plan.artifact.user_revision, plan.artifact.model_revision
-                ),
-                action: SessionAction::Execute {
-                    selection: request.clone(),
-                },
-                response: CommandResponse::Snapshot,
-                display_text: None,
-                metadata: BTreeMap::new(),
-            }));
-        }
-        if !task.auto_accept_plan
-            || plan.paused
-            // Saved reviewer decisions require a new explicit execute/continue, even when answered.
-            || plan.artifact.review_questions().is_some()
-            || plan.artifact.state != crate::plan::PlanState::AwaitingReview
-            || plan.artifact.submitted_version != Some(plan.artifact.document_version)
-            || !task.entry_accepted()
-        {
-            return Ok(None);
-        }
-        let choice = task.plan_execution.as_ref();
-        Ok(Some(Self {
-            // The enablement count separates an acceptance that `/plan accept off` withdrew
-            // from the one a later `/plan accept on` starts for the same revision.
+        let request = Self::recorded_acceptance(task)?;
+        Some(Self {
             operation_id: format!(
-                "review-revision:{}:{}:{}:{}",
-                plan.artifact.id,
-                plan.artifact.user_revision,
-                plan.artifact.model_revision,
-                task.plan_acceptance_enablement
+                "recorded-acceptance:{}:{}:{}",
+                plan.artifact.id, plan.artifact.user_revision, plan.artifact.model_revision
             ),
             action: SessionAction::Execute {
-                selection: ExecuteSelection {
-                    plan_id: Some(plan.artifact.id.clone()),
-                    digest: Some(
-                        plan.artifact
-                            .review_digest
-                            .clone()
-                            .context("approved revision has no submitted digest")?,
-                    ),
-                    approval_mode: choice.map(|choice| choice.execution.approval_mode),
-                    plan_executor: choice.map(|choice| choice.execution.executor.clone()),
-                    plan_compact: choice.map(|choice| choice.execution.compact),
-                    comment: choice.and_then(|choice| choice.comment.clone()),
-                    ..Default::default()
-                },
+                selection: request.clone(),
             },
             response: CommandResponse::Snapshot,
             display_text: None,
             metadata: BTreeMap::new(),
-        }))
+        })
     }
 
     pub(crate) fn queued_input(message: &crate::input::InputMessage) -> Result<Option<Self>> {
@@ -546,107 +504,21 @@ mod tests {
         Ok(())
     }
 
-    /// Keep automatic acceptance across submissions while honoring pause and explicit disable.
+    /// Do not derive an approval command from a submitted revision and the automatic policy.
     #[test]
-    fn approved_revision_requires_current_submission_and_preserves_execution_choices() -> Result<()>
-    {
+    fn automatic_policy_does_not_create_review_command() -> Result<()> {
         let record: crate::plan::PlanRecord = serde_json::from_value(json!({
             "id":"plan","session_id":"session","request":"Review","title":"Review",
-            "state":"revising","working_path":"","document_version":2,
+            "state":"awaiting_review","working_path":"","document_version":2,
+            "submitted_version":2,"review_digest":"submitted",
             "model_revision":1,"user_revision":1,"created_at_ms":1,"updated_at_ms":1
         }))?;
         let mut task = super::super::TaskSnapshot::plan(record, 1);
         task.auto_accept_plan = true;
-        task.plan_execution = Some(crate::task::PlanExecutionChoice {
-            execution: super::super::ExecutionEntry {
-                approval_mode: crate::session::ApprovalMode::Deny,
-                executor: crate::session::PlanExecutor::default(),
-                compact: true,
-            },
-            comment: Some("Keep public behavior.".into()),
-        });
         task.request_entry("Apply feedback".into(), 1)?;
         task.entry.as_mut().unwrap().delivery = super::super::TaskInputDelivery::Accepted;
-        assert!(
-            SessionCommand::approved_revision(&super::super::Task::try_from(task.clone())?)?
-                .is_none()
-        );
-        let super::super::WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-            unreachable!()
-        };
-        plan.artifact.state = crate::plan::PlanState::AwaitingReview;
-        plan.artifact.model_revision = 2;
-        plan.artifact.review_digest = Some("revised".into());
-        assert!(
-            SessionCommand::approved_revision(&super::super::Task::try_from(task.clone())?)?
-                .is_none(),
-            "a saved review draft requires explicit review before automatic execution"
-        );
-        let super::super::WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-            unreachable!()
-        };
-        plan.artifact.submitted_version = Some(2);
-        plan.paused = true;
-        assert!(
-            SessionCommand::approved_revision(&super::super::Task::try_from(task.clone())?)?
-                .is_none()
-        );
-        let super::super::WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-            unreachable!()
-        };
-        plan.paused = false;
-        let recovered = serde_json::from_value(serde_json::to_value(
-            super::super::Task::try_from(task.clone())?,
-        )?)?;
-        let command = SessionCommand::approved_revision(&recovered)?.unwrap();
-        assert_eq!(command.action.to_params()?["approval_mode"], "deny");
-        assert_eq!(command.action.to_params()?["plan_compact"], true);
-        assert_eq!(command.action.to_params()?["digest"], "revised");
-        assert_eq!(
-            command.action.to_params()?["comment"],
-            "Keep public behavior."
-        );
-        assert_eq!(
-            command.operation_id,
-            SessionCommand::approved_revision(&super::super::Task::try_from(task.clone())?)?
-                .unwrap()
-                .operation_id
-        );
-        let mut enabled_again = task.clone();
-        enabled_again.plan_acceptance_enablement += 1;
-        assert_ne!(
-            command.operation_id,
-            SessionCommand::approved_revision(&super::super::Task::try_from(enabled_again)?)?
-                .unwrap()
-                .operation_id,
-            "a later enablement must not replay the earlier acceptance"
-        );
-        let super::super::WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-            unreachable!()
-        };
-        plan.artifact.model_revision = 3;
-        assert!(
-            SessionCommand::approved_revision(&super::super::Task::try_from(task.clone())?)?
-                .is_some()
-        );
-        task.auto_accept_plan = false;
-        assert!(
-            SessionCommand::approved_revision(&super::super::Task::try_from(task.clone())?)?
-                .is_none()
-        );
-        task.auto_accept_plan = true;
-        let super::super::WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-            unreachable!()
-        };
-        crate::plan::state_machine::PlanStateMachine::apply(
-            &mut plan.artifact,
-            crate::plan::state_machine::PlanEvent::Cancelled,
-            3,
-        )?;
-        assert!(
-            SessionCommand::approved_revision(&super::super::Task::try_from(task.clone())?)?
-                .is_none()
-        );
+        let task = super::super::Task::try_from(task)?;
+        assert!(SessionCommand::recorded_acceptance_command(&task).is_none());
         Ok(())
     }
 }

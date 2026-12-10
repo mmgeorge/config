@@ -170,7 +170,8 @@ impl MessageOwner<'_> {
             MessageClassification::Known(role) => Some(role),
             MessageClassification::Unclassified => None,
         });
-        let content = role.map(|role| {
+        let content = role
+            .map(|role| {
                 serde_json::to_string(&MessageContent::Agent {
                     classification: MessageClassification::Known(role),
                 })

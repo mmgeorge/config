@@ -120,7 +120,6 @@ impl SqliteStore {
     ) -> Result<Option<Exchange>> {
         self.load_event_input_exchange(session, input)
     }
-
 }
 
 #[cfg(test)]
@@ -445,12 +444,16 @@ mod tests {
         for event in [
             ToolItemEvent::TitleChanged("after".into()),
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append("λ".into()))),
-            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(" trailing".into()))),
+            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(
+                " trailing".into(),
+            ))),
             ToolItemEvent::Output(TextUpdate::Append("raw-tool-prefix".into())),
         ] {
             observe(&mut exchange, ItemEvent::Tool { event }, 50)?;
         }
-        let saved = store.load_exchange(&exchange.id)?.context("tool admission")?;
+        let saved = store
+            .load_exchange(&exchange.id)?
+            .context("tool admission")?;
         let (_, tool, execution) = saved.tool_history_record(&call).context("saved opening")?;
         assert_eq!(tool.title, "before");
         assert!(execution.input.is_empty());
@@ -467,7 +470,9 @@ mod tests {
             60,
         )?;
         store.save_tool_lifecycle(&exchange, &completion.tool_lifecycle.context("completion")?)?;
-        let saved = store.load_exchange(&exchange.id)?.context("completed exchange")?;
+        let saved = store
+            .load_exchange(&exchange.id)?
+            .context("completed exchange")?;
         let (_, tool, execution) = saved.tool_history_record(&call).context("completed tool")?;
         assert_eq!(tool.title, "after");
         assert_eq!(execution.input, "λ trailing");
@@ -599,7 +604,9 @@ mod tests {
         )?;
         let background = background.tool_lifecycle.context("background")?;
         store.save_tool_lifecycle(&exchange, &background)?;
-        let loaded = store.load_exchange_metadata(&exchange.id)?.context("owner")?;
+        let loaded = store
+            .load_exchange_metadata(&exchange.id)?
+            .context("owner")?;
         let (_, tool, execution) = loaded
             .tool_history_record(&background.call)
             .context("first tool")?;
@@ -638,7 +645,13 @@ mod tests {
             .load_exchange_metadata(&exchange.id)?
             .context("owner")?;
         let turn = loaded.turn[0].id();
-        assert!(loaded.tool(turn, &first).context("first tool")?.output.is_empty());
+        assert!(
+            loaded
+                .tool(turn, &first)
+                .context("first tool")?
+                .output
+                .is_empty()
+        );
         assert_eq!(
             loaded.tool(turn, &first).context("first tool")?.state(),
             crate::turn::ToolState::Completed

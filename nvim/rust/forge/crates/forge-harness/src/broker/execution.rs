@@ -1,9 +1,9 @@
 use super::HarnessBroker;
 use crate::checkpoint::GitCheckpoint;
 use crate::exchange::{Exchange, ExchangeNode};
-use crate::goal::{GoalRecord, GoalState};
+use crate::goal::GoalState;
 use crate::plan::execution::SemanticProgress;
-use crate::plan::{PlanExecutionPromptKind, PlanExecutionRecord, PlanExecutionState, PlanState};
+use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
 use crate::timeline::stream::TimelinePatch;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -81,7 +81,6 @@ pub(super) struct ExecutionControlProposal {
     loaded_progress: crate::plan::execution::SemanticProgress,
     plan: crate::plan::PlanRecord,
     nodes: Vec<ExchangeNode>,
-    revised_manual: Vec<String>,
     title: String,
     phase_completion: bool,
     #[serde(default)]
@@ -124,6 +123,11 @@ pub(super) struct PendingExecutionPhase {
 pub(super) struct CompletionRefused(pub(super) String);
 
 impl PendingExecutionPhase {
+    /// Get the task revision that requested implementation completion.
+    pub(super) fn permit(&self) -> &crate::task::TaskPermit {
+        &self.proposal.permit
+    }
+
     pub(super) fn task_id(&self) -> &crate::task::TaskId {
         self.proposal.permit.task_id()
     }
@@ -170,6 +174,7 @@ impl CompletionFiles {
 }
 
 /// Revalidate a pending completion under shared source access.
+#[cfg(test)]
 pub(crate) struct PlanCompletionWorkspace {
     workspace: PathBuf,
     data_root: PathBuf,
@@ -177,6 +182,7 @@ pub(crate) struct PlanCompletionWorkspace {
     expected: CompletionFiles,
 }
 
+#[cfg(test)]
 impl PlanCompletionWorkspace {
     /// Check versions without capturing the workspace, and hold access through commit.
     pub(super) async fn run(self) -> Result<crate::checks::CheckReservation> {
@@ -510,12 +516,16 @@ fn control_fence_digest(execution: &PlanExecutionRecord) -> Result<String> {
     let mut fenced = serde_json::to_value(execution)?;
     if let Some(record) = fenced.as_object_mut() {
         record.remove("progress");
+        // Settled turns can refresh these observations without changing the accepted contract.
+        record.remove("observed_source");
+        record.remove("observed_document_version");
     }
     Ok(crate::plan::digest(&serde_json::to_vec(&fenced)?))
 }
 
 impl HarnessBroker {
     /// Stage the lightweight revalidation of an admitted completion request.
+    #[cfg(test)]
     pub(super) fn prepare_plan_completion_workspace(
         &self,
         pending: &PendingExecutionPhase,
@@ -865,7 +875,6 @@ impl HarnessBroker {
         use crate::plan::execution::ExecutionOperation;
         let mut nodes = Vec::new();
         let loaded_progress = execution.progress.clone();
-        let mut revised_manual = Vec::new();
         let goal = self.active_goal()?;
         let mut plan = (*current_plan).clone();
         anyhow::ensure!(
@@ -930,13 +939,6 @@ impl HarnessBroker {
                 plan.review_digest = Some(digest.clone());
                 plan.document_version = document.version;
                 plan.submitted_version = Some(document.version);
-                revised_manual = document
-                    .design
-                    .as_ref()
-                    .context("execution revision design is missing")?
-                    .document
-                    .manual_checks
-                    .clone();
                 let delta = crate::plan::revision::DeclarationDelta::between(
                     Some(&previous),
                     document
@@ -1026,7 +1028,6 @@ impl HarnessBroker {
             loaded_progress,
             plan,
             nodes,
-            revised_manual,
             title: title.into(),
             phase_completion,
             files,
@@ -1063,7 +1064,89 @@ impl HarnessBroker {
         }
     }
 
+    /// Check the requested result and prepare its report without changing task state.
+    pub(super) fn phase_completion_prepare(
+        &self,
+        pending: &PendingExecutionPhase,
+        interaction: &Exchange,
+    ) -> Result<(
+        crate::task::PreparedPhaseClose,
+        crate::checks::CheckReservation,
+    )> {
+        let proposal = &pending.proposal;
+        let workspace = Path::new(&self.session.workspace);
+        let reservation = crate::checks::CheckReservation::acquire(
+            &self.data_root,
+            workspace,
+            crate::checks::CheckPurpose::Verify,
+        )?;
+        if proposal.files
+            != CompletionFiles::read(proposal.baseline.as_deref(), workspace, &self.data_root)?
+        {
+            return Err(CompletionRefused(
+                "Workspace changed after completion was requested.".into(),
+            )
+            .into());
+        }
+        let (current, plan) =
+            self.execution_control_authority(&proposal.execution_id, &proposal.permit)?;
+        let invalid =
+            || CompletionRefused("The implementation changed before exchange close.".into());
+        if plan.accepted_revision != Some(current.revision)
+            || control_fence_digest(&current)? != proposal.execution_digest
+            || crate::plan::digest(&serde_json::to_vec(plan.as_ref())?) != proposal.plan_digest
+            || self.agent_coordinator.active_count() != 0
+            || self.turn_cancellation.is_requested()
+            || !interaction.turn.iter().any(|turn| {
+                turn.provider().scope == proposal.exchange.scope
+                    && crate::task::turn_completed_normally(turn)
+            })
+        {
+            return Err(invalid().into());
+        }
+        let document =
+            self.plan_file
+                .read_submitted_document(&self.session.id, &plan.id, current.revision)?;
+        if plan.accepted_digest.as_deref()
+            != Some(crate::plan::digest(&serde_json::to_vec(&document)?).as_str())
+        {
+            return Err(invalid().into());
+        }
+        for (path, expected) in &proposal.execution.progress.source_digest {
+            let source = crate::plan::workspace_source(Path::new(&self.session.workspace), path)?;
+            let actual = source.as_deref().map_or_else(
+                || "absent".into(),
+                |source| crate::plan::digest(source.as_bytes()),
+            );
+            if actual != *expected {
+                return Err(CompletionRefused(format!(
+                    "Workspace changed after completion was requested: {path}."
+                ))
+                .into());
+            }
+        }
+        let mut execution = proposal.execution.clone();
+        let report = pending
+            .report
+            .clone()
+            .map(|report| {
+                self.prepare_implementation_report_node(&mut execution, &interaction.id, report)
+            })
+            .transpose()?;
+        Ok((
+            crate::task::PreparedPhaseClose {
+                permit: proposal.permit.clone(),
+                scope: proposal.exchange.scope.clone(),
+                request_id: proposal.request_id.clone(),
+                execution,
+                title: plan.title.clone(),
+                report,
+            },
+            reservation,
+        ))
+    }
     /// Commit a pending request only across the matching normal native completion boundary.
+    #[cfg(test)]
     pub(super) fn settle_execution_phase(
         &mut self,
         mut pending: PendingExecutionPhase,
@@ -1154,7 +1237,6 @@ impl HarnessBroker {
             loaded_progress,
             plan,
             nodes,
-            revised_manual,
             title,
             phase_completion,
             files: _,
@@ -1255,8 +1337,7 @@ impl HarnessBroker {
                         anyhow::bail!("amendment settlement has no staged artifact");
                     };
                     crate::task::ExecutionSettlementKind::RevisionSubmitted {
-                        manual_verification: revised_manual,
-                        turn_id: proposal_scope.turn_id.as_str(),
+                        scope: proposal_scope,
                         artifact: change,
                     }
                 };
@@ -1305,7 +1386,7 @@ impl HarnessBroker {
                     lifecycle,
                 })
         };
-        let value =
+        let mut value =
             if !phase_completion && execution.state == crate::plan::PlanExecutionState::Active {
                 self.revision_review_response(&execution)?
             } else {
@@ -1313,6 +1394,14 @@ impl HarnessBroker {
                 response["result"] = json!("completed");
                 response
             };
+        if !phase_completion {
+            value["approved_for_close"] =
+                json!(self.task_controller.current()?.is_some_and(|task| {
+                    task.submitted_approval
+                        .as_ref()
+                        .is_some_and(|approval| approval.scope == *proposal_scope)
+                }));
+        }
         Ok(CommittedExecutionControl { value, projection })
     }
 
@@ -1462,21 +1551,6 @@ impl HarnessBroker {
         Ok(response)
     }
 
-    /// Build the input that starts, continues, or resumes the active execution.
-    ///
-    /// The phase instructions and accepted design travel in the `<task>` section, and review
-    /// edits are reported only on the review decision turn, so the step names only its kind.
-    pub(super) fn plan_goal_prompt(
-        &self,
-        _goal: &GoalRecord,
-        kind: PlanExecutionPromptKind,
-    ) -> Result<Option<forge_provider_api::forge::TurnInput>> {
-        if self.current_execution()?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(super::PlanPrompt::execution(kind)))
-    }
-
     /// Build the active execution's phase instructions and accepted design for the task section.
     pub(super) fn amendment_scope(
         &self,
@@ -1495,7 +1569,7 @@ impl HarnessBroker {
         )
     }
 
-    fn execution_baseline(
+    pub(super) fn execution_baseline(
         &self,
         execution: &PlanExecutionRecord,
     ) -> Result<Option<&Arc<crate::checkpoint::CheckpointRecord>>> {

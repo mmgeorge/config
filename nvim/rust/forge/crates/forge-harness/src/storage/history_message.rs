@@ -245,19 +245,9 @@ mod tests {
             "SELECT state, text_end_byte, display_at_ms, content_json
              FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
             params![exchange.id, item.as_str()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-        assert_eq!(
-            (retained.0, retained.1, retained.2),
-            (0, 0, 10)
-        );
+        assert_eq!((retained.0, retained.1, retained.2), (0, 0, 10));
         assert_eq!(
             serde_json::from_str::<crate::turn::MessageContent>(&retained.3)?,
             crate::turn::MessageContent::Agent {

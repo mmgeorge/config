@@ -2678,32 +2678,30 @@ impl HarnessBroker {
                 let exchange = presentation.latest_executed_root_exchange();
                 (
                     feedback.display(exchange)?,
-                    exchange.map(|exchange| crate::task::TaskTurnId {
-                        exchange_ordinal: exchange.ordinal,
-                        turn_ordinal: exchange.turn.len(),
-                    }),
+                    exchange
+                        .filter(|exchange| {
+                            exchange.is_finished() && feedback.belongs_to_exchange(exchange)
+                        })
+                        .map(|exchange| crate::task::TaskTurnId {
+                            exchange_ordinal: exchange.ordinal,
+                            turn_ordinal: exchange.turn.len(),
+                        }),
                 )
             };
             let feedback = feedback.feedback();
             if let Some(task) = self.task_controller.current()? {
-                if matches!(
-                    task.status(),
-                    crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
-                ) {
-                    self.task_controller.reserve_continuation(
+                if let Some(source) = completed_turn
+                    && matches!(
+                        task.status(),
+                        crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
+                    )
+                {
+                    self.task_controller.continuation_timeout_record(
                         &mut self.store,
                         &task.permit(),
-                        completed_turn.context("task has no completed turn")?,
-                        ProviderInput::kind(
-                            forge_provider_api::forge::TurnKind::PermissionTimeout {
-                                feedback: feedback.clone(),
-                            },
-                        )
-                        .normalized(),
-                        crate::task::TaskContinuationNotice {
-                            reason: "An approval timed out".into(),
-                            display: Some(display),
-                        },
+                        &source,
+                        feedback,
+                        display,
                         self.clock.now_ms(),
                     )?;
                 }

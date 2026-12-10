@@ -129,8 +129,9 @@ impl ToolOwner<'_> {
         let outcome = StateCode(stored_outcome(&finish.outcome));
         let diagnostic = crate::buffer::tool_outcome::native_outcome_line(&finish.outcome);
         let cause = finish.cause.map(entity::interruption_cause);
-        connection.query_row(
-            "UPDATE tool_call SET outcome = coalesce(outcome, ?4),
+        connection
+            .query_row(
+                "UPDATE tool_call SET outcome = coalesce(outcome, ?4),
                outcome_diagnostic = coalesce(outcome_diagnostic, ?5),
                duration_ms = coalesce(?6, duration_ms), native_outcome_json = ?9,
                completed_at_ms = coalesce(completed_at_ms, ?7), interruption_cause = ?8
@@ -139,15 +140,21 @@ impl ToolOwner<'_> {
                                         AND duration_ms IS coalesce(?6, duration_ms)
                                         AND interruption_cause IS ?8))
              RETURNING id",
-            params![
-                owner.exchange_id, owner.turn_id, self.item_id,
-                outcome, diagnostic, finish.observed_duration_ms, occurred_at_ms, cause,
-                crate::codec::to_string(&finish.outcome)?,
-            ],
-            |row| row.get(0),
-        )
-        .optional()?
-        .with_context(|| format!("tool {} has no matching admitted state", self.item_id))
+                params![
+                    owner.exchange_id,
+                    owner.turn_id,
+                    self.item_id,
+                    outcome,
+                    diagnostic,
+                    finish.observed_duration_ms,
+                    occurred_at_ms,
+                    cause,
+                    crate::codec::to_string(&finish.outcome)?,
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("tool {} has no matching admitted state", self.item_id))
     }
 
     /// Settle an unfinished tool using the native turn owner's prepared facts.

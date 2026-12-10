@@ -489,32 +489,26 @@ async fn directory_planning_submits_real_files_and_preserves_review_snapshot() -
     Ok(())
 }
 
-/// Approval retains the planning invocation until its own native terminal result.
+/// Approval is acknowledged while the planning exchange still owns the next outcome.
 #[tokio::test]
-async fn plan_acceptance_waits_for_planning_and_keeps_cancel_available() -> Result<()> {
-    plan_acceptance_case(false, false, false).await
+async fn plan_acceptance_is_recorded_before_planning_exchange_close() -> Result<()> {
+    plan_acceptance_case(false, false).await
 }
 
-/// A later explicit cancellation supersedes approval without admitting Execute.
+/// Stop after approval prevents the accepted plan from starting early.
 #[tokio::test]
-async fn cancellation_supersedes_pending_plan_acceptance() -> Result<()> {
-    plan_acceptance_case(true, false, false).await
-}
-
-/// Automatic approval uses the same non-interrupting native and collection boundary.
-#[tokio::test]
-async fn automatic_plan_acceptance_waits_for_planning() -> Result<()> {
-    plan_acceptance_case(false, true, false).await
+async fn stop_after_plan_acceptance_does_not_start_execution() -> Result<()> {
+    plan_acceptance_case(true, false).await
 }
 
 /// A pending phase request survives a scan interval and retains its progress until settlement.
 #[tokio::test]
 async fn progress_scan_after_a_phase_request_keeps_the_request() -> Result<()> {
-    plan_acceptance_case(false, false, true).await
+    plan_acceptance_case(false, true).await
 }
 
 /// Drive one planning-to-execution case, optionally advancing the scan timer across the handoff.
-async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Result<()> {
+async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
     use crate::buffer::session::PresentationRequest;
     use crate::exchange::command::{
         Command, CommandId, CommandRequest, InputControl, PlanExecutionSelection, TaskCommand,
@@ -576,17 +570,7 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
     plan.state = crate::plan::PlanState::AwaitingReview;
     let mut store = SqliteStore::open(&controller.data_root)?;
     store.save_plan(&plan)?;
-    let mut planning = crate::task::TaskSnapshot::plan(plan.clone(), 1);
-    if automatic {
-        planning.plan_execution = Some(crate::task::PlanExecutionChoice {
-            execution: crate::task::ExecutionEntry {
-                approval_mode: crate::session::ApprovalMode::Allow,
-                executor: crate::session::PlanExecutor::default(),
-                compact: false,
-            },
-            comment: None,
-        });
-    }
+    let planning = crate::task::TaskSnapshot::plan(plan.clone(), 1);
     controller.task_controller.change(
         &mut store,
         None,
@@ -643,72 +627,21 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
         command: Command::Task(TaskCommand::ExecutePlan(selection)),
         input_control: InputControl::AtExecution,
     };
-    let mut duplicate_command = command.clone();
+    let duplicate_command = command.clone();
     let accepted_owner = controller.clone();
     let accepted_sink = sink.clone();
-    let automatic_command = if automatic {
-        controller
-            .exchange_owner
-            .execute_command(Command::Task(TaskCommand::SetAutoAccept(
-                crate::exchange::command::PlanAcceptancePolicy {
-                    target: crate::exchange::command::TaskSelection::capture(
-                        current.as_ref().unwrap(),
-                    ),
-                    enabled: true,
-                },
-            )))
-            .await?;
-        Some(
-            crate::task::command::SessionCommand::approved_revision(
-                &controller.task_controller.current()?.unwrap(),
-            )?
-            .context("automatic approval was not eligible")?,
-        )
-    } else {
-        None
-    };
-    if let Some(automatic_command) = &automatic_command {
-        duplicate_command.command = Command::Task(
-            TaskCommand::from_session_action(
-                &automatic_command.action,
-                current.as_ref(),
-                Some(&plan),
-                None,
-            )?
-            .context("automatic command must select execution")?,
-        );
-    }
-    let terminal_id = format!(
-        "plan_acceptance:{}",
-        automatic_command
-            .as_ref()
-            .map_or("accept-while-planning", |command| command
-                .operation_id
-                .as_str())
-    );
+    let terminal_id = "plan_acceptance:accept-while-planning";
     let acceptance = tokio::spawn(async move {
-        if let Some(automatic_command) = automatic_command {
-            super::super::task_state::apply_command(
-                &accepted_owner,
-                accepted_owner.observer.session_id(),
-                &automatic_command,
-                None,
-                8,
-                &accepted_sink,
-            )
+        accepted_owner
+            .exchange_owner
+            .execute_identified(command, accepted_sink)
             .await?;
-        } else {
-            accepted_owner
-                .exchange_owner
-                .execute_identified(command, accepted_sink)
-                .await?;
-        }
         Ok::<(), anyhow::Error>(())
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if matches!(
-                store.terminal_disposition(&session_id, &terminal_id)?,
+                store.terminal_disposition(&session_id, terminal_id)?,
                 Some(crate::storage::TerminalDisposition::Pending)
             ) {
                 break Ok::<(), anyhow::Error>(());
@@ -731,7 +664,9 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
         controller.task_controller.current()?.unwrap().kind(),
         crate::task::TaskKind::Plan
     );
-    assert!(!acceptance.is_finished());
+    tokio::time::timeout(Duration::from_secs(2), acceptance)
+        .await
+        .context("approval acknowledgement waited for exchange close")???;
     if cancel {
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -740,11 +675,14 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                 .execute_command(Command::CancelExchange(Default::default())),
         )
         .await??;
-        assert!(acceptance.await?.is_err());
         assert_eq!(
             controller.task_controller.current()?.unwrap().kind(),
             crate::task::TaskKind::Plan
         );
+        assert!(matches!(
+            store.terminal_disposition(&session_id, terminal_id)?,
+            Some(crate::storage::TerminalDisposition::Rejected { .. })
+        ));
     } else {
         script
             .dispatch(
@@ -776,43 +714,19 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                 },
             )
             .await?;
-        let duplicate_owner = controller.clone();
-        let duplicate_sink = sink.clone();
         let mut duplicate_command = duplicate_command;
         let mut repeated_command = duplicate_command.clone();
         repeated_command.id = CommandId::new("repeat-committed-revision")?;
         duplicate_command.id = CommandId::new("same-approved-revision")?;
+        let duplicate_owner = controller.clone();
+        let duplicate_sink = sink.clone();
         let duplicate = tokio::spawn(async move {
             duplicate_owner
                 .exchange_owner
                 .execute_identified(duplicate_command, duplicate_sink)
                 .await
         });
-        let journal = crate::exchange::journal::CommandJournal::open_metadata(
-            &controller.data_root,
-            &session_id,
-        )?;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if journal
-                    .lookup(&CommandId::new("same-approved-revision")?)?
-                    .is_some_and(|record| {
-                        matches!(
-                            record.state,
-                            crate::exchange::journal::CommandState::Active { .. }
-                        )
-                    })
-                {
-                    break Ok::<(), anyhow::Error>(());
-                }
-                anyhow::ensure!(
-                    !duplicate.is_finished(),
-                    "duplicate approval did not join the pending decision"
-                );
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        tokio::time::timeout(Duration::from_secs(3), duplicate).await???;
         script
             .dispatch(
                 &session_id,
@@ -821,8 +735,16 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                 },
             )
             .await?;
-        tokio::time::timeout(Duration::from_secs(3), acceptance).await???;
-        tokio::time::timeout(Duration::from_secs(3), duplicate).await???;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            script.dispatch(
+                &session_id,
+                MockResponseCommand::Wait {
+                    id: "implement-ready".into(),
+                },
+            ),
+        )
+        .await??;
         let before = controller.task_controller.current()?.unwrap();
         let Command::Task(TaskCommand::ExecutePlan(original)) = &repeated_command.command else {
             unreachable!()
@@ -859,19 +781,9 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
             crate::exchange::ExchangeState::Complete
         );
         assert!(matches!(
-            store.terminal_disposition(&session_id, &terminal_id)?,
+            store.terminal_disposition(&session_id, terminal_id)?,
             Some(crate::storage::TerminalDisposition::Committed { .. })
         ));
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            script.dispatch(
-                &session_id,
-                MockResponseCommand::Wait {
-                    id: "implement-ready".into(),
-                },
-            ),
-        )
-        .await??;
         std::fs::create_dir_all(root.path().join("src"))?;
         std::fs::write(
             root.path().join("src/owner.rs"),
@@ -1900,7 +1812,9 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
                 &sink,
             )
             .await?;
-        Some(serde_json::from_value(opened["transcript"]["revision"].clone())?)
+        Some(serde_json::from_value(
+            opened["transcript"]["revision"].clone(),
+        )?)
     } else {
         None
     };

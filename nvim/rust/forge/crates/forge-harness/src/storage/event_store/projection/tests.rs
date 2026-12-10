@@ -313,7 +313,12 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
     let local_tool = activity::visible_local_tool_by_id(connection, "session", 8)?
         .context("missing local tool")?;
     assert_eq!(local_tool.title, "Fixture tool");
-    assert!(!expanded.action.values().any(|action| matches!(action, TranscriptAction::Tool { .. })));
+    assert!(
+        !expanded
+            .action
+            .values()
+            .any(|action| matches!(action, TranscriptAction::Tool { .. }))
+    );
 
     connection.execute_batch(
         "UPDATE question SET revision = 1, stream_id = 'revised-question', text_end_byte = 13,

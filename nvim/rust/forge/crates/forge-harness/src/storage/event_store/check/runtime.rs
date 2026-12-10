@@ -23,7 +23,7 @@ use super::super::{
     exchange::ExchangeOwner,
     state_code::StateCode,
 };
-use super::{CheckOwner, CheckRunState, INVOCATION, FINDING, record};
+use super::{CheckOwner, CheckRunState, FINDING, INVOCATION, record};
 
 const TOOL_RECEIPT: &str = "tool_receipt";
 
@@ -464,12 +464,13 @@ fn prepare_result(run: &CheckRun, exchange_id: &str, message_id: String) -> Resu
     )
 }
 
-fn prepare_partial_result(run: &CheckRun, exchange_id: &str, ordinal: usize) -> Result<PendingMessage> {
+fn prepare_partial_result(
+    run: &CheckRun,
+    exchange_id: &str,
+    ordinal: usize,
+) -> Result<PendingMessage> {
     let result = crate::checks::completion::result(run, exchange_id);
-    let message_id = format!(
-        "{}:failure:{ordinal}",
-        result_message_id(&run.id),
-    );
+    let message_id = format!("{}:failure:{ordinal}", result_message_id(&run.id),);
     PendingMessage::prepare(
         message_id,
         run.owner.session_id().to_owned(),

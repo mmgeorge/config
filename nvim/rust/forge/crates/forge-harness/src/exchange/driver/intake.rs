@@ -772,23 +772,7 @@ impl ExchangeDriver {
                 if let Some(output) = output {
                     *messages = Some(output);
                 }
-                let observed = if self
-                    .pending_plan_acceptance
-                    .as_ref()
-                    .is_some_and(|pending| pending.run.command.record.request.id == request.id)
-                {
-                    self.pending_plan_acceptance
-                        .as_mut()
-                        .map(|pending| &mut pending.run.command)
-                } else if let Some((_, follower)) = self
-                    .acceptance_followers
-                    .iter_mut()
-                    .find(|(_, follower)| follower.record.request.id == request.id)
-                {
-                    Some(follower)
-                } else {
-                    active.map(|command| command.observer_command(&request.id))
-                };
+                let observed = active.map(|command| command.observer_command(&request.id));
                 let stop_target = if matches!(&request.command, Command::CancelExchange(cancel) if cancel.steering.is_empty())
                 {
                     foreground_target

@@ -123,10 +123,12 @@ impl TaskFence<'_> {
 
 impl SqliteStore {
     /// Commit the pending task decision together with this exact foreground close.
-    pub(crate) fn save_foreground_task_close(
+    pub(crate) fn exchange_close_commit(
         &mut self,
         exchange: &crate::exchange::Exchange,
         checkpoint: Option<ForegroundCloseCheckpoint<'_>>,
+        approval: Option<crate::task::ApprovedPlanClose>,
+        phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<Option<crate::task::TaskKind>> {
         self.verify_committed_exchange(exchange)?;
         let now_ms = exchange
@@ -142,7 +144,7 @@ impl SqliteStore {
             TaskFence::Current,
             now_ms,
             |active| {
-                let (output, mut effects) = crate::task::settle_automatic_exchange(
+                let (output, mut effects) = crate::task::task_outcome_apply(
                     active,
                     exchange,
                     close.checkpoint.as_ref().map(|_| {
@@ -152,6 +154,8 @@ impl SqliteStore {
                             .is_some_and(|diff| !diff.is_empty())
                     }),
                     true,
+                    approval,
+                    phase,
                 )?;
                 effects.foreground_close = Some(close);
                 Ok((output, effects))
@@ -441,6 +445,7 @@ impl SqliteStore {
                     session_id,
                     report,
                     now_ms,
+                    effects.foreground_close.is_some(),
                 )?;
             }
             for exchange in effects.exchange.iter().chain(effects.borrowed_exchange) {

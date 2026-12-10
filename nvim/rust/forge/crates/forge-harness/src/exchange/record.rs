@@ -2188,9 +2188,10 @@ impl Exchange {
                 item_id,
                 event:
                     ItemEvent::Tool {
-                        event: forge_provider_api::ToolItemEvent::Output(
-                            forge_provider_api::TextUpdate::Replace(_),
-                        ),
+                        event:
+                            forge_provider_api::ToolItemEvent::Output(
+                                forge_provider_api::TextUpdate::Replace(_),
+                            ),
                     },
                 ..
             } => self
@@ -6027,10 +6028,7 @@ mod test {
         let failure = exchange
             .commit_finish(ExchangeOutcome::Complete, 10, |staged, _| {
                 assert!(staged.is_finished());
-                assert_eq!(
-                    consumption(staged, &id),
-                    InputConsumption::Unconfirmed
-                );
+                assert_eq!(consumption(staged, &id), InputConsumption::Unconfirmed);
                 Err::<(), _>(anyhow::anyhow!("checkpoint write refused"))
             })
             .expect_err("writer refused close");

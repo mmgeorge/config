@@ -215,9 +215,8 @@ fn mark_history(
         let bytes = read_artifact(sha, &artifact, check)?;
         if finding {
             let command: crate::checks::CommandCheck = crate::codec::from_slice(&bytes)?;
-            return command.visit_retained_checkpoints(|checkpoint| {
-                marks.add_checkpoint(checkpoint, check)
-            });
+            return command
+                .visit_retained_checkpoints(|checkpoint| marks.add_checkpoint(checkpoint, check));
         }
         let run: CheckRun = crate::codec::from_slice(&bytes)?;
         ensure!(

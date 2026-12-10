@@ -193,7 +193,7 @@ impl SqliteStore {
         }
         transaction.commit()?;
         if inserted == 1 {
-            self.publish_terminal_request(session, id, task, event)?;
+            self.publish_terminal_request(session, event)?;
         }
         Ok(())
     }

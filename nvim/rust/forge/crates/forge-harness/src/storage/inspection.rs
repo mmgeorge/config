@@ -63,5 +63,4 @@ impl SessionReader {
             serde_json::json!({"revision":task.revision,"kind":task.kind(),"status":task.status(),"title":task.title()}),
         )
     }
-
 }

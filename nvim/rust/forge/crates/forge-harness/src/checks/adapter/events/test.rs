@@ -559,7 +559,9 @@ impl TestEventSink {
         let retained = self.text_retain(&text, Some(&id));
         if retained != 0 {
             let case = self.cases.get_mut(&id).expect("case is in the plan");
-            case.output.get_or_insert_with(Default::default).push_str(&text[..retained]);
+            case.output
+                .get_or_insert_with(Default::default)
+                .push_str(&text[..retained]);
         }
         Ok(())
     }

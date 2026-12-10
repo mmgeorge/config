@@ -24,7 +24,11 @@ fn saved_body_pages_preserve_utf8_and_embedded_nul() -> Result<()> {
     assert_eq!(page.content, "é\0");
     assert_eq!(page.next_offset, Some(3));
     assert_eq!(page.total, 4);
-    assert!(read_bytes(&connection, "prompt:1", body.len(), 1)?.content.is_empty());
+    assert!(
+        read_bytes(&connection, "prompt:1", body.len(), 1)?
+            .content
+            .is_empty()
+    );
     assert!(read_bytes(&connection, "prompt:1", body.len() + 1, 1).is_err());
     Ok(())
 }

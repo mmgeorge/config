@@ -421,7 +421,6 @@ impl HarnessBroker {
                     awaiting_input: interaction.awaiting_input(),
                     publication_drained: false,
                     plan_document: None,
-                    continuing: None,
                     plan_record: None,
                 })?;
                 events
@@ -845,7 +844,6 @@ impl HarnessBroker {
                 awaiting_input: false,
                 publication_drained: true,
                 plan_document: None,
-                continuing: None,
                 plan_record: None,
             })?;
         }

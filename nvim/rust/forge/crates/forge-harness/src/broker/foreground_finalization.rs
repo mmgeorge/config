@@ -15,9 +15,7 @@ pub(crate) struct ForegroundFinalization {
     pub(crate) plan_submission_publication_pending: bool,
     nonplan_question_terminal: bool,
     goal_terminal_pending: bool,
-    goal_continuing: bool,
     goal_request_rejected: bool,
-    phase_checkpoint: Option<Result<Box<crate::checks::CheckReservation>>>,
     pub(crate) goal_waiting_questions: bool,
     checks: Option<check_admission::AutomaticCheckTransaction>,
     closing_checkpoint: Option<checkpoint_settlement::FinalCheckpointResult>,
@@ -200,9 +198,7 @@ impl ForegroundFinalization {
             plan_submission_publication_pending: false,
             nonplan_question_terminal: false,
             goal_terminal_pending: false,
-            goal_continuing: false,
             goal_request_rejected: false,
-            phase_checkpoint: None,
             goal_waiting_questions: false,
             checks: None,
             closing_checkpoint: None,
@@ -523,7 +519,6 @@ impl ForegroundFinalization {
         self.plan_submission_publication_pending = false;
         self.nonplan_question_terminal = false;
         self.goal_terminal_pending = false;
-        self.goal_continuing = false;
         self.goal_waiting_questions = false;
         self.checks = None;
         self.closing_checkpoint = None;
@@ -551,6 +546,7 @@ impl HarnessBroker {
         transaction: &ForegroundTransaction,
         reason: &str,
     ) -> Result<()> {
+        self.review_approval_reject(&transaction.state.interaction.id, reason)?;
         if let Some(pending) = &transaction.pending_execution_phase {
             self.store
                 .reject_terminal_request(&self.session.id, pending.request_id(), reason)?;
@@ -565,44 +561,6 @@ impl HarnessBroker {
             }
         }
         Ok(())
-    }
-
-    /// Seal the planning invocation without requesting native interruption.
-    pub(crate) fn seal_plan_acceptance(
-        &self,
-        dispatch: &TurnTransaction,
-        record: impl FnOnce(crate::timeline::TimelineOwner) -> Result<()>,
-    ) -> Result<(String, Option<String>)> {
-        let transaction = match dispatch {
-            TurnTransaction::Running { transaction, .. }
-            | TurnTransaction::Finalizing { transaction, .. } => transaction,
-            _ => anyhow::bail!("plan acceptance has no active planning invocation"),
-        };
-        anyhow::ensure!(
-            matches!(
-                transaction.mode,
-                PromptMode::Plan | PromptMode::PlanDiscussion
-            ),
-            "execution approval cannot advance a non-planning invocation"
-        );
-        transaction
-            .task_authority
-            .as_ref()
-            .context("planning authority is missing")?
-            .seal_mutations(|| {
-                record(crate::timeline::TimelineOwner::exchange(
-                    &transaction.state.interaction,
-                ))
-            })?;
-        Ok((
-            transaction.state.interaction.id.clone(),
-            transaction
-                .state
-                .interaction
-                .turn
-                .last()
-                .map(|turn| turn.id().to_owned()),
-        ))
     }
 
     pub(crate) fn stale_continuation_waits_for_question(&self, dispatch: &TurnTransaction) -> bool {
@@ -734,10 +692,6 @@ impl HarnessBroker {
             .as_mut()
             .context("finalization envelope is missing")?;
         match signal {
-            ForegroundSignal::TerminalWorkspaceCompleted(result) => {
-                finalization.phase_checkpoint = Some(result);
-                self.prepare_foreground_host_effects(transaction, admission)
-            }
             ForegroundSignal::FinalizeEffectsRequested => {
                 self.prepare_foreground_host_effects(transaction, admission)
             }
@@ -1335,12 +1289,53 @@ impl HarnessBroker {
                             .closing_outcome
                             .context("missing admitted close outcome")?
                     };
+                    let phase = if let Some(pending) = transaction.pending_execution_phase.as_ref()
+                    {
+                        if outcome == crate::exchange::ExchangeOutcome::Complete
+                            && crate::task::latest_turn_completed_normally(interaction)
+                            && !self.requires_explicit_continuation(interaction)?
+                        {
+                            match self.phase_completion_prepare(pending, interaction) {
+                                Ok(phase) => Some(phase),
+                                Err(error) => {
+                                    let reason = error.to_string();
+                                    self.task_controller.phase_refusal_record(
+                                        &mut self.store,
+                                        pending.permit(),
+                                        &interaction.id,
+                                        self.clock.now_ms(),
+                                        &reason,
+                                    )?;
+                                    self.store.reject_terminal_request(
+                                        &self.session.id,
+                                        pending.request_id(),
+                                        &reason,
+                                    )?;
+                                    admission.events.push(self.event(
+                                        "provider_event",
+                                        json!({"kind":"error","code":"plan_completion_refused","text":reason}),
+                                    )?);
+                                    None
+                                }
+                            }
+                        } else {
+                            self.store.reject_terminal_request(
+                                &self.session.id,
+                                pending.request_id(),
+                                "exchange did not complete normally",
+                            )?;
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(checkpoint) = finalization.closing_checkpoint.take() {
                         match self.commit_owned_final_checkpoint(
                             interaction,
                             checkpoint,
                             outcome,
                             &mut admission.events,
+                            phase.as_ref().map(|(phase, _)| phase),
                         ) {
                             Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {}
                             Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
@@ -1358,7 +1353,25 @@ impl HarnessBroker {
                             interaction,
                             outcome,
                             &mut admission.events,
+                            phase.as_ref().map(|(phase, _)| phase),
                         )?;
+                    }
+                    if let Some((phase, _)) = phase
+                        && outcome == crate::exchange::ExchangeOutcome::Complete
+                        && self.task_controller.current()?.is_none()
+                        && let Some(now_ms) = interaction.completed_at_ms()
+                    {
+                        let row = phase.completion_row(interaction, now_ms);
+                        if let Some(report) = phase.report
+                            && !interaction.has_content_node(report.id())
+                        {
+                            interaction.append_content_node(report);
+                        }
+                        if let Some((_, event)) =
+                            crate::timeline::execution_event(&phase.execution.id, row)
+                        {
+                            interaction.append_projected_plan_event(Arc::new(event));
+                        }
                     }
                     admission.events.push(self.event(
                         "exchange_complete",
@@ -1458,96 +1471,6 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         admission: &mut foreground_dispatch::ForegroundAdmission,
     ) -> Result<ForegroundAction> {
-        if let Some(pending) = &transaction.pending_execution_phase
-            && transaction
-                .finalization
-                .as_ref()
-                .context("finalization envelope is missing")?
-                .phase_checkpoint
-                .is_none()
-        {
-            return Ok(ForegroundAction::Effect(ForegroundJob::TerminalWorkspace(
-                Box::new(self.prepare_plan_completion_workspace(pending)?),
-            )));
-        }
-        if let Some(pending) = transaction.pending_execution_phase.as_ref() {
-            let outcome = &transaction
-                .finalization
-                .as_ref()
-                .context("finalization envelope is missing")?
-                .outcome;
-            if outcome.is_ok()
-                && crate::task::latest_turn_completed_normally(&transaction.state.interaction)
-                && !self.requires_explicit_continuation(&transaction.state.interaction)?
-            {
-                let checkpoint = transaction
-                    .finalization
-                    .as_ref()
-                    .and_then(|state| state.phase_checkpoint.as_ref())
-                    .context("final workspace evidence is missing")?;
-                let settled = match checkpoint {
-                    Ok(workspace) => self
-                        .settle_execution_phase(
-                            (**pending).clone(),
-                            workspace,
-                            &mut transaction.state.interaction,
-                        )
-                        .map(drop),
-                    Err(error) => Err(execution::CompletionRefused(format!(
-                        "Completion could not verify the final workspace. {error:#}"
-                    ))
-                    .into()),
-                };
-                if let Err(error) = settled {
-                    if !error.is::<execution::CompletionRefused>()
-                        && !error.is::<crate::task::StaleTask>()
-                    {
-                        return Err(error);
-                    }
-                    let reason = error.to_string();
-                    self.store.reject_terminal_request(
-                        &self.session.id,
-                        pending.request_id(),
-                        &reason,
-                    )?;
-                    if let Some(execution::ExecutionCapture { permit, mut record }) =
-                        self.capture_execution()?
-                        && permit.task_id() == pending.task_id()
-                        && record.state == crate::plan::PlanExecutionState::Active
-                    {
-                        if !record.findings.contains(&reason) {
-                            record.findings.push(reason);
-                        }
-                        self.task_controller.apply(
-                            &mut self.store,
-                            &permit,
-                            crate::task::TaskEvent::ExecutionUpdated(Box::new(record)),
-                            self.clock.now_ms(),
-                        )?;
-                    }
-                }
-            } else {
-                self.store.reject_terminal_request(
-                    &self.session.id,
-                    pending.request_id(),
-                    "original turn did not complete normally or was stopped",
-                )?;
-                self.trace.record(
-                    &self.session.id,
-                    "execution.request_rejected",
-                    json!({
-                        "exchange_id": transaction.state.interaction.id,
-                        "reason": "the original turn did not complete normally or was stopped",
-                    }),
-                );
-            }
-        }
-        transaction.pending_execution_phase = None;
-        transaction
-            .finalization
-            .as_mut()
-            .context("finalization envelope is missing")?
-            .phase_checkpoint = None;
         let finalization = transaction
             .finalization
             .as_mut()
@@ -1772,6 +1695,7 @@ impl HarnessBroker {
         // the command that must release that admission gate.
         let (checks, action) = if admission.automatic_check_owner.is_some()
             || finalization.collection.is_some()
+            || transaction.pending_execution_phase.is_some()
             || self.requires_explicit_continuation(interaction)?
             || matches!(
                 finalization.outcome,
@@ -2355,26 +2279,19 @@ impl HarnessBroker {
             && let Some(task) = self.task_controller.current()?
             && task.status() == crate::task::TaskStatus::Running
             && task.entry_accepted()
+            && snapshot.questions.iter().any(|question| {
+                question.exchange_id == interaction.id
+                    && question.task_id.as_deref() == Some(task.id.as_str())
+                    && question.requirement == crate::question::QuestionRequirement::Required
+                    && question.delivery == crate::question::QuestionDelivery::Message
+            })
         {
-            let turn = crate::task::TaskTurnId {
-                exchange_ordinal: interaction.ordinal,
-                turn_ordinal: interaction.turn.len(),
-            };
-            if task.kind() == crate::task::TaskKind::Implement {
-                self.reserve_execution_continuation(turn)?;
-            } else {
-                self.task_controller.reserve_continuation(
-                    &mut self.store,
-                    &task.permit(),
-                    turn,
-                    crate::plan::task_step(forge_provider_api::forge::TaskStep::AnswersResolved),
-                    crate::task::TaskContinuationNotice {
-                        reason: "Continue after required questions are resolved".into(),
-                        display: None,
-                    },
-                    self.clock.now_ms(),
-                )?;
-            }
+            self.task_controller.question_gate_record(
+                &mut self.store,
+                &task.permit(),
+                &interaction.id,
+                self.clock.now_ms(),
+            )?;
         }
         if paused {
             if staged.output.goal_control.is_some()
@@ -2406,16 +2323,11 @@ impl HarnessBroker {
                 .terminal_disposition(&self.session.id, &control.request_id)?
             {
                 Some(crate::storage::TerminalDisposition::Committed { result }) => {
-                    let (_, decision, goal): (
+                    let (_, _, goal): (
                         crate::task::GoalSnapshot,
                         crate::goal::ContinuationDecision,
                         crate::goal::GoalRecord,
                     ) = serde_json::from_value(result)?;
-                    let continuing = matches!(
-                        decision,
-                        crate::goal::ContinuationDecision::Continue
-                            | crate::goal::ContinuationDecision::RetryNoProgress
-                    );
                     finalization.settlement.reconcile_terminal_effect(
                         id,
                         Some(crate::provider::session_execution::HostEffectOutput {
@@ -2425,7 +2337,6 @@ impl HarnessBroker {
                             awaiting_input: false,
                             publication_drained: false,
                             plan_document: None,
-                            continuing: Some(continuing),
                             plan_record: None,
                         }),
                     )?;
@@ -2450,9 +2361,6 @@ impl HarnessBroker {
         }
         match effect {
             ResultEffectAdmission::Applied(output) => {
-                finalization.goal_continuing = output
-                    .continuing
-                    .context("goal receipt has no continuation outcome")?;
                 if !output.publication_drained {
                     let mut delivery =
                         self.prepare_provider_delivery(AppliedProviderEvent::None)?;
@@ -2578,7 +2486,7 @@ impl HarnessBroker {
             turn_ordinal: interaction.turn.len(),
         };
         let mut events = Vec::new();
-        let continuing = match self.apply_goal_evidence_strict(
+        if let Err(error) = self.apply_goal_evidence_strict(
             evidence,
             evidence_permit,
             (turn, crate::timeline::TimelineOwner::exchange(interaction)),
@@ -2586,14 +2494,11 @@ impl HarnessBroker {
             None,
             &mut events,
         ) {
-            Ok(continuing) => continuing,
-            Err(error) => {
-                if !has_progress && error.is::<crate::task::StaleTask>() {
-                    guard.cancel_definite()?;
-                }
-                return Err(error);
+            if !has_progress && error.is::<crate::task::StaleTask>() {
+                guard.cancel_definite()?;
             }
-        };
+            return Err(error);
+        }
         let id = interaction::goal_evidence_id(staged)?;
         guard.commit_output(HostEffectOutput {
             nodes: Vec::new(),
@@ -2602,10 +2507,8 @@ impl HarnessBroker {
             awaiting_input: false,
             publication_drained: false,
             plan_document: None,
-            continuing: Some(continuing),
             plan_record: None,
         })?;
-        finalization.goal_continuing = continuing;
         let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::None)?;
         delivery.events = events;
         finalization.plan_submission_publication_pending = true;
@@ -2693,7 +2596,7 @@ impl HarnessBroker {
             turn_ordinal: interaction.turn.len(),
         };
         let mut events = Vec::new();
-        let continuing = self.apply_goal_evidence_strict(
+        self.apply_goal_evidence_strict(
             evidence,
             evidence_permit,
             (turn, crate::timeline::TimelineOwner::exchange(interaction)),
@@ -2709,10 +2612,8 @@ impl HarnessBroker {
             awaiting_input: false,
             publication_drained: false,
             plan_document: None,
-            continuing: Some(continuing),
             plan_record: None,
         })?;
-        finalization.goal_continuing = continuing;
         let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::None)?;
         delivery.events = events;
         finalization.plan_submission_publication_pending = true;

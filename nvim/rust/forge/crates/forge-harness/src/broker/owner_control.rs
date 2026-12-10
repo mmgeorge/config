@@ -557,6 +557,7 @@ impl HarnessBroker {
                     exchange: exchange_id.clone().into(),
                 }
             };
+            self.review_approval_reject(&exchange_id, "planning exchange was stopped")?;
             if self
                 .exchange_runtime
                 .as_ref()

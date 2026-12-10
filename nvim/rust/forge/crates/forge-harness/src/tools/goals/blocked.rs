@@ -8,9 +8,9 @@ pub(super) const NAME: &str = "goal_blocked";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Report an active Goal task blocked when no authorized progress remains, with a concrete cause and \
-                what is needed to resume. Not for Execute tasks. Do not use for ordinary effort or user \
-                cancellation. This records a request; Harness evaluates it after this turn ends.",
+        description: "Report an active Goal or Implement task blocked when no authorized progress remains, with a \
+                concrete cause and what is needed to resume. Do not use for ordinary effort or user \
+                cancellation. This records a request for Harness to resolve when the exchange closes.",
         input_schema: strict_object_input_schema(vec![("reason", string_schema())], &["reason"]),
     }
 }
@@ -30,7 +30,7 @@ pub(super) async fn execute(
     runtime.terminal = true;
     Ok(crate::tools::ControlToolResult {
         invocation: Some(invocation),
-        message: "Goal transition requested. Finish this turn; Harness will evaluate the request after it ends.".into(),
+        message: "Blocking requested. Finish this turn so Harness can resolve the request at exchange close.".into(),
     })
 }
 

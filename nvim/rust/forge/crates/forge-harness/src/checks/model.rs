@@ -77,21 +77,25 @@ pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
 
 /// Look up captured output while the check supervisor still owns its record.
 #[derive(Clone, Default)]
-pub(crate) struct ResidentCheckRuns(std::sync::Arc<std::sync::Mutex<
-    std::collections::HashMap<String, std::sync::Weak<CheckRun>>,
->>);
+pub(crate) struct ResidentCheckRuns(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<CheckRun>>>>,
+);
 
 impl ResidentCheckRuns {
     pub(crate) fn remember(&self, run: &std::sync::Arc<CheckRun>) {
-        self.0.lock().expect("resident check lock poisoned").insert(
-            run.id.clone(),
-            std::sync::Arc::downgrade(run),
-        );
+        self.0
+            .lock()
+            .expect("resident check lock poisoned")
+            .insert(run.id.clone(), std::sync::Arc::downgrade(run));
     }
 
     pub(crate) fn attach_output(&self, run: &mut CheckRun) {
-        let live = self.0.lock().expect("resident check lock poisoned")
-            .get(&run.id).and_then(std::sync::Weak::upgrade);
+        let live = self
+            .0
+            .lock()
+            .expect("resident check lock poisoned")
+            .get(&run.id)
+            .and_then(std::sync::Weak::upgrade);
         let Some(live) = live.filter(|live| live.owner == run.owner) else {
             return;
         };
@@ -103,7 +107,8 @@ impl ResidentCheckRuns {
             if let (
                 Some(super::adapter::AdapterResult::Tests(result)),
                 Some(super::adapter::AdapterResult::Tests(captured)),
-            ) = (&mut command.result, &captured.result) {
+            ) = (&mut command.result, &captured.result)
+            {
                 for (case, captured) in result.cases.iter_mut().zip(&captured.cases) {
                     if case.id == captured.id {
                         case.output.clone_from(&captured.output);
@@ -129,7 +134,8 @@ struct CheckOutput {
 
 impl std::fmt::Debug for CheckOutput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("CheckOutput")
+        formatter
+            .debug_struct("CheckOutput")
             .field("stdout_bytes", &self.stdout.len())
             .field("stderr_bytes", &self.stderr.len())
             .field("combined_bytes", &self.combined.len())
@@ -201,7 +207,11 @@ impl LiveCheckOutput {
     pub(super) fn len(&self) -> u64 {
         self.0.as_ref().map_or(0, |output| {
             let output = output.lock().expect("check output lock poisoned");
-            output.stdout.len().saturating_add(output.stderr.len()).max(output.combined.len()) as u64
+            output
+                .stdout
+                .len()
+                .saturating_add(output.stderr.len())
+                .max(output.combined.len()) as u64
         })
     }
 
@@ -245,7 +255,6 @@ impl LiveCheckOutput {
             _ => false,
         }
     }
-
 }
 
 /// Say that a check command wrote nothing to `streams`, such as `standard error`.

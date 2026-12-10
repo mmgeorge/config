@@ -90,8 +90,6 @@ pub(crate) struct ExchangeDriver {
     /// settles that exchange once no work remains to own it.
     failed_parking_command: Option<CommandId>,
     failed_parking_reason: Option<&'static str>,
-    pending_plan_acceptance: Option<PendingPlanAcceptance>,
-    acceptance_followers: Vec<(CommandId, super::queue::QueuedCommand)>,
     input_receipts: InputReceipts,
     input_delivery: Option<InputDeliveryRun>,
     question_inputs: super::question_input::QuestionInputs,
@@ -115,36 +113,6 @@ struct ConfigurationAttempt {
 struct DeferredConfiguration {
     patch: Box<super::command::SessionConfigurationPatch>,
     after: Option<crate::provider::session_execution::NativeAvailabilityReceipt>,
-}
-
-/// Keep approval outside the command lane so cancellation and native completion remain serviceable.
-struct PendingPlanAcceptance {
-    run: Box<super::task_command::TaskCommandRun>,
-    planning: PlanningSettlement,
-}
-
-/// Say how an acceptance that arrived during a planning invocation resumes once that invocation settles.
-enum PlanningSettlement {
-    /// The acceptance is recorded and the invocation sealed: execution starts only after this
-    /// exact exchange's turn completes normally.
-    Sealed {
-        exchange: String,
-        turn: Option<String>,
-    },
-    /// The invocation could not be sealed, for example because its task authority predates a
-    /// task change it has not adopted. Nothing is recorded; the acceptance is prepared again from
-    /// the settled state, as if it had arrived after the invocation.
-    Unsealed,
-}
-
-impl PendingPlanAcceptance {
-    /// Withdraw the recorded acceptance; an unsealed acceptance recorded nothing.
-    fn reject(&self, services: &OwnerServices, reason: &str) -> Result<()> {
-        if matches!(self.planning, PlanningSettlement::Unsealed) {
-            return Ok(());
-        }
-        self.run.reject_recorded_acceptance(services, reason)
-    }
 }
 
 struct PendingReconnect {
@@ -172,8 +140,6 @@ impl ExchangeDriver {
             deferred_configuration: None,
             failed_parking_command: None,
             failed_parking_reason: None,
-            pending_plan_acceptance: None,
-            acceptance_followers: Vec::new(),
             input_receipts: InputReceipts::default(),
             input_delivery: None,
             question_inputs: super::question_input::QuestionInputs::default(),
@@ -413,7 +379,7 @@ impl ExchangeDriver {
             // request therefore waits for the event being applied, not for the bounded run: a
             // burst of child events once held the agents picker's interrupt for 742 ms, until
             // the child it named had completed.
-            let (ready_wake, event_status) = self.ready_wake_poll(
+            let (ready_wake, _) = self.ready_wake_poll(
                 &env,
                 &mut state,
                 closed,
@@ -426,15 +392,8 @@ impl ExchangeDriver {
             }
             if ready_wake.is_none() && state.deferred_publications.updates.is_empty() {
                 self.restart_advance(&env, &mut state, step, closed).await;
-                self.command_start(
-                    &env,
-                    &mut state,
-                    step,
-                    closed,
-                    command_at_step_entry,
-                    &event_status,
-                )
-                .await;
+                self.command_start(&env, &mut state, step, closed, command_at_step_entry)
+                    .await;
                 // A compaction that has just become active is recorded before anything else
                 // in this step can yield, so a status read after its start sees it waiting.
                 self.compaction_wait_publish(&env, &mut state, step).await;

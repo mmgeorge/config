@@ -46,13 +46,6 @@ pub struct TaskSnapshot {
     pub(crate) observation_revision: TaskRevision,
     /// Accept complete plan submissions until the user disables this task policy.
     pub auto_accept_plan: bool,
-    /// Count the times automatic acceptance was turned on for this task.
-    ///
-    /// An automatic acceptance's operation identity includes this count, so an acceptance
-    /// that `/plan accept off` withdrew runs again as a new operation once acceptance is
-    /// enabled again, instead of the command journal replaying the withdrawn one's reply.
-    #[serde(default)]
-    pub plan_acceptance_enablement: u32,
     /// Preserve execution choices independently of automatic acceptance.
     pub plan_execution: Option<PlanExecutionChoice>,
     pub created_at_ms: i64,
@@ -66,8 +59,18 @@ pub struct TaskSnapshot {
     /// Accumulate the current exchange's progress until its close spends the allowance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) exchange_progress: Option<super::close::TaskExchangeProgress>,
+    /// Bind automatic approval to the exchange and submitted plan digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) submitted_approval: Option<SubmittedApproval>,
     #[serde(flatten)]
     pub workflow: WorkflowSnapshot,
+}
+
+/// Identify the exact submission approved during an open planning exchange.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SubmittedApproval {
+    pub(crate) scope: crate::provider::InvocationScope,
+    pub(crate) digest: String,
 }
 
 /// Own the only mutable task lifecycle; adapter snapshots expose no mutable borrow.
@@ -178,6 +181,13 @@ impl Task {
         task.exchange_progress
             .as_ref()
             .is_some_and(|progress| progress.belongs_to(task, exchange_id))
+    }
+
+    /// Check whether closing this exchange must settle the task's answer gate.
+    pub(crate) fn owns_question_gate(&self, exchange_id: &str) -> bool {
+        self.exchange_progress.as_ref().is_some_and(|progress| {
+            progress.belongs_to(self, exchange_id) && progress.waits_for_required_answer()
+        })
     }
 
     /// Move an owned task into its editable snapshot.
@@ -457,16 +467,6 @@ pub struct ExecutionSnapshot {
     pub continuation: ContinuationBudget,
 }
 
-/// Defines the next action after provider execution settles under the current task contract.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TaskDecision {
-    Continue { instruction: String, reason: String },
-    Wait { reason: String },
-    Advance { instruction: String, reason: String },
-    Complete { summary: String },
-    Block { reason: String },
-}
-
 /// Retains a terminal task result without retaining a task owner in the transcript.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TaskOutcome {
@@ -575,7 +575,6 @@ impl TaskSnapshot {
             revision: TaskRevision::fresh(),
             observation_revision: TaskRevision::fresh(),
             auto_accept_plan: false,
-            plan_acceptance_enablement: 0,
             plan_execution: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -583,6 +582,7 @@ impl TaskSnapshot {
             turn: None,
             observed_turn: None,
             exchange_progress: None,
+            submitted_approval: None,
             workflow: WorkflowSnapshot::Goal {
                 goal: GoalSnapshot {
                     objective,
@@ -601,7 +601,6 @@ impl TaskSnapshot {
             revision: TaskRevision::fresh(),
             observation_revision: TaskRevision::fresh(),
             auto_accept_plan: false,
-            plan_acceptance_enablement: 0,
             plan_execution: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -609,6 +608,7 @@ impl TaskSnapshot {
             turn: None,
             observed_turn: None,
             exchange_progress: None,
+            submitted_approval: None,
             workflow: WorkflowSnapshot::Plan {
                 plan: Box::new(PlanSnapshot {
                     artifact,
@@ -629,7 +629,6 @@ impl TaskSnapshot {
             revision: TaskRevision::fresh(),
             observation_revision: TaskRevision::fresh(),
             auto_accept_plan: false,
-            plan_acceptance_enablement: 0,
             plan_execution: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -637,6 +636,7 @@ impl TaskSnapshot {
             turn: None,
             observed_turn: None,
             exchange_progress: None,
+            submitted_approval: None,
             workflow: WorkflowSnapshot::Implement {
                 execution: Box::new(ExecutionSnapshot {
                     title,

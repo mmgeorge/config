@@ -90,7 +90,15 @@ pub(super) fn snapshot(
             "SELECT scope_id, name, revision, complete, items_json
              FROM checklist WHERE id = ?1 AND exchange_id = ?1",
             [exchange_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get::<_, String>(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -98,7 +106,14 @@ pub(super) fn snapshot(
     };
     let (current, superseded): (Vec<ChecklistItem>, Vec<ChecklistItem>) =
         crate::codec::from_str(&items)?;
-    Ok(Some(ChecklistSnapshot { scope_id, name, revision, complete, current, superseded }))
+    Ok(Some(ChecklistSnapshot {
+        scope_id,
+        name,
+        revision,
+        complete,
+        current,
+        superseded,
+    }))
 }
 
 /// Resolve a saved checklist by its owning exchange and stable display key.
@@ -110,20 +125,22 @@ pub(in crate::storage::event_store) fn read(
     if checklist_id != exchange_id {
         return Ok(None);
     }
-    Ok(snapshot(connection, exchange_id)?.map(|snapshot| ChecklistDisplay {
-        id: checklist_id,
-        name: snapshot.heading_name().map(str::to_owned),
-        items: snapshot
-            .current
-            .into_iter()
-            .chain(snapshot.superseded)
-            .map(|item| ChecklistDisplayItem {
-                id: item.id,
-                title: item.title.trim().to_owned(),
-                state: item.status,
-            })
-            .collect(),
-    }))
+    Ok(
+        snapshot(connection, exchange_id)?.map(|snapshot| ChecklistDisplay {
+            id: checklist_id,
+            name: snapshot.heading_name().map(str::to_owned),
+            items: snapshot
+                .current
+                .into_iter()
+                .chain(snapshot.superseded)
+                .map(|item| ChecklistDisplayItem {
+                    id: item.id,
+                    title: item.title.trim().to_owned(),
+                    state: item.status,
+                })
+                .collect(),
+        }),
+    )
 }
 
 #[cfg(test)]

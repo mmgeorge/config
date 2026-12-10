@@ -16,6 +16,23 @@ impl ApprovalTimeoutFeedback {
         self.request.is_empty()
     }
 
+    /// Check that the timeout guidance belongs to this exchange's provider turns.
+    pub(crate) fn belongs_to_exchange(&self, exchange: &crate::exchange::Exchange) -> bool {
+        !self.request.is_empty()
+            && self.request.iter().all(|request| {
+                let (thread_id, turn_id) = match &request.scope {
+                    ApprovalScope::Item {
+                        thread_id, turn_id, ..
+                    }
+                    | ApprovalScope::Turn { thread_id, turn_id } => (thread_id, turn_id),
+                    ApprovalScope::Thread { .. } | ApprovalScope::Operation { .. } => return false,
+                };
+                exchange.turn.iter().any(|turn| {
+                    turn.provider().thread_id == *thread_id && turn.provider().turn_id == *turn_id
+                })
+            })
+    }
+
     /// Forget requests that expired during a turn which then completed normally.
     ///
     /// The provider received each expiry as that turn's tool rejection and answered it before

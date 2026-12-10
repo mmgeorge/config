@@ -315,7 +315,6 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
                 result.push(CheckLeaf {
                     check,
 
-
                     result: LeafResult::Case(case),
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -330,7 +329,6 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
                 result.push(CheckLeaf {
                     check,
 
-
                     result: LeafResult::NotFound(id),
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -340,7 +338,6 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             if tests.cases.is_empty() && tests.not_found.is_empty() {
                 result.push(CheckLeaf {
                     check,
-
 
                     result: LeafResult::Command,
                     group: format!("{}:checks", run.id),
@@ -352,7 +349,6 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             let (scope, name) = check_scope(check);
             result.push(CheckLeaf {
                 check,
-
 
                 result: LeafResult::Command,
                 group: format!("{}:checks", run.id),
@@ -817,7 +813,6 @@ impl TimelineRenderer<'_> {
                 .map_or(&check.command, |context| &context.name);
             let log = CheckLeaf {
                 check,
-
 
                 result: LeafResult::Command,
                 group: attempts[0].group.clone(),
@@ -1392,8 +1387,7 @@ impl TimelineRenderer<'_> {
         }
         self.fold(start, &format!("{call_id}:tool"), true, NodeKind::Tool);
         if let Some(node) = &mut self.block[start].metadata.node {
-            node.more = expanded
-                && output.inline_prefix_chunks(limit)? < output.inline_chunks()?;
+            node.more = expanded && output.inline_prefix_chunks(limit)? < output.inline_chunks()?;
         }
         self.tool.insert(call_id, output);
         Ok(())
@@ -1969,7 +1963,11 @@ mod tests {
                 .all(|span| !span.capture.ends_with(".json"))
         );
         assert!(capture.set_format(OutputFormat::Jsonl));
-        capture.adapter_stdout("{\"count\":2}\n".repeat(110).as_bytes(), false, OutputFormat::Jsonl);
+        capture.adapter_stdout(
+            "{\"count\":2}\n".repeat(110).as_bytes(),
+            false,
+            OutputFormat::Jsonl,
+        );
         let collapsed = render(&entry, &HashMap::new())?;
         assert_eq!(collapsed.tool.len(), 1);
         let mut expansion = HashMap::new();
@@ -2248,10 +2246,11 @@ mod tests {
             missing_output
                 .tool
                 .values()
-                .any(|view| view.preview(true).is_ok_and(|preview| preview
-                    .row
-                    .iter()
-                    .any(|row| row.contains("Raw output is available only from the live run."))))
+                .any(|view| view
+                    .preview(true)
+                    .is_ok_and(|preview| preview.row.iter().any(
+                        |row| row.contains("Raw output is available only from the live run.")
+                    )))
         );
         let mut retry = run.commands[0].clone();
         retry.id = "runner-only".into();
