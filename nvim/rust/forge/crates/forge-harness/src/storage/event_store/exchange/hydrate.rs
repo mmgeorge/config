@@ -34,6 +34,7 @@ enum SavedNode {
         input_id: String,
         text: String,
         timestamp: i64,
+        access_label: Option<String>,
     },
     Compaction(compaction::ExchangeCompaction),
     Report(ExchangeNode),
@@ -391,6 +392,7 @@ fn restore_nodes(
                 input_id,
                 text,
                 timestamp,
+                access_label,
             } => {
                 exchange.restore_retained_steering(
                     row_id,
@@ -398,6 +400,7 @@ fn restore_nodes(
                     text,
                     crate::exchange::InputConsumption::Consumed,
                     timestamp,
+                    access_label,
                 );
             }
             SavedNode::Compaction(row) => {
@@ -432,8 +435,9 @@ type OrderedSavedNode = ((i64, i32, i64), SavedNode);
 fn saved_steering(connection: &Connection, exchange_id: i64) -> Result<Vec<OrderedSavedNode>> {
     let mut statement = connection.prepare_cached(
         "SELECT steer.id, steer.input_id, steer.display_at_ms, prompt.authored_stream_id,
-                prompt.authored_text_end_byte
-         FROM steer JOIN prompt ON prompt.id = steer.prompt_id WHERE steer.exchange_id = ?1
+                prompt.authored_text_end_byte, turn.access_label
+         FROM steer JOIN prompt ON prompt.id = steer.prompt_id JOIN turn ON turn.id = steer.turn_id
+         WHERE steer.exchange_id = ?1
          ORDER BY steer.display_at_ms, steer.id",
     )?;
     let mut rows = statement.query([exchange_id])?;
@@ -456,6 +460,7 @@ fn saved_steering(connection: &Connection, exchange_id: i64) -> Result<Vec<Order
                 input_id,
                 text,
                 timestamp,
+                access_label: row.get(5)?,
             },
         ));
     }

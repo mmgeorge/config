@@ -143,6 +143,8 @@ pub(super) enum TextKind {
 pub(super) struct Steer {
     /// Authored prompt range retained at acceptance.
     pub(super) body: StreamRange,
+    /// Filesystem access label of the turn that accepted the steer.
+    pub(super) access_label: Option<String>,
 }
 
 /// Keep a compaction's display state separate from its operational evidence.
@@ -258,7 +260,8 @@ pub(super) fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<
         connection,
         "steer",
         "(SELECT authored_stream_id FROM prompt WHERE prompt.id = steer.prompt_id) AS stream_id,
-         (SELECT authored_text_end_byte FROM prompt WHERE prompt.id = steer.prompt_id) AS text_end_byte",
+         (SELECT authored_text_end_byte FROM prompt WHERE prompt.id = steer.prompt_id) AS text_end_byte,
+         (SELECT access_label FROM turn WHERE turn.id = steer.turn_id) AS access_label",
         EXCHANGE,
         &[&exchange_id],
         |row| {
@@ -267,6 +270,7 @@ pub(super) fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<
                     stream_id: row.get("stream_id")?,
                     end_byte: row.get("text_end_byte")?,
                 },
+                access_label: row.get("access_label")?,
             }))
         },
     )?);

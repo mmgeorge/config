@@ -448,6 +448,7 @@ mod tests {
                 exchange.node_list.push(ExchangeNode::ExchangeInput {
                     prompt: ExchangeInput {
                         saved_steer_id: None,
+                        access_label: None,
                         adopted_attachments: None,
                         steering_attachments: Vec::new(),
                         id: "intervening-input".into(),

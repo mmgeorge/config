@@ -482,6 +482,7 @@ struct AdmissionInputUndo {
     rank: usize,
     consumption: InputConsumption,
     restarted_submission: Option<forge_provider_api::SubmissionId>,
+    access_label: Option<String>,
 }
 
 /// Reports the effect of one native observation on the exchange record.
@@ -1429,7 +1430,7 @@ impl Exchange {
                 (restarted?.contains(&handle)
                     && replacement.consumption.is_consumed()
                     && replacement.restarted_submission.is_none())
-                .then_some(handle)
+                .then_some((handle, replacement.access_label.as_ref()))
             })
             .collect::<Option<Vec<_>>>()?;
 
@@ -1500,13 +1501,15 @@ impl Exchange {
                 .remove(submission.expect("restarted input receipt"));
         }
         let mut visible = native_visible;
-        for handle in restarted_handles {
+        for (handle, access_label) in restarted_handles {
             let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[handle] else {
                 unreachable!("validated restarted input");
             };
-            visible |= prompt.is_awaiting_consumption();
+            visible |=
+                prompt.is_awaiting_consumption() || prompt.access_label.as_ref() != access_label;
             prompt.consumption = InputConsumption::Consumed;
             prompt.restarted_submission = None;
+            prompt.access_label = access_label.cloned();
             self.content_index
                 .awaiting_input
                 .remove(&self.node_list.position(handle));
@@ -2755,6 +2758,7 @@ impl Exchange {
                         input.rank,
                         input.consumption,
                         input.restarted_submission,
+                        input.access_label,
                     );
                 }
                 self.restore_message_entry_settlement(previous.entry);
@@ -2815,6 +2819,7 @@ impl Exchange {
                     rank: self.node_list.rank(handle),
                     consumption: input.consumption.clone(),
                     restarted_submission: input.restarted_submission.clone(),
+                    access_label: input.access_label.clone(),
                 }
             })
             .collect()
@@ -4028,6 +4033,7 @@ impl Exchange {
         );
         Ok(ExchangeInput {
             saved_steer_id: None,
+            access_label: None,
             id: message.id.clone(),
             text: message.text.clone(),
             created_at_ms: now_ms,
@@ -4077,10 +4083,12 @@ impl Exchange {
         text: String,
         consumption: InputConsumption,
         now_ms: i64,
+        access_label: Option<String>,
     ) {
         self.append_content_node(ExchangeNode::ExchangeInput {
             prompt: ExchangeInput {
                 saved_steer_id: Some(saved_steer_id),
+                access_label,
                 intent: InputIntent::user_text(text.clone()),
                 text,
                 id,
@@ -4446,9 +4454,16 @@ impl Exchange {
         let dispatched_position = dispatched_turn
             .and_then(|turn| self.content_index.turn_nodes.get(turn.id())?.first())
             .map(|position| position.handle);
+        let receiving_turn = steering
+            .and_then(|(invocation, _)| self.turn_by_invocation.get(invocation))
+            .map(|&position| &self.turn[position])
+            .or(dispatched_turn);
         let prompt_ordinal = self.content_index.input_positions.len() + 1;
         let prompt = ExchangeInput {
             saved_steer_id: None,
+            access_label: receiving_turn
+                .and_then(crate::turn::Turn::access_label)
+                .map(str::to_owned),
             adopted_attachments: None,
             steering_attachments: Vec::new(),
             question,
@@ -4721,14 +4736,19 @@ impl Exchange {
             .map(|&position| self.input_at(position))
     }
 
-    /// Confirm the existing steer rows when their replacement invocation starts.
+    /// Confirm carried steers and label drafts first accepted by the replacement turn.
     pub(crate) fn confirm_restarted_steering(
         &mut self,
         submission: &forge_provider_api::SubmissionId,
+        invocation: &forge_provider_api::InvocationScope,
     ) -> Vec<String> {
         let Some(positions) = self.content_index.restarted_inputs.remove(submission) else {
             return Vec::new();
         };
+        let access_label = self
+            .turn_by_invocation
+            .get(invocation)
+            .and_then(|&position| self.turn[position].access_label());
         positions
             .into_iter()
             .map(|position| {
@@ -4737,6 +4757,9 @@ impl Exchange {
                 };
                 prompt.consumption = InputConsumption::Consumed;
                 prompt.restarted_submission = None;
+                if prompt.submission_id.is_none() {
+                    prompt.access_label = access_label.map(str::to_owned);
+                }
                 let id = prompt.id.clone();
                 self.content_index
                     .awaiting_input
@@ -4803,7 +4826,7 @@ impl Exchange {
     ) -> Option<ExchangeInput> {
         let invocation = self.turn[turn_index].provider().scope.clone();
         edit.restarted
-            .extend(self.confirm_restarted_steering(submission));
+            .extend(self.confirm_restarted_steering(submission, &invocation));
         if let Some(position) = self
             .content_index
             .input_by_submission

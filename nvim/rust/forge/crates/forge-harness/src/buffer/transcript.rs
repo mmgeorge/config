@@ -264,7 +264,17 @@ impl<'profile> TranscriptRenderer<'profile> {
     /// links to the prompt highlight, because the editor's response reveal anchors on
     /// `ForgeHarnessPrompt` markers as the input that started the reply being read.
     pub fn unconfirmed_prompt(&self, id: BlockId, source: &str) -> Result<BufferBlock> {
-        self.input_row(id, source, "ForgeHarnessUnconfirmedPrompt", None)
+        self.unconfirmed_prompt_with_access(id, source, None)
+    }
+
+    /// Apply the receiving turn's prompt color to an unconfirmed input.
+    pub(crate) fn unconfirmed_prompt_with_access(
+        &self,
+        id: BlockId,
+        source: &str,
+        access_label: Option<&str>,
+    ) -> Result<BufferBlock> {
+        self.input_row(id, source, "ForgeHarnessUnconfirmedPrompt", access_label)
     }
 
     fn input_row(

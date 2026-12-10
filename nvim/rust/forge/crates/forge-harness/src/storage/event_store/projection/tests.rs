@@ -72,14 +72,15 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
          INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
              settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('fork', 'workspace', 'Fork', 5, 'session', 'mock', '{}', 0, 1, 10);
-         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
-         VALUES (10, 1, 'mock', 2, 10, 12);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, access_label)
+         VALUES (10, 1, 'mock', 2, 10, 12, 'rx'),
+                (11, 1, 'mock', 2, 13, 14, 'rxw');
          INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 0, 10);
              INSERT INTO prompt (id, session_id, recall_eligible, authored_stream_id, authored_text_end_byte, authored_text)
              VALUES (6, 'session', 1, 'prompt:6', 10, 'Steer text'), (7, 'session', 1, 'prompt:7', 11, 'Steer later');
              INSERT INTO steer (id, session_id, exchange_id, turn_id, prompt_id, display_at_ms, input_id, submission_id)
              VALUES (8, 'session', 1, 10, 6, 11, 'steer-one', 'steer-one'),
-                    (9, 'session', 1, 10, 7, 13, 'steer-two', 'steer-two');
+                    (9, 'session', 1, 11, 7, 13, 'steer-two', 'steer-two');
          INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title,
              outcome, duration_ms)
          VALUES (8, 'session', 1, 10, 'tool', 12, 0, 'Fixture tool', 0, 1900);
@@ -258,6 +259,18 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
         .position(|row| row.contains("Steer later"))
         .context("missing later steer")?;
     assert!(earlier_answer < steer && steer < tool && tool < question && question < later_steer);
+    for (id, highlight) in [
+        ("steer:8", Some("ForgeHarnessReadOnlyPrompt")),
+        ("steer:9", None),
+    ] {
+        let steer = expanded
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == id)
+            .context("missing saved steer block")?;
+        assert_eq!(steer.metadata.marker_highlight.as_deref(), highlight);
+    }
     let compaction = body_page(
         connection,
         objects,

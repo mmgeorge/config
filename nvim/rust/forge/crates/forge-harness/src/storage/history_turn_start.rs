@@ -46,8 +46,11 @@ impl SqliteStore {
         if !saved {
             return Ok((false, false));
         }
-        let changed = confirmed
-            .is_some_and(|receipt| !exchange.confirm_restarted_steering(&receipt).is_empty());
+        let changed = confirmed.is_some_and(|receipt| {
+            !exchange
+                .confirm_restarted_steering(&receipt, &start.address.scope)
+                .is_empty()
+        });
         let mut added = dispatched.is_some();
         if let Some(dispatched) = dispatched {
             exchange.apply_prepared_input(dispatched);

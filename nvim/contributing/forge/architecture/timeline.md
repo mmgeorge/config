@@ -40,6 +40,8 @@ The open Main transcript keeps the reader's explicit fold expansions when a resi
 
 Thought merges saved tool calls, skill and instruction reads, commentary and earlier answers, steers, and compactions in display order. A saved tool shows its identity, outcome, and structured file changes in its original position. Raw output is available from the live session owner.
 
+Steering rows take their prompt color from the turn that accepted them. The live exchange carries that turn's access label with the input, and saved Thought reads it through the steer row's turn reference.
+
 Saved question headings resolve their set through the exchange shown in the transcript. An answered opening addresses its original set through the saved opening relationship. Activation presents the saved wording, choices, and discussion in a read-only picker. Live question actions continue through the session's question workflow.
 
 The exchange indexes steering rows in source order and tracks waiting inputs

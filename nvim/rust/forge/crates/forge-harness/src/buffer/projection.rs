@@ -3650,9 +3650,13 @@ impl<'profile> TimelineRenderer<'profile> {
                         None => text,
                     };
                     let block = if unconfirmed {
-                        renderer.unconfirmed_prompt(id, &text)?
+                        renderer.unconfirmed_prompt_with_access(
+                            id,
+                            &text,
+                            prompt.access_label.as_deref(),
+                        )?
                     } else {
-                        renderer.prompt(id, &text)?
+                        renderer.prompt_with_access(id, &text, prompt.access_label.as_deref())?
                     };
                     self.prompt.push(block.id.clone());
                     self.push(block)?;
@@ -7008,6 +7012,7 @@ pub(crate) mod tests {
         exchange.resume(0)?;
         let address = crate::turn::test_support::address(&exchange, "turn");
         exchange.start_turn(address.clone(), 0)?;
+        exchange.turn[0].record_access_label(Some("rx"));
         let early = forge_provider_api::SubmissionId::try_from("early".to_owned())?;
         exchange.observe_event(
             &crate::turn::test_support::item_event(
@@ -7016,7 +7021,7 @@ pub(crate) mod tests {
                 forge_provider_api::ItemEvent::Started(forge_provider_api::ItemStart::UserMessage(
                     forge_provider_api::UserMessageStart {
                         text: "Anchored before acknowledgement".into(),
-                        submission_id: Some(early),
+                        submission_id: Some(early.clone()),
                     },
                 )),
             ),
@@ -7049,6 +7054,26 @@ pub(crate) mod tests {
             text(&live)
         );
         assert!(!text(&live).contains("Anchored before"), "{}", text(&live));
+
+        exchange.append_acknowledged_input(
+            &address.scope,
+            Some("confirmed".into()),
+            Some(early),
+            crate::exchange::InputIntent::user_text("Anchored before acknowledgement".into()),
+            "Anchored before acknowledgement".into(),
+            3,
+        )?;
+        let live = render(&exchange)?;
+        let confirmed = live
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == "confirmed:prompt")
+            .context("confirmed steer row")?;
+        assert_eq!(
+            confirmed.metadata.marker_highlight.as_deref(),
+            Some("ForgeHarnessReadOnlyPrompt")
+        );
 
         exchange.append_input(
             crate::exchange::InputIntent::user_text("Use a short title".into()),
@@ -7088,10 +7113,13 @@ pub(crate) mod tests {
             "{}",
             text(&settled)
         );
-        assert!(
-            !text(&settled).contains("Anchored before"),
-            "{}",
+        assert_eq!(
             text(&settled)
+                .lines()
+                .filter(|row| *row == "● Anchored before acknowledgement")
+                .count(),
+            1,
+            "the confirmed prompt should replace the native echo"
         );
         let row = settled
             .entry
@@ -7106,12 +7134,16 @@ pub(crate) mod tests {
             .and_then(|layout| layout.marker.as_ref())
             .context("unconfirmed row marker")?;
         assert_eq!(marker.capture, "ForgeHarnessUnconfirmedPrompt");
+        assert_eq!(
+            row.metadata.marker_highlight.as_deref(),
+            Some("ForgeHarnessReadOnlyPrompt")
+        );
         assert!(
             row.metadata
                 .decoration
                 .iter()
-                .any(|decoration| decoration.capture == "ForgeHarnessPrompt"),
-            "unconfirmed input lost its prompt styling"
+                .any(|decoration| decoration.capture == "ForgeHarnessReadOnlyPrompt"),
+            "unconfirmed input lost its read-only styling"
         );
         assert!(
             settled.prompt.contains(&row.id),

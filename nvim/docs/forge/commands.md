@@ -664,7 +664,7 @@ During a response, Forge lets admitted tool work settle, then resumes the same r
 on that connection under the new scope while independent checks keep running.
 Stop can supersede that resumption.
 The composer marker turns green when writes are off. The timeline uses the original
-turn's access to color each prompt. Read-only prompts are green and writable prompts are salmon.
+turn's access to color prompts and steers, including in resumed sessions. Read-only input is green and writable input is salmon.
 
 `/tui` also takes effect during a turn. The same toggle appears under Permissions
 in `/config`. The permission bar shows `t` while it is enabled. Forge refuses

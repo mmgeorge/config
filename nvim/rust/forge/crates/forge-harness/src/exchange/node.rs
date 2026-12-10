@@ -300,6 +300,9 @@ pub struct ExchangeInput {
     /// Durable observation that owns a hydrated provider steer.
     #[serde(skip)]
     pub(crate) saved_steer_id: Option<i64>,
+    /// Filesystem access label of the turn that accepted this input.
+    #[serde(skip)]
+    pub(crate) access_label: Option<String>,
     /// Retained attachments of a queue-only steer adopted before native dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopted_attachments: Option<Vec<crate::attachment::InputAttachment>>,

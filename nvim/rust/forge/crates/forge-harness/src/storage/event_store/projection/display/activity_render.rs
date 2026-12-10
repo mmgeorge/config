@@ -82,7 +82,7 @@ pub(super) fn render(
         }
         Activity::Steer(steer) => {
             let id = BlockId(format!("steer:{}", row.id));
-            let body = DocumentTextBody::preview(
+            let mut body = DocumentTextBody::preview(
                 connection,
                 Body {
                     stream_id: &steer.body.stream_id,
@@ -90,6 +90,7 @@ pub(super) fn render(
                 },
                 DocumentTextRole::Prompt,
             )?;
+            body.access_label.clone_from(&steer.access_label);
             Ok(vec![retained_text(
                 body,
                 &renderer,

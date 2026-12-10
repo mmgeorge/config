@@ -787,6 +787,7 @@ impl Exchange {
         rank: usize,
         consumption: super::InputConsumption,
         restarted_submission: Option<forge_provider_api::SubmissionId>,
+        access_label: Option<String>,
     ) {
         let current = self.node_list.position(position.handle);
         let node = &self.node_list[position.handle];
@@ -799,6 +800,7 @@ impl Exchange {
         };
         prompt.consumption = consumption;
         prompt.restarted_submission = restarted_submission;
+        prompt.access_label = access_label;
         let handle = position.handle;
         if current.order != position.order {
             self.node_list.restore_placement(rank, position);
