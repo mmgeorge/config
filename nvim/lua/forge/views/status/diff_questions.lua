@@ -542,10 +542,6 @@ function M.attach(replica)
     if action == "ask" then
       local discussion = parent and parent.discussion
       if not discussion then
-        if not active_id or not harness then
-          notifications.warn("Activate a Harness session before opening a discussion", "Forge discussion")
-          return
-        end
         local scope = anchor and anchor.scope
         if not anchor or not scope or not anchor.fingerprint or not context or not excerpt then
           notifications.warn("Select a changed line or a loaded file heading", "Forge discussion")
@@ -557,8 +553,9 @@ function M.attach(replica)
           label = caption or anchor.path, context = context .. "\n" .. table.concat(excerpt, "\n"),
         }, active_id)
       else
+        local origin = discussion.link.origin_session_id
         harness = session.harness_by_id[discussion.link.fork_session_id]
-          or session.harness_by_id[discussion.link.origin_session_id]
+          or (origin and session.harness_by_id[origin])
       end
       require("forge.shared.comment_input").open(target, true, function() end, harness, {
         discussion = discussion, filetype = "ForgeDiffQuestionInput",
@@ -591,7 +588,8 @@ function M.attach(replica)
       end
     end
     if not active_id then
-      notifications.warn("Activate a Harness session before requesting changes.", "Request changes")
+      notifications.warn(parent and "This discussion has no originating chat."
+        or "Activate a Harness session before requesting changes.", "Request changes")
       return
     end
     local scope = anchor and anchor.scope

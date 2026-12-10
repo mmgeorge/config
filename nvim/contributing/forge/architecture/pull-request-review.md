@@ -71,8 +71,9 @@ A PR overview and its batched review share the same local AI discussions. Their
 source scope uses the GitHub host, repository, PR number, and base and head
 commits in the published comparison. `A` opens a read-only Harness discussion
 on a diff line or a walkthrough card. In the editable description, the local
-`A` mapping uses the same line insertion as `o`. Forge resolves a discussion
-anchor before checking for an active Harness session. Forge retains the generated
+`A` mapping uses the same line insertion as `o`. Forge resolves the discussion
+anchor and captures the active chat if one exists. A discussion without a chat
+starts fresh on the configured provider. Forge retains the generated
 walkthrough as the discussion's opening card and captures its text with the first prompt.
 The anchor includes the generated walkthrough's content identity and step so
 changing the walkthrough cannot attach an old reply to unrelated text.

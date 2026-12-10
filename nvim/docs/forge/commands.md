@@ -105,6 +105,12 @@ in `state/v113/`, which editors still running the v113 host can continue to use.
 `:ForgeHistoryClear` is optional and deletes history in unlocked versions.
 Persistent preferences and permissions stay outside the versioned store.
 
+On the first writable open, the current host upgrades history in `state/v114/`
+from schema revision 114 to 115 without clearing it. Close any Forge host that
+still uses that history before retrying an upgrade blocked by a live owner.
+Older builds cannot reopen the upgraded database. If the upgrade fails, Forge
+reports the cause and leaves the original history in place.
+
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 
 Remove any `harness.providers.antigravity.command` override that launches `agy_acp_server` to use the bundled default. If Neovim cannot find `agy` on its search path, set that override to the absolute path to `agy` followed by `acp` and `--process-per-session`, as separate command entries.
@@ -230,13 +236,16 @@ keeps the stash available.
 
 Press `A` on a changed line, a diff selection, or a loaded file heading to open
 a read-only discussion. The first `Ctrl-S` sends the question and its captured
-diff excerpt to a discussion linked to the session that was active when the
-composer opened. The discussion forks that session's latest usable checkpoint
-or starts with fresh context on the same provider if there is none.
+diff excerpt to a discussion linked to the chat that was active when the
+composer opened. The discussion forks that chat's latest usable checkpoint
+or starts with fresh context on the same provider if there is none. Without an
+active chat, it starts a standalone discussion on the configured provider.
 `Ctrl-S` closes the composer after Harness accepts the prompt. If sending fails,
 the draft stays open. Press `A` again to continue the discussion or `Esc` to
 dismiss a draft. Press `C` on a diff
 selection to queue a request for changes under the active session's permissions.
+On a discussion card, `C` sends to the originating chat and is unavailable when
+the discussion has no origin.
 
 Restored discussions start collapsed. Press `Tab` on a card to load its
 questions and answers, or `A` to continue the discussion. Select text in a card
@@ -338,6 +347,9 @@ Forge stores the walkthrough with the pull request's local review draft, so it r
 when the pull request is reopened. It describes one head commit. After the pull request
 receives new commits, the title bar shows `Walkthrough outdated` and the cards stay
 hidden until you generate it again.
+
+Press `A` on a diff line or walkthrough card to ask a read-only question.
+Without an active chat, Forge opens a standalone discussion on the configured provider.
 
 A card follows the row that ends its declaration's signature. When the diff does not
 show that row, the card follows the declaration's heading in **Semantic** presentation
@@ -1648,7 +1660,9 @@ selected model and thinking level. Use the model and thinking shortcuts in
 the composer, or type `/model` on its own line. `/fast` and `/ultrafast` toggle
 supported speeds for the discussion. The first send copies the originating
 conversation through its latest usable committed checkpoint, or starts fresh on
-the same provider if there is none. Sent discussions also appear in `/sessions`
+the same provider if there is no usable checkpoint. Without an originating
+chat, the first send opens a fresh conversation on the configured provider.
+Sent discussions also appear in `/sessions`
 under their source labels.
 
 **Permissions** groups read/write scopes and extra directories under **Access**.

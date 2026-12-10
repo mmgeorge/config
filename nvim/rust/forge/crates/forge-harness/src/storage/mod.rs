@@ -118,6 +118,12 @@ pub fn reclaim_pending_objects(root: &Path) -> Result<Option<u64>> {
 
 /// Keeps storage failures explicit at the host boundary, including the configured contention wait.
 pub fn error_message(error: &anyhow::Error) -> String {
+    if let Some(migration) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<database::MigrationError>())
+    {
+        return migration.to_string();
+    }
     if let Some(provider) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<crate::provider::ProviderError>())

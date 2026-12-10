@@ -335,7 +335,7 @@ mod tests {
     fn close_preserves_the_original_owner_and_committed_outcome() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v114.sql"))?;
+        connection.execute_batch(include_str!("schema.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1),

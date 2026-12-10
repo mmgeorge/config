@@ -72,13 +72,15 @@ Status routes the shared Harness effort commands to the session activated for
 editor actions, not the last timeline viewed. The active-session statusline
 shows the preview while Harness debounces and applies the selection.
 
-Status captures the active Harness session and the selected anchor when `A`
-opens the read-only discussion composer. The first send reserves a fork from that
-session and delivers the original diff excerpt once. Follow-ups go to the same
-fork regardless of the currently active session. On a bare diff, `C` queues a
+Status captures the selected anchor and any active Harness chat when `A`
+opens the read-only discussion composer. The first send reserves a discussion
+session and delivers the original diff excerpt once. Without a chat, the
+discussion starts fresh on the configured provider. Follow-ups go to the same
+discussion regardless of the currently active session. On a bare diff, `C` queues a
 request for changes in the captured active session. On a discussion card, it
-includes the discussion through the selected message and queues in the session
-that owns the fork. Both use the destination session's ordinary permissions.
+includes the discussion through the selected message and queues in the
+originating chat. A standalone discussion has no such destination. Both use
+the destination session's ordinary permissions.
 When reopened, the card reads the original selected diff excerpt from the
 fork's opening input at confirmation.
 

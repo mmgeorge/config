@@ -197,6 +197,10 @@ impl SqliteStore {
             save_owned(&transaction, &row, view)?;
             false
         } else {
+            ensure!(
+                view.purpose == crate::session::SessionPurpose::Conversation,
+                "discussion creation requires an opening reservation"
+            );
             admit_session(&transaction, view)?;
             true
         };
@@ -204,6 +208,38 @@ impl SqliteStore {
         if created && let Some(owner) = self.session_lock.get(&view.id) {
             owner.initialize_name(&view.name);
         }
+        Ok(())
+    }
+
+    /// Reserve a fresh discussion and its opening under the same session owner and transaction.
+    pub(crate) fn event_standalone_discussion_create(
+        &mut self,
+        view: &HarnessSession,
+        reservation: &crate::storage::thread::Reservation,
+    ) -> Result<()> {
+        let owner = self
+            .session_lock
+            .get(&view.id)
+            .context("discussion has no owner")?;
+        ensure!(
+            view.purpose == crate::session::SessionPurpose::InlineDiscussion
+                && !view.background
+                && view.access.write_access == crate::session::WriteScope::Off,
+            "standalone discussion must be read-only and interactive"
+        );
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        admit_session(&transaction, view)?;
+        crate::storage::thread::reserve(
+            &transaction,
+            &view.id,
+            &reservation.scope,
+            &reservation.anchor,
+            &reservation.opening_input_id,
+        )?;
+        transaction.commit()?;
+        owner.initialize_name(&view.name);
         Ok(())
     }
 
@@ -492,9 +528,17 @@ impl SqliteStore {
             "cannot fork while child agents are running; wait for them to finish or interrupt them"
         );
         let default_boundary = match &creation {
-            ForkCreation::InlineDiscussion { stops_at_compaction, .. } =>
-                fork::Boundary::LatestCommitted { stops_at_compaction: *stops_at_compaction },
-            _ => fork::Boundary::Latest,
+            ForkCreation::InlineDiscussion {
+                native_fork: true,
+                stops_at_compaction,
+                ..
+            } => fork::Boundary::LatestCommitted {
+                stops_at_compaction: *stops_at_compaction,
+            },
+            ForkCreation::InlineDiscussion {
+                native_fork: false, ..
+            } => fork::Boundary::Fresh,
+            ForkCreation::Aside | ForkCreation::Fork => fork::Boundary::Latest,
         };
         let boundary = selected_turn.map_or(
             default_boundary,
@@ -509,7 +553,9 @@ impl SqliteStore {
         child.parent = match &creation {
             ForkCreation::Fork => SessionParent::Fork(source_id.to_owned()),
             ForkCreation::Aside => SessionParent::Aside(source_id.to_owned()),
-            ForkCreation::InlineDiscussion { .. } => SessionParent::InlineDiscussion(source_id.to_owned()),
+            ForkCreation::InlineDiscussion { .. } => {
+                SessionParent::InlineDiscussion(Some(source_id.to_owned()))
+            }
         };
         let row = fork::admit(&transaction, source_id, child, boundary)?;
         if let ForkCreation::InlineDiscussion { reservation, .. } = creation {
@@ -632,7 +678,6 @@ fn admit_session(transaction: &Connection, view: &HarnessSession) -> Result<()> 
     );
     ensure!(
         view.provider_fork_state == crate::session::ProviderForkState::Ready
-            && view.purpose == crate::session::SessionPurpose::Conversation
             && view.aside.is_none(),
         "fork creation requires an admitted boundary"
     );

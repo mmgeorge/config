@@ -1106,6 +1106,12 @@ end
 
 T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   local replica, questions, workspace = discussion_status()
+  local recording = "nvim/lua/forge/tests/fixtures/protocol/standalone-thread-link.json"
+  local links = vim.json.decode(table.concat(vim.fn.readfile(recording), "\n"))
+  eq(links[1].origin_session_id, nil)
+  eq(links[1].origin_name, nil)
+  links[1].workspace = workspace
+  local discussion_id = links[1].fork_session_id
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.client"), "host_is_accepting", function() return true end)
   local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
@@ -1113,10 +1119,7 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   eq(#requests, 1)
   eq(requests[1].spec.params, { kind = "status", workspace = workspace, base = "abc" })
   eq(requests[1].spec.session_id, nil)
-  requests[1].callback({ { fork_session_id = "fork", origin_session_id = "another-session",
-    opening_input_id = "opening", source_anchor = {
-      kind = "status", path = "source.txt", fingerprint = "raw:new:0", line_range = { 12, 14 },
-    } } })
+  requests[1].callback(links)
   eq(requests[2].spec.method, "status.change.list")
   requests[2].callback({})
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
@@ -1131,7 +1134,7 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   vim.api.nvim_win_set_cursor(0, { row, 0 })
   eq(require("forge.draft_comments").toggle_thread_fold(replica.buffer, vim.api.nvim_get_current_win()), true)
   eq(requests[3].spec.method, "thread.exchange.list")
-  eq(requests[3].spec.session_id, "fork")
+  eq(requests[3].spec.session_id, discussion_id)
   requests[3].callback({ { exchange_id = "42", prompt = "Saved prompt", prompt_stream_id = "question",
     response = "Saved answer", response_stream_id = "answer" } })
   eq(type(buffer.find_row(replica.buffer, "Saved prompt")), "number")
@@ -1140,7 +1143,11 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   local address
   stub(require("forge.views.harness.saved_navigation"), "open_message", function(value) address = value end)
   eq(require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()), true)
-  eq(address, { session_id = "fork", exchange_id = "42", stream_id = "answer" })
+  eq(address, { session_id = discussion_id, exchange_id = "42", stream_id = "answer" })
+  local errors = notify.capture()
+  questions.open(false, "request_changes")
+  eq(vim.api.nvim_get_current_buf(), replica.buffer)
+  eq(vim.iter(errors):any(function(item) return item.message == "This discussion has no originating chat." end), true)
 end
 
 T["change_request_from_an_answer_queues_on_its_origin_and_links_the_saved_exchange"] = function()
@@ -1219,6 +1226,47 @@ T["change_request_from_an_answer_queues_on_its_origin_and_links_the_saved_exchan
 end
 
 -- requires-forge-host
+T["diff_discussion_opens_and_reopens_without_a_chat"] = function()
+  local original_directory = vim.fn.getcwd()
+  MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
+  host.start({ config = true })
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local repository = git_repository.create({ files = { ["change.txt"] = { "old content" } } })
+  vim.fn.writefile({ "standalone fixture content" }, repository.path .. "/change.txt")
+  vim.fn.chdir(repository.path)
+  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
+  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
+  local status = require("forge.status")
+  local state = status.open()
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready end, "Status did not open", 3000)
+  local buf = state.replica.buffer
+  local session = require("forge.session")
+  eq(session.active_session_id(), nil)
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "change.txt")), 0 })
+  keymap.feed("<Tab>")
+  wait_until(function() return buffer.find_row(buf, "standalone fixture content") end, "Diff did not unfold")
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "standalone fixture content")), 0 })
+  keymap.invoke("A", { buffer = buf })
+  local composer = vim.api.nvim_get_current_buf()
+  eq(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
+  local prompt = "Explain this standalone change."
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { prompt })
+  keymap.invoke("<C-s>", { buffer = composer })
+  wait_until(function() return buffer.find_row(buf, "Mock response:") end, "Discussion answer did not arrive")
+  local answer = assert(buffer.find_row(buf, "Mock response:"))
+  eq(type(buffer.find_row(buf, prompt)), "number")
+  vim.api.nvim_win_set_cursor(0, { answer, 0 })
+  local address = assert(require("forge.draft_comments").message_at_cursor(vim.api.nvim_get_current_win()))
+  keymap.invoke("<CR>", { buffer = buf })
+  wait_until(function() return vim.api.nvim_get_current_buf() ~= buf
+    and buffer.find_row(vim.api.nvim_get_current_buf(), prompt) end, "Discussion timeline did not reopen")
+  local discussion = assert(session.harness_by_id[address.session_id])
+  eq(discussion.session.access.write_access, "off")
+  eq(session.active_session_id(), nil)
+end
+
+-- requires-forge-host
 T["diff_discussion_follows_an_intact_hunk_across_index_sides"] = function()
   local original_directory = vim.fn.getcwd()
   MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
@@ -1231,7 +1279,8 @@ T["diff_discussion_follows_an_intact_hunk_across_index_sides"] = function()
   stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
   require("forge.views.harness").open()
   local harness = require("forge.session").harness
-  wait_until(function() return harness.ready and harness.session and harness.presentation.ready end, "Mock session did not open")
+  wait_until(function() return harness.ready and harness.session and harness.presentation.ready end,
+    "Mock session did not open", 3000)
   require("forge.views.harness.controller").activate_for_editor(harness)
   local seeded, seed_failure
   require("forge.client").request({ session_id = harness.session.id, method = "session.active.prompt.submit",

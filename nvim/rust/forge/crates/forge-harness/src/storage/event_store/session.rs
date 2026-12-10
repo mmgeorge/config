@@ -21,7 +21,7 @@ const COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
     task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms";
 
 use record::ForkRecord;
-pub(super) use record::SessionParent;
+pub(in crate::storage) use record::SessionParent;
 
 /// Project a pending turn selection or its native preparation for operational callers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -193,8 +193,12 @@ impl SessionRow {
         let parent = if let Some(fork) = &fork {
             match session.purpose {
                 SessionPurpose::Conversation => SessionParent::Fork(fork.parent_id.clone()),
-                SessionPurpose::InlineDiscussion => SessionParent::InlineDiscussion(fork.parent_id.clone()),
+                SessionPurpose::InlineDiscussion => {
+                    SessionParent::InlineDiscussion(Some(fork.parent_id.clone()))
+                }
             }
+        } else if session.purpose == SessionPurpose::InlineDiscussion {
+            SessionParent::InlineDiscussion(None)
         } else if session.background {
             SessionParent::Background
         } else {

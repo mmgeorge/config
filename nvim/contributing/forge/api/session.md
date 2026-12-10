@@ -1394,22 +1394,24 @@ Requires nonempty `text`, optional root `target`, and optional attachment input 
 
 ## `thread.open`
 
-Reserve or reopen a read-only discussion under the originating session.
-Supply the source session ID in the envelope. Parameters contain
+Reserve or reopen a read-only discussion. Supply the originating session ID
+in the envelope when a chat started the discussion. Parameters contain
 `fork_session_id` (UUID), `source_label`, and `reservation` with `scope`,
 `anchor`, and `opening_input_id`. The reservation and child commit together.
-If the source has a usable committed checkpoint, the host waits for the native
-fork and reports any fork failure. Otherwise the child starts with no native
-history. On success the host returns `{ "fork_session_id": "…" }`. Retry with
-the same IDs and reservation to reuse the child. Submit prompts to the child
+If the origin has a usable committed checkpoint, the host waits for the native
+fork and reports any fork failure. Without a checkpoint, the discussion starts
+fresh on the origin's provider. Without an origin, it starts fresh on the
+configured provider. On success the host returns `{ "fork_session_id": "…" }`.
+Retry with the same envelope and reservation to reuse the session. Submit prompts to it
 through the ordinary input queue.
 
 ## `thread.list`
 
 Read the confirmed thread links in a source comparison. Supply the scope as
-the parameter object. Each link contains `fork_session_id`, `origin_session_id`,
-`origin_name`, `opening_input_id`, the typed `source_anchor`, and the fork's
-model settings. The read spans originating sessions and needs no session lease.
+the parameter object. Each link contains `fork_session_id`, `opening_input_id`,
+the typed `source_anchor`, and the discussion's model settings. Links with an
+origin also contain `origin_session_id` and `origin_name`. The read spans
+standalone and chat-originated discussions and needs no session lease.
 When Forge has the original selected line range, `source_anchor.line_range`
 contains the two one-based endpoints for display.
 

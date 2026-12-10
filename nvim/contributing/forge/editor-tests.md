@@ -149,6 +149,7 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 | Recording | Rust check | Lua reader |
 |---|---|---|
 | `status-semantic.json` | `forge-status` `tests::linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture` | `integration/views/status/status.test.lua` |
+| `standalone-thread-link.json` | `forge-harness` `standalone_discussion_reuses_the_read_only_reservation` | `integration/views/status/status.test.lua` |
 | `saved-diff-controls.json` | `forge-status` `source_document::tests::saved_diff_controls_preserve_unclassified_patch_and_independent_options` | `unit/source_document.test.lua` |
 | `buffer-row-append.json` | `forge-harness` `row_append_patch_matches_editor_recording` | `unit/buffer.test.lua` |
 | `review-semantic.json` | `forge-review` `file_diff_controls_share_visibility_and_preserve_lazy_source_actions` | `unit/review_document.test.lua` |

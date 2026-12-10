@@ -11,7 +11,7 @@ local M = {}
 
 ---@class ForgeInlineThreadLink
 ---@field fork_session_id string
----@field origin_session_id string
+---@field origin_session_id? string
 ---@field origin_name? string
 ---@field opening_input_id string
 ---@field source_anchor table
@@ -240,7 +240,7 @@ end
 
 ---Capture an existing discussion or reserve stable identities for its first send.
 ---@param source ForgeInlineThreadSource
----@param origin_session_id string
+---@param origin_session_id? string
 ---@param link? ForgeInlineThreadLink
 ---@return ForgeInlineThread
 function M.capture(source, origin_session_id, link)

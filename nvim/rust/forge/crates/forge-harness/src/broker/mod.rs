@@ -2083,6 +2083,7 @@ pub struct DispatchResult {
 
 /// Owns workspace services and retains one provider runtime per provider.
 pub struct BrokerRuntime {
+    _state_lease: crate::storage::state::StateLease,
     pub(crate) lsp: Arc<crate::tools::lsp::LspService>,
     /// Routes messages between this host's sessions once the owning service binds it.
     pub(crate) session_messages: Arc<session_message::SessionMessageRouter>,
@@ -2096,6 +2097,15 @@ pub struct BrokerRuntime {
     pub(crate) permission_store: Arc<RwLock<PermissionStore>>,
     permission_coordinator: Arc<PermissionCoordinator>,
     trace: Arc<TraceStore>,
+}
+
+/// Select the creation policy that differs from normal conversation startup.
+enum SessionStartup<'source> {
+    ProviderDestination(&'source HarnessSession),
+    InlineDiscussion {
+        id: Uuid,
+        reservation: &'source crate::storage::thread::Reservation,
+    },
 }
 
 /// Keeps an adapter and its execution owners under the same lifetime.
@@ -2186,6 +2196,7 @@ impl BrokerRuntime {
         diff: Arc<forge_diff::engine::DiffEngine>,
     ) -> Result<Arc<Self>> {
         let data_root = PathBuf::from(&request.data_root);
+        let state_lease = crate::storage::database::HistoryConnection::runtime_lease(&data_root)?;
         let workspace = match &workspace_kind {
             WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => {
                 path.to_string_lossy().into_owned()
@@ -2207,6 +2218,7 @@ impl BrokerRuntime {
         let mut provider_launch_by_id = request.provider_launch_by_provider.clone();
         provider_launch_by_id.insert(request.provider.kind.clone(), request.provider.clone());
         Ok(Arc::new(Self {
+            _state_lease: state_lease,
             lsp: Arc::new(Default::default()),
             session_messages: Arc::default(),
             repositories,
@@ -2789,7 +2801,27 @@ impl HarnessBroker {
             request,
             runtime,
             Arc::new(SystemClock),
-            Some(source),
+            Some(SessionStartup::ProviderDestination(source)),
+            None,
+        )
+    }
+
+    /// Create a read-only discussion using the host's configured provider.
+    pub(crate) fn initialize_inline_discussion(
+        mut request: InitializeRequest,
+        runtime: Arc<BrokerRuntime>,
+        id: Uuid,
+        name: String,
+        reservation: &crate::storage::thread::Reservation,
+    ) -> Result<Self> {
+        request.session_id = None;
+        request.new_session_name = Some(name);
+        request.background = false;
+        Self::initialize_with_runtime_and_clock(
+            request,
+            runtime,
+            Arc::new(SystemClock),
+            Some(SessionStartup::InlineDiscussion { id, reservation }),
             None,
         )
     }
@@ -2798,9 +2830,16 @@ impl HarnessBroker {
         mut request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
         clock: Arc<dyn Clock>,
-        policy_source: Option<&HarnessSession>,
+        startup: Option<SessionStartup<'_>>,
         presentation: Option<Arc<std::sync::Mutex<SessionPresentation>>>,
     ) -> Result<Self> {
+        let (policy_source, discussion) = match startup {
+            Some(SessionStartup::ProviderDestination(source)) => (Some(source), None),
+            Some(SessionStartup::InlineDiscussion { id, reservation }) => {
+                (None, Some((id, reservation)))
+            }
+            None => (None, None),
+        };
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
         let startup_started = std::time::Instant::now();
@@ -2885,11 +2924,18 @@ impl HarnessBroker {
                         } else {
                             store.load_preference(&workspace, request.provider.kind.as_str())?
                         };
-                        let session_id = Uuid::new_v4().to_string();
+                        let session_id = discussion
+                            .as_ref()
+                            .map_or_else(Uuid::new_v4, |(id, _)| *id)
+                            .to_string();
                         let mut session = HarnessSession {
                             aside: None,
                             git_checkpoints_disabled: false,
-                            purpose: crate::session::SessionPurpose::Conversation,
+                            purpose: if discussion.is_some() {
+                                crate::session::SessionPurpose::InlineDiscussion
+                            } else {
+                                crate::session::SessionPurpose::Conversation
+                            },
                             primary_agent_id: HarnessSession::primary_agent_id(&session_id),
                             id: session_id,
                             name: requested_new_session_name.unwrap_or_default().to_owned(),
@@ -2987,6 +3033,10 @@ impl HarnessBroker {
         }
         if session.purpose == crate::session::SessionPurpose::InlineDiscussion {
             session.access.writable_directory.clear();
+            provider_descriptor
+                .capability
+                .validate_access(&session.access)
+                .context("provider cannot enforce read-only discussion access")?;
         }
         permission_coordinator.configure_timeout(&session.id, session.approval_timeout)?;
         startup_timing.insert(
@@ -2996,7 +3046,11 @@ impl HarnessBroker {
         store.lock_session(&session.id, &request.client_id)?;
         let submission_store =
             crate::provider::submission::SubmissionStore::open(&data_root, trace.clone())?;
-        store.save_session(&session)?;
+        if let Some((_, reservation)) = discussion {
+            store.event_standalone_discussion_create(&session, reservation)?;
+        } else {
+            store.save_session(&session)?;
+        }
         if let Some(source) = policy_source {
             settings.patch(
                 crate::settings::SettingTarget {
@@ -3018,7 +3072,10 @@ impl HarnessBroker {
             store.save_agent_run(&Agent::primary(&session.id, now_ms))?;
         }
         let previous_preference = store.load_preference(&session.workspace, &session.provider)?;
-        if previous_preference.is_none() && !request.background {
+        if previous_preference.is_none()
+            && !request.background
+            && session.purpose == crate::session::SessionPurpose::Conversation
+        {
             store.save_preference(
                 &session.workspace,
                 &session.provider,

@@ -11,6 +11,7 @@ use super::{
 /// Select the head turn or an exact local turn within its exchange.
 pub(super) enum Boundary<'target> {
     Latest,
+    Fresh,
     LatestCommitted {
         stops_at_compaction: bool,
     },
@@ -57,6 +58,7 @@ pub(super) fn admit(
     );
 
     let selection = match boundary {
+        Boundary::Fresh => None,
         Boundary::Latest => match latest_local_turn(transaction, source_id)? {
             Some(turn) => Some(select(transaction, &source, turn, false)?),
             None if source
@@ -309,7 +311,7 @@ mod tests {
         assert!(session::get(&transaction, "child")?.is_none());
 
         let mut discussion = child("discussion");
-        discussion.parent = session::SessionParent::InlineDiscussion("source".to_owned());
+        discussion.parent = session::SessionParent::InlineDiscussion(Some("source".to_owned()));
         let discussion = admit(
             &transaction,
             "source",

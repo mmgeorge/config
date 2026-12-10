@@ -15,13 +15,13 @@ use super::{SessionRow, SessionSettings, read_json};
 
 /// Identify how a session was created and retain its immediate source or spawning session.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::storage::event_store) enum SessionParent {
+pub(in crate::storage) enum SessionParent {
     Conversation,
     Aside(String),
     Background,
     Subagent(String),
     Fork(String),
-    InlineDiscussion(String),
+    InlineDiscussion(Option<String>),
 }
 
 /// Resolve the inherited runtime context separately from the session's creation type.
@@ -141,7 +141,7 @@ impl SessionParent {
             (SessionType::Aside, Some(parent)) => Ok(Self::Aside(parent)),
             (SessionType::Subagent, Some(parent)) => Ok(Self::Subagent(parent)),
             (SessionType::Fork, Some(parent)) => Ok(Self::Fork(parent)),
-            (SessionType::InlineDiscussion, Some(parent)) => Ok(Self::InlineDiscussion(parent)),
+            (SessionType::InlineDiscussion, parent) => Ok(Self::InlineDiscussion(parent)),
             _ => Err(rusqlite::Error::FromSqlConversionFailure(
                 parent_column,
                 rusqlite::types::Type::Text,
@@ -155,14 +155,14 @@ impl SessionParent {
     }
 
     /// Get the persisted type code and immediate parent for session insertion.
-    pub(super) fn columns(&self) -> (i64, Option<&str>) {
+    pub(in crate::storage) fn columns(&self) -> (i64, Option<&str>) {
         let (kind, parent) = match self {
             Self::Conversation => (SessionType::Conversation, None),
             Self::Aside(parent) => (SessionType::Aside, Some(parent.as_str())),
             Self::Background => (SessionType::Background, None),
             Self::Subagent(parent) => (SessionType::Subagent, Some(parent.as_str())),
             Self::Fork(parent) => (SessionType::Fork, Some(parent.as_str())),
-            Self::InlineDiscussion(parent) => (SessionType::InlineDiscussion, Some(parent.as_str())),
+            Self::InlineDiscussion(parent) => (SessionType::InlineDiscussion, parent.as_deref()),
         };
         (kind.storage_code(), parent)
     }
@@ -170,8 +170,8 @@ impl SessionParent {
     /// Get the immediate history source for a creation type that inherits a timeline.
     pub(super) fn history_source(&self) -> Option<&str> {
         match self {
-            Self::Aside(parent) | Self::Fork(parent)
-            | Self::InlineDiscussion(parent) => Some(parent),
+            Self::Aside(parent) | Self::Fork(parent) => Some(parent),
+            Self::InlineDiscussion(parent) => parent.as_deref(),
             Self::Conversation | Self::Background | Self::Subagent(_) => None,
         }
     }
@@ -320,11 +320,13 @@ pub(super) fn inherited_context(
                 current = parent;
             }
             SessionParent::Fork(parent) => current = parent,
-            SessionParent::InlineDiscussion(parent) => {
+            SessionParent::InlineDiscussion(Some(parent)) => {
                 resolve_aside = false;
                 current = parent;
             }
-            SessionParent::Conversation | SessionParent::Subagent(_) => return Ok(context),
+            SessionParent::Conversation
+            | SessionParent::Subagent(_)
+            | SessionParent::InlineDiscussion(None) => return Ok(context),
         }
     }
 }
@@ -693,7 +695,7 @@ pub(in crate::storage::event_store) mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v114.sql"))?;
+        connection.execute_batch(include_str!("../schema.sql"))?;
         Ok(connection)
     }
 
@@ -722,7 +724,7 @@ pub(in crate::storage::event_store) mod tests {
         insert_session(
             &connection,
             "review",
-            SessionParent::InlineDiscussion("fork".into()),
+            SessionParent::InlineDiscussion(Some("fork".into())),
         )?;
         connection.execute(
             "UPDATE session SET name = 'renamed' WHERE id = 'workspace'",

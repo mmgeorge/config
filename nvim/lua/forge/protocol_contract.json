@@ -1047,7 +1047,7 @@
       "recovery": "none"
     },
     "thread.open": {
-      "session_context": "required",
+      "session_context": "optional",
       "ownership": "none",
       "readiness": "runtime",
       "admission": "ordinary",
