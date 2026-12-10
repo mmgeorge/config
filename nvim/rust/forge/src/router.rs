@@ -473,6 +473,9 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "github.pull_request.creation.context" => Ok(RoutedMethod::Github(
             github_routes::GithubRoute::PullRequestCreationContext,
         )),
+        "github.pull_request.creation.prepare" => Ok(RoutedMethod::Github(
+            github_routes::GithubRoute::PullRequestCreationPrepare,
+        )),
         "github.review.mutate" => Ok(RoutedMethod::Github(
             github_routes::GithubRoute::ReviewMutate,
         )),

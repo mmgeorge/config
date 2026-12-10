@@ -134,7 +134,7 @@ merman = { version = "=0.11.0", default-features = false, features = ["diagram-f
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tiny-skia = "0.12.0"
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

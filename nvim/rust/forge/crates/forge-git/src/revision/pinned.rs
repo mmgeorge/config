@@ -149,7 +149,11 @@ pub async fn patch(
     Ok(read.value)
 }
 
-fn find_commit<'repo>(local: &'repo gix::Repository, commit: &str) -> Result<gix::Commit<'repo>> {
+/// Read a commit by its full object ID.
+pub(super) fn find_commit<'repo>(
+    local: &'repo gix::Repository,
+    commit: &str,
+) -> Result<gix::Commit<'repo>> {
     let id = gix::ObjectId::from_hex(commit.as_bytes()).context("invalid pinned commit ID")?;
     ensure!(
         id.kind() == local.object_hash(),

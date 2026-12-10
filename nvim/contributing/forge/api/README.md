@@ -28,6 +28,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `github.notification.list` | [github](github.md#githubnotificationlist) | Session ID forbidden |
 | `github.pull_request` | [github](github.md#githubpull_request) | Session ID forbidden |
 | `github.pull_request.creation.context` | [github](github.md#githubpull_requestcreationcontext) | Session ID forbidden |
+| `github.pull_request.creation.prepare` | [github](github.md#githubpull_requestcreationprepare) | Session ID forbidden |
 | `github.recovery.acknowledge` | [github](github.md#githubrecoveryacknowledge) | Session ID forbidden |
 | `github.recovery.draft.settle` | [github](github.md#githubrecoverydraftsettle) | Session ID forbidden |
 | `github.recovery.inspect` | [github](github.md#githubrecoveryinspect) | Session ID forbidden |

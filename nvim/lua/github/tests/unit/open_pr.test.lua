@@ -21,30 +21,17 @@ T["open_pr"] = function()
   local system_calls = {}
   local branch_list_output = nil
   local created_pr_url = "https://github.example.test/org/repo/pull/42"
-  local generated_model = nil
-  local generated_prompt = nil
-  local generation_failure = nil
   local captured_head = string.rep("1", 40)
   local base_commit = string.rep("2", 40)
-  local compact_context = "Changed files:\n  moved.rs (Renamed from original.rs)\n  source.rs (+1 -1)\n\nsource.rs (+1 -1)\n\n- old();\n+ new();\n"
-  local context_failure
-  local context_conflicts
-  local context_calls
+  local prepare_failure
+  local prepare_calls
+  local push_calls
+  local prepared_body
   local fetch_failure
   local notices = {}
   local creation_draft
   local creation_capture
   local opened_pull_request
-  local generated_pr_body = table.concat({
-    "Related #",
-    "Created by ForgeGithubPRCreate.",
-    table.concat({
-      "## Testing",
-      "- [ ] Automated (integration, performance, screenshot, unit)",
-      "- [ ] Manual (test app)",
-    }, "\n"),
-  }, "\n\n")
-
   local function command_key(command)
     return table.concat(command, "\t")
   end
@@ -56,12 +43,8 @@ T["open_pr"] = function()
   local function reset()
     captured_picker = nil
     system_calls = {}
-    generated_model = nil
-    generated_prompt = nil
-    generation_failure = nil
+    prepare_failure, prepare_calls, push_calls, prepared_body = nil, 0, 0, ""
     creation_draft, creation_capture = nil, nil
-    context_failure, context_calls = nil, 0
-    context_conflicts = false
     fetch_failure = nil
     notices = {}
     opened_pull_request = nil
@@ -98,7 +81,7 @@ T["open_pr"] = function()
             id = "PR_kwTEST42",
             number = 42,
             title = "feat: create draft pr",
-            body = generated_pr_body,
+            body = prepared_body,
             url = created_pr_url,
             headRefName = "feature/current",
             headRefOid = "abc123456789",
@@ -125,42 +108,21 @@ T["open_pr"] = function()
       cb({ code = 1, stdout = "", stderr = "unexpected gh command: " .. key, output = "unexpected gh command: " .. key })
     end,
   })
-  package.loaded["ai"] = { generate = function() error("PR generation bypassed Harness") end }
-  -- PR descriptions use the settings saved for commit generation, not the Background ones.
-  package.loaded["forge.integrations.commit_settings"] = {
-    request = function(_, _, callback) callback({ settings = { provider = "fixture_gamma" } }) end,
-    selection = function(snapshot)
-      return { provider = snapshot.settings.provider, model = "test-commit-model", reasoning_effort = "low" },
-        { model = "test-commit-model", thinking = "low" }
-    end,
-  }
   vim.notify = function(message) notices[#notices + 1] = tostring(message) end
   require("forge.git.write").execute = function(directory, action, callback)
     assert(directory == root and action.kind == "publish_branch" and action.name == "feature/current"
       and action.head == captured_head, "publish branch lost captured workspace/head")
+    push_calls = push_calls + 1
     callback({ ok = true, output = "" })
   end
   local function native_request(method, params, callback)
-    if method == "repository.generation" then
-      if params.operation == "pull_request" then
-        assert(params.workspace == root and params.comparison == "pull_request", "PR generation lost workspace")
-        assert(params.head == captured_head, "PR generation lost its captured HEAD")
-        assert(params.generation ~= nil and params.generation.reasoning_effort == "low", "PR generation lost Harness configuration")
-        eq(params.generation.provider.kind, "fixture_gamma", { fail_reason = "PR generation ignored the saved commit provider" })
-        generated_model = params.generation.model
-        generated_prompt = params.input
-        if generation_failure then callback(nil, generation_failure) return end
-        callback({ state = "ready", message = "Created by ForgeGithubPRCreate." })
-        return
-      end
-      context_calls = context_calls + 1
-      assert(params.operation == "context" and params.comparison == "pull_request", "PR did not request native range context")
-      assert(params.workspace == root and params.base == base_commit and params.head == captured_head,
-        "native context lost the selected base or pinned head")
-      assert(params.max_bytes > 0 and params.max_bytes < 500000, "PR did not reserve instruction bytes")
-      if context_failure then callback(nil, context_failure) return end
-      if context_conflicts then callback({ state = "conflicts", source_requests = 0, diff_pairs = 0 }) return end
-      callback({ state = "ready", prompt = { system = "", user = compact_context } })
+    if method == "github.pull_request.creation.prepare" then
+      prepare_calls = prepare_calls + 1
+      eq(params, { directory = root, base_commit = base_commit, head_commit = captured_head })
+      if prepare_failure then callback(nil, prepare_failure) return end
+      callback({ title = "feat: create draft pr", body = prepared_body })
+    elseif method == "repository.generation" then
+      error("draft creation requested text generation")
     elseif method == "github.pull_request.creation.context" then
       assert(params.directory == root, "creation context lost workspace")
       callback({ repository = { hostname = require("github.repo_cache").hostname(), owner = "org", name = "repo" },
@@ -172,8 +134,8 @@ T["open_pr"] = function()
     elseif method == "github.review.mutate" then
       creation_capture = vim.deepcopy(params.request)
       assert(creation_capture.resource.number == 0 and creation_capture.resource.kind == "repository", "creation used a PR-number scope")
-      assert(creation_capture.mutation.head_commit == captured_head and creation_capture.mutation.body == generated_pr_body,
-        "creation lost captured generation/head")
+      assert(creation_capture.mutation.head_commit == captured_head and creation_capture.mutation.body == prepared_body,
+        "creation lost prepared body or head")
       callback({ version = 1, resource = params.request.resource,
         capture = { operation_id = params.request.operation_id, actor = params.request.actor_node_id },
         state = { phase = "confirmed", result = { html_url = created_pr_url, number = 42 } } })
@@ -185,10 +147,6 @@ T["open_pr"] = function()
   end
   require("forge.client").request = function(request, callback)
     native_request(request.method, request.params, callback)
-  end
-  -- The fixture registry is already installed, so resolve generation settings without a host.
-  require("forge.client").generation_config = function(callback, selection)
-    callback(require("forge.client").generation_get_config(selection))
   end
   require("github.pr_creation")._set_runner_for_test(native_request)
   require("github.mutation")._set_runner_for_test(native_request)
@@ -228,10 +186,6 @@ T["open_pr"] = function()
     if key == "git\trev-parse\t--verify\trefs/remotes/origin/main^{commit}"
       or key == "git\trev-parse\t--verify\trefs/remotes/origin/develop^{commit}" then
       callback({ code = 0, stdout = base_commit .. "\n", stderr = "" })
-      return
-    end
-    if key == "git\tlog\t--reverse\t--format=%s%n%b%n---END-COMMIT---\t" .. base_commit .. ".." .. captured_head then
-      callback({ code = 0, stdout = "feat: create draft pr\n---END-COMMIT---\n", stderr = "" })
       return
     end
     callback({
@@ -332,23 +286,13 @@ T["open_pr"] = function()
       return vim.tbl_contains(buffer.lines(0), "Base: main")
     end, "create flow base confirmation did not render", { context = notice_text })
     keymap.feed("y", "x")
-    wait_until(function() return generated_model == "test-commit-model" end, "PR create did not use the saved commit model", { context = notice_text })
-    assert(generated_prompt:find(open_pr._pr_system_prompt_for_test, 1, true), "PR generation lost its response instructions")
-    assert(
-      generated_prompt:find("Compact diff context:", 1, true) ~= nil,
-      "PR prompt should include compact diff context"
-    )
-    assert(
-      generated_prompt:find(compact_context, 1, true) ~= nil,
-      "PR prompt rewrote native compact context"
-    )
     wait_until(function()
       return opened_pull_request ~= nil
     end, "created PR did not open in Forge PR view", { context = notice_text })
     eq(opened_pull_request.pr.title, "feat: create draft pr", { fail_reason = "created PR view missing title" })
     assert(opened_pull_request.options.cwd == root, "created PR view lost its repository root")
     assert(creation_capture and creation_capture.mutation.operation == "pull_request_create", "PR creation bypassed durable native capture")
-    assert(context_calls == 1 and creation_capture.mutation.base == "main", "PR base differed from context selection")
+    eq({ prepare_calls, push_calls, creation_capture.mutation.base, creation_capture.mutation.body }, { 1, 1, "main", "" })
     for _, call in ipairs(system_calls) do
       assert(not call.key:find("git\tdiff\t", 1, true), "PR still used the old raw diff path")
     end
@@ -358,6 +302,7 @@ T["open_pr"] = function()
     )
 
     reset()
+    prepared_body = "## Testing\n\n- [ ] Manual\n"
     open_pr._set_base_branch_for_test("develop", root)
     open_pr.open()
     wait_until(function() return vim.tbl_contains(buffer.lines(0), "Base: develop") end,
@@ -365,26 +310,7 @@ T["open_pr"] = function()
     keymap.feed("y", "x")
     wait_until(function() return creation_capture ~= nil end, "selected-base PR was not created", { context = notice_text })
     eq(creation_capture.mutation.base, "develop", { fail_reason = "PR did not use the selected base" })
-    assert(generated_prompt:find("Base branch: develop", 1, true), "context named a different base")
-
-    reset()
-    context_failure = "selected base has no merge base"
-    open_pr.open()
-    wait_until(function() return vim.tbl_contains(buffer.lines(0), "Base: develop") end,
-      "failure fixture base confirmation did not render", { context = notice_text })
-    keymap.feed("y", "x")
-    wait_until(function() return context_calls == 1 end, "failure fixture did not request native context", { context = notice_text })
-    assert(generated_prompt == nil and creation_capture == nil, "failed context reached generation or PR creation")
-
-    reset()
-    generation_failure = "Harness provider unavailable"
-    open_pr.open()
-    wait_until(function() return vim.tbl_contains(buffer.lines(0), "Base: develop") end,
-      "generation failure confirmation missing", { context = notice_text })
-    keymap.feed("y", "x")
-    wait_until(function() return vim.tbl_contains(notices, "Failed to generate PR description: Harness provider unavailable") end,
-      "Harness failure was not surfaced", { context = notice_text })
-    eq(creation_capture, nil, { fail_reason = "failed Harness generation reached PR creation" })
+    eq(creation_capture.mutation.body, prepared_body)
 
     reset()
     fetch_failure = "origin unavailable"
@@ -393,19 +319,24 @@ T["open_pr"] = function()
       "fetch failure fixture base confirmation did not render", { context = notice_text })
     keymap.feed("y", "x")
     wait_until(function() return #notices > 1 end, "fetch failure was not surfaced", { context = notice_text })
-    assert(context_calls == 0 and generated_prompt == nil and creation_capture == nil,
+    assert(prepare_calls == 0 and push_calls == 0 and creation_capture == nil,
       "fetch failure silently reused a stale base")
 
-    reset()
-    context_conflicts = true
-    open_pr.open()
-    wait_until(function() return vim.tbl_contains(buffer.lines(0), "Base: develop") end,
-      "conflict fixture base confirmation did not render", { context = notice_text })
-    keymap.feed("y", "x")
-    wait_until(function() return context_calls == 1 end, "conflict fixture did not request the merge check", { context = notice_text })
-    assert(generated_prompt == nil and creation_capture == nil, "conflict reached generation or PR creation")
-    assert(vim.tbl_contains(notices, "Merge conflicts. Resolve them before creating the PR."),
-      "conflict instruction was not displayed")
+    for _, failure in ipairs({
+      "Merge conflicts. Resolve them before creating the PR.",
+      "No changes between the selected base and head",
+      "Read PR template .forge/templates/pr.md: permission denied",
+    }) do
+      reset()
+      prepare_failure = failure
+      open_pr.open()
+      wait_until(function() return vim.tbl_contains(buffer.lines(0), "Base: develop") end,
+        "failure fixture base confirmation did not render", { context = notice_text })
+      keymap.feed("y", "x")
+      wait_until(function() return vim.tbl_contains(notices, failure) end,
+        "preparation failure was not displayed", { context = notice_text })
+      eq({ prepare_calls, push_calls, creation_capture }, { 1, 0 })
+    end
   end
 
   run_tests()

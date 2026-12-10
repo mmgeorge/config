@@ -30,6 +30,23 @@ function M.context(directory, callback)
   end)
 end
 
+---@param directory string
+---@param base_commit string
+---@param head_commit string
+---@param callback fun(metadata: { title: string, body: string }?, failure: string?)
+function M.prepare(directory, base_commit, head_commit, callback)
+  request("github.pull_request.creation.prepare", {
+    directory = directory, base_commit = base_commit, head_commit = head_commit,
+  }, function(metadata, failure)
+    if failure then callback(nil, failure) return end
+    if type(metadata) ~= "table" or type(metadata.title) ~= "string" or type(metadata.body) ~= "string" then
+      callback(nil, "Invalid native PR preparation response")
+      return
+    end
+    callback(metadata)
+  end)
+end
+
 function M.create(context, base, metadata, callback)
   local mutation = { operation = "pull_request_create", repository_node_id = context.repository_node_id,
     title = metadata.title, body = metadata.body, base = base, head = context.branch,

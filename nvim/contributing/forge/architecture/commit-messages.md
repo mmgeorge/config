@@ -20,7 +20,7 @@ the summary. Git runs `prepare-commit-msg`
 and the other configured hooks only after submission, so a hook can change or
 reject the submitted text. Amend still uses Git's interactive editor bridge.
 
-HEAD generation includes tracked changes and untracked files, staged generation compares the index with HEAD, and amend generation reads the latest commit's old and new objects. All three, and PR descriptions, use one native diff and excerpt formatter. Ignored paths and `filter=lfs` paths are excluded before any content is read. Other binary and unsupported sources keep an inventory entry without an excerpt.
+HEAD generation includes tracked changes and untracked files, staged generation compares the index with HEAD, and amend generation reads the latest commit's old and new objects. All three use one native diff and excerpt formatter. Ignored paths and `filter=lfs` paths are excluded before any content is read. Other binary and unsupported sources keep an inventory entry without an excerpt.
 
 Status chooses staged changes when any exist and otherwise uses the HEAD comparison.
 `forge.integrations.ai_commit` retains drafts by workspace and comparison for the

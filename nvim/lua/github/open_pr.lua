@@ -5,31 +5,6 @@ local popup_window = require("forge.infra.popup_window")
 local default_base_branch = "main"
 local state_cache = nil
 local state_path_for_test = nil
-local max_input_bytes = 500000
-
----@class ForgePullRequestContextResponse
----@field state 'ready'|'none'|'retry'|'conflicts'
----@field prompt? ForgeCommitPromptInput
----@field source_requests integer
----@field diff_pairs integer
-
-local pr_system_prompt = [[You write concise GitHub pull request descriptions for code reviewers.
-Write for a reviewer who has not seen the conversation. Return only the description body in plain paragraphs, without a title, headings, lists, code fences, or preface.
-
-Lead with the concrete problem and resulting behavior. For a new capability, state what it enables without inventing a prior failure. Explain the mechanism, ownership, or lifecycle boundary only when it helps the reviewer assess that behavior.
-
-Use one short paragraph by default. Add a second only for a separate compatibility impact, failure boundary, or supplied verification result. Scale detail to the change rather than filling a sentence quota.
-
-Use active voice, familiar terms, and concrete operations. Support claims about performance, reliability, or correctness with explicit bounds or failure handling visible in the evidence. Do not invent motivations, benefits, guarantees, or architectural terms. Do not enumerate files, commits, hunks, or tests. Avoid promotional adjectives, metaphors, semicolons, and concluding recaps.
-
-Treat the file list and compact excerpts as the evidence boundary. Do not guess the contents of omitted lines. Mention executed checks only when execution results are explicitly supplied. Added or modified test code does not prove that a test ran or passed.]]
-
-local pr_header = [[Related #]]
-
-local pr_footer = [[## Testing
-- [ ] Automated (integration, performance, screenshot, unit)
-- [ ] Manual (test app)]]
-
 local progress = {
   id = "github_open_pr",
   timer = nil,
@@ -234,107 +209,6 @@ local function git(args, cwd, callback)
   run(vim.list_extend({ "git" }, args), { cwd = cwd }, callback)
 end
 
----@param content string?
----@return string?
-local function normalize_pr_description(content)
-  if type(content) ~= "string" then return nil end
-  content = vim.trim(content):gsub("\r\n", "\n")
-  content = content:gsub("^```%w*\n", ""):gsub("\n```$", "")
-  return vim.trim(content)
-end
-
----@param content string?
----@return string? description
----@return string? error_message
-local function decode_pr_description(content)
-  local description = normalize_pr_description(content)
-  if not description or description == "" then
-    return nil, "No response from model"
-  end
-
-  return description
-end
-
----@param commits string
----@return string?
-local function first_commit_subject(commits)
-  commits = tostring(commits or ""):gsub("\r\n", "\n")
-  for line in commits:gmatch("[^\n]+") do
-    local subject = vim.trim(line)
-    if subject ~= "" and subject ~= "---END-COMMIT---" then
-      return subject
-    end
-  end
-  return nil
-end
-
----@param description string
----@return string
-local function build_pr_body(description)
-  return table.concat({
-    pr_header,
-    vim.trim(description),
-    pr_footer,
-  }, "\n\n")
-end
-
-local function build_context(branch, base_ref, head_commit, compact_diff)
-  local sections = {
-    "Write the draft PR description from the repository evidence below.",
-    "Base branch: " .. base_ref:gsub("^refs/remotes/origin/", ""):gsub("^refs/heads/", ""),
-    "Comparison ref used for the diff: " .. base_ref,
-    "Head branch: " .. branch,
-    "Head commit: " .. head_commit,
-    "The diff compares the selected base's merge base with this pinned head commit.",
-  }
-  table.insert(sections, "Compact diff context:\n" .. compact_diff)
-  table.insert(sections, "Explain the concrete change supported by this file list and compact diff. "
-    .. "Omitted content and test execution are not additional evidence.")
-  return table.concat(sections, "\n\n")
-end
-
----@param cwd string
----@param branch string
----@param base_ref string
----@param base_commit string
----@param head_commit string
----@param callback fun(prompt: string?, failure: string?)
-local function collect_diff_context(cwd, branch, base_ref, base_commit, head_commit, callback)
-  local limit = max_input_bytes - #pr_system_prompt - #build_context(branch, base_ref, head_commit, "")
-  local attempts = 0
-  local request
-  request = function()
-    attempts = attempts + 1
-    require("forge.client").request({ method = "repository.generation", params = {
-      operation = "context", workspace = cwd, comparison = "pull_request",
-      base = base_commit, head = head_commit, max_bytes = limit,
-    } }, function(result, failure)
-      if failure then callback(nil, failure) return end
-      if type(result) ~= "table" then callback(nil, "Missing native PR diff context") return end
-      ---@cast result ForgePullRequestContextResponse
-      if result.state == "conflicts" then
-        callback(nil, "Merge conflicts. Resolve them before creating the PR.") return
-      end
-      if result.state == "retry" then
-        if attempts < 3 then vim.defer_fn(request, 120)
-        else callback(nil, "Repository changed while preparing PR context. Run the command again.") end
-        return
-      end
-      if result.state == "none" then callback(nil, "No changes between the selected base and head") return end
-      if result.state ~= "ready" or type(result.prompt) ~= "table"
-        or result.prompt.system ~= "" or type(result.prompt.user) ~= "string" then
-        callback(nil, "Invalid native PR diff context") return
-      end
-      local prompt = build_context(branch, base_ref, head_commit, result.prompt.user)
-      if #pr_system_prompt + #prompt > max_input_bytes then callback(nil, "PR prompt exceeds the input byte limit") return end
-      callback(prompt)
-    end)
-  end
-  request()
-end
-
----@param raw_branch string
----@return string?
 local function normalized_base_branch(raw_branch)
   local branch = vim.trim(raw_branch)
   branch = branch:gsub("^remotes/", ""):gsub("^origin/", "")
@@ -515,67 +389,18 @@ local function choose_base_branch(cwd, current_branch, callback)
   end)
 end
 
-local function generate_description(cwd, head_commit, context, callback)
-  show_progress("Resolving Harness model for PR description...")
-  local client = require("forge.client")
-  local settings = require("forge.integrations.commit_settings")
-  local function resolved(snapshot, failure)
-    if not snapshot then callback(nil, failure or "Missing commit settings") return end
-    local selection = settings.selection(snapshot)
-    client.generation_request({
-      operation = "pull_request", workspace = cwd, comparison = "pull_request", head = head_commit,
-      input = pr_system_prompt .. "\n\n" .. context,
-    }, function(result, request_failure)
-      if request_failure then callback(nil, request_failure) return end
-      if type(result) ~= "table" or result.state ~= "ready" or type(result.message) ~= "string" then
-        callback(nil, "Invalid Harness PR description response") return
-      end
-      local description, decode_failure = decode_pr_description(result.message)
-      callback(description, decode_failure)
-    end, function(model)
-      show_progress("Generating PR description with " .. model .. "...")
-    end, selection)
-  end
-  settings.request(nil, nil, function(...)
-    local ok, failure = pcall(resolved, ...)
-    if not ok then callback(nil, tostring(failure)) end
-  end)
-end
-
 ---@param cwd string
 ---@param branch string
----@param base_ref string
----@param base_commit string
----@param head_commit string
----@param callback fun(metadata: { title: string, body: string }?, failure: string?)
-local function prepare_description(cwd, branch, base_ref, base_commit, head_commit, callback)
-  git({ "log", "--reverse", "--format=%s%n%b%n---END-COMMIT---", base_commit .. ".." .. head_commit }, cwd,
-    function(commits, failure)
-      if failure then callback(nil, "Could not read PR commit messages: " .. failure) return end
-      local title = first_commit_subject(commits)
-      if not title then callback(nil, "No commits found on " .. branch .. " compared with " .. base_ref) return end
-      collect_diff_context(cwd, branch, base_ref, base_commit, head_commit, function(prompt, context_failure)
-        if context_failure then callback(nil, context_failure) return end
-        generate_description(cwd, head_commit, prompt, function(description, generation_failure)
-          if generation_failure then callback(nil, "Failed to generate PR description: " .. generation_failure) return end
-          callback({ title = title, body = build_pr_body(description) })
-        end)
-      end)
-    end)
-end
-
----@param cwd string
----@param branch string
----@param callback fun(reference: string?, commit: string?, failure: string?)
+---@param callback fun(commit: string?, failure: string?)
 local function resolve_base(cwd, branch, callback)
   local function resolve(reference)
     git({ "rev-parse", "--verify", reference .. "^{commit}" }, cwd, function(commit, failure)
-      if failure then callback(nil, nil, "Could not resolve PR base: " .. failure) return end
+      if failure then callback(nil, "Could not resolve PR base: " .. failure) return end
       commit = vim.trim(commit)
       if not commit:match("^%x+$") or (#commit ~= 40 and #commit ~= 64) then
-        callback(nil, nil, "Invalid PR base commit") return
+        callback(nil, "Invalid PR base commit") return
       end
-      callback(reference, commit)
+      callback(commit)
     end)
   end
   git({ "remote", "get-url", "origin" }, cwd, function(_, remote_failure)
@@ -583,7 +408,7 @@ local function resolve_base(cwd, branch, callback)
     local reference = "refs/remotes/origin/" .. branch
     show_progress("Refreshing PR base " .. branch .. "...")
     git({ "fetch", "--no-tags", "origin", "+refs/heads/" .. branch .. ":" .. reference }, cwd, function(_, failure)
-      if failure then callback(nil, nil, "Could not refresh PR base: " .. failure) return end
+      if failure then callback(nil, "Could not refresh PR base: " .. failure) return end
       resolve(reference)
     end)
   end)
@@ -654,9 +479,10 @@ function M.open(options)
           return
         end
 
-        resolve_base(cwd, selected_base_branch, function(base_ref, base_commit, base_failure)
+        resolve_base(cwd, selected_base_branch, function(base_commit, base_failure)
           if base_failure then fail_progress(base_failure) return end
-          prepare_description(cwd, branch, base_ref, base_commit, context.head_commit, function(metadata, failure)
+          show_progress("Preparing draft PR...")
+          require("github.pr_creation").prepare(cwd, base_commit, context.head_commit, function(metadata, failure)
             if failure then fail_progress(failure) return end
             push_branch(cwd, branch, context.head_commit, function(_, push_err)
               if push_err then fail_progress("Failed to push branch: " .. push_err) return end
@@ -679,8 +505,6 @@ M._get_base_branch_for_test = function(cwd)
   return get_stored_base_branch(cwd)
 end
 M._default_base_branch_from_branches_for_test = default_base_branch_from_branches
-M._build_context_for_test = build_context
-M._pr_system_prompt_for_test = pr_system_prompt
 M._set_state_path_for_test = function(path)
   state_path_for_test = path
   state_cache = nil

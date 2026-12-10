@@ -61,8 +61,6 @@ pub enum Comparison {
     Head,
     Staged,
     LatestCommit,
-    /// Committed changes from the selected base's merge base to a pinned head.
-    PullRequest,
 }
 
 #[derive(Deserialize)]
@@ -71,17 +69,9 @@ pub struct GenerationRequest {
     pub operation: String,
     pub workspace: String,
     pub comparison: Comparison,
-    /// Base reference required by provider-free pull request context requests.
-    pub base: Option<String>,
-    /// Head reference pinned by the pull request workflow before context collection.
-    pub head: Option<String>,
-    /// Context byte allowance after the caller reserves its own instruction text.
-    pub max_bytes: Option<usize>,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
     pub generation: Option<TextGenerationConfig>,
-    /// Complete PR instructions and evidence for Harness-owned generation.
-    pub input: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -105,7 +95,7 @@ pub struct GenerationResponse {
     pub prompt: Option<PromptPreview>,
 }
 
-/// Owns model generation and provider-free compact comparison context.
+/// Owns commit message generation and provider-free prompt previews.
 pub struct GenerationService {
     repository: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
@@ -152,7 +142,7 @@ impl GenerationService {
                 }
                 Ok(None)
             }
-            Some("generate" | "pull_request") => {
+            Some("generate") => {
                 let cancellation = CancellationToken::new();
                 ensure!(
                     !registry.contains_key(&request.id),
@@ -196,61 +186,18 @@ impl GenerationService {
         );
         let request: GenerationRequest = serde_json::from_value(params)?;
         let preview = request.operation == "preview";
-        let context_only = request.operation == "context";
-        let pull_request = request.operation == "pull_request";
         ensure!(
-            request.operation == "generate" || preview || context_only || pull_request,
+            request.operation == "generate" || preview,
             "unknown detached generation operation"
         );
         ensure!(
-            preview || context_only || request.generation.is_some(),
+            preview || request.generation.is_some(),
             "generation requires Harness provider configuration"
         );
         ensure!(
-            !(preview || context_only) || request.generation.is_none(),
+            !preview || request.generation.is_none(),
             "prompt preview does not accept provider configuration"
         );
-        ensure!(
-            (context_only || pull_request) == (request.comparison == Comparison::PullRequest),
-            "pull request comparison requires PR context or generation"
-        );
-        ensure!(
-            pull_request == request.input.is_some(),
-            "only PR generation accepts prepared input"
-        );
-        if context_only {
-            ensure!(
-                request.base.is_some() && request.head.is_some(),
-                "pull request context requires base and head"
-            );
-            ensure!(
-                request
-                    .max_bytes
-                    .is_some_and(|limit| limit > 0 && limit <= super::excerpt::MAX_INPUT_BYTES),
-                "invalid pull request context byte limit"
-            );
-        } else if pull_request {
-            ensure!(
-                request.head.is_some(),
-                "PR generation requires the captured head"
-            );
-            ensure!(
-                request
-                    .input
-                    .as_ref()
-                    .is_some_and(|input| !input.trim().is_empty()),
-                "PR generation input cannot be empty"
-            );
-            ensure!(
-                request.base.is_none() && request.max_bytes.is_none(),
-                "PR generation accepts prepared evidence, not context options"
-            );
-        } else {
-            ensure!(
-                request.base.is_none() && request.head.is_none() && request.max_bytes.is_none(),
-                "generation does not accept pull request context options"
-            );
-        }
         let _permit = Arc::new(GenerationPermit {
             permit: Some(
                 Arc::clone(&self.admission)
@@ -260,70 +207,18 @@ impl GenerationService {
             completed: Arc::clone(&self.completed),
         });
         if let Some(generation) = request.generation.as_ref() {
-            let purpose = if pull_request {
-                TextGeneration::PullRequestDescription
-            } else {
-                TextGeneration::CommitMessage
-            };
             harness
                 .prepare_generation(
                     generation,
                     &request.workspace,
-                    purpose,
+                    TextGeneration::CommitMessage,
                     lease.as_ref().map(|lease| lease.request_id),
                 )
                 .await;
         }
-        if pull_request {
-            let input = request
-                .input
-                .context("PR generation requires prepared input")?;
-            let context = forge_harness::background::BackgroundContext::read(
-                &self.repository,
-                &request.workspace,
-            )
-            .await?;
-            ensure!(
-                context.head == request.head,
-                "repository HEAD changed before PR generation; run the command again"
-            );
-            let generated = harness
-                .generate_text(
-                    request
-                        .generation
-                        .context("Missing commit provider configuration")?,
-                    &request.workspace,
-                    TextGeneration::PullRequestDescription,
-                    &input,
-                    cancellation,
-                    lease.as_ref().map(|lease| lease.request_id),
-                )
-                .await?;
-            return Ok(GenerationResponse {
-                session_id: None,
-                state: "ready".into(),
-                message: Some(generated),
-                source_requests: 0,
-                diff_pairs: 0,
-                prompt: None,
-            });
-        }
         let context =
             match context::collect(&self.repository, &self.diff, &self.syntax, &request).await {
                 Ok(context) => context,
-                Err(failure)
-                    if context_only
-                        && failure.is::<forge_git::revision::comparison::MergeConflict>() =>
-                {
-                    return Ok(GenerationResponse {
-                        session_id: None,
-                        state: "conflicts".into(),
-                        message: None,
-                        source_requests: 0,
-                        diff_pairs: 0,
-                        prompt: None,
-                    });
-                }
                 Err(failure) if context::generation_was_superseded(&failure) => {
                     return Ok(GenerationResponse {
                         session_id: None,
@@ -353,18 +248,14 @@ impl GenerationService {
             return Ok(response);
         }
         let prompt = context.prompt.as_deref().unwrap_or_default();
-        if preview || context_only {
-            let system = if context_only {
-                ""
-            } else {
-                TextGeneration::CommitMessage.instructions()
-            };
+        if preview {
+            let system = TextGeneration::CommitMessage.instructions();
             let user = prompt.to_owned();
             response.prompt = Some(PromptPreview {
                 system,
                 input_bytes: system.len() + user.len(),
                 user,
-                limit_bytes: request.max_bytes.unwrap_or(super::excerpt::MAX_INPUT_BYTES),
+                limit_bytes: super::excerpt::MAX_INPUT_BYTES,
             });
             return Ok(response);
         }
@@ -422,7 +313,7 @@ mod tests {
         std::fs::create_dir_all(&workspace)?;
         forge_git::test_support::init_repository(&workspace);
         std::fs::write(workspace.join("change.txt"), "before")?;
-        let head = forge_git::test_support::stage_and_commit(&workspace, &["change.txt"], "Before");
+        forge_git::test_support::stage_and_commit(&workspace, &["change.txt"], "Before");
         std::fs::write(workspace.join("change.txt"), "new content")?;
         let data = directory.path().join("data");
         let repositories = Arc::new(RepositoryStore::default());
@@ -443,39 +334,6 @@ mod tests {
             assert!(response.message.is_some());
             assert!(response.session_id.is_none());
         }
-        let params = json!({
-            "operation":"pull_request","workspace":workspace,"comparison":"pull_request",
-            "head":head.to_string(),"input":"Change the sample text.",
-            "generation":{"provider":{"kind":"mock","command":[]},"model":"mock-model","data_root":data}
-        });
-        let lease = service.admit(&forge_protocol::message::Request {
-            id: 3,
-            method: "repository.generation".into(),
-            params: params.clone(),
-        })?;
-        let response = service
-            .dispatch(params.clone(), &harness, None, lease)
-            .await?;
-        assert_eq!(response.state, "ready");
-        assert!(response.message.is_some());
-        assert!(response.session_id.is_none());
-
-        forge_git::test_support::stage_and_commit(&workspace, &["change.txt"], "After");
-        let lease = service.admit(&forge_protocol::message::Request {
-            id: 4,
-            method: "repository.generation".into(),
-            params: params.clone(),
-        })?;
-        let failure = service
-            .dispatch(params, &harness, None, lease)
-            .await
-            .err()
-            .expect("a different repository HEAD rejects captured PR evidence");
-        assert!(
-            failure
-                .to_string()
-                .contains("HEAD changed before PR generation")
-        );
         assert!(
             forge_harness::storage::SqliteStore::open(&data)?
                 .list_session(None)?

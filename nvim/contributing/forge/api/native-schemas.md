@@ -801,17 +801,9 @@ pub struct GenerationRequest {
     pub operation: String,
     pub workspace: String,
     pub comparison: Comparison,
-    /// Base reference required by provider-free pull request context requests.
-    pub base: Option<String>,
-    /// Head reference pinned by the pull request workflow before context collection.
-    pub head: Option<String>,
-    /// Context byte allowance after the caller reserves its own instruction text.
-    pub max_bytes: Option<usize>,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
     pub generation: Option<TextGenerationConfig>,
-    /// Complete PR instructions and evidence for Harness-owned generation.
-    pub input: Option<String>,
 }
 ```
 

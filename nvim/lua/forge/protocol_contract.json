@@ -1,5 +1,5 @@
 {
-  "version": 72,
+  "version": 73,
   "node": {
     "kind": [
       "exchange",
@@ -508,6 +508,12 @@
       "recovery": "service"
     },
     "github.pull_request.creation.context": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "service"
+    },
+    "github.pull_request.creation.prepare": {
       "session_context": "none",
       "readiness": "host",
       "admission": "ordinary",

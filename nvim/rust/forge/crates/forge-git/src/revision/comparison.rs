@@ -318,6 +318,72 @@ pub async fn observe(
         .await
 }
 
+/// Read the title for a proposed PR after checking the immutable comparison.
+pub async fn pull_request_title(
+    store: &RepositoryStore,
+    repository: Arc<RepositoryState>,
+    base: String,
+    head: String,
+) -> Result<String> {
+    let read = store
+        .read(
+            repository,
+            base.len() + head.len(),
+            move |local, cancellation| {
+                let base = super::pinned::find_commit(&local, &base)?;
+                let head = super::pinned::find_commit(&local, &head)?;
+                let ancestor = local
+                    .merge_base(base.id, head.id)
+                    .context("PR branches have no merge base")?
+                    .detach();
+                let root = local
+                    .workdir()
+                    .context("PR preparation requires a worktree")?;
+                let mut check = || cancellation.check();
+                ensure_mergeable(root, base.id, head.id, &mut check)?;
+                ensure!(
+                    local.find_commit(ancestor)?.tree_id()? != head.tree_id()?,
+                    "No changes between the selected base and head"
+                );
+
+                let mut read_history = |arguments: &[&str]| -> Result<String> {
+                    let output = read_command(
+                        Command::new("git").current_dir(root).args(arguments),
+                        CommandLimits {
+                            stderr_bytes: 4096,
+                            timeout: Duration::from_secs(30),
+                        },
+                        &mut check,
+                    )?;
+                    ensure!(
+                        output.status.success(),
+                        "Could not read PR commits: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    String::from_utf8(output.stdout).context("Decode PR commit output as UTF-8")
+                };
+                let range = format!("{}..{}", base.id, head.id);
+                let ids = read_history(&["rev-list", "--reverse", &range])?;
+                let first = ids
+                    .lines()
+                    .next()
+                    .context("No commits found on the PR branch")?;
+                let message = read_history(&[
+                    "show",
+                    "-s",
+                    "--no-show-signature",
+                    "--no-notes",
+                    "--encoding=UTF-8",
+                    "--format=%B",
+                    first,
+                ])?;
+                Ok(message.lines().next().unwrap_or_default().to_owned())
+            },
+        )
+        .await?;
+    Ok(read.value)
+}
+
 fn ensure_mergeable(
     root: &std::path::Path,
     base: gix::ObjectId,

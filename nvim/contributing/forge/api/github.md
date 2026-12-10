@@ -192,6 +192,10 @@ Collect the repository/branch context required for PR creation.
 
 Requires `directory` (local repository path). Returns [CreationContext](github-schemas.md#creationcontext): validated remote repository identity, repository node ID, current branch, and head commit. The operation selects the base remote from the Git remotes, reads repository metadata through GraphQL, and reads the branch/commit through Git. It does not create a pull request, modify Git state, or emit request progress. Missing repository context, detached/invalid branch or commit data, authentication, remote, and decoding failures remain errors.
 
+## `github.pull_request.creation.prepare`
+
+Requires `directory`, `base_commit`, and `head_commit`. Returns `title` and `body` strings for the pinned comparison. The host checks the merge, rejects an empty comparison, and reads the earliest commit's first line. It reads `.forge/templates/pr.md` from the worktree root when present. A missing file produces an empty body. An invalid title, failed merge check, or unreadable template returns an error. The request runs locally without a session and does not push or create the PR.
+
 ## `github.recovery.acknowledge`
 
 Acknowledge a retained mutation outcome.

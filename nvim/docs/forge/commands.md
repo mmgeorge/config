@@ -414,13 +414,12 @@ resumes a background thread. Each request includes the current diff and the last
 Git commit messages as style examples.
 
 `/config` and `:ForgeConfig` provide a **Commit model** section in **Models** with provider,
-model, thinking, and speed choices, independent of Main, Ask, and Background. These settings
-also supply one-shot PR descriptions. Existing Background preferences seed the initial
-commit selection; saving a Commit choice stores it independently. Closing the last
+model, thinking, and speed choices, independent of Main, Ask, and Background. Existing
+Background preferences seed the initial selection. Saving a Commit choice stores it independently. Closing the last
 consumer cancels unfinished commit generation.
 
 The **Background model** settings and service remain available for future persistent
-workflows. Commit messages and PR descriptions do not use them.
+workflows.
 
 `:ForgeDebugBackgroundTimeline [session_id]` opens a saved Background conversation in the
 current workspace without changing the active chat or sending model input. It opens the
@@ -2086,12 +2085,7 @@ for the contributor workflow.
 GitHub PR and review views are opened by their integration, rather than by an
 additional standalone Forge PR command.
 
-PR creation checks the selected base and head for merge conflicts before preparing
-the diff or requesting a description. Conflicts stop the workflow with "Merge
-conflicts. Resolve them before creating the PR." The check leaves your branch,
-index, and working files unchanged.
-
-PR descriptions use the same Commit provider, model, and thinking settings in `/config`
-as commits. Each request uses a fresh temporary conversation with its own output
-instructions and no saved Harness conversation. Provider failures stop PR creation and appear
-in a notification.
+When ForgeStatus `ogp` or `:ForgeGithubPRCreate` creates a draft, Forge uses the first
+line of the earliest commit on the branch as the title. The body starts empty unless
+the checkout contains `.forge/templates/pr.md`, in which case Forge uses that file's
+Markdown. Merge conflicts stop draft creation before Forge pushes the branch.

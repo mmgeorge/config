@@ -31,25 +31,19 @@ pub async fn collect(
     syntax: &Arc<SyntaxEngine>,
     request: &GenerationRequest,
 ) -> Result<CommitContext> {
-    let background = if request.comparison == Comparison::PullRequest {
-        None
-    } else {
-        Some(forge_harness::background::BackgroundContext::read(store, &request.workspace).await?)
-    };
+    let background =
+        forge_harness::background::BackgroundContext::read(store, &request.workspace).await?;
     let repository = store
         .open(PathBuf::from(&request.workspace))
         .await?
         .context("generation requires a Git worktree")?;
-    let paths = if matches!(
-        request.comparison,
-        Comparison::LatestCommit | Comparison::PullRequest
-    ) {
+    let paths = if request.comparison == Comparison::LatestCommit {
         forge_git::revision::comparison::observe(
             store,
             Arc::clone(&repository),
             forge_git::revision::comparison::ComparisonRequest {
-                reference: request.base.clone().unwrap_or_else(|| "HEAD".into()),
-                head: request.head.clone(),
+                reference: "HEAD".into(),
+                head: None,
                 worktree: false,
                 path: None,
             },
@@ -218,10 +212,7 @@ pub async fn collect(
         } else {
             empty()?
         };
-        let new = if matches!(
-            comparison,
-            Comparison::Staged | Comparison::LatestCommit | Comparison::PullRequest
-        ) {
+        let new = if matches!(comparison, Comparison::Staged | Comparison::LatestCommit) {
             if index.is_none_or(|index| index.object.is_null()) {
                 empty()?
             } else {
@@ -295,34 +286,19 @@ pub async fn collect(
     let prompt = if files.is_empty() {
         None
     } else {
-        let header = if request.comparison == Comparison::PullRequest {
-            ""
-        } else {
-            "Generate a conventional commit message for these changes.\n\n"
-        };
-        // The background wrapper surrounds the excerpt after truncation, so the default budget
-        // reserves its bytes too; otherwise the wrapped prompt overruns `MAX_INPUT_BYTES`.
-        let background_wrapper_bytes = background.as_ref().map_or(0, |background| {
-            background_comparison_prompt(background, "").len()
-        });
-        let limit = request.max_bytes.unwrap_or_else(|| {
-            excerpt::MAX_INPUT_BYTES.saturating_sub(
-                TextGeneration::CommitMessage.instructions().len()
-                    + header.len()
-                    + background_wrapper_bytes,
-            )
-        });
+        let header = "Generate a conventional commit message for these changes.\n\n";
+        let limit = excerpt::MAX_INPUT_BYTES.saturating_sub(
+            TextGeneration::CommitMessage.instructions().len()
+                + header.len()
+                + background_comparison_prompt(&background, "").len(),
+        );
         Some(format!(
             "{header}{}",
             excerpt::prompt(&mut files, syntax, limit).await
         ))
     };
-    let prompt = if let Some(background) = &background {
-        background.verify(store).await?;
-        prompt.map(|diff| background_comparison_prompt(background, &diff))
-    } else {
-        prompt
-    };
+    background.verify(store).await?;
+    let prompt = prompt.map(|diff| background_comparison_prompt(&background, &diff));
     Ok(CommitContext {
         prompt,
         source_requests,
@@ -421,12 +397,8 @@ mod tests {
             operation: "generate".into(),
             workspace: root.to_string_lossy().into_owned(),
             comparison: Comparison::Status,
-            base: None,
-            head: None,
-            max_bytes: None,
             ignored_paths: vec!["excluded.txt".into()],
             generation: None,
-            input: None,
         };
         let prompt = collect(&store, &diff, &syntax, &request)
             .await

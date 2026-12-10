@@ -1117,7 +1117,11 @@ fn validate_confirmation(
                 .and_then(Value::as_str)
                 .is_none_or(str::is_empty)
             || value.get("title").and_then(Value::as_str) != Some(title)
-            || value.get("body").and_then(Value::as_str) != Some(body)
+            || match value.get("body") {
+                Some(Value::Null) => !body.is_empty(),
+                Some(Value::String(observed)) => observed != body,
+                _ => true,
+            }
             || value.get("draft").and_then(Value::as_bool) != Some(*draft)
             || value.pointer("/base/ref").and_then(Value::as_str) != Some(base)
             || value.pointer("/head/ref").and_then(Value::as_str) != Some(head)
@@ -1376,6 +1380,51 @@ fn invalid(message: impl Into<String>) -> RemoteFailure {
 mod tests {
     use super::*;
     use crate::review_mutation::DiffSide;
+
+    #[test]
+    fn draft_creation_confirmation_accepts_null_only_for_a_blank_body() {
+        let head_commit = "a".repeat(40);
+        let mut request = ReviewMutationRequest {
+            parent_node_id: None,
+            resource: crate::recovery::RecoveryResource {
+                repository: crate::model::GithubRepositoryId::new("github.com", "owner", "repo")
+                    .unwrap(),
+                kind: crate::recovery::RecoveryResourceKind::Repository,
+                number: 0,
+            },
+            operation_id: "create".into(),
+            actor_node_id: "actor".into(),
+            edit_sequence: Some(1),
+            draft_target: Some("pr:create".into()),
+            mutation: ReviewMutation::PullRequestCreate {
+                repository_node_id: "repo".into(),
+                title: "First commit".into(),
+                body: String::new(),
+                base: "main".into(),
+                head: "feature".into(),
+                head_commit: head_commit.clone(),
+                draft: true,
+            },
+        };
+        let mut receipt = json!({
+            "number": 7, "node_id": "pr", "title": "First commit", "body": null,
+            "draft": true, "base": {"ref": "main", "repo": {"node_id": "repo"}},
+            "head": {"ref": "feature", "sha": head_commit}, "user": {"node_id": "actor"}
+        });
+        assert!(validate_confirmation(receipt.clone(), &request).is_ok());
+        receipt["body"] = json!("");
+        assert!(validate_confirmation(receipt.clone(), &request).is_ok());
+        let ReviewMutation::PullRequestCreate { body, .. } = &mut request.mutation else {
+            unreachable!()
+        };
+        *body = "Template\n".into();
+        receipt["body"] = Value::Null;
+        assert!(validate_confirmation(receipt.clone(), &request).is_err());
+        receipt["body"] = json!("Template");
+        assert!(validate_confirmation(receipt.clone(), &request).is_err());
+        receipt["body"] = json!("Template\n");
+        assert!(validate_confirmation(receipt, &request).is_ok());
+    }
 
     #[test]
     fn pending_review_marker_binds_the_immutable_capture_across_explicit_attempts() {

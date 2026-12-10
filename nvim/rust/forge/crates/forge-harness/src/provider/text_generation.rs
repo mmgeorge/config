@@ -14,8 +14,6 @@ pub enum TextGeneration {
     /// A short title for the existing Harness session.
     SessionName,
     CommitMessage,
-    /// A reviewer-facing body from prepared pull request evidence.
-    PullRequestDescription,
 }
 
 impl forge_provider_api::TextValidator for TextGeneration {
@@ -50,7 +48,6 @@ impl TextGeneration {
             Self::Recap => "recap",
             Self::SessionName => "session_name",
             Self::CommitMessage => "commit_message",
-            Self::PullRequestDescription => "pull_request_description",
         }
     }
     /// Supply task-specific instructions for a separate conversation.
@@ -65,22 +62,19 @@ impl TextGeneration {
             Self::CommitMessage => {
                 "Write a Conventional Commit message that accurately describes the supplied diff. Work quickly with minimal reasoning, but check the message against the diff. Return only the message, with no code fences or explanation. Write the title as <type>: <description> in the imperative mood, starting with a lowercase letter, with no final period, in at most 50 characters. Describe the concrete changes, not their benefits or intent. Leave out the body unless the title cannot capture an essential detail, which small changes rarely need. A body must not repeat the title and must be one or two sentences wrapped at 72 characters."
             }
-            Self::PullRequestDescription => {
-                "Write the requested GitHub pull request description from the supplied evidence and response requirements. Work quickly with minimal reasoning. Return only the description body. Do not use tools or invent changes or verification results."
-            }
         }
     }
 
     pub(crate) fn input(self, text: &str) -> String {
         match self {
-            Self::CommitMessage | Self::PullRequestDescription => text.to_owned(),
+            Self::CommitMessage => text.to_owned(),
             _ => format!("Conversation:\n{text}"),
         }
     }
 
     /// Validate generated output for its requested presentation surface.
     pub fn validate(self, text: &str) -> Result<String> {
-        if matches!(self, Self::CommitMessage | Self::PullRequestDescription) {
+        if matches!(self, Self::CommitMessage) {
             let mut text = text.trim();
             if text.starts_with("```") {
                 text = text.split_once('\n').map(|(_, body)| body).unwrap_or(text);
@@ -126,7 +120,7 @@ pub(crate) fn indexed_history(
             );
             Ok(lines.join("\n\n"))
         }
-        TextGeneration::CommitMessage | TextGeneration::PullRequestDescription => {
+        TextGeneration::CommitMessage => {
             anyhow::bail!("{} requires repository evidence", purpose.name())
         }
     }

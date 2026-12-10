@@ -6,11 +6,9 @@ A comment posted twice, or a description overwritten by a stale save, is visible
 
 ## Creating a pull request
 
-The workflow pins two commits before generating anything: the selected base branch and the captured head. When `origin` is configured, it fetches only the base branch, and a failed fetch stops creation instead of reusing a stale ref. Git reads and the fetch share a 30-second deadline.
+Forge refreshes the selected base branch from `origin` when configured and stops if that fetch fails. The host prepares draft fields from the pinned base and head. It checks for merge conflicts with `git merge-tree --write-tree --quiet` and compares the merge-base and head trees to reject an empty comparison before push. The merge check can write unreferenced Git objects.
 
-The `context` operation on `repository.generation` compares the merge base of the pinned commits with the head and reads committed objects only, so base-only changes and uncommitted work never enter the prompt. It first runs `git merge-tree --write-tree --quiet`. Exit status 1 returns `conflicts`, and Lua stops before any model request, push, or PR creation. The check changes no branch, index, or working file, although Git can write unreferenced merge objects.
-
-Descriptions use the commit-message formatter, and the `pull_request` operation sends evidence to `HarnessService.background`, so PR and commit generation share a model and conversation. Generation rejects a HEAD that differs from the captured revision. Lua never launches a provider CLI for this. See [Commit messages](commit-messages.md).
+The title is the literal first line of the earliest commit in the pinned base-to-head range. The body is the contents of `.forge/templates/pr.md` in the worktree root, or an empty string if the template is absent. The creation capture retains both fields for confirmation and recovery. GitHub's null body confirms a captured empty body.
 
 ## Lifecycle and fields
 
