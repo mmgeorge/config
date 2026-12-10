@@ -13,7 +13,7 @@ use forge_protocol::message::Request;
 use forge_provider_api::testing::{
     TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,18 +67,36 @@ impl PlanSession {
         })
     }
 
-    async fn prompt(&self, id: u64, text: &str) -> Result<()> {
+    async fn dispatch(&self, id: u64, method: &str, params: Value) -> Result<()> {
         self.service
             .dispatch(
                 Some(self.session_id.clone()),
                 Request {
                     id,
-                    method: "session.prompt.submit".into(),
-                    params: json!({"operation_id":format!("prompt-{id}"),"text":text}),
+                    method: method.into(),
+                    params,
                 },
                 &self.sink,
             )
             .await
+    }
+
+    async fn prompt(&self, id: u64, text: &str) -> Result<()> {
+        self.dispatch(
+            id,
+            "session.prompt.submit",
+            json!({"operation_id":format!("prompt-{id}"),"text":text}),
+        )
+        .await
+    }
+
+    async fn start_plan(&self, id: u64) -> Result<()> {
+        self.dispatch(
+            id,
+            "session.command.apply",
+            json!({"operation_id":format!("plan-{id}"),"action":"plan","text":"Add a loyalty points field"}),
+        )
+        .await
     }
 
     /// Queue one provider turn that runs `steps` and completes.
@@ -335,9 +353,7 @@ async fn planning_question_holds_the_loop_until_answered() -> Result<()> {
     crate::checks::configure_fixture(root.path());
     let session = PlanSession::open(&root, None).await?;
     session.script_question().await?;
-    session
-        .prompt(2, "/plan Add a loyalty points field")
-        .await?;
+    session.start_plan(2).await?;
     let question = session.question_waits().await?;
     let plan = session.plan()?.context("planning task disappeared")?;
     assert_eq!(plan.generation.budget.consecutive_no_progress, 0);
@@ -359,9 +375,7 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
     crate::checks::configure_fixture(root.path());
     let session = PlanSession::open(&root, None).await?;
     session.script_question().await?;
-    session
-        .prompt(2, "/plan Add a loyalty points field")
-        .await?;
+    session.start_plan(2).await?;
     let question = session.question_waits().await?;
     let session_id = session.session_id.clone();
     session.close().await?;
@@ -413,16 +427,7 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
         })
         .await?;
     reopened
-        .service
-        .dispatch(
-            Some(reopened.session_id.clone()),
-            Request {
-                id: 4,
-                method: "session.command.apply".into(),
-                params: json!({"action":"resume","operation_id":"resume-4"}),
-            },
-            &reopened.sink,
-        )
+        .dispatch(4, "session.goal.resume", json!({"operation_id":"resume-4"}))
         .await?;
     reopened.plan_in_review().await?;
     reopened.close().await
@@ -439,11 +444,11 @@ async fn plan_cancel_while_a_question_waits_reports_no_lost_question() -> Result
     crate::checks::configure_fixture(root.path());
     let session = PlanSession::open(&root, None).await?;
     session.script_question().await?;
-    session
-        .prompt(2, "/plan Add a loyalty points field")
-        .await?;
+    session.start_plan(2).await?;
     session.question_waits().await?;
-    session.prompt(3, "/plan cancel").await?;
+    session
+        .dispatch(3, "session.goal.clear", json!({"operation_id":"clear-3"}))
+        .await?;
     session
         .until("the cleared plan", |session| {
             Ok(session.controller.task_controller.current()?.is_none()
@@ -475,9 +480,7 @@ async fn prompt_after_planning_stopped_reaches_the_model() -> Result<()> {
             }])
             .await?;
     }
-    session
-        .prompt(2, "/plan Add a loyalty points field")
-        .await?;
+    session.start_plan(2).await?;
     session
         .until("planning stopped at its limit", |session| {
             Ok(session
@@ -517,90 +520,35 @@ async fn prompt_after_planning_stopped_reaches_the_model() -> Result<()> {
     session.close().await
 }
 
-/// A prompt Harness refuses before any provider work stays in the queue with the reason.
-///
-/// A refusal from prompt admission, such as a bare `/read`, became a failed turn: it restarted
-/// the provider, cancelled the prepared submission, and left the entry failed with `Provider did
-/// not confirm message acceptance`, although the provider was never asked to take it. The entry
-/// now names the refusal, no exchange fails, and once the entry is removed the next prompt runs.
+/// Preserve slash spellings as ordinary prompt text on direct and queued submissions.
 #[tokio::test]
-async fn refused_prompt_keeps_its_reason_without_failing_a_turn() -> Result<()> {
+async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
     let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
     let session = PlanSession::open(&root, None).await?;
-    session.prompt(2, "/read").await?;
+    let direct = "/plan Add a loyalty points field";
+    let queued = "/goal Inspect the loyalty points field";
+    session.prompt(2, direct).await?;
     session
-        .until("the refused prompt settled", |session| {
-            let queue = session.controller.coordinator.submissions.snapshot()?;
-            Ok(queue.messages.iter().any(|message| {
-                message.text == "/read" && message.delivery() == crate::input::InputDelivery::Failed
-            }) && session.controller.coordinator.execution.available_permits() == 1)
-        })
-        .await?;
-    let queue = session.controller.coordinator.submissions.snapshot()?;
-    let refused = queue
-        .messages
-        .iter()
-        .find(|message| message.text == "/read")
-        .context("the refused prompt left the queue")?;
-    assert_eq!(
-        refused.error(),
-        Some("Use /read full, /write, /write full, /ask, /deny, /allow, or /yolo")
-    );
-    assert!(
-        session
-            .exchanges()?
-            .iter()
-            .all(|exchange| exchange.state() != crate::exchange::ExchangeState::Failed),
-        "the refusal failed a turn"
-    );
-    // A failed entry blocks later follow-ups until the user retries, edits, or removes it.
-    session
-        .service
         .dispatch(
-            Some(session.session_id.clone()),
-            Request {
-                id: 3,
-                method: "session.input.apply".into(),
-                params: json!({"id":"remove-3","control_revision":queue.control_revision,
-                    "action":{"kind":"remove","id":refused.id,"revision":refused.revision}}),
-            },
-            &session.sink,
+            3,
+            "session.input.apply",
+            json!({"id":"queued-slash-text","action":{"kind":"submit","message":{
+                "id":"queued-slash-text","text":queued,"intent":"queue","attachments":[]
+            }}}),
         )
         .await?;
     session
-        .script(vec![TestPromptStep::Message {
-            content: TestMessageContent::Response,
-            text: "ready".into(),
-        }])
-        .await?;
-    session.prompt(4, "Reply with ready").await?;
-    session
-        .until("the next prompt completed", |session| {
-            Ok(session.exchanges()?.iter().any(|exchange| {
-                exchange.prompt == "Reply with ready"
-                    && exchange.state() == crate::exchange::ExchangeState::Complete
+        .until("both slash-text prompts completed", |session| {
+            let exchanges = session.exchanges()?;
+            Ok([direct, queued].into_iter().all(|text| {
+                exchanges.iter().any(|exchange| {
+                    exchange.prompt == text
+                        && exchange.state() == crate::exchange::ExchangeState::Complete
+                })
             }))
         })
-        .await
-        .map_err(|error| {
-            let queue = session
-                .controller
-                .coordinator
-                .submissions
-                .snapshot()
-                .map(|queue| {
-                    (
-                        queue.suspended,
-                        queue
-                            .messages
-                            .iter()
-                            .map(|message| (message.text.clone(), message.delivery()))
-                            .collect::<Vec<_>>(),
-                    )
-                });
-            error.context(format!("queue {queue:?}"))
-        })?;
+        .await?;
+    assert!(session.controller.task_controller.current()?.is_none());
     session.close().await
 }
 
@@ -638,9 +586,7 @@ async fn an_answer_accepted_during_its_turn_shows_in_the_live_transcript() -> Re
             },
         ])
         .await?;
-    session
-        .prompt(2, "/plan Add a loyalty points field")
-        .await?;
+    session.start_plan(2).await?;
     let question = session.question_waits().await?;
     session.answer(&question, "One point per unit").await?;
     let control = session

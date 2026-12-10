@@ -245,68 +245,22 @@ impl SessionController {
         } else {
             crate::exchange::InputQueuePolicy::Ordered
         };
-        let (message, command) = match crate::exchange::select_pending_input(
-            self.coordinator.submissions.snapshot()?,
-            &self.questions,
-            policy,
-        )? {
-            crate::exchange::PendingInput::Empty => {
-                drop(control);
-                if matches!(
-                    self.exchange_owner.input_ready(sink.clone()).await?,
-                    crate::exchange::InputReadiness::Started
-                ) {
-                    return Ok(InputProgress::Started);
-                }
-                return self.complete_input_checks(sink, jobs).await;
-            }
-            crate::exchange::PendingInput::Waiting
-            | crate::exchange::PendingInput::WaitExecution => {
-                drop(control);
-                return Ok(match self.exchange_owner.input_ready(sink.clone()).await? {
-                    crate::exchange::InputReadiness::Started => InputProgress::Started,
-                    crate::exchange::InputReadiness::WaitExecution => InputProgress::WaitExecution,
-                    crate::exchange::InputReadiness::Waiting => InputProgress::Waiting,
-                });
-            }
-            crate::exchange::PendingInput::Ready(selection) => selection.into_parts(),
-        };
-        if let Some(command) = command {
+        if matches!(
+            crate::exchange::select_pending_input(
+                self.coordinator.submissions.snapshot()?,
+                &self.questions,
+                policy,
+            )?,
+            crate::exchange::PendingInput::Empty
+        ) {
             drop(control);
-            let result = super::task_state::apply_command(
-                self,
-                &snapshot.session.id,
-                &command,
-                None,
-                self.goal_max_turns,
-                sink,
-            )
-            .await;
-            let outcome = result.map_err(|error| {
-                use crate::exchange::command::{CommandFailure, ExecuteCommandError};
-                if let Some(ExecuteCommandError::Failed(failure)) =
-                    error.downcast_ref::<ExecuteCommandError>()
-                {
-                    return failure.clone();
-                }
-                if let Some(failure) =
-                    error.downcast_ref::<crate::exchange::command::TaskCommandFailure>()
-                {
-                    return CommandFailure::Task(failure.clone());
-                }
-                CommandFailure::QueuedTaskFailed(format!("{error:#}"))
-            });
-            self.exchange_owner
-                .settle_local_input(
-                    crate::exchange::command::InputRevision {
-                        id: crate::exchange::command::InputId::new(message.id.clone())?,
-                        revision: message.revision,
-                    },
-                    outcome,
-                    sink.clone(),
-                )
-                .await?;
-            return Ok(InputProgress::Started);
+            if matches!(
+                self.exchange_owner.input_ready(sink.clone()).await?,
+                crate::exchange::InputReadiness::Started
+            ) {
+                return Ok(InputProgress::Started);
+            }
+            return self.complete_input_checks(sink, jobs).await;
         }
         drop(control);
         let readiness = self.exchange_owner.input_ready(sink.clone()).await?;

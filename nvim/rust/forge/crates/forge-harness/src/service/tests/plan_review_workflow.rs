@@ -88,6 +88,33 @@ impl ReviewFixture {
             .await
     }
 
+    async fn start_plan(&self, id: u64, text: &str) -> Result<()> {
+        self.dispatch(
+            id,
+            "session.command.apply",
+            json!({"operation_id":format!("plan-{id}"),"action":"plan","text":text}),
+        )
+        .await
+    }
+
+    async fn set_plan_acceptance(&self, id: u64, enabled: bool) -> Result<()> {
+        self.dispatch(
+            id,
+            "session.command.apply",
+            json!({"operation_id":format!("plan-accept-{id}"),"action":"plan_accept","enabled":enabled}),
+        )
+        .await
+    }
+
+    async fn clear_task(&self, id: u64) -> Result<()> {
+        self.dispatch(
+            id,
+            "session.goal.clear",
+            json!({"operation_id":format!("clear-{id}")}),
+        )
+        .await
+    }
+
     async fn prompt(&self, id: u64, text: &str) -> Result<()> {
         self.dispatch(
             id,
@@ -208,7 +235,7 @@ impl ReviewFixture {
 
     /// Plan through the mock planner until its first revision awaits review.
     async fn plan_in_review(&self) -> Result<crate::plan::PlanRecord> {
-        self.prompt(3, "/plan Add an isolated callable").await?;
+        self.start_plan(3, "Add an isolated callable").await?;
         self.settled("planning", |fixture| {
             Ok(fixture.plan()?.is_some_and(|plan| {
                 plan.state == crate::plan::PlanState::AwaitingReview && plan.model_revision == 1
@@ -261,8 +288,8 @@ impl ReviewFixture {
     async fn resume(&self, id: u64) -> Result<Value> {
         self.dispatch(
             id,
-            "session.command.apply",
-            json!({"action":"resume","operation_id":format!("resume-{id}")}),
+            "session.goal.resume",
+            json!({"operation_id":format!("resume-{id}")}),
         )
         .await?;
         let response = self.response(id).await?;
@@ -951,7 +978,7 @@ async fn automatic_acceptance_off_withdraws_legacy_pending_questions() -> Result
             }))
         })
         .await?;
-    fixture.prompt(11, "/plan accept off").await?;
+    fixture.set_plan_acceptance(11, false).await?;
     fixture
         .settled("manual acceptance", |fixture| {
             Ok(fixture
@@ -973,7 +1000,7 @@ async fn automatic_acceptance_off_withdraws_legacy_pending_questions() -> Result
 /// Automatic acceptance keeps Ask mode and goes straight to execution.
 #[tokio::test]
 async fn automatic_acceptance_keeps_ask() -> Result<()> {
-    automatic_acceptance_keeps_mode("/ask", crate::session::ApprovalMode::Ask).await
+    automatic_acceptance_keeps_mode(crate::session::ApprovalMode::Ask).await
 }
 
 /// Automatic acceptance keeps Deny mode and goes straight to execution.
@@ -1040,7 +1067,7 @@ async fn automatic_acceptance_keeps_deny() -> Result<()> {
             },
         )
         .await?;
-    fixture.prompt(21, "/plan accept on").await?;
+    fixture.set_plan_acceptance(21, true).await?;
     assert!(fixture.response(21).await?.get("error").is_none());
     control
         .dispatch(
@@ -1127,19 +1154,22 @@ async fn automatic_acceptance_keeps_deny() -> Result<()> {
 /// Automatic acceptance keeps Allow mode and goes straight to execution.
 #[tokio::test]
 async fn automatic_acceptance_keeps_allow() -> Result<()> {
-    automatic_acceptance_keeps_mode("/allow", crate::session::ApprovalMode::Allow).await
+    automatic_acceptance_keeps_mode(crate::session::ApprovalMode::Allow).await
 }
 
-async fn automatic_acceptance_keeps_mode(
-    permission_command: &str,
-    mode: crate::session::ApprovalMode,
-) -> Result<()> {
+async fn automatic_acceptance_keeps_mode(mode: crate::session::ApprovalMode) -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
-    fixture.prompt(10, permission_command).await?;
+    fixture
+        .dispatch(
+            10,
+            "session.permission.set",
+            json!({"operation_id":"set-approval","change":{"kind":"set_approval","mode":mode}}),
+        )
+        .await?;
     let response = fixture.response(10).await?;
     assert!(response.get("error").is_none(), "{response}");
-    fixture.prompt(11, "/plan accept on").await?;
+    fixture.set_plan_acceptance(11, true).await?;
     fixture.response(11).await?;
     fixture
         .dispatch(
@@ -1219,7 +1249,7 @@ async fn enabling_auto_accept_only_affects_later_submissions() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
     let exchanges = fixture.store()?.list_exchange(&fixture.session_id)?.len();
-    fixture.prompt(12, "/plan accept on").await?;
+    fixture.set_plan_acceptance(12, true).await?;
     let response = fixture.response(12).await?;
     assert!(response.get("error").is_none(), "{response}");
     assert!(fixture.task()?.auto_accept_plan);
@@ -1509,13 +1539,13 @@ async fn manual_acceptance_revises_a_saved_comment_first() -> Result<()> {
 async fn new_plan_after_a_cancelled_plan_says_so() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let cancelled = fixture.plan_in_review().await?;
-    fixture.prompt(10, "/plan cancel").await?;
+    fixture.clear_task(10).await?;
     fixture
         .settled("cancellation", |fixture| {
             Ok(fixture.controller.task_controller.current()?.is_none())
         })
         .await?;
-    fixture.prompt(11, "/plan Add a second callable").await?;
+    fixture.start_plan(11, "Add a second callable").await?;
     fixture
         .settled("second plan", |fixture| {
             Ok(fixture.plan()?.is_some_and(|plan| {
@@ -1544,7 +1574,7 @@ async fn automatic_acceptance_in_review_revises_a_saved_comment_first() -> Resul
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
     fixture.save_comment(&plan, "Rename the callable to compute_total")?;
-    fixture.prompt(20, "/plan accept on").await?;
+    fixture.set_plan_acceptance(20, true).await?;
     fixture.response(20).await?;
     fixture
         .dispatch(
@@ -1592,13 +1622,13 @@ async fn failed_draft_turn_is_retryable() -> Result<()> {
             },
         )
         .await?;
-    fixture.prompt(3, "/plan Add an isolated callable").await?;
+    fixture.start_plan(3, "Add an isolated callable").await?;
     fixture
         .settled("failed draft", |fixture| {
             Ok(fixture.task()?.status() == crate::task::TaskStatus::Failed)
         })
         .await?;
-    fixture.prompt(4, "/plan retry").await?;
+    fixture.resume(4).await?;
     fixture
         .settled("retried draft", |fixture| {
             Ok(fixture
@@ -1617,8 +1647,8 @@ async fn resume_of_a_running_task_says_why_it_was_refused() -> Result<()> {
     fixture
         .dispatch(
             20,
-            "session.command.apply",
-            json!({"action":"resume","operation_id":"resume-20"}),
+            "session.goal.resume",
+            json!({"operation_id":"resume-20"}),
         )
         .await?;
     let response = fixture.response(20).await?;
@@ -1767,7 +1797,7 @@ async fn cancelled_plan_preserves_the_draft_for_reopening() -> Result<()> {
         std::fs::read_to_string(&overview_path)?
     );
     std::fs::write(&overview_path, &draft)?;
-    fixture.prompt(10, "/plan cancel").await?;
+    fixture.clear_task(10).await?;
     fixture
         .settled("cancellation", |fixture| {
             Ok(fixture.controller.task_controller.current()?.is_none())
@@ -1834,7 +1864,7 @@ async fn check_setup_leaves_the_check_editing_setting_unchanged() -> Result<()> 
         )
         .await?;
     let hold_id = hold["id"].as_str().context("hold id missing")?.to_owned();
-    fixture.prompt(3, "/plan Add an isolated callable").await?;
+    fixture.start_plan(3, "Add an isolated callable").await?;
     tokio::time::timeout(
         Duration::from_secs(2),
         control.dispatch(
@@ -1857,7 +1887,7 @@ async fn check_setup_leaves_the_check_editing_setting_unchanged() -> Result<()> 
             .load(std::sync::atomic::Ordering::Acquire)
     };
     assert!(!check_editing(), "check setup changed the session setting");
-    fixture.prompt(4, "/plan cancel").await?;
+    fixture.clear_task(4).await?;
     fixture
         .settled("cancelled setup", |fixture| {
             Ok(fixture.controller.task_controller.current()?.is_none())
@@ -3174,7 +3204,7 @@ async fn automatic_amendment_close(completes_normally: bool) -> Result<()> {
             },
         )
         .await?;
-    fixture.prompt(21, "/plan accept on").await?;
+    fixture.set_plan_acceptance(21, true).await?;
     fixture.response(21).await?;
     let submitting_task = fixture.task()?;
     assert!(submitting_task.auto_accept_plan);

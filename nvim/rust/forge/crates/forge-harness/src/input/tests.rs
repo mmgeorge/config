@@ -134,83 +134,45 @@ fn submit(id: &str) -> InputOperation {
     }
 }
 
-/// Preserve reserved and edited input when an earlier local directive completes late.
+/// Keep compaction's meaning fixed while allowing the user to remove the unsent operation.
 #[test]
-fn local_input_completion_cannot_remove_an_edited_or_reserved_revision() -> Result<()> {
+fn queued_compaction_can_be_removed_but_cannot_be_edited() -> Result<()> {
     let input = SessionInputQueue::default();
-    input.apply(submit("message"))?;
-    let original = input.snapshot()?.messages[0].revision;
-    input.apply(InputOperation {
-        id: "edit-message".into(),
+    let operation = |id: &str, action| InputOperation {
+        id: id.into(),
         control_revision: 0,
         after_control: None,
-        action: InputAction::Reserve {
-            id: "message".into(),
-            revision: original,
-            reservation: "editor".into(),
+        action,
+    };
+    let compact = input.apply(operation(
+        "queue-compact",
+        InputAction::Compact {
+            id: "compact".into(),
         },
-    })?;
-    let reserved = serde_json::to_value(input.snapshot()?)?;
-    assert!(
-        input
-            .delivery_if_current(
-                "message",
-                InputDeliveryGuard::Queued(input.snapshot()?.messages[0].revision),
-                None,
-                None,
-                None
-            )?
-            .is_none()
-    );
-    assert!(
-        input
-            .delivery_if_current(
-                "message",
-                InputDeliveryGuard::Queued(original),
-                None,
-                None,
-                None
-            )?
-            .is_none()
-    );
-    assert_eq!(serde_json::to_value(input.snapshot()?)?, reserved);
-    input.apply(InputOperation {
-        id: "commit-message".into(),
-        control_revision: 0,
-        after_control: None,
-        action: InputAction::Commit {
-            reservation: "editor".into(),
-            edits: vec![InputEdit {
-                id: "message".into(),
-                revision: input.snapshot()?.messages[0].revision,
-                text: "New content must survive".into(),
-                attachments: Vec::new(),
-                config: None,
-            }],
+    ))?;
+    let entry = &compact.upsert[0];
+    assert!(matches!(entry.purpose, InputPurpose::Compact));
+    assert_eq!(entry.intent, InputIntent::Queue);
+    let reserved = input.apply(operation(
+        "reserve-compact",
+        InputAction::Reserve {
+            id: entry.id.clone(),
+            revision: entry.revision,
+            reservation: "composer".into(),
         },
-    })?;
-    assert!(
-        input
-            .delivery_if_current(
-                "message",
-                InputDeliveryGuard::Queued(original),
-                Some(InputDelivery::Failed),
-                None,
-                Some("stale local result".into())
-            )?
-            .is_none()
-    );
-    assert_eq!(
-        input.snapshot()?.messages[0].delivery(),
-        InputDelivery::Queued
-    );
-    assert_eq!(
-        input.snapshot()?.messages[0].text,
-        "New content must survive"
-    );
+    ))?;
+    assert_eq!(reserved.error_code, Some(InputRejection::WrongChannel));
+    let removed = input.apply(operation(
+        "remove-compact",
+        InputAction::Remove {
+            id: entry.id.clone(),
+            revision: entry.revision,
+        },
+    ))?;
+    assert_eq!(removed.removed, ["compact"]);
+    assert!(input.snapshot()?.messages.is_empty());
     Ok(())
 }
-
 #[test]
 fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Result<()> {
     let input = SessionInputQueue::default();

@@ -59,6 +59,7 @@ impl InputCommandRun {
             }
             InputCommand::Retry(_)
             | InputCommand::Submit(_)
+            | InputCommand::Compact(_)
             | InputCommand::ResumeDelivery
             | InputCommand::BeginEdit(_)
             | InputCommand::CommitEdit(_)
@@ -80,17 +81,15 @@ impl InputCommandRun {
                 };
                 return result;
             }
-            InputStage::Waiting(task) => task
-                .await
-                .unwrap_or_else(|error| {
-                    Ok(PreparedInput {
-                        omit_attachments: true,
-                        warnings: vec![format!(
-                            "Attachments not attached because preparation did not finish: {error}"
-                        )],
-                        ..PreparedInput::default()
-                    })
-                }),
+            InputStage::Waiting(task) => task.await.unwrap_or_else(|error| {
+                Ok(PreparedInput {
+                    omit_attachments: true,
+                    warnings: vec![format!(
+                        "Attachments not attached because preparation did not finish: {error}"
+                    )],
+                    ..PreparedInput::default()
+                })
+            }),
             InputStage::Consumed => std::future::pending().await,
         };
         self.stage = InputStage::Consumed;

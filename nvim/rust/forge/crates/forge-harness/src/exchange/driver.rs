@@ -597,7 +597,9 @@ impl ExchangeDriver {
                             .complete(run.command, record, trace, session, step)
                     }
                     Ok(Some(_)) | Ok(None) => {
-                        let super::command::Command::Input(command) = &run.command.record.request.command else {
+                        let super::command::Command::Input(command) =
+                            &run.command.record.request.command
+                        else {
                             unreachable!("input preparation only owns input commands");
                         };
                         let outcome = super::journal::input_outcome(command, &update);
@@ -710,13 +712,7 @@ impl ExchangeDriver {
         };
         let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
         let queued = match select_pending_input(snapshot.clone(), &services.questions, policy)? {
-            PendingInput::Ready(selection) => {
-                let (message, command) = selection.into_parts();
-                if command.is_some() {
-                    return Ok(CandidateAdmission::Waiting);
-                }
-                Some(message)
-            }
+            PendingInput::Ready(message) => Some(*message),
             PendingInput::Empty | PendingInput::Waiting => None,
             PendingInput::WaitExecution if reply_scope.is_some() => None,
             PendingInput::WaitExecution
@@ -730,8 +726,7 @@ impl ExchangeDriver {
             PendingInput::WaitExecution => return Ok(CandidateAdmission::WaitExecution),
         };
         let after_steers = queued.as_ref().is_none_or(|message| {
-            matches!(message.purpose, crate::input::InputPurpose::User)
-                && !message.is_direct_prompt()
+            message.purpose.is_composer_input() && !message.is_direct_prompt()
         });
         let reply_turn_available = !checks_running && services.execution.available_permits() > 0;
         let reply = if after_steers && (reply_scope.is_some() || reply_turn_available) {
@@ -787,7 +782,7 @@ impl ExchangeDriver {
                 if !gates.admit(message) {
                     return Ok(CandidateAdmission::Waiting);
                 }
-                if matches!(message.purpose, crate::input::InputPurpose::User)
+                if message.purpose.is_composer_input()
                     && !(view.waiting_for_deliverables
                         && message.steering_kind() == Some(crate::input::SteeringInputKind::User))
                     && broker
@@ -1018,9 +1013,6 @@ fn steering_input_eligible(
         || message.steering_kind().is_none()
         || message.delivery() != InputDelivery::Queued
         || message.reservation().is_some()
-        || crate::task::command::SessionCommand::queued_input(message)
-            .map_err(InputOfferError::Queue)?
-            .is_some()
     {
         return Ok(false);
     }
@@ -1969,7 +1961,8 @@ impl SteeringAdmission {
             Self::Open => true,
             Self::Parked => matches!(
                 purpose,
-                crate::input::InputPurpose::CheckResult { .. } | crate::input::InputPurpose::ChildResults { .. }
+                crate::input::InputPurpose::CheckResult { .. }
+                    | crate::input::InputPurpose::ChildResults { .. }
             ),
             Self::Closed => false,
         }

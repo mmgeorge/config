@@ -170,6 +170,11 @@ local function open_editor(title, target, send)
     if prompt_editor.dispatch_command(editor) then return end
     prompt_editor.submit(editor, function(draft)
       if vim.trim(draft.text) == "" and #draft.attachments == 0 then return end
+      local command = require("forge.views.harness.slash_command").parse(draft.text)
+      if command.name then
+        notifications.warn(command.failure or ("Run " .. command.name .. " from the Harness composer."), "Forge prompt")
+        return
+      end
       local tick = vim.api.nvim_buf_get_changedtick(buffer)
       local function unchanged()
         return vim.api.nvim_win_is_valid(window) and prompt_editor.current(editor)

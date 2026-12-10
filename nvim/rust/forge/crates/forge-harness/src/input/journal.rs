@@ -89,8 +89,7 @@ impl InputJournal {
                     let session_id = crate::provider::SessionId::from(self.session_id.as_str());
                     for logical_id in submitted {
                         let Some(message) = snapshot.messages.iter().find(|message| {
-                            message.id == logical_id
-                                && matches!(message.purpose, super::InputPurpose::User)
+                            message.id == logical_id && message.purpose.is_composer_input()
                         }) else {
                             continue;
                         };

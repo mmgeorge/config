@@ -289,9 +289,13 @@ function M.perform(state, action, callback, target, restore, placement)
   local draft
   local history_settled
   if action.kind == "submit" then
-    if state.prompt_recall then history_settled = require("forge.views.harness.prompt_history").track_admission(state) end
     draft = vim.deepcopy(action.message)
     draft.placement = placement
+  elseif action.kind == "compact" then
+    draft = { id = action.id, text = "/compact", intent = "queue", purpose = { kind = "compact" } }
+  end
+  if draft then
+    if state.prompt_recall then history_settled = require("forge.views.harness.prompt_history").track_admission(state) end
     draft.local_only, draft.draft_state = true, "pending"
     draft.submission_target = target and vim.deepcopy(target)
     input.drafts[#input.drafts + 1] = draft
@@ -310,7 +314,7 @@ function M.perform(state, action, callback, target, restore, placement)
   if #removing > 0 then render(state) end
   -- A submission follows the queue control of the moment its key was pressed: the host resumes a
   -- paused queue only for a submission that follows the pause.
-  local control = action.kind == "submit" and input.submission_fence or input
+  local control = draft and input.submission_fence or input
   client.request({ session_id = input.session_id, method = "session.input.apply", params = {
     id = id, action = vim.deepcopy(action), control_revision = control.control_revision,
     after_control = control.pause_operation_id, target = target and vim.deepcopy(target),
@@ -463,14 +467,24 @@ function M.retry(state, entry)
     notifications.error(entry.error, "Harness message recovery")
     return
   end
+  local compact = entry.purpose and entry.purpose.kind == "compact"
+  if not compact and require("forge.views.harness.slash_command").parse(entry.text).name then
+    notifications.warn("Edit this queued draft before sending it as a prompt.", "Harness messages")
+    return
+  end
   M.discard_rejected(state, entry.id)
+  local input = state.input
+  local function resume_after_retry(failure)
+    if not failure and state.input == input and input.suspended then M.resume(state) end
+  end
+  if compact then
+    M.perform(state, { kind = "compact", id = entry.id }, resume_after_retry)
+    return
+  end
   local message = { id = entry.id, text = entry.text, attachments = entry.attachments or {},
     purpose = entry.purpose, config = entry.config, intent = entry.intent,
     authored = state.prompt_recall and entry.authored or nil }
-  local input = state.input
-  M.perform(state, { kind = "submit", message = message }, function(failure)
-    if not failure and state.input == input and input.suspended then M.resume(state) end
-  end, entry.submission_target, nil, entry.placement)
+  M.perform(state, { kind = "submit", message = message }, resume_after_retry, entry.submission_target, nil, entry.placement)
 end
 
 ---Resume delivery of a queue an interrupt paused, keeping its order.
@@ -520,6 +534,13 @@ function M.submit(state, text, attachments, intent, config, callback, restore, t
     purpose = { kind = "user" }, config = config, intent = intent, authored = state.prompt_recall and authored or nil }
   M.perform(state, { kind = "submit", message = message }, callback, target, restore, placement)
   return message.id
+end
+
+---Queue context compaction at the current input control fence.
+---@param state ForgeHarnessPresentationState
+---@param restore fun(check_only?: boolean): boolean
+function M.queue_compaction(state, restore)
+  M.perform(state, { kind = "compact", id = command.identity() }, nil, nil, restore)
 end
 
 ---@return string

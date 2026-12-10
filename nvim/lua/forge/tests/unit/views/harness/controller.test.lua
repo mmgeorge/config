@@ -29,7 +29,8 @@ T["detach_removes_the_selected_source_path_without_submitting"] = function()
   local option = opened.page_list[1].option_list[2]
   eq({ option.label, option.detail }, { "note.txt", "C:/second/note.txt" })
   opened.on_confirm({ option = option })
-  eq(attachment.capture(state.composer_buf), { text = "", attachments = { "C:/first/note.txt" } })
+  eq(attachment.capture(state.composer_buf), { text = "", attachments = { "C:/first/note.txt" },
+    placement = { { label = "[File #1]", offset = 0 } } })
   eq(#requests, 0)
 end
 
@@ -77,10 +78,81 @@ T["timeline_compact_uses_the_composer_command_and_keeps_the_draft"] = function()
   eq(vim.tbl_map(function(request)
     return { request.spec.session_id, request.spec.method, request.spec.params.action }
   end, requests), {
-    { "current-session", "session.command.apply", "compact" },
+    { "current-session", "session.compact" },
     { "current-session", "session.prompt.history.record" },
-    { "current-session", "session.command.apply", "compact" },
+    { "current-session", "session.compact" },
   })
+end
+
+T["queued_compaction_keeps_its_fifo_slot_and_can_be_retried_and_removed"] = function()
+  local controller = require("forge.views.harness.controller")
+  local input = require("forge.views.harness.input_state")
+  local state = require("forge.session").harness
+  state.session = { id = "compact-queue" }
+  state.capability = { native_compact = true }
+  state.composer_buf = buffer.scratch({ "/compact" })
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.views.harness.prompt_history"), "record", function() end)
+  stub(controller, "refresh_winbar", function() end)
+  local requests = mock_client.record()
+  input.attach(state, function() end)
+  local prompt = { id = "before", revision = 1, text = "Before compaction", intent = "queue", delivery = "queued" }
+  requests[1].callback({ revision = 1, control_revision = 4, suspended = true, messages = { prompt } })
+  local fence = input.control_fence(state)
+  state.input.control_revision = 5
+  input.under_fence(state, fence, controller.queue_submit)
+
+  local queued = requests[2].spec
+  eq(queued.method, "session.input.apply")
+  eq(queued.params.control_revision, 4)
+  eq(queued.params.action, { kind = "compact", id = queued.params.action.id })
+  eq(type(queued.params.action.id), "string")
+  eq(buffer.text(state.composer_buf), "")
+  local compact = { id = queued.params.action.id, revision = 2, text = "/compact", intent = "queue",
+    delivery = "failed", error = "Compaction failed", purpose = { kind = "compact" } }
+  requests[2].callback({ revision = 2, snapshot = { revision = 2, messages = { prompt, compact } } })
+  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { prompt.id, compact.id })
+
+  local editor = require("forge.views.harness.queue_editor")
+  eq(editor.move(state, "", -1), prompt.text)
+  eq(requests[3].spec.params.action.id, prompt.id)
+  input.retry(state, state.queue[2])
+  eq(requests[4].spec.params.action, { kind = "retry", id = compact.id, revision = 2 })
+  input.clear_queue(state)
+  eq(requests[6].spec.params.action, { kind = "remove", id = compact.id, revision = 2 })
+end
+
+T["slash_validation_precedes_leaving_insert_and_dispatching"] = function()
+  local controller = require("forge.views.harness.controller")
+  local state = require("forge.session").harness
+  state.session = { id = "slash-validation" }
+  state.composer_buf = buffer.scratch()
+  state.composer_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(state.composer_win, state.composer_buf)
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local effects = {}
+  stub(vim.cmd, "stopinsert", function() effects[#effects + 1] = "leave insert" end)
+  stub(controller, "open_session_picker", function() effects[#effects + 1] = "picker" end)
+  local requests = mock_client.record()
+  notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
+  for _, rejected in ipairs({ "/goal", "/btw", "/task refresh", "/compact later", "/sessions extra" }) do
+    buffer.set(state.composer_buf, { rejected })
+    controller.submit()
+    eq(buffer.text(state.composer_buf), rejected)
+  end
+  eq(effects, {})
+  eq(requests, {})
+  buffer.set(state.composer_buf, { "/sessions" })
+  controller.submit()
+  eq(effects, { "leave insert", "picker" })
+
+  local completions = require("forge.views.harness.completion.command_source").new()
+  local labels
+  completions:get_completions({ line = "/", cursor = { 1, 1 } }, function(result)
+    labels = vim.tbl_map(function(item) return item.label end, result.items)
+  end)
+  eq(vim.tbl_contains(labels, "/task refresh"), false)
+  eq(vim.tbl_contains(labels, "/plan accept on"), true)
 end
 
 T["composer_marker_and_permission_code_follow_committed_access"] = function()
@@ -409,7 +481,7 @@ end
 T["session_picker_command_alias"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
-  local commands = require("forge.views.harness.completion.command_source")
+  local slash = require("forge.views.harness.slash_command")
   state.session = { id = "source", model = "test" }
   state.ready = true
   state.composer_buf = buffer.scratch()
@@ -417,8 +489,8 @@ T["session_picker_command_alias"] = function()
   local opened = 0
   controller.open_session_picker = function() opened = opened + 1 end
   for _, command in ipairs({ "/sessions", "/s" }) do
-    eq(commands.accepts_prompt(command), true)
-    eq(commands.queues_execution(command), false)
+    eq(slash.parse(command).kind, "command")
+    eq(slash.parse(command).queues, false)
     buffer.set(state.composer_buf, { command })
     controller.submit()
     eq(buffer.line(state.composer_buf, 1), "")
@@ -429,7 +501,7 @@ end
 T["info_command_opens_session_id_picker"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
-  local commands = require("forge.views.harness.completion.command_source")
+  local slash = require("forge.views.harness.slash_command")
   local picker = require("forge.views.picker")
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   state.session = { id = "session-123", model = "test" }
@@ -439,8 +511,8 @@ T["info_command_opens_session_id_picker"] = function()
   dofile("nvim/lua/forge/tests/support/activity.lua").set_busy(state, false)
   local opened
   stub(picker, "open", function(spec) opened = spec end)
-  eq(commands.accepts_prompt("/info"), true)
-  eq(commands.queues_execution("/info"), false)
+  eq(slash.parse("/info").kind, "command")
+  eq(slash.parse("/info").queues, false)
   buffer.set(state.composer_buf, { "/info" })
   controller.submit()
   eq(buffer.text(state.composer_buf), "")
@@ -1072,7 +1144,7 @@ T["task_command_clears_composer_before_reply"] = function()
   buffer.set(state.composer_buf, { "/goal Finish the port" })
   controller.submit()
   local accepted = requests[#requests]
-  eq(accepted.spec.method, "session.command.apply")
+  eq(accepted.spec.method, "session.goal.set")
   eq(buffer.text(state.composer_buf), "")
   accepted.callback({ state = "accepted" })
   eq(buffer.text(state.composer_buf), "")
@@ -1090,6 +1162,47 @@ T["task_command_clears_composer_before_reply"] = function()
   buffer.set(state.composer_buf, { "newer draft" })
   superseded.callback(nil, "task is already active", { code = "conflict" })
   eq(buffer.text(state.composer_buf), "newer draft")
+end
+
+T["task_slash_commands_deliver_typed_payloads_and_restore_authored_text"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local attachment = require("forge.views.harness.attachment")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.views.harness.prompt_history"), "record", function() end)
+  stub(controller, "render", function() end)
+  state.session = { id = "typed-task" }
+  state.composer_buf = buffer.scratch()
+  attachment.attach(state.composer_buf, function() end)
+  local requests = mock_client.record()
+  notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+
+  local path = "C:/task-notes.txt"
+  for _, start in ipairs({
+    { "/plan   Review this\nKeep its details", "session.command.apply", "plan", "Review this\nKeep its details" },
+    { "/goal Finish this", "session.goal.set", nil, "Finish this" },
+  }) do
+    buffer.set(state.composer_buf, start[1])
+    attachment.restore(state.composer_buf, { path })
+    controller.submit()
+    local request = requests[#requests]
+    eq(request.spec.method, start[2])
+    eq(request.spec.params.action, start[3])
+    eq(request.spec.params.text, start[4])
+    eq(request.spec.params.attachments, { path })
+    request.callback({ state = "accepted" })
+  end
+
+  local authored = "  /goal   resume  Review the existing work  "
+  buffer.set(state.composer_buf, authored)
+  attachment.restore(state.composer_buf, { path })
+  local draft = attachment.capture(state.composer_buf)
+  controller.queue_submit()
+  local resume = requests[3]
+  eq(resume.spec.method, "session.goal.resume")
+  eq(resume.spec.params, { message = "Review the existing work", operation_id = resume.spec.params.operation_id })
+  resume.callback(nil, "The task is already active")
+  eq(attachment.capture(state.composer_buf), draft)
 end
 
 -- A task change that committed before its dispatch failed already consumed the submission, so
@@ -1128,7 +1241,7 @@ T["rejected_command_closes_the_completion_menu"] = function()
   state.queue, state.pending_steer, state.capability = {}, {}, {}
   state.composer_buf = buffer.scratch()
   vim.api.nvim_win_set_buf(0, state.composer_buf)
-  local failures = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local failures = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
   mock_client.record()
   local hidden = 0
   package.loaded["blink.cmp"] = { hide = function() hidden = hidden + 1 end }
@@ -1419,7 +1532,7 @@ T["queued_model"] = function()
   assert(configured == nil and state.session.model == "old", "editing configured the active turn")
   buffer.set(state.composer_buf, "/model immediate high")
   controller.submit()
-  assert(#state.queue == 2 and configured.model == "immediate", "steering a model change did not configure the active turn")
+  assert(#state.queue == 2 and configured.model == "immediate", "the model change did not configure the active turn")
   eq(#warnings, 1)
 end
 
@@ -2269,10 +2382,13 @@ T["document_change_does_not_invalidate_reads"] = function()
   eq(read.spec.method, "session.state.get")
   receive("document_changed", { session_id = "streaming", revision = 3 }, "streaming")
   eq(state.timeline_revision, 3)
-  local count = #requests
+  local function state_reads()
+    return #vim.tbl_filter(function(request) return request.spec.method == "session.state.get" end, requests)
+  end
+  local count = state_reads()
   read.callback({ session = state.session, runtime_epoch = "current-epoch", timeline_revision = 3 })
-  vim.wait(20, function() return #requests > count end, 5)
-  eq(#requests, count)
+  vim.wait(20, function() return state_reads() > count end, 5)
+  eq(state_reads(), count)
   -- A patch from an earlier epoch cannot raise the floor for the current one.
   receive("document_changed", { session_id = "streaming", revision = 900, runtime_epoch = "previous-epoch" }, "streaming")
   eq(state.timeline_revision, 3)
@@ -3170,7 +3286,7 @@ T["btw_forks_an_aside_and_sends_its_question"] = function()
   buffer.set(state.composer_buf, { "/btw" })
   controller.submit()
   eq(#requests, 2)
-  eq(buffer.line(state.composer_buf, 1), "/btw ")
+  eq(buffer.line(state.composer_buf, 1), "/btw")
   eq(#warnings, 2)
 
   -- An ordinary fork is not an aside and sends nothing on the user's behalf.

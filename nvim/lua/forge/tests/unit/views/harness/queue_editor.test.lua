@@ -7,6 +7,36 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["local_and_parked_queue_edits_validate_before_sending"] = function()
+  local input = require("forge.views.harness.input_state")
+  local editor = require("forge.views.harness.queue_editor")
+  local requests = mock_client.record()
+  local state = { session = { id = "queue-slash" }, composer_buf = buffer.scratch() }
+  input.attach(state, function() end)
+  state.input.drafts = {
+    { id = "first", text = "First draft", draft_state = "rejected", local_only = true },
+    { id = "second", text = "Second draft", draft_state = "rejected", local_only = true },
+  }
+  requests[1].callback({ revision = 1, messages = {}, suspended = false })
+  eq(editor.move(state, "", -1), "Second draft")
+  eq(editor.move(state, "/compact", -1), "First draft")
+  local result, failure = editor.finish(state, "Changed first draft")
+  eq(result, nil)
+  eq(failure, "Queued message 2: Use a prompt, or clear the text to delete this queued message")
+  eq(state.queue_edit.entry.id, "second")
+  eq(state.queue_edit.drafts[state.queue_edit.entry], "/compact")
+  eq(#requests, 1)
+
+  local function resolve_model(arguments)
+    eq(arguments, "chosen high Send this")
+    return { model = "chosen", effort = "high" }, "Send this"
+  end
+  eq(editor.finish(state, "/model chosen high Send this", false, resolve_model), "")
+  local sent = requests[3].spec.params.action.message
+  eq(sent.text, "Send this")
+  eq(sent.config, { model = "chosen", effort = "high" })
+end
+
 T["input_reopen_edit"] = function()
   -- Reopening a queued message before the host publishes the previous edit must reserve the
   -- revision that edit produces, not the revision the editor displayed when it committed.

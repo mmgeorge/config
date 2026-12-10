@@ -187,64 +187,6 @@ impl ExchangeDriver {
                 let _ = reply.send(result);
             }
 
-            OwnerEvent::LocalInputSettled {
-                input,
-                outcome,
-                messages: output,
-                reply,
-            } => {
-                trace.record(session, "exchange.event.read", serde_json::json!({"source":"local_input_settlement","input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step,"failure":outcome.as_ref().err().map(CommandFailure::code)}));
-                let result = if self.commands.storage_unavailable() {
-                    Err(InputOfferError::StateUnavailable)
-                } else {
-                    (|| {
-                        let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
-                        let Some(source) = snapshot.messages.iter().find(|message| {
-                            message.id == input.id.as_str() && message.revision == input.revision
-                        }) else {
-                            return Ok(None);
-                        };
-                        if crate::task::command::SessionCommand::queued_input(source)
-                            .map_err(InputOfferError::Queue)?
-                            .is_none()
-                        {
-                            return Err(InputOfferError::InvalidLocalResult);
-                        }
-                        let (delivery, error) = match outcome {
-                            Ok(()) => (None, None),
-                            Err(failure) => (
-                                Some(crate::input::InputDelivery::Failed),
-                                Some(failure.to_string()),
-                            ),
-                        };
-                        services
-                            .input
-                            .delivery_if_current(
-                                input.id.as_str(),
-                                crate::input::InputDeliveryGuard::Queued(input.revision),
-                                delivery,
-                                None,
-                                error,
-                            )
-                            .map_err(InputOfferError::Queue)
-                    })()
-                };
-                let result = result.map(|update| {
-                    if let Some(update) = update {
-                        publish_input_observation(
-                            update,
-                            Some(&output),
-                            services,
-                            trace,
-                            session,
-                            step,
-                        );
-                    }
-                });
-                let succeeded = result.is_ok();
-                let observed = reply.send(result).is_ok();
-                trace.record(session, "exchange.local_input.response", serde_json::json!({"input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step,"succeeded":succeeded,"observed":observed}));
-            }
             OwnerEvent::InputReady { .. } => {
                 unreachable!("readiness is resolved before delivery admission")
             }
@@ -493,7 +435,7 @@ impl ExchangeDriver {
                 match selected {
                     Ok(Some(message)) => {
                         let mut check_owner = None;
-                        if matches!(message.purpose, crate::input::InputPurpose::User) {
+                        if message.purpose.is_composer_input() {
                             let gate = broker.lock().await.exchange_waiting_for_deliverables();
                             match gate {
                                 Ok(None) => {}

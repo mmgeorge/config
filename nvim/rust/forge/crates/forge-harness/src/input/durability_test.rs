@@ -247,7 +247,7 @@ fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
     )?;
     let questions = crate::question::QuestionController::open(root.path(), "session")?;
     let snapshot = queue.snapshot()?;
-    let crate::exchange::PendingInput::Ready(selected) = crate::exchange::select_pending_input(
+    let crate::exchange::PendingInput::Ready(message) = crate::exchange::select_pending_input(
         snapshot,
         &questions,
         crate::exchange::InputQueuePolicy::Ordered,
@@ -255,7 +255,6 @@ fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
     else {
         anyhow::bail!("the task continuation was held behind the composer draft");
     };
-    let (message, _) = selected.into_parts();
     assert_eq!(message.id, id.as_str());
     assert!(
         queue

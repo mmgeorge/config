@@ -474,13 +474,27 @@ function M.supports_command(editor, label)
 end
 
 ---@param editor ForgePrompt
+---@param parsed? ForgeHarnessSlashCommand
 ---@return boolean
-function M.dispatch_command(editor)
+function M.dispatch_command(editor, parsed)
   if not M.current(editor) or (editor.target.composer and not editor.target.child_id) then return false end
-  local line = vim.trim(vim.api.nvim_get_current_line())
-  local prefix, argument = line:match("^(%S+)%s+(.+)$")
-  if (prefix == "/model" or prefix == "/effort") and M.supports_command(editor, prefix) then
-    local row = vim.api.nvim_win_get_cursor(0)[1]
+  local composer = parsed ~= nil
+  parsed = parsed or require("forge.views.harness.slash_command").parse(vim.api.nvim_get_current_line())
+  if parsed.kind ~= "command" then return false end
+  local line = parsed.label
+  local prefix, argument = parsed.name, parsed.argument or ""
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local function clear()
+    if not composer then
+      vim.api.nvim_buf_set_lines(editor.buffer, row - 1, row, true, { "" })
+      return
+    end
+    if vim.api.nvim_get_current_buf() == editor.buffer then vim.cmd.stopinsert() end
+    local attachments = attachment.capture(editor.buffer).attachments
+    vim.api.nvim_buf_set_lines(editor.buffer, 0, -1, true, { "" })
+    attachment.restore(editor.buffer, attachments)
+  end
+  if (prefix == "/model" or prefix == "/effort") and argument ~= "" and M.supports_command(editor, prefix) then
     local tick = vim.api.nvim_buf_get_changedtick(editor.buffer)
     with_models(editor, function(models)
       if tick ~= vim.api.nvim_buf_get_changedtick(editor.buffer) then return end
@@ -506,19 +520,19 @@ function M.dispatch_command(editor)
         notifications.warn(failure or "Choose an available model and thinking level", "Forge prompt")
         return
       end
-      vim.api.nvim_buf_set_lines(editor.buffer, row - 1, row, true, { "" })
+      clear()
       M.configure(editor, selection)
     end)
     return true
   end
   if line == "/fast" or line == "/ultrafast" then
-    vim.api.nvim_set_current_line("")
+    clear()
     toggle_speed(editor, line:sub(2))
     return true
   end
   for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
     if spec.prompt_slash == line and commands.action(editor.commands, spec.id) then
-      vim.api.nvim_set_current_line("")
+      clear()
       return commands.dispatch(editor.commands, spec.id, {})
     end
   end

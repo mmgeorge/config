@@ -26,18 +26,13 @@ local prompt_submission = require("forge.views.harness.prompt_submission")
 local tabline = require("forge.views.harness.tabline")
 local input_state = require("forge.views.harness.input_state")
 local activity = require("forge.views.harness.activity")
+local slash_command = require("forge.views.harness.slash_command")
 
 local queue_namespace = vim.api.nvim_create_namespace("ForgeHarnessQueue")
 local render_observer_for_test = nil
 local begin_request
-local submit_immediate
 local configure_now
 local render_status_hint
-local queue_only_commands = { ["/plan"] = true }
-local workflow_action = {
-  plan = true, execute = true, goal = true, fork = true, attach_plan = true,
-  resume = true, pause = true, clear = true, undo = true,
-}
 
 ---@param state table
 ---@param field "model"|"effort"|"service_tier"
@@ -128,16 +123,13 @@ end
 ---Parse model configuration separately from its optional queued prompt. With a catalog, the model
 ---is resolved by id or display label (see `model_options.resolve_command`); without one, the first
 ---word is taken as the model id, the next as its thinking level, and the host validates both.
----@param text string
----@param models? table[] The catalog to resolve against; defaults to the session's loaded catalog.
+---@param arguments string
 ---@return { model: string, effort: string? }? next_config
 ---@return string? prompt
 ---@return string? failure
-local function model_command(text, models)
-  if not text:match("^/model%s") then return nil end
-  local arguments = text:match("^/model%s+(.*)$")
-  if not arguments or not arguments:match("%S") then return nil end
-  models = models or loaded_model_catalog(session.harness)
+local function model_command(arguments)
+  if arguments == "" then return nil end
+  local models = loaded_model_catalog(session.harness)
   if models then return require("forge.views.harness.model_options").resolve_command(models, arguments, true) end
   local model, remainder = arguments:match("^(%S+)%s*(.*)$")
   local effort, prompt = remainder:match("^(%S+)%s*(.*)$")
@@ -1591,7 +1583,7 @@ function M.compact(completed)
     notifications.warn("The current provider does not support manual context compaction", "ForgeHarness")
     return
   end
-  M.task_transition({ action = "compact" }, nil, completed)
+  M.task_transition({ action = "compact" }, nil, completed, "session.compact")
 end
 
 
@@ -2519,31 +2511,20 @@ end
 
 local function finish_queue_edit(state, text, unqueue)
   local edit = state.queue_edit
-  queue_editor.remember(state, text)
-  edit.commit_text, edit.commit_config = {}, {}
-  local source = require("forge.views.harness.completion.command_source")
-  for index, entry in ipairs(state.queue) do
-    local draft = edit.drafts[entry]
-    local selected = edit.attachments[entry] or entry.attachments or {}
-    if draft and (draft ~= "" or #selected > 0) and not (unqueue and entry == edit.entry) then
-      local next_config, prompt, failure = model_command(draft)
-      if not source.accepts_prompt(draft) or not source.queues_execution(draft) then
-        failure = "Use a prompt, or clear the text to delete this queued message"
-      end
-      if failure then
-        edit.entry = entry
-        set_composer_text(state.composer_buf, draft, selected, edit.placement and edit.placement[entry])
-        notifications.warn("Queued message " .. index .. ": " .. failure, "ForgeHarness")
-        M.refresh_winbar()
-        return
-      end
-      if next_config then edit.commit_text[entry], edit.commit_config[entry] = prompt, next_config end
+  local selected = attachment.capture(state.composer_buf)
+  local selected_placement = attachment.placement_for_text(selected, text)
+  local previous = edit.entry
+  local original, failure, attachments, recovered, placement = queue_editor.finish(state, text, unqueue, model_command)
+  if failure then
+    if edit.entry ~= previous then
+      local entry = edit.entry
+      set_composer_text(state.composer_buf, edit.drafts[entry], edit.attachments[entry],
+        edit.placement and edit.placement[entry])
+      M.refresh_winbar()
     end
+    notifications.warn(failure, "ForgeHarness")
+    return
   end
-  local selected_attachments = edit.attachments[edit.entry]
-  local selected_placement = edit.placement and edit.placement[edit.entry]
-  local original, failure, attachments, recovered, placement = queue_editor.finish(state, text, unqueue)
-  if failure then notifications.warn(failure, "ForgeHarness") return end
   local saved_draft
   if recovered == "edited" and (edit.original_draft:find("%S") or #(edit.original_attachments or {}) > 0) then
     saved_draft = { text = edit.original_draft, attachments = edit.original_attachments, placement = edit.original_placement }
@@ -2555,7 +2536,7 @@ local function finish_queue_edit(state, text, unqueue)
       saved_draft = { text = original, attachments = attachments or {}, placement = placement }
       prompt_history.record(saved_draft)
     end
-    original, attachments, placement = text, selected_attachments, selected_placement
+    original, attachments, placement = text, selected.attachments, selected_placement
   elseif text ~= "" and not recovered then prompt_history.record(text) end
   set_composer_text(state.composer_buf, original, attachments, placement)
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
@@ -2622,46 +2603,31 @@ local function admit_execution(state)
   return false
 end
 
----@param state ForgeHarnessPresentationState
----@param text string
----@return boolean handled
-local function handle_activation_command(state, text)
-  local command = text:match("^%S+")
-  if state.queue_edit or (command ~= "/activate" and command ~= "/deactivate") then return false end
-  if text ~= command then
-    notifications.warn("Use " .. command .. " without arguments.", "ForgeHarness")
-    return true
-  end
-  if not attachments_ready(state.composer_buf) then return true end
+local function leave_composer_insert(state)
+  if vim.api.nvim_get_current_win() == state.composer_win then vim.cmd.stopinsert() end
+end
+
+local function handle_activation_command(state, command)
   if command == "/activate" then
     local session_id = state.session and state.session.id
     if type(session_id) ~= "string" or session_id == "" or state.initial_snapshot_pending then
       M.report_uninitialized(state, "ForgeHarness")
-      return true
+      return
     end
+    leave_composer_insert(state)
     M.activate_for_editor(state)
   else
+    leave_composer_insert(state)
     session.deactivate_session()
   end
   require("forge.text").invalidate(state.composer_buf)
   set_composer_text(state.composer_buf, "")
-  return true
 end
 
-function M.submit()
-  local state = harness_state()
-  -- Enter submitted instead of accepting a completion, so the menu closes on every outcome,
-  -- including a refused or rejected submit that leaves its text in the composer.
-  dismiss_composer_completion(state.composer_buf)
-  local shared_prompt = require("forge.shared.prompt")
-  local editor = state.composer_buf and shared_prompt.get(state.composer_buf)
-  if editor and editor.target.child_id and shared_prompt.dispatch_command(editor) then return end
-  local text = composer_text(state.composer_buf)
-  if handle_activation_command(state, text) then return end
-  if not admit_composer_input(state) then return end
-  require("forge.text").invalidate(state.composer_buf)
-  if not attachments_ready(state.composer_buf) then return end
-  state.execution_notice = nil
+---@param state ForgeHarnessPresentationState
+---@param parsed ForgeHarnessSlashCommand
+local function dispatch_slash_command(state, parsed)
+  local text = assert(parsed.label)
   if text == "/detach" then
     local composer = state.composer_buf
     local paths = attachment.capture(composer).attachments
@@ -2678,12 +2644,6 @@ function M.submit()
     end, { empty_text = "No attached files" })
     return
   end
-  if state.queue_edit then finish_queue_edit(state, text) return end
-  if text == "/task refresh" then
-    synchronize_state()
-    return
-  end
-  if text == "" and #attachment.capture(state.composer_buf).attachments == 0 then return end
   if text == "/capabilities" then
     set_composer_text(state.composer_buf, "")
     require("forge.views.harness.capability_picker").open(picker_host(state), state.session.id)
@@ -2694,8 +2654,6 @@ function M.submit()
     M.open_info_picker()
     return
   end
-  local accepted, admission_failure = require("forge.views.harness.completion.command_source").accepts_prompt(text)
-  if not accepted then notifications.warn(assert(admission_failure), "ForgeHarness") return end
   if text == "/usage" then
     set_composer_text(state.composer_buf, "")
     provider_usage.open(state, picker_host(state), function() M.with_state(state, function() write_winbar(state) end) end)
@@ -2711,8 +2669,6 @@ function M.submit()
     require("forge.views.harness.context").open(state, picker_host(state))
     return
   end
-  if require("forge.views.harness.completion.command_source").queues_execution(text)
-    and not admit_execution(state) then return end
   if text == "/artifacts" then
     set_composer_text(state.composer_buf, "")
     browse_artifacts(state)
@@ -2737,34 +2693,9 @@ function M.submit()
     end)
     return
   end
-  if text == "/goal" then
-    restore_composer_prompt("/goal ")
-    notifications.warn("Describe the goal after /goal", "ForgeHarness")
-    return
-  end
-  if text == "/btw" then
-    restore_composer_prompt("/btw ")
-    notifications.warn("Ask a question after /btw", "ForgeHarness")
-    return
-  end
-  if text == "/plan accept on" or text == "/plan accept off" then
-    M.task_transition({ action = "plan_accept", enabled = text == "/plan accept on" }, text)
-    return
-  end
-  local task_action = ({ ["/task resume"] = "resume", ["/task pause"] = "pause", ["/task clear"] = "clear",
-    ["/goal resume"] = "resume", ["/goal pause"] = "pause", ["/goal clear"] = "clear",
-    ["/plan cancel"] = "clear", ["/plan resume"] = "resume", ["/plan retry"] = "resume" })[text]
-  local task_kind, task_text = text:match("^/(%a+)%s+(.+)$")
-  if task_action or (task_kind == "plan" and task_text ~= "cancel" and task_text ~= "retry") or task_kind == "goal" then
-    local action = task_action and { action = task_action }
-      or { action = task_kind, text = task_text }
-    prompt_history.record(text)
-    M.task_transition(action, text)
-    return
-  end
-  if text == "/plan cancel" then
-    set_composer_text(state.composer_buf, "")
-    M.abort_plan()
+  if parsed.task then
+    prompt_history.record(parsed.text)
+    M.task_transition(parsed.task, parsed.text)
     return
   end
   if text == "/recap" then
@@ -2779,36 +2710,15 @@ function M.submit()
     M.open_background_picker()
     return
   end
-  local _, model_prompt, model_failure = model_command(text)
-  if model_failure then report_configuration_error(model_failure) return end
-  if model_prompt and model_prompt ~= "" then M.queue_submit() return end
-  local command = text:match("^(/%S+)")
-  if not state.prompt_recall or command then prompt_history.record(text) end
-  local permission_change = {
-    ["/read full"] = { kind = "toggle_read_scope" },
-    ["/write"] = { kind = "toggle_write_enabled" },
-    ["/write full"] = { kind = "toggle_write_scope" },
-    ["/ask"] = { kind = "set_approval", mode = "ask" },
-    ["/deny"] = { kind = "set_approval", mode = "deny" },
-    ["/allow"] = { kind = "set_approval", mode = "allow" },
-    ["/yolo"] = { kind = "enable_yolo" },
-  }
-  if permission_change[text] then
+  prompt_history.record(parsed.text)
+  if parsed.permission then
     set_composer_text(state.composer_buf, "")
-    M.task_transition({ action = "permission", change = permission_change[text] })
+    M.task_transition({ action = "permission", change = parsed.permission }, nil, nil, "session.permission.set")
     return
   end
   if text == "/tui" then
     set_composer_text(state.composer_buf, "")
     M.toggle_tui_test(state)
-    return
-  end
-  if command == "/tui" then
-    report_configuration_error("Use /tui to toggle tui-test")
-    return
-  end
-  if vim.tbl_contains({ "/read", "/write", "/mode", "/ask", "/deny", "/allow", "/yolo" }, command) then
-    report_configuration_error("Use /read full, /write, /write full, /ask, /deny, /allow, or /yolo")
     return
   end
   if text == "/effort" then
@@ -2870,9 +2780,9 @@ function M.submit()
     M.open_fork_at_picker(take_fork_command(state))
     return
   end
-  if text == "/new" or text == "/clear" then
+  if text == "/clear" then
     set_composer_text(state.composer_buf, "")
-    require("forge.views.harness").new_session(nil, { open_mode = text == "/clear" and "current" or "tab" })
+    require("forge.views.harness").new_session(nil, { open_mode = "current" })
     return
   end
   if text == "/questions" then
@@ -2886,24 +2796,14 @@ function M.submit()
     M.configure({ subagent_tools = agent_tools_action == "on" })
     return
   end
-  local edit_profile = text:match("^/agents%s+edit%s+(%S+)%s*$")
-  if text:match("^/agents%s+edit%s*$") or edit_profile then
+  if text == "/agents edit" then
     set_composer_text(state.composer_buf, "")
-    require("forge.views.harness.subagent_profiles").open(state, picker_host(state), edit_profile)
-    return
-  elseif text:match("^/agents%s+edit%s+") then
-    set_composer_text(state.composer_buf, "")
-    notifications.warn("Use /agents edit or /agents edit <profile>", "ForgeHarness")
+    require("forge.views.harness.subagent_profiles").open(state, picker_host(state), parsed.profile)
     return
   end
   if text == "/agents" then
     set_composer_text(state.composer_buf, "")
     M.open_agent_picker()
-    return
-  end
-  if text:match("^/agents%s+spawn%s*$") then
-    set_composer_text(state.composer_buf, "")
-    M.open_spawn_picker()
     return
   end
   if text == "/sessions" or text == "/s" then
@@ -2919,56 +2819,38 @@ function M.submit()
     M.open_undo_picker(function() refused() end)
     return
   end
-  local spawn_arguments = text:match("^/agents%s+spawn%s+(.+)$")
-  if spawn_arguments then
-    local access, arguments = spawn_arguments:match("^%-%-(%S+)%s*(.*)$")
-    if access ~= nil and access ~= "read" and access ~= "write" then
-      notifications.warn("Use --read or --write for subagent access", "Harness agent")
-      return
-    end
-    local spawn_profile, spawn_task = (arguments or spawn_arguments):match("^(%S+)%s*(.*)$")
+  if text == "/agents spawn" then
     local buffer = state.composer_buf
     local draft = attachment.capture(buffer)
-    local authored_text = draft.text
-    draft.text = spawn_task or ""
+    if parsed.argument == "spawn" then
+      set_composer_text(buffer, "")
+      M.open_spawn_picker()
+      return
+    end
+    draft.text = parsed.spawn_text or ""
     if draft.text ~= "" or #draft.attachments > 0 then
       local restore = require("forge.views.harness.composer_draft").take(buffer,
-        vim.split(authored_text, "\n", { plain = true }), draft.attachments,
+        vim.api.nvim_buf_get_lines(buffer, 0, -1, false), draft.attachments,
         function() return state.composer_buf == buffer and not state.queue_edit end, draft.placement)
       local function settled(failure) if failure then restore() end end
       if #draft.attachments > 0 then
-        M.spawn_agent({ profile = spawn_profile, text = draft.text, access = access, draft = draft }, nil, nil, settled)
-      else M.spawn_agent(spawn_profile, draft.text, access, settled) end
+        M.spawn_agent({ profile = parsed.profile, text = draft.text, access = parsed.access, draft = draft }, nil, nil, settled)
+      else M.spawn_agent(parsed.profile, draft.text, parsed.access, settled) end
     else
       set_composer_text(buffer, "")
-      M.open_spawn_picker(spawn_profile, access)
+      M.open_spawn_picker(parsed.profile, parsed.access)
     end
     return
   end
-  local agent_selector = text:match("^/agents%s+(%S+)%s*$")
-  if agent_selector then
+  if parsed.name == "/agents" then
     set_composer_text(state.composer_buf, "")
-    M.select_agent(agent_selector)
-    return
-  elseif text:match("^/agents%s+") then
-    set_composer_text(state.composer_buf, "")
-    notifications.warn("Use /agents, /agents on|off, /agents edit [profile], or /agents spawn [--read|--write] [profile] [text]", "ForgeHarness")
+    M.select_agent(parsed.profile)
     return
   end
-  if text:match("^%s*(%S+)") == "/autocompact" then
-    local argument = text:match("^%s*/autocompact%s+(%S+)%s*$")
-    local thousands = argument and argument:match("^%d+$") and tonumber(argument)
-    if argument ~= "clear" and (not thousands or thousands < 1 or thousands * 1000 > 9007199254740991) then
-      notifications.warn("Use /autocompact <positive whole number in thousands of tokens> or /autocompact clear.", "ForgeHarness")
-      return
-    end
-    if thousands and not state.capability.native_compact then
-      notifications.warn("The current provider does not support automatic context compaction.", "ForgeHarness")
-      return
-    end
+  if parsed.name == "/autocompact" then
     local policy = vim.deepcopy(state.session.auto_compaction or { threshold_tokens = 128000 })
-    policy.enabled = argument ~= "clear"
-    if thousands then policy.threshold_tokens = thousands * 1000 end
+    policy.enabled = parsed.argument ~= "clear"
+    if parsed.threshold then policy.threshold_tokens = parsed.threshold end
     set_composer_text(state.composer_buf, "")
     M.configure({ auto_compaction = policy })
     return
@@ -2978,72 +2860,29 @@ function M.submit()
     M.compact()
     return
   end
-  local rename_command, session_name = text:match("^(/%S+)%s*(.*)$")
-  if rename_command == "/rename" or rename_command == "/r" then
+  if parsed.name == "/rename" or parsed.name == "/r" then
     set_composer_text(state.composer_buf, "")
-    M.rename_session(vim.trim(session_name))
+    M.rename_session(parsed.argument)
     return
   end
-  local fork_name = text:match("^/fork%s+(.+)$")
-  if fork_name then
-    M.fork_session(vim.trim(fork_name), { restore_draft = take_fork_command(state) })
+  if parsed.name == "/fork" then
+    M.fork_session(parsed.argument, { restore_draft = take_fork_command(state) })
     return
   end
-  local aside_prompt = text:match("^/btw%s+(.+)$")
-  if aside_prompt then
+  if parsed.name == "/btw" then
     local draft = attachment.capture(state.composer_buf)
-    draft.text = vim.trim(aside_prompt)
+    draft.text = parsed.argument
     M.fork_session(nil, { aside_prompt = draft, restore_draft = take_fork_command(state) })
     return
   end
-  local new_name = text:match("^/new%s+(.+)$")
-  if new_name then
+  if parsed.name == "/new" then
     set_composer_text(state.composer_buf, "")
-    require("forge.views.harness").new_session(vim.trim(new_name))
+    require("forge.views.harness").new_session(parsed.argument, { open_mode = "tab" })
     return
   end
-  local model_arguments = text:match("^/model%s+(%S.*)$")
-  if model_arguments then
-    if state.capability.model_selection ~= true then
-      set_composer_text(state.composer_buf, "")
-      notifications.warn("The current provider does not support model selection", "ForgeHarness")
-      return
-    end
-    local session_id = state.session.id
-    -- The catalog resolves the typed id or display name before anything is sent, so a name the
-    -- provider does not offer is refused here and never enters the winbar's pending settings.
-    require("forge.views.harness.provider_catalog").models(false, function(models, catalog_failure)
-      if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
-      if catalog_failure then
-        report_configuration_error("the model catalog is unavailable: " .. catalog_failure)
-        return
-      end
-      local next_config, _, failure = require("forge.views.harness.model_options").resolve_command(models or {},
-        model_arguments, false)
-      if not next_config then report_configuration_error(assert(failure)) return end
-      if composer_text(state.composer_buf) == text then set_composer_text(state.composer_buf, "") end
-      if next_config.effort and state.capability.effort_selection ~= true then
-        notifications.warn("The current provider does not support reasoning effort selection", "ForgeHarness")
-        return
-      end
-      local selected = selected_settings(state)
-      if next_config.model == selected.model and (next_config.effort == nil or next_config.effort == selected.effort) then
-        notifications.info(("The session already uses %s%s; nothing changed."):format(next_config.model,
-          next_config.effort and (" with " .. next_config.effort .. " effort") or ""), "ForgeHarness")
-        return
-      end
-      M.configure(next_config)
-    end)
-    return
-  end
-  local effort = text:match("^/effort%s+(%S+)$")
-  if effort then
+  if parsed.name == "/effort" then
     set_composer_text(state.composer_buf, "")
-    if state.capability.effort_selection ~= true then
-      notifications.warn("The current provider does not support reasoning effort selection", "ForgeHarness")
-      return
-    end
-    M.configure({ effort = effort })
+    M.configure({ effort = parsed.argument })
     return
   end
   if text == "/fast" or text == "/ultrafast" then
@@ -3051,98 +2890,165 @@ function M.submit()
     M.toggle_service_tier(text:sub(2))
     return
   end
-  if text:match("^/fast%s") or text:match("^/ultrafast%s") then
-    set_composer_text(state.composer_buf, "")
-    state.configuration_error = "Use /fast or /ultrafast without arguments to toggle the service tier"
-    M.refresh_winbar()
-    return
-  end
-  if activity.busy(state) and not state.checks_running and queue_only_commands[text:match("^%s*(%S+)")] then
-    M.queue_submit()
-    return
-  end
-  if text == "/config" or text == "/log" or text:match("^/log%s") then
+  if text == "/config" or parsed.name == "/log" then
     set_composer_text(state.composer_buf, "")
     local settings = require("forge.views.harness.settings")
     if text == "/config" then M.open_config()
-    else settings.log(state.session.id, text:match("^/log%s+(.+)$")) end
+    else settings.log(state.session.id, parsed.argument) end
     return
   end
-  if not admit_execution(state) then return end
-  if vim.api.nvim_get_current_win() == state.composer_win then vim.cmd.stopinsert() end
-  if state.selected_agent_run_id then
-    if not state.prompt_recall or not command then prompt_history.record(text) end
-    M.agent_action("followup", state.selected_agent_run_id, text)
-    return
-  end
-  begin_request(text, true)
+  error("Unhandled Harness slash command: " .. text)
 end
 
-submit_immediate = function(state, text, attachments)
-  attachments = attachments or attachment.capture(state.composer_buf).attachments
-  if state.selected_agent_run_id then
-    M.agent_action("message", state.selected_agent_run_id, text)
-    return
-  end
-  recap.clear(state)
-  begin_request(text, true, attachments)
-end
-
----Send the composer into the active provider turn without creating a new interaction.
-function M.steer_submit()
-  local state = harness_state()
-  local text = composer_text(state.composer_buf)
-  local command = text:match("^%S+")
-  if not state.queue_edit and (command == "/autocompact" or command == "/usage" or command == "/health" or command == "/context") then
-    M.submit()
-    return
-  end
-  if handle_activation_command(state, text) then return end
-  if not admit_composer_input(state) then return end
-  if not admit_execution(state) then return end
-  if not attachments_ready(state.composer_buf) then return end
-  if state.queue_edit then M.submit() return end
-  if text == "" and #attachment.capture(state.composer_buf).attachments == 0 then return end
-  if state.selected_agent_run_id then
-    prompt_history.record(text)
-    M.agent_action("message", state.selected_agent_run_id, text)
-    return
-  end
-  if not state.prompt_recall then prompt_history.record(text) end
-  submit_immediate(state, text)
-end
-
----Queue a follow-up independently of active waits and the selected child timeline.
-function M.queue_submit()
-  local state = harness_state()
-  -- As in `submit`, the menu closes on every outcome, including a refusal that keeps the draft.
-  dismiss_composer_completion(state.composer_buf)
-  local text = composer_text(state.composer_buf)
-  if handle_activation_command(state, text) then return end
-  if not admit_composer_input(state) then return end
-  if not attachments_ready(state.composer_buf) then return end
-  state.execution_notice = nil
-  if state.queue_edit then finish_queue_edit(state, text, true) return end
-  local draft = attachment.capture(state.composer_buf)
+local function submit_to_queue(state, draft, text, config, prompt, compact)
   local attachments = draft.attachments
-  if text == "" and #attachments == 0 then return end
-  local accepted, admission_failure = require("forge.views.harness.completion.command_source").accepts_prompt(text)
-  if not accepted then notifications.warn(assert(admission_failure), "ForgeHarness") return end
-  if not require("forge.views.harness.completion.command_source").queues_execution(text) then
-    M.submit()
-    return
-  end
-  if not admit_execution(state) then return end
-  local captured_config, prompt, failure = model_command(text)
-  if failure then report_configuration_error(failure) return end
-  if not state.prompt_recall then prompt_history.record(text) end
-  local authored = state.prompt_recall and prompt and prompt ~= text and { text = text, attachments = attachments } or nil
+  if not state.prompt_recall then prompt_history.record(draft.text) end
+  local authored = state.prompt_recall and prompt and prompt ~= text and { text = draft.text, attachments = attachments } or nil
   local restore = require("forge.views.harness.composer_draft").take(state.composer_buf,
-    vim.api.nvim_buf_get_lines(state.composer_buf, 0, -1, false), attachments, function() return not state.queue_edit end)
-  input_state.submit(state, prompt or text, attachments, "queue", captured_config, nil, restore, nil, authored,
-    attachment.placement_for_text(draft, prompt or text))
+    vim.split(draft.text, "\n", { plain = true }), attachments, function() return not state.queue_edit end, draft.placement)
+  if compact then input_state.queue_compaction(state, restore)
+  else
+    input_state.submit(state, prompt or text, attachments, "queue", config, nil, restore, nil, authored,
+      attachment.placement_for_text(draft, prompt or text))
+  end
   M.refresh_winbar()
 end
+
+---Resolve typed model syntax before consuming the draft or leaving Insert mode.
+---@param state ForgeHarnessPresentationState
+---@param draft ForgePromptDraft
+---@param argument string
+---@param queued boolean
+local function submit_model(state, draft, argument, queued)
+  local composer, session_id = state.composer_buf, state.session.id
+  local generation, epoch = client.host_get_generation(), state.runtime_epoch
+  local revision = vim.api.nvim_buf_get_changedtick(composer)
+  local fence = state.input and state.input.submission_fence or input_state.control_fence(state)
+  require("forge.views.harness.provider_catalog").models(false, function(models, catalog_failure)
+    if harness_state() ~= state or state.composer_buf ~= composer or not state.session
+      or state.session.id ~= session_id or state.runtime_epoch ~= epoch or client.host_get_generation() ~= generation
+      or not vim.api.nvim_buf_is_valid(composer) or vim.api.nvim_buf_get_changedtick(composer) ~= revision
+      or state.queue_edit then return end
+    if catalog_failure then
+      report_configuration_error("the model catalog is unavailable: " .. catalog_failure)
+      return
+    end
+    local config, prompt, failure = require("forge.views.harness.model_options").resolve_command(models or {}, argument, true)
+    if not config then report_configuration_error(assert(failure)) return end
+    if config.effort and not state.capability.effort_selection then
+      notifications.warn("The current provider does not support reasoning effort selection", "ForgeHarness")
+      return
+    end
+    local body = prompt or ""
+    if body ~= "" and slash_command.parse(body).name then
+      notifications.warn("Use a prompt after the model configuration.", "ForgeHarness")
+      return
+    end
+    if queued or body ~= "" then
+      if not admit_execution(state) then return end
+      leave_composer_insert(state)
+      input_state.under_fence(state, fence, function()
+        submit_to_queue(state, draft, vim.trim(draft.text), config, body)
+      end)
+      return
+    end
+    leave_composer_insert(state)
+    prompt_history.record(draft.text)
+    set_composer_text(composer, "")
+    local selected = selected_settings(state)
+    if config.model == selected.model and (config.effort == nil or config.effort == selected.effort) then
+      notifications.info(("The session already uses %s%s; nothing changed."):format(config.model,
+        config.effort and (" with " .. config.effort .. " effort") or ""), "ForgeHarness")
+      return
+    end
+    M.configure(config)
+  end)
+end
+
+---@param intent 'submit'|'queue'|'steer'
+local function submit_composer(intent)
+  local state = harness_state()
+  local composer = state.composer_buf
+  dismiss_composer_completion(composer)
+  local draft = attachment.capture(composer)
+  local text = vim.trim(draft.text)
+
+  if state.queue_edit then
+    if not admit_composer_input(state) or not attachments_ready(composer) then return end
+    require("forge.text").invalidate(composer)
+    state.execution_notice = nil
+    finish_queue_edit(state, draft.text, intent == "queue")
+    return
+  end
+  if text == "" and #draft.attachments == 0 then return end
+
+  local parsed = slash_command.parse(draft.text)
+  local command = parsed.name
+  local activation = command == "/activate" or command == "/deactivate"
+  if not activation and not admit_composer_input(state) then return end
+  if parsed.kind == "invalid" then notifications.warn(assert(parsed.failure), "ForgeHarness") return end
+  if intent == "queue" and command and not parsed.queues then intent = "submit" end
+  if intent == "steer" and command and not parsed.steers then
+    notifications.warn("Use Submit to run " .. command .. " as a Harness command.", "ForgeHarness")
+    return
+  end
+  if not attachments_ready(composer) then return end
+  if activation then
+    handle_activation_command(state, command)
+    return
+  end
+  if intent ~= "steer" then require("forge.text").invalidate(composer) end
+  state.execution_notice = nil
+
+  local shared_prompt = require("forge.shared.prompt")
+  local editor = composer and shared_prompt.get(composer)
+  if intent == "submit" and editor and editor.target.child_id and shared_prompt.dispatch_command(editor, parsed) then return end
+  if not command then
+    if not admit_execution(state) then return end
+    if intent == "queue" then submit_to_queue(state, draft, text) return end
+    if intent == "submit" then leave_composer_insert(state) end
+    if not state.prompt_recall or state.selected_agent_run_id then prompt_history.record(text) end
+    if state.selected_agent_run_id then
+      M.agent_action(intent == "steer" and "message" or "followup", state.selected_agent_run_id, text)
+    else
+      begin_request(text, true, intent == "steer" and draft.attachments or nil)
+    end
+    return
+  end
+
+  local capability = state.capability or {}
+  if command == "/compact" or parsed.threshold then
+    if not capability.native_compact then
+      notifications.warn(command == "/compact" and "The current provider does not support manual context compaction"
+        or "The current provider does not support automatic context compaction.", "ForgeHarness")
+      return
+    end
+  elseif command == "/model" and parsed.argument ~= "" and not capability.model_selection then
+    notifications.warn("The current provider does not support model selection", "ForgeHarness")
+    return
+  elseif command == "/effort" and parsed.argument ~= "" and not capability.effort_selection then
+    notifications.warn("The current provider does not support reasoning effort selection", "ForgeHarness")
+    return
+  end
+
+  if command == "/model" and parsed.argument ~= "" then
+    submit_model(state, draft, assert(parsed.argument), intent == "queue")
+    return
+  end
+  local queued = intent == "queue" and parsed.queues
+  if command == "/compact" and not admit_execution(state) then return end
+  leave_composer_insert(state)
+  if queued then submit_to_queue(state, draft, text, nil, nil, true)
+  else dispatch_slash_command(state, parsed) end
+end
+
+function M.submit() submit_composer("submit") end
+
+---Send the composer into the active provider turn without creating a new interaction.
+function M.steer_submit() submit_composer("steer") end
+
+---Queue a follow-up independently of active waits and the selected child timeline.
+function M.queue_submit() submit_composer("queue") end
 
 function M.edit_queued(direction)
   local state = harness_state()
@@ -3593,7 +3499,7 @@ function M.task_transition(action, submitted_text, completed, method)
   local state = harness_state()
   -- Task requests flatten unknown fields into metadata, which resume and plan-review capture
   -- reject, so only a submission that actually selected attachments carries the field.
-  if submitted_text then
+  if submitted_text and (action.action == "plan" or action.action == "goal") then
     local selected = attachment.capture(state.composer_buf).attachments
     if #selected > 0 then action.attachments = selected end
   end
@@ -3601,7 +3507,7 @@ function M.task_transition(action, submitted_text, completed, method)
   if not state.session then M.report_uninitialized(state, "Harness task") return end
   local restore_draft
   local buffer = state.composer_buf
-  if submitted_text and composer_text(buffer) == submitted_text then
+  if submitted_text and composer_text(buffer) == vim.trim(submitted_text) then
     dismiss_composer_completion(buffer)
     restore_draft = require("forge.views.harness.composer_draft").take(buffer,
       vim.api.nvim_buf_get_lines(buffer, 0, -1, false), attachment.capture(buffer).attachments,

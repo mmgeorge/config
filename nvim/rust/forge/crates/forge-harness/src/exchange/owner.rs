@@ -6,9 +6,7 @@ use anyhow::{Context, Result};
 use forge_protocol::outbound::MessageSender;
 use tokio::sync::{mpsc, oneshot};
 
-use super::command::{
-    Command, CommandFailure, CommandId, CommandRequest, CommandResult, ExecuteCommandError,
-};
+use super::command::{Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError};
 use super::driver::*;
 use super::input_delivery::{InputDeliveryOffer, SteeringDeliveryOffer};
 use super::input_readiness::{InputOfferError, InputReadiness};
@@ -477,28 +475,6 @@ impl ExchangeOwner {
             .map_err(|_| InputOfferError::ObservationLost)?
     }
 
-    /// Apply local directive completion only to the exact queued revision that produced it.
-    pub(crate) async fn settle_local_input(
-        &self,
-        input: super::command::InputRevision,
-        outcome: Result<(), CommandFailure>,
-        messages: MessageSender,
-    ) -> Result<(), InputOfferError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(OwnerEvent::LocalInputSettled {
-                input,
-                outcome,
-                messages,
-                reply,
-            })
-            .await
-            .map_err(|_| InputOfferError::OwnerClosed)?;
-        response
-            .await
-            .map_err(|_| InputOfferError::ObservationLost)?
-    }
-
     /// Wake input scheduling without selecting an input, route, or execution capability.
     /// The owner reads current queue state and retains every admitted effect independently.
     pub(crate) async fn input_ready(
@@ -663,12 +639,6 @@ pub(super) enum OwnerEvent {
     QuestionsReady {
         messages: Option<MessageSender>,
         reply: oneshot::Sender<Result<super::QuestionInputProgress, super::QuestionInputError>>,
-    },
-    LocalInputSettled {
-        input: super::command::InputRevision,
-        outcome: Result<(), CommandFailure>,
-        messages: MessageSender,
-        reply: oneshot::Sender<Result<(), InputOfferError>>,
     },
     InputReady {
         id: InputReadinessId,

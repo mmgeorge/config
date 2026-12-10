@@ -1215,7 +1215,8 @@ the stopped work includes child agents or background terminals, or a prompt the
 provider had not yet started. A prompt you send in the meantime waits for the
 provider. Checks can still be closing. A paused task stops automatic continuation.
 Prompts you send can still request work with the session's current permissions.
-Use `/task resume` or its alias `/plan resume` to resume the task workflow.
+Use `/task resume`, `/plan resume`, or `/goal resume` to resume the current
+task. Use `/goal resume <message>` to pass a message when resuming.
 **Paused** appears while the session has no foreground work.
 
 Use `/plan` to browse plans with a saved draft or submitted revision. **Resume task**
@@ -1323,12 +1324,18 @@ Explicit steering sends the current composer text to the active response while
 preserving queued follow-ups. If the active turn ends before dispatch, the message
 keeps its priority for the next eligible interaction. Harness never automatically
 resends a message whose delivery is uncertain.
+Use `Ctrl-S` for task commands such as `/goal resume`. Explicit steering leaves
+these commands in the composer.
 `Ctrl-S` submits the prompt and returns the focused composer to Normal mode.
 When the session is idle, the prompt appears as the opening of its exchange.
+When `Ctrl-S` accepts a slash command, the composer leaves Insert mode before
+opening the command's picker or sending its request. Invalid or incomplete
+commands stay in the composer for editing.
 `Ctrl-Q` puts the prompt under **Queued follow-up inputs**. The host can show
 a pending row while it handles earlier work. If submission fails, Forge
 restores the draft when the composer is free or keeps it under **Drafts to
 recover** while you continue typing.
+Use `Ctrl-Q` with `/compact` to compact at that position in the queue.
 Forge hands consecutive steers to the provider in submission order. When the
 adapter confirms handoff separately, Forge can send the next steer while an
 earlier acknowledgment is pending. Each steer keeps its own delivery status.

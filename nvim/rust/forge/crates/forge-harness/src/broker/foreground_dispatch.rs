@@ -44,7 +44,6 @@ pub(crate) struct ForegroundAdmission {
     check_owner: Option<crate::provider::ExchangeId>,
     /// Typed Harness input of a queued Harness message; `text` is then only its label.
     turn: Option<forge_provider_api::forge::TurnInput>,
-    pub(crate) command: Option<crate::task::command::SessionCommand>,
     pub(crate) command_result: Option<Result<(Value, Vec<SessionEvent>)>>,
     pub(crate) command_response: Option<DispatchResult>,
     pub(crate) command_delivery: Option<PendingProviderDelivery>,
@@ -708,9 +707,6 @@ impl ForegroundAdmission {
 
     /// Decide whether question selection needs I/O.
     pub(crate) fn requires_question_catalog(&self, broker: &HarnessBroker) -> Result<bool> {
-        if self.command.is_some() {
-            return Ok(false);
-        }
         if !matches!(
             self.purpose,
             crate::input::InputPurpose::Question { .. }
@@ -808,7 +804,6 @@ impl HarnessBroker {
         let TurnTransaction::Admitting(admission) = &mut dispatch else {
             unreachable!()
         };
-        admission.command = None;
         admission.automatic_check_owner = display
             .as_ref()
             .and_then(|display| display.automatic_owner.clone());
@@ -1159,19 +1154,6 @@ impl HarnessBroker {
                     admission.phase = AdmissionPhase::Prepared;
                     return Ok(ForegroundAction::Wait);
                 }
-                if let Some(command) = admission.command.take() {
-                    admission.command_result = Some(self.commit_session_command(command));
-                    admission.phase = AdmissionPhase::Prepared;
-                    return Ok(ForegroundAction::Wait);
-                }
-                if matches!(&admission.purpose, crate::input::InputPurpose::User)
-                    && admission.turn.is_none()
-                    && admission.text.trim() == "/plan"
-                {
-                    admission.command_result = Some(self.observer.list_replanning_choices());
-                    admission.phase = AdmissionPhase::Prepared;
-                    return Ok(ForegroundAction::Wait);
-                }
                 if matches!(&admission.purpose, crate::input::InputPurpose::User)
                     && self.plan_is_configuring_checks()?
                     && !self.questions.snapshot()?.required_pending()
@@ -1414,20 +1396,6 @@ impl HarnessBroker {
         })
     }
 
-    /// Match legacy command routing, which does not resolve unused file attachments.
-    pub(crate) fn foreground_requires_attachments(&self, request: &Request) -> Result<bool> {
-        if !matches!(self.input_purpose, crate::input::InputPurpose::User) {
-            return Ok(true);
-        }
-        let text = required_text(&request.params, "text")?;
-        let operation = request
-            .params
-            .get("operation_id")
-            .and_then(Value::as_str)
-            .or(self.active_operation_id.as_deref());
-        Ok(crate::task::command::SessionCommand::parse_text(&text, operation)?.is_none())
-    }
-
     /// Capture prompt admission without retaining a broker borrow across external work.
     pub(crate) fn begin_foreground_dispatch(
         &mut self,
@@ -1452,17 +1420,6 @@ impl HarnessBroker {
         );
         self.require_restore_recovered()?;
         let text = required_text(&request.params, "text")?;
-        let command =
-            if turn.is_none() && matches!(self.input_purpose, crate::input::InputPurpose::User) {
-                let operation_id = request
-                    .params
-                    .get("operation_id")
-                    .and_then(Value::as_str)
-                    .or(self.active_operation_id.as_deref());
-                crate::task::command::SessionCommand::parse_text(&text, operation_id)?
-            } else {
-                None
-            };
         let submission = self.begin_prompt_submission(&request.params)?;
         let purpose = std::mem::take(&mut self.input_purpose);
         Ok(TurnTransaction::Admitting(Box::new(ForegroundAdmission {
@@ -1475,7 +1432,6 @@ impl HarnessBroker {
             purpose,
             check_owner: None,
             turn,
-            command,
             command_result: None,
             command_response: None,
             command_delivery: None,
@@ -1937,33 +1893,6 @@ impl HarnessBroker {
             matches!(&admission.purpose, crate::input::InputPurpose::User),
             "unsupported prompt purpose"
         );
-        if status_diff.is_none() && text.split_whitespace().next() == Some("/tui") {
-            return Err(super::PromptRefused(
-                "Submit /tui directly in the composer to toggle tui-test.".into(),
-            )
-            .into());
-        }
-        if status_diff.is_none()
-            && matches!(
-                text.split_whitespace().next(),
-                Some(
-                    "/read"
-                        | "/write"
-                        | "/mode"
-                        | "/ask"
-                        | "/deny"
-                        | "/allow"
-                        | "/yolo"
-                        | "/clear"
-                        | "/plan"
-                )
-            )
-        {
-            return Err(super::PromptRefused(
-                "Use /read full, /write, /write full, /ask, /deny, /allow, or /yolo".into(),
-            )
-            .into());
-        }
         // A message during an Execute task is an execution discussion: the turn carries the
         // execute task section and plan tools whatever the execution's state, so the model
         // never reads "no task" while the editor shows the execution. Tools that change the
@@ -2079,42 +2008,6 @@ impl HarnessBroker {
             response.event.append(&mut admission.events);
             *dispatch = TurnTransaction::Done(response);
             return Ok(ForegroundAction::Finish);
-        }
-        if admission.staged_interaction.is_none()
-            && matches!(&admission.purpose, crate::input::InputPurpose::User)
-            && admission.turn.is_none()
-            && !self.questions.snapshot()?.required_pending()
-        {
-            if admission.text == "/clear" {
-                admission.command_result = Some(self.new_session_now(Value::Null));
-                admission.phase = AdmissionPhase::Prepared;
-                return Ok(ForegroundAction::Wait);
-            }
-            let change = match admission.text.as_str() {
-                "/read full" => Some(crate::task::PermissionChange::ToggleReadScope),
-                "/write" => Some(crate::task::PermissionChange::ToggleWriteEnabled),
-                "/write full" => Some(crate::task::PermissionChange::ToggleWriteScope),
-                "/ask" => Some(crate::task::PermissionChange::SetApproval {
-                    mode: ApprovalMode::Ask,
-                }),
-                "/deny" => Some(crate::task::PermissionChange::SetApproval {
-                    mode: ApprovalMode::Deny,
-                }),
-                "/allow" => Some(crate::task::PermissionChange::SetApproval {
-                    mode: ApprovalMode::Allow,
-                }),
-                "/yolo" => Some(crate::task::PermissionChange::ToggleYolo),
-                _ => None,
-            };
-            if let Some(change) = change {
-                let captured = self.prepare_permission_configuration(&json!({"change": change}))?;
-                let result = self.commit_permission_configuration(captured)?;
-                admission.command_result = Some(Ok((result.value, Vec::new())));
-                admission.phase = AdmissionPhase::PermissionPublishing;
-                return Ok(ForegroundAction::Effect(
-                    ForegroundJob::PermissionPublication(result.delivery),
-                ));
-            }
         }
         if admission.staged_interaction.is_none() {
             if let Some(task) = self.task_controller.current()? {

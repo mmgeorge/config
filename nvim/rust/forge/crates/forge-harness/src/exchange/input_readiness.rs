@@ -5,7 +5,6 @@ use crate::{
         InputDelivery, InputIntent, InputMessage, InputPurpose, InputSnapshot, SteeringSelection,
     },
     question::QuestionController,
-    task::command::SessionCommand,
 };
 
 /// Describe delivery progress without giving readiness observers execution capabilities.
@@ -23,9 +22,6 @@ pub(crate) enum InputReadiness {
 /// Distinguish declined readiness from failed durable admission or lost intake observation.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InputOfferError {
-    /// An internal completion attempted to settle input that is not its local directive.
-    #[error("local input completion does not match a queued task directive")]
-    InvalidLocalResult,
     /// Failed owner storage certification blocks any further input mutation.
     #[error("input state cannot be certified after owner storage failure")]
     StateUnavailable,
@@ -43,7 +39,6 @@ impl InputOfferError {
     /// Get a bounded readiness failure code without exposing receipt or native protocol data.
     pub(super) fn code(&self) -> &'static str {
         match self {
-            Self::InvalidLocalResult => "input_local_result_mismatch",
             Self::StateUnavailable => "input_state_unavailable",
             Self::OwnerClosed => "input_owner_closed",
             Self::ObservationLost => "input_offer_observation_lost",
@@ -61,7 +56,7 @@ pub(crate) enum InputQueuePolicy {
     AllowSteering,
 }
 
-/// Describe the next input while preserving blocked drafts and legacy task directives.
+/// Describe the next queued input and the gates that can hold it.
 pub(crate) enum PendingInput {
     /// No unfinished queued input remains; task/check completion may be considered separately.
     Empty,
@@ -70,22 +65,8 @@ pub(crate) enum PendingInput {
     /// Queued drafts must wait for execution to become available.
     WaitExecution,
     /// The observed queued revision is eligible for owner revalidation, not yet claimed.
-    Ready(PendingInputSelection),
+    Ready(Box<InputMessage>),
 }
-
-/// Keep an observed queued input paired with the directive parsed from that exact revision.
-pub(crate) struct PendingInputSelection {
-    message: Box<InputMessage>,
-    command: Option<Box<SessionCommand>>,
-}
-
-impl PendingInputSelection {
-    /// Consume the selected observation and its optional legacy directive without reparsing another revision.
-    pub(crate) fn into_parts(self) -> (InputMessage, Option<SessionCommand>) {
-        (*self.message, self.command.map(|command| *command))
-    }
-}
-
 /// Hold the session facts that keep a queued message from starting a turn of its own.
 ///
 /// The owner applies these gates when it is offered a message, and the status projection applies
@@ -132,7 +113,7 @@ pub(crate) fn questions_block_task_work(
         }))
 }
 
-/// Select one candidate using the same priority rules for owner intake and remaining legacy producers.
+/// Select one candidate for queue status and owner intake using the same priority rules.
 pub(crate) fn select_pending_input(
     mut input: InputSnapshot,
     questions: &QuestionController,
@@ -140,7 +121,9 @@ pub(crate) fn select_pending_input(
 ) -> Result<PendingInput, InputOfferError> {
     if matches!(policy, InputQueuePolicy::AllowSteering) {
         return match input.select_steering() {
-            SteeringSelection::Ready(index) => ready_input(input.messages.swap_remove(index)),
+            SteeringSelection::Ready(index) => Ok(PendingInput::Ready(Box::new(
+                input.messages.swap_remove(index),
+            ))),
             SteeringSelection::Empty if input.suspended => Ok(PendingInput::Waiting),
             SteeringSelection::Empty
                 if input.messages.iter().any(|message| {
@@ -205,7 +188,7 @@ pub(crate) fn select_pending_input(
         .or_else(|| {
             pending
                 .iter()
-                .position(|message| matches!(message.purpose, InputPurpose::User))
+                .position(|message| message.purpose.is_composer_input())
         })
         .unwrap_or(0);
     let mut message = pending.remove(selected);
@@ -241,23 +224,14 @@ pub(crate) fn select_pending_input(
     if message.delivery() != InputDelivery::Queued || message.reservation().is_some() {
         return Ok(PendingInput::Waiting);
     }
-    ready_input(message)
+    Ok(PendingInput::Ready(Box::new(message)))
 }
-
-fn ready_input(message: InputMessage) -> Result<PendingInput, InputOfferError> {
-    let command = SessionCommand::queued_input(&message).map_err(InputOfferError::Queue)?;
-    Ok(PendingInput::Ready(PendingInputSelection {
-        message: Box::new(message),
-        command: command.map(Box::new),
-    }))
-}
-
 /// Report whether a user turn is about to start with no further user action.
 ///
 /// A finished exchange leaves the session idle until the owner claims the next queued message and
 /// admits its exchange. This reports that interval: a user message already claimed for its own
-/// turn, or the message the scheduler would offer next when `gates` admit it. A directive that
-/// runs as a local command is excluded, because it may start no turn.
+/// turn, or the message the scheduler would offer next when `gates` admit it. Queued
+/// compaction has its own activity and starts no user turn.
 pub(crate) fn successor_turn_pending(
     input: InputSnapshot,
     questions: &QuestionController,
@@ -283,8 +257,7 @@ pub(crate) fn successor_turn_pending(
     else {
         return Ok(false);
     };
-    let (message, command) = selection.into_parts();
-    Ok(command.is_none() && matches!(message.purpose, InputPurpose::User) && gates.admit(&message))
+    Ok(matches!(selection.purpose, InputPurpose::User) && gates.admit(&selection))
 }
 
 /// Name the automatic task work that follows a settled exchange without user action.
@@ -371,9 +344,7 @@ mod tests {
             ..Default::default()
         };
         let selected = select_pending_input(snapshot, &questions, InputQueuePolicy::AllowSteering)?;
-        assert!(
-            matches!(selected, PendingInput::Ready(selected) if selected.message.id == "steer")
-        );
+        assert!(matches!(selected, PendingInput::Ready(selected) if selected.id == "steer"));
         Ok(())
     }
 

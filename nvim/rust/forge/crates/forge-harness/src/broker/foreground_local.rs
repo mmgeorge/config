@@ -9,14 +9,10 @@ impl HarnessBroker {
         let id = request.id;
         self.trace_foreground_request(&request);
         let result = async {
-            let attachments = if self.foreground_requires_attachments(&request)? {
-                crate::attachment::resolve_input(
-                    std::path::Path::new(self.session.workspace.as_str()),
-                    &request.params,
-                )?
-            } else {
-                Vec::new()
-            };
+            let attachments = crate::attachment::resolve_input(
+                std::path::Path::new(self.session.workspace.as_str()),
+                &request.params,
+            )?;
             let (sink, updates) = publication::channel();
             let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
             dispatch.set_attachments(attachments)?;

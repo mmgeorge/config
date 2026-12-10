@@ -312,7 +312,6 @@ impl CoreOutcome {
                 | CommandFailure::Compaction(_)
                 | CommandFailure::StorageBusy
                 | CommandFailure::OperationRejected { .. }
-                | CommandFailure::QueuedTaskFailed(_)
                 | CommandFailure::SubmissionReceiptFailed
                 | CommandFailure::SteeringReplacementFailed(_)
                 | CommandFailure::SteeringAcceptanceUnconfirmed,

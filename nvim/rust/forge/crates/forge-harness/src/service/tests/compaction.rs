@@ -194,6 +194,116 @@ async fn declined_compaction_during_a_turn_runs_the_stopped_turn_again() -> Resu
     scenario
 }
 
+/// Run queued compaction after the preceding prompt settles and before the following prompt opens.
+#[tokio::test]
+async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
+    use super::bootstrap::{initialize, service};
+    use crate::provider::mock_response::MockResponseCommand;
+
+    let root = tempfile::tempdir()?;
+    let service = service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let session = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session).await?;
+    let provider = controller.provider_handle();
+    let script = provider
+        .mock_response_control()
+        .context("fixture controls missing")?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<(), anyhow::Error>(())
+    });
+    controller.attach_input(&sink).await?;
+    let scenario = async {
+        let hold = || async {
+            let result = script
+                .dispatch(
+                    &session,
+                    MockResponseCommand::Hold {
+                        mode: None,
+                        any_session: false,
+                    },
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(result["id"].as_str().context("missing hold id")?.to_owned())
+        };
+        let send = |id, name, action| {
+            service.dispatch(
+                Some(session.clone()),
+                Request {
+                    id,
+                    method: "session.input.apply".into(),
+                    params: json!({"id":name,"action":action}),
+                },
+                &sink,
+            )
+        };
+        let first = hold().await?;
+        send(
+            2,
+            "submit-first",
+            json!({"kind":"submit","message":{
+                "id":"first","text":"Start before compaction","intent":"queue"
+            }}),
+        )
+        .await?;
+        script
+            .dispatch(&session, MockResponseCommand::Wait { id: first.clone() })
+            .await?;
+
+        let last = hold().await?;
+        send(
+            3,
+            "submit-compact",
+            json!({"kind":"compact","id":"compact"}),
+        )
+        .await?;
+        send(
+            4,
+            "submit-last",
+            json!({"kind":"submit","message":{
+                "id":"last","text":"Start after compaction","intent":"queue"
+            }}),
+        )
+        .await?;
+
+        let connection = crate::storage::test::raw_connection(&controller.data_root)?;
+        let successful_compactions = || {
+            connection.query_row(
+                "SELECT count(*) FROM compaction WHERE session_id = ?1 AND state = 1",
+                [&session],
+                |row| row.get::<_, u32>(0),
+            )
+        };
+        assert_eq!(successful_compactions()?, 0);
+        let queue = controller.coordinator.submissions.snapshot()?;
+        let queued: Vec<_> = queue
+            .messages
+            .iter()
+            .filter(|message| message.delivery() == crate::input::InputDelivery::Queued)
+            .map(|message| message.id.as_str())
+            .collect();
+        assert_eq!(queued, ["compact", "last"]);
+        script
+            .dispatch(&session, MockResponseCommand::Release { id: first })
+            .await?;
+        script
+            .dispatch(&session, MockResponseCommand::Wait { id: last.clone() })
+            .await?;
+        assert_eq!(successful_compactions()?, 1);
+        script
+            .dispatch(&session, MockResponseCommand::Release { id: last })
+            .await?;
+        settle_exchanges(&controller, &session, 2).await
+    }
+    .await;
+    service.shutdown(Duration::from_secs(5)).await?;
+    reader.abort();
+    scenario
+}
+
 /// A `/compact` accepted while other owner work holds session control keeps the session working
 /// until its attempt starts.
 ///

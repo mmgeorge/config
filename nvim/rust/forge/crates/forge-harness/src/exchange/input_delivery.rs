@@ -263,17 +263,18 @@ impl InputDeliveryRun {
             id: InputId::new(message.id.clone()).expect("accepted input identities are nonempty"),
             revision: message.revision,
         };
-        let pending = if message.route().is_none() {
+        let compact = matches!(message.purpose, crate::input::InputPurpose::Compact);
+        let pending = if !compact && message.route().is_none() {
             services.pending.get(&message.id)
         } else {
             None
         };
-        let kind = if pending.is_some() {
+        let kind = if compact {
+            DeliveryKind::Compact
+        } else if pending.is_some() {
             DeliveryKind::Prompt
         } else if message.text.trim().is_empty() && message.attachments.is_empty() {
             DeliveryKind::ConfigurationOnly
-        } else if message.text == "/compact" {
-            DeliveryKind::Compact
         } else {
             DeliveryKind::Prompt
         };
@@ -695,6 +696,9 @@ impl InputDeliveryRun {
                             additional_replies,
                         )
                         .with_attachments(attachments.clone()),
+                        crate::input::InputPurpose::Compact => {
+                            unreachable!("compaction has no prompt attachments")
+                        }
                         crate::input::InputPurpose::Clarification { .. }
                         | crate::input::InputPurpose::User
                         | crate::input::InputPurpose::CheckResult { .. }
@@ -724,6 +728,9 @@ impl InputDeliveryRun {
                         if self.direct_source() =>
                     {
                         SubmissionOrigin::QuestionInput(self.input.id.clone())
+                    }
+                    crate::input::InputPurpose::Compact => {
+                        unreachable!("compaction has no prompt submission")
                     }
                     crate::input::InputPurpose::Clarification { .. }
                     | crate::input::InputPurpose::User
@@ -876,6 +883,9 @@ impl InputDeliveryRun {
                         })?,
                     });
                     let steering = match &message.purpose {
+                        crate::input::InputPurpose::Compact => {
+                            unreachable!("compaction cannot steer a turn")
+                        }
                         crate::input::InputPurpose::TaskEntry {
                             start: Some(start), ..
                         } => crate::provider::SteeringInput::TaskEntry {

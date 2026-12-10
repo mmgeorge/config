@@ -8,7 +8,8 @@ use std::{
 
 use super::command::{
     AdmittedPrompt, Command, CommandFailure, CommandId, CommandOutcome, CommandRequest,
-    CommandResult, InputChange, InputCommand, InputId, InputRevision, InputSubmissionTarget,
+    CommandResult, InputChange, InputCommand, InputId, InputRevision, InputSubmission,
+    InputSubmissionTarget,
 };
 use super::core_log::CoreRecord;
 
@@ -254,7 +255,7 @@ impl CommandJournal {
                     intent: input.intent.clone(),
                     can_steer: input.intent == crate::input::InputIntent::Auto
                         && input.config.is_none()
-                        && crate::input::is_user_steering_text(&input.text),
+                        && !input.text.trim().is_empty(),
                 }
             })
             .collect())
@@ -661,7 +662,7 @@ pub(crate) fn input_outcome(
         }
     };
     let change = match command {
-        InputCommand::Submit(input) => {
+        InputCommand::Submit(InputSubmission { id, .. }) | InputCommand::Compact(id) => {
             let input = if update.upsert.is_empty()
                 && let Some(snapshot) = &update.snapshot
             {
@@ -669,14 +670,14 @@ pub(crate) fn input_outcome(
                 let revision = snapshot
                     .messages
                     .iter()
-                    .find(|message| message.id == input.id.as_str())
+                    .find(|message| message.id == id.as_str())
                     .map_or(snapshot.revision, |message| message.revision);
                 InputRevision {
-                    id: input.id.clone(),
+                    id: id.clone(),
                     revision,
                 }
             } else {
-                changed(&input.id)
+                changed(id)
             };
             InputChange::Submitted { input }
         }

@@ -380,6 +380,12 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
   keymap.feed("v4l<F6>")
   local editor_buffer = vim.api.nvim_get_current_buf()
   eq(vim.bo[editor_buffer].filetype, "ForgeEditorPrompt")
+  local notices = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
+  buffer.set(editor_buffer, { "/task refresh" })
+  keymap.feed("<C-s>")
+  wait_until(function() return notices[1] end, "editor prompt did not reject the retired command")
+  eq(buffer.text(editor_buffer), "/task refresh")
+  eq(#requests, 2)
   buffer.set(source_buffer, { "Edited while the input was open" })
   session.activate_session("other", "mock")
   buffer.set(editor_buffer, { "What does this name represent?" })
@@ -1272,8 +1278,7 @@ T["skill_marker_aligns_with_commentary"] = function()
   eq(skill_entry.metadata.layout.marker and skill_entry.metadata.layout.marker.text, "≡")
   eq(skill_entry.metadata.layout.indent, commentary_entry.metadata.layout.indent)
   eq(tool_entry.metadata.layout.indent, skill_entry.metadata.layout.indent + 2)
-  request("session.provider.mock_response", { operation = "release", id = "skill-visible" })
-  -- Instruction and skill rows both activate a file action carrying the recorded absolute path.
+  -- The held turn keeps this row's revision current while its file action resolves.
   local skill_row = buffer.find_row(state.transcript_buf, "Skill · fixture")
   vim.api.nvim_set_current_win(state.transcript_win)
   vim.api.nvim_win_set_cursor(state.transcript_win, { skill_row, 0 })
@@ -1284,6 +1289,7 @@ T["skill_marker_aligns_with_commentary"] = function()
   end, "Enter did not open the recorded skill path", { timeout_ms = 1200 })
   keymap.invoke(",")
   eq(vim.api.nvim_get_current_buf(), state.transcript_buf)
+  request("session.provider.mock_response", { operation = "release", id = "skill-visible" })
   eq(host.stop(), true)
 end
 
@@ -1337,8 +1343,10 @@ T["status_thought_survives_empty_summary"] = function()
     "next thought did not replace the previous preview")
   eq(status_text():find("Inspecting the current implementation", 1, true), nil)
   request("session.provider.mock_response", { operation = "release", id = "next-thought" })
-  wait_until(function() return not require("forge.views.harness.activity").busy(state) end, "turn did not finish")
-  eq(status_text():find("Verifying the replacement", 1, true), nil)
+  wait_until(function()
+    return not require("forge.views.harness.activity").busy(state)
+      and status_text():find("Verifying the replacement", 1, true) == nil
+  end, "the finished turn did not clear the thought preview")
   eq(host.stop(), true)
 end
 
@@ -2145,7 +2153,6 @@ local picker = require("forge.views.picker")
 local settings = require("forge.views.harness.settings")
 local catalog = require("forge.views.harness.provider_catalog")
 local notifications = require("forge.infra.notifications")
-local original_submit, original_drain = controller.submit, controller.drain
 local original_configure = controller.configure
 local composer = buffer.scratch()
 state.session = { id = "responsive", provider = "mock", model = "test", effort = "medium" }
@@ -2154,20 +2161,26 @@ dofile("nvim/lua/forge/tests/support/activity.lua").set_busy(state, true)
 state.queue = {}
 local routed, configured = {}, {}
 do
-  controller.submit = function()
-    routed[#routed + 1] = buffer.text(composer)
-  end
-  controller.drain, history.record = function() end, function() end
-  local controls = { "/config", "/effort", "/effort high", "/model", "/read", "/write", "/yolo", "/ask", "/deny", "/allow",
-    "/fast", "/ultrafast", "/skills", "/mcp", "/checks", "/rename", "/sessions", "/s",
-    "/task refresh", "/agents on", "/agents edit", "/provider", "/questions" }
-  for _, command in ipairs(controls) do
+  stub(history, "record", function() end)
+  local controls = {
+    { "/config", "open_config" },
+    { "/skills", "open_skill_picker" }, { "/mcp", "open_mcp_picker" }, { "/rename", "rename_session" },
+    { "/sessions", "open_session_picker" }, { "/s", "open_session_picker" },
+    { "/provider", "select_provider" }, { "/questions", "reopen_question" },
+  }
+  local routed_method = {}
+  for _, control in ipairs(controls) do
+    local command, method = unpack(control)
+    if not routed_method[method] then
+      routed_method[method] = true
+      stub(controller, method, function() routed[#routed + 1] = method end)
+    end
     buffer.set(composer, { command })
     controller.queue_submit()
-    assert(routed[#routed] == command, command .. " was queued as provider text")
+    eq(routed[#routed], method)
+    eq(buffer.text(composer), "")
     assert(#state.queue == 0, command .. " waited behind active work")
   end
-  controller.submit, controller.drain = original_submit, original_drain
   mock_client.respond({
     ["host.trace.status"] = { level = "none" },
     ["background.settings"] = function(spec, callback) callback({ revision = 0, settings = spec.params.defaults }) end,
@@ -2367,7 +2380,7 @@ client.request = function(request_specification, callback)
     requests[#requests + 1] = { params = params, callback = callback }
     return
   end
-  if method == "session.command.apply" then
+  if method == "session.command.apply" or method:match("^session%.goal%.") then
     goal_request[#goal_request + 1] = { method = method, params = params, callback = callback }
     return
   end
@@ -3128,7 +3141,7 @@ do
   for _, command in ipairs({ "pause", "clear" }) do
     buffer.set(state.composer_buf, { "/goal " .. command })
     controller.submit()
-    assert(goal_request[#goal_request] and goal_request[#goal_request].params.action == command,
+    assert(goal_request[#goal_request] and goal_request[#goal_request].method == "session.goal." .. command,
       "goal control was queued behind active work")
     assert(#state.queue == 1 and state.queue[1] == "keep queued work")
     assert(require("forge.views.harness.activity").busy(state), "goal control cleared the running turn state")
@@ -4491,7 +4504,7 @@ controller.render()
 assert(#host.requests == count and composer_text() == "newer draft", "pause drained queued input or overwrote typing")
 controller.task_transition({ action = "resume" })
 local resume = controls[#controls]
-assert(resume.parameters.action == "resume")
+assert(resume.method == "session.goal.resume")
 resume.callback({ state = "completed" })
 
 compose("active-turn addition")
@@ -6165,6 +6178,30 @@ T["followed_transcript_view_only_moves_forward_while_a_wrapped_paragraph_grows"]
   assert(observed, failure or "the insert-mode observation did not run")
   eq(vim.go.smoothscroll, true)
   eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["steer_keeps_harness_commands_in_the_composer"] = function()
+  local workspace = temp.directory("steer-command")
+  vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
+  host.start({ config = true })
+  local session = require("forge.session")
+  vim.fn.chdir(workspace)
+  require("forge").setup({ diff_logging = false, harness = { provider = "mock" } })
+  require("forge.views.harness").open()
+  local state = session.harness
+  MiniTest.finally(function()
+    pcall(require("forge.views.harness.workspace").release, state)
+    if state.presentation then pcall(state.presentation.close) end
+  end)
+  wait_until(function()
+    return state.ready and state.session ~= nil and state.presentation and state.presentation.ready
+  end, "Harness did not start", { timeout_ms = 1500 })
+
+  buffer.set(state.composer_buf, { "/goal resume Use the existing task" })
+  require("forge.views.harness.controller").steer_submit()
+  eq(buffer.text(state.composer_buf), "/goal resume Use the existing task")
+  eq(#state.pending_submit, 0)
 end
 
 -- An acknowledged steer has reached the provider but not the model. MockProvider consumes

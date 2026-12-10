@@ -13,7 +13,6 @@ pub use content::{QuestionReplyContent, UserInputContent};
 mod authority;
 mod journal;
 mod message;
-pub(crate) use message::is_user_steering_text;
 mod mutation;
 pub(crate) use authority::{InputAuthorityError, input_purpose_is_current};
 pub(crate) use message::InputDraft;
@@ -52,10 +51,8 @@ pub(crate) enum SteeringSelection {
     Empty,
 }
 
-/// Require observed queued/claimed content or its bound receipt before updating delivery.
+/// Require the claimed revision or its bound receipt before updating delivery.
 pub(crate) enum InputDeliveryGuard<'a> {
-    /// Settle local work only while the original unsent revision is still unreserved.
-    Queued(u64),
     /// Bind a receipt only to the exact input revision claimed before preparation.
     Claimed(u64),
     /// Apply later evidence only to the input still bound to this receipt.
@@ -66,12 +63,6 @@ impl InputDeliveryGuard<'_> {
     /// Get whether the message still holds the authority this guard observed.
     fn admits(&self, message: &InputMessage) -> bool {
         match self {
-            Self::Queued(revision) => {
-                message.revision == *revision
-                    && message.delivery() == InputDelivery::Queued
-                    && message.reservation().is_none()
-                    && message.submission_id().is_none()
-            }
             Self::Claimed(revision) => {
                 message.revision == *revision && message.delivery() == InputDelivery::Delivering
             }
@@ -148,6 +139,8 @@ pub enum InputDelivery {
 pub enum InputPurpose {
     #[default]
     User,
+    /// Run compaction at this entry's position in the live input queue.
+    Compact,
     /// Deliver a collected result only to the exchange that requested its run.
     CheckResult {
         exchange_id: String,
@@ -198,6 +191,11 @@ pub enum InputPurpose {
 }
 
 impl InputPurpose {
+    /// Identify composer input subject to user queue ordering and Stop.
+    pub(crate) fn is_composer_input(&self) -> bool {
+        matches!(self, Self::User | Self::Compact)
+    }
+
     pub(crate) fn deliverable_exchange(&self) -> Option<&str> {
         match self {
             Self::ChildResults { exchange_id } | Self::CheckResult { exchange_id, .. } => {
@@ -245,6 +243,10 @@ pub enum InputAction {
     Submit {
         message: Box<InputMessage>,
     },
+    /// Append a compact operation with the given queue entry identity.
+    Compact {
+        id: String,
+    },
     Reserve {
         id: String,
         revision: u64,
@@ -267,6 +269,22 @@ pub enum InputAction {
         id: String,
         revision: u64,
     },
+}
+
+impl InputAction {
+    /// Get the identity of a newly submitted queue entry.
+    fn submitted_id(&self) -> Option<&str> {
+        match self {
+            Self::Submit { message } => Some(&message.id),
+            Self::Compact { id } => Some(id),
+            Self::Retry { .. }
+            | Self::Resume
+            | Self::Reserve { .. }
+            | Self::Commit { .. }
+            | Self::Release { .. }
+            | Self::Remove { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -575,19 +593,15 @@ impl SessionInputQueue {
             &operation.action,
             InputAction::Submit { message } if matches!(message.purpose, InputPurpose::CheckResult { .. })
         );
+        let submitted = operation.action.submitted_id();
         let validation = if !channel_valid {
             Err(InputRejection::WrongChannel)
-        } else if let InputAction::Submit { message } = &operation.action
-            && retained.submitted.contains(&message.id)
-        {
+        } else if submitted.is_some_and(|id| retained.submitted.contains(id)) {
             Err(InputRejection::AlreadySubmitted)
         } else {
             Self::validate(&retained.snapshot, &operation)
         };
-        let submitted = match (&validation, &operation.action) {
-            (Ok(()), InputAction::Submit { message }) => Some(message.id.clone()),
-            _ => None,
-        };
+        let submitted = submitted.filter(|_| validation.is_ok()).map(str::to_owned);
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let needs_snapshot = match validation {
             Err(error) => {
@@ -643,17 +657,14 @@ impl SessionInputQueue {
                 }
             }
             InputAction::Submit { message } => {
-                if message.id.is_empty()
-                    || message.text.trim().is_empty()
-                        && message.attachments.is_empty()
-                        && message.config.is_none()
+                if message.text.trim().is_empty()
+                    && message.attachments.is_empty()
+                    && message.config.is_none()
                 {
                     return Err(InputRejection::MissingContent);
                 }
-                if snapshot.messages.iter().any(|entry| entry.id == message.id) {
-                    return Err(InputRejection::AlreadyQueued);
-                }
             }
+            InputAction::Compact { .. } => {}
             InputAction::Reserve {
                 id,
                 revision,
@@ -663,6 +674,9 @@ impl SessionInputQueue {
                     return Err(InputRejection::MissingEditIdentity);
                 }
                 let message = Self::editable(snapshot, id, *revision)?;
+                if matches!(message.purpose, InputPurpose::Compact) {
+                    return Err(InputRejection::WrongChannel);
+                }
                 if message
                     .reservation()
                     .is_some_and(|owner| owner != reservation)
@@ -685,6 +699,14 @@ impl SessionInputQueue {
             InputAction::Release { .. } => {}
             InputAction::Remove { id, revision } => {
                 Self::editable(snapshot, id, *revision)?;
+            }
+        }
+        if let Some(id) = operation.action.submitted_id() {
+            if id.is_empty() {
+                return Err(InputRejection::MissingContent);
+            }
+            if snapshot.messages.iter().any(|entry| entry.id == id) {
+                return Err(InputRejection::AlreadyQueued);
             }
         }
         Ok(())
@@ -781,6 +803,19 @@ impl SessionInputQueue {
                     mutation.set_suspended(false);
                 }
                 return index != if update.prepend { 0 } else { previous_count };
+            }
+            InputAction::Compact { id } => {
+                let mut message = InputMessage::queued(InputDraft {
+                    id,
+                    text: "/compact".into(),
+                    purpose: InputPurpose::Compact,
+                    attachments: Vec::new(),
+                    config: None,
+                    intent: InputIntent::Queue,
+                });
+                message.revision = 1;
+                update.upsert.push(message.clone());
+                mutation.insert(mutation.messages().len(), message);
             }
             InputAction::Reserve {
                 id, reservation, ..
@@ -931,7 +966,7 @@ impl SessionInputQueue {
     ) {
         for index in (0..mutation.messages().len()).rev() {
             let message = &mutation.messages()[index];
-            if matches!(message.purpose, InputPurpose::User)
+            if message.purpose.is_composer_input()
                 && message.delivery() == InputDelivery::Queued
                 && (had_active_work || !message.is_direct_prompt())
             {
@@ -1188,7 +1223,7 @@ impl SessionInputQueue {
             let mut delivered = Vec::new();
             for index in 0..mutation.messages().len() {
                 let message = &mutation.messages()[index];
-                if !matches!(message.purpose, InputPurpose::User) {
+                if !message.purpose.is_composer_input() {
                     continue;
                 }
                 let unproven = unproven == Some(message.id.as_str());
@@ -1379,7 +1414,7 @@ impl SessionInputQueue {
                 mutation.insert(0, draft);
                 true
             }
-            InputPurpose::User => {
+            InputPurpose::User | InputPurpose::Compact => {
                 let unsent =
                     retracted.retracted_copy(format!("retracted:{}", uuid::Uuid::new_v4()));
                 let keeps_place = retracted.keeps_queue_place();
@@ -1466,7 +1501,7 @@ impl SessionInputQueue {
                     previous.purpose,
                     InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
                 ) && (message.is_direct_prompt()
-                    || previous.error().is_some() && matches!(message.purpose, InputPurpose::User)
+                    || previous.error().is_some() && message.purpose.is_composer_input()
                     || matches!(
                         message.purpose,
                         InputPurpose::Question { .. }
@@ -1476,18 +1511,17 @@ impl SessionInputQueue {
                     ));
                 let user_precedes_result =
                     matches!(previous.purpose, InputPurpose::CheckResult { .. })
-                        && matches!(
-                            message.purpose,
-                            InputPurpose::User
-                                | InputPurpose::Question { .. }
-                                | InputPurpose::Clarification { .. }
-                        );
+                        && (message.purpose.is_composer_input()
+                            || matches!(
+                                message.purpose,
+                                InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
+                            ));
                 let previous_is_paused =
                     snapshot.suspended && !previous.purpose.runs_while_queue_paused();
                 let task_precedes_follow_up = matches!(
                     message.purpose,
                     InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
-                ) && matches!(previous.purpose, InputPurpose::User)
+                ) && previous.purpose.is_composer_input()
                     && (previous.intent == InputIntent::Queue
                         || previous.error().is_some()
                         || previous.reservation().is_some());
@@ -1616,7 +1650,7 @@ impl SessionInputQueue {
             // A failed user prompt stays first and blocks every later follow-up until it is
             // retried, so the queue is paused and says so, as restart recovery leaves it. A newer
             // automatic prompt enters ahead of it and resumes the queue, as after an interrupt.
-            if delivery == InputDelivery::Failed && matches!(message.purpose, InputPurpose::User) {
+            if delivery == InputDelivery::Failed && message.purpose.is_composer_input() {
                 mutation.set_suspended(true);
             }
         } else {

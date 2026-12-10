@@ -249,10 +249,7 @@ impl InputMessage {
 
     /// Classify input that can target an invocation independently of queued follow-ups.
     pub(crate) fn steering_kind(&self) -> Option<SteeringInputKind> {
-        if self.intent != InputIntent::Auto
-            || self.config.is_some()
-            || self.text.trim().is_empty()
-            || self.text == "/compact"
+        if self.intent != InputIntent::Auto || self.config.is_some() || self.text.trim().is_empty()
         {
             return None;
         }
@@ -270,7 +267,7 @@ impl InputMessage {
     pub(crate) fn is_pending_steering(&self) -> bool {
         self.is_direct_prompt()
             && self.config.is_none()
-            && is_user_steering_text(&self.text)
+            && !self.text.trim().is_empty()
             && match self.delivery() {
                 InputDelivery::Queued => self.reservation().is_none(),
                 InputDelivery::Delivering => self.route() == Some(InputRoute::Steering),
@@ -297,10 +294,12 @@ impl InputMessage {
     /// intent was, because the user stopped the prompt: a retry must wait its turn in the queue
     /// instead of steering active work, and a newer prompt must not wait behind it.
     pub(crate) fn retracted_copy(&self, id: String) -> Self {
-        self.recoverable_copy(
-            id,
-            "Interrupted before the model replied. Retry to send it again.",
-        )
+        let reason = if matches!(self.purpose, InputPurpose::Compact) {
+            "Compaction was interrupted. Retry to compact again."
+        } else {
+            "Interrupted before the model replied. Retry to send it again."
+        };
+        self.recoverable_copy(id, reason)
     }
 
     pub(super) fn recoverable_copy(&self, id: String, reason: &str) -> Self {
@@ -485,16 +484,6 @@ impl InputMessage {
         };
         Ok(())
     }
-}
-
-/// Identify literal authored text that a steering interrupt can carry.
-pub(crate) fn is_user_steering_text(text: &str) -> bool {
-    let text = text.trim();
-    !text.is_empty()
-        && text != "/compact"
-        && (!text.starts_with('/')
-            || crate::task::command::SessionCommand::parse_text(text, None)
-                .is_ok_and(|command| command.is_none()))
 }
 
 impl TryFrom<InputRecord> for InputMessage {

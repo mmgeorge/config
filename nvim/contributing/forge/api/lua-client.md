@@ -71,11 +71,14 @@ end)
 
 When the target has a registered Harness presentation, the callback runs in that presentation's context and then restores the previous active presentation. Unregistered targets still retain the explicit wire ID. The transport never substitutes the active presentation's ID.
 
-The composer submits one `session.input.apply` request for Ctrl-S or Ctrl-Q.
-On `input_received`, it refreshes `session.document` with the usual `sync`
-operation. The host has the submitted text and can show pending rows while
-the execution owner is busy. Lua keeps the captured draft for intake failure
-and restores it only when the composer is free.
+The composer uses `session.input.apply` to submit ordinary prompts and
+queued operations. A queued model change carries `action.message.config`
+with any prompt that should run under those settings. Queued compaction uses
+an action with `kind = "compact"` and its queue entry `id`. The request
+envelope carries a separate operation identity and the observed queue
+control revision. On `input_received`, the editor
+refreshes `session.document` with the usual `sync` operation. Lua retains the
+captured draft on intake failure and restores it when the composer is free.
 
 ### Creation and discovery
 

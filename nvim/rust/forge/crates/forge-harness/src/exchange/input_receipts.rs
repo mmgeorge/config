@@ -254,9 +254,7 @@ impl InputReceipts {
                     return self.apply(
                         InputReceiptFact::Settled {
                             submission,
-                            result: InputExecutionResult::Failed(
-                                reason,
-                            ),
+                            result: InputExecutionResult::Failed(reason),
                             activity: InputDispatchActivity::Active,
                         },
                         services,
@@ -893,6 +891,7 @@ impl TrackedInput {
             }
             InputPurpose::Clarification { .. }
             | InputPurpose::User
+            | InputPurpose::Compact
             | InputPurpose::CheckResult { .. }
             | InputPurpose::ChildResults { .. }
             | InputPurpose::Question { .. }
@@ -937,6 +936,7 @@ impl TrackedInput {
             | InputPurpose::TaskContinuation { revision, .. } => revision,
             InputPurpose::Clarification { .. }
             | InputPurpose::User
+            | InputPurpose::Compact
             | InputPurpose::CheckResult { .. }
             | InputPurpose::ChildResults { .. }
             | InputPurpose::Question { .. }

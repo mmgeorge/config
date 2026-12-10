@@ -11,7 +11,7 @@ pub(crate) fn input_purpose_is_current(
     session: &str,
 ) -> Result<bool, InputAuthorityError> {
     let (revision, may_wait) = match purpose {
-        InputPurpose::User => return Ok(true),
+        InputPurpose::User | InputPurpose::Compact => return Ok(true),
         InputPurpose::ChildResults { .. } => {
             return questions
                 .snapshot()
@@ -114,6 +114,7 @@ pub(crate) fn input_purpose_is_current(
                     InputPurpose::TaskEntry { .. } => true,
                     InputPurpose::Clarification { .. }
                     | InputPurpose::User
+                    | InputPurpose::Compact
                     | InputPurpose::CheckResult { .. }
                     | InputPurpose::ChildResults { .. }
                     | InputPurpose::Question { .. }

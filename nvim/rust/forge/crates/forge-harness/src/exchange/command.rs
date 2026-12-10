@@ -156,6 +156,7 @@ impl Command {
             }
             Self::Input(input) => match input {
                 InputCommand::Submit(_) => "input.submit",
+                InputCommand::Compact(_) => "input.compact",
                 InputCommand::Retry(_) => "input.retry",
                 InputCommand::ResumeDelivery => "input.resume_delivery",
                 InputCommand::BeginEdit(_) => "input.begin_edit",
@@ -259,6 +260,8 @@ impl StopForeground {
 pub(crate) enum InputCommand {
     /// Durably accept content and return its input identity before native delivery.
     Submit(InputSubmission),
+    /// Queue compaction behind the preceding inputs for this session.
+    Compact(InputId),
     /// Re-enable the selected input only after proving replay is safe.
     Retry(InputRevision),
     /// Enable delivery of already eligible queued inputs.
@@ -656,6 +659,7 @@ impl CommandRequest {
                     turn: None,
                 })
             }
+            InputAction::Compact { id } => InputCommand::Compact(InputId::new(id)?),
             InputAction::Retry { id, revision } => InputCommand::Retry(InputRevision {
                 id: InputId::new(id)?,
                 revision,
@@ -776,6 +780,9 @@ impl CommandRequest {
                     }),
                 }
             }
+            InputCommand::Compact(id) => InputAction::Compact {
+                id: id.as_str().into(),
+            },
             InputCommand::Retry(input) => InputAction::Retry {
                 id: input.id.as_str().into(),
                 revision: input.revision,
@@ -905,9 +912,6 @@ pub(crate) enum CommandFailure {
         "The original turn settled. The provider did not confirm whether the replacement accepted the steer."
     )]
     SteeringAcceptanceUnconfirmed,
-    /// A queued task could not complete its dispatch.
-    #[error("Queued task failed: {0}")]
-    QueuedTaskFailed(String),
     /// Provider dispatch could not start because Forge could not record the submission.
     #[error("The input was not sent because its submission could not be recorded")]
     SubmissionReceiptFailed,
@@ -977,7 +981,6 @@ impl CommandFailure {
             Self::OperationRejected { .. } => "command_operation_rejected",
             Self::SteeringReplacementFailed(_) => "steering_replacement_failed",
             Self::SteeringAcceptanceUnconfirmed => "steering_acceptance_unconfirmed",
-            Self::QueuedTaskFailed(_) => "queued_task_failed",
             Self::SubmissionReceiptFailed => "input_submission_receipt_failed",
             Self::StorageBusy => "command_storage_busy",
             Self::OwnerStopping => "command_owner_stopping",

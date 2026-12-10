@@ -32,6 +32,7 @@ impl NextCommand {
             Command::CancelExchange(_) | Command::Task(TaskCommand::Pause(_)) => Self::Cancel,
             Command::Input(
                 InputCommand::Submit(_)
+                | InputCommand::Compact(_)
                 | InputCommand::ResumeDelivery
                 | InputCommand::BeginEdit(_)
                 | InputCommand::CommitEdit(_)

@@ -1,6 +1,7 @@
 local M = {}
 local attachment = require("forge.views.harness.attachment")
 local input_state = require("forge.views.harness.input_state")
+local slash_command = require("forge.views.harness.slash_command")
 
 ---@class ForgeQuestionReplyOption
 ---@field id string
@@ -193,7 +194,10 @@ function M.move(state, draft, direction)
   local index = #state.queue + 1
   if edit then index = position(state.queue, edit.entry) end
   if not index then return M.finish(state, draft) end
-  index = index + direction
+  repeat
+    index = index + direction
+    local candidate = state.queue[index]
+  until not candidate or not (candidate.purpose and candidate.purpose.kind == "compact")
   if index < 1 then return nil, edit and "Already editing the first queued prompt" or "No queued prompt to edit" end
   if index > #state.queue then return nil, "Already editing the last queued prompt" end
   local entry = state.queue[index]
@@ -259,16 +263,38 @@ end
 ---@param state table
 ---@param draft string
 ---@param unqueue? boolean
+---@param resolve_model? fun(arguments: string): table?, string?, string?
 ---@return string? original_draft
 ---@return string? failure
 ---@return ForgeAttachmentSelection[]? attachments
 ---@return ("sent"|"edited")? recovered Why an edit whose message left the queue ended: its
 ---  unchanged text gave way to the earlier draft, or its changed text became an ordinary draft.
 ---@return ForgeAttachmentPlacement[]? placement
-function M.finish(state, draft, unqueue)
+function M.finish(state, draft, unqueue, resolve_model)
   local edit = state.queue_edit
   if not edit then
     return nil, "The queued message being edited is no longer available"
+  end
+  M.remember(state, draft)
+  edit.commit_text, edit.commit_config = {}, {}
+  for index, entry in ipairs(state.queue) do
+    local text = edit.drafts[entry]
+    if text and not (unqueue and entry == edit.entry) then
+      local parsed = slash_command.parse(text)
+      local config, prompt, failure
+      if resolve_model and parsed.kind == "command" and parsed.name == "/model" and parsed.queues then
+        config, prompt, failure = resolve_model(parsed.argument or "")
+      end
+      if entry.purpose and entry.purpose.kind == "compact" or parsed.kind ~= "prompt" and not config and not failure
+        or prompt and slash_command.parse(prompt).name then
+        failure = "Use a prompt, or clear the text to delete this queued message"
+      end
+      if failure then
+        edit.entry = entry
+        return nil, "Queued message " .. index .. ": " .. failure
+      end
+      if config then edit.commit_text[entry], edit.commit_config[entry] = prompt, config end
+    end
   end
   local restored, restored_attachments, restored_placement = edit.original_draft, edit.original_attachments,
     edit.original_placement
@@ -359,8 +385,11 @@ function M.finish(state, draft, unqueue)
         input_state.discard_rejected(state, entry.id)
         local selected = edit.attachments[entry] or entry.attachments or {}
         if updated:find("%S") or #selected > 0 then
-          input_state.submit(state, updated, selected, "queue", entry.config, nil, nil, nil, nil,
-            edit.placement and edit.placement[entry])
+          local text = edit.commit_text and edit.commit_text[entry] or updated
+          local config = edit.commit_config and edit.commit_config[entry] or entry.config
+          local placement = attachment.placement_for_text({ text = updated, attachments = selected,
+            placement = edit.placement and edit.placement[entry] }, text)
+          input_state.submit(state, text, selected, "queue", config, nil, nil, nil, nil, placement)
         end
       end
     end

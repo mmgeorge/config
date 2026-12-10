@@ -439,15 +439,15 @@ async fn directory_planning_submits_real_files_and_preserves_review_snapshot() -
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.prompt.submit".into(),
-                params: json!({"operation_id":"allow-draft-files","text":"/yolo"}),
+                method: "session.permission.set".into(),
+                params: json!({"operation_id":"allow-draft-files","change":{"kind":"enable_yolo"}}),
             },
             &sink,
         )
         .await?;
     service.dispatch(Some(session_id.clone()), Request {
-        id: 3, method: "session.prompt.submit".into(),
-        params: json!({"operation_id":"directory-plan","text":"/plan Add an isolated callable"}),
+        id: 3, method: "session.command.apply".into(),
+        params: json!({"operation_id":"directory-plan","action":"plan","text":"Add an isolated callable"}),
     }, &sink).await?;
     let plan = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -1016,11 +1016,6 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
 
 fn goal_command_request(transport: &str, command: &str, id: u64) -> Request {
     let operation = format!("{transport}-{command}-{id}");
-    let text = if command == "goal" {
-        "/goal Preserve the held provider".to_owned()
-    } else {
-        format!("/goal {command}")
-    };
     let (method, params) = match transport {
         "transition" => (
             "session.command.apply".to_owned(),
@@ -1030,26 +1025,13 @@ fn goal_command_request(transport: &str, command: &str, id: u64) -> Request {
                 json!({"operation_id":operation,"action":command})
             },
         ),
+        "rpc" if command == "goal" => (
+            "session.goal.set".into(),
+            json!({"operation_id":operation,"text":"Preserve the held provider"}),
+        ),
         "rpc" => (
-            if command == "goal" {
-                "session.goal.set".into()
-            } else {
-                format!("session.goal.{command}")
-            },
-            json!({"operation_id":operation,"objective":"Preserve the held provider"}),
-        ),
-        "prompt" => (
-            "session.prompt.submit".into(),
-            json!({"operation_id":operation,"text":text}),
-        ),
-        "steer" => (
-            "session.turn.steer".into(),
-            json!({"operation_id":operation,"text":text}),
-        ),
-        "input" => (
-            "session.input.apply".into(),
-            json!({"id":operation,"operation_id":operation,
-            "action":{"kind":"submit","message":{"id":operation,"text":text,"intent":"auto","attachments":[]}}}),
+            format!("session.goal.{command}"),
+            json!({"operation_id":operation}),
         ),
         _ => unreachable!(),
     };
@@ -1364,7 +1346,10 @@ async fn task_pause_sent_while_stopping_applies_after_the_stop() -> Result<()> {
 /// The interrupt treated the task's first input like an unanswered prompt and deleted the exchange
 /// with its task-start row, while the task stayed paused with its objective in neither the
 /// composer nor the queue, so `/goal resume` later ran an objective the transcript no longer showed.
-async fn interrupted_task_start_keeps_its_exchange(command: &str) -> Result<crate::task::Task> {
+async fn interrupted_task_start_keeps_its_exchange(
+    method: &str,
+    params: serde_json::Value,
+) -> Result<crate::task::Task> {
     use crate::provider::mock_response::MockResponseCommand;
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
@@ -1398,8 +1383,8 @@ async fn interrupted_task_start_keeps_its_exchange(command: &str) -> Result<crat
             Some(session_id.clone()),
             Request {
                 id: 2,
-                method: "session.prompt.submit".into(),
-                params: json!({"operation_id":"start-task","text":command}),
+                method: method.into(),
+                params,
             },
             &sink,
         )
@@ -1492,14 +1477,22 @@ async fn interrupted_task_start_keeps_its_exchange(command: &str) -> Result<crat
 
 #[tokio::test]
 async fn interrupted_goal_start_keeps_its_exchange_and_pauses() -> Result<()> {
-    let task = interrupted_task_start_keeps_its_exchange("/goal Inspect startup").await?;
+    let task = interrupted_task_start_keeps_its_exchange(
+        "session.goal.set",
+        json!({"operation_id":"start-task","text":"Inspect startup"}),
+    )
+    .await?;
     assert_eq!(task.status(), crate::task::TaskStatus::Paused);
     Ok(())
 }
 
 #[tokio::test]
 async fn interrupted_plan_start_keeps_its_exchange_and_pauses() -> Result<()> {
-    let task = interrupted_task_start_keeps_its_exchange("/plan Inspect startup").await?;
+    let task = interrupted_task_start_keeps_its_exchange(
+        "session.command.apply",
+        json!({"operation_id":"start-task","action":"plan","text":"Inspect startup"}),
+    )
+    .await?;
     assert_eq!(task.status(), crate::task::TaskStatus::Paused);
     Ok(())
 }

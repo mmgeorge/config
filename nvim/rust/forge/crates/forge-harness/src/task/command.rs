@@ -174,62 +174,8 @@ impl SessionCommand {
         })
     }
 
-    pub(crate) fn queued_input(message: &crate::input::InputMessage) -> Result<Option<Self>> {
-        if message.delivery() != crate::input::InputDelivery::Queued
-            || message.reservation().is_some()
-            || !matches!(message.purpose, crate::input::InputPurpose::User)
-        {
-            return Ok(None);
-        }
-        Self::parse_text(
-            &message.text,
-            Some(&format!(
-                "input-command:{}:{}",
-                message.id, message.revision
-            )),
-        )
-    }
-
+    /// Decode a task operation from its structured RPC parameters.
     pub(crate) fn parse_request(request: &Request) -> Result<Option<Self>> {
-        if request.method == "session.turn.steer" {
-            crate::protocol::validate_root_control(request.params.get("target"))?;
-        }
-        if request.method == "session.input.apply" {
-            let operation: crate::input::InputOperation =
-                serde_json::from_value(request.params.clone())?;
-            return match operation.action {
-                crate::input::InputAction::Submit { message }
-                    if matches!(message.purpose, crate::input::InputPurpose::User) =>
-                {
-                    let id = operation_id(&request.params).unwrap_or(&operation.id);
-                    let mut command = Self::parse_text(&message.text, Some(id))?;
-                    if let Some(command) = &mut command {
-                        preserve_command_metadata(command, &request.params);
-                        if command.starts_task() && !message.attachments.is_empty() {
-                            command.metadata.insert(
-                                "attachments".into(),
-                                serde_json::to_value(message.attachments)?,
-                            );
-                        }
-                    }
-                    Ok(command)
-                }
-                _ => Ok(None),
-            };
-        }
-        if matches!(
-            request.method.as_str(),
-            "session.prompt.submit" | "session.turn.steer"
-        ) {
-            let Some(text) = request.params["text"].as_str() else {
-                return Ok(None);
-            };
-            let mut command = Self::parse_text(text, operation_id(&request.params))?;
-            if let Some(command) = &mut command {
-                preserve_command_metadata(command, &request.params);
-            }
-            return Ok(command);
-        }
         let action = match request.method.as_str() {
             "session.command.apply" => request.params["action"]
                 .as_str()
@@ -320,79 +266,6 @@ impl SessionCommand {
         }))
     }
 
-    fn starts_task(&self) -> bool {
-        matches!(
-            self.action,
-            SessionAction::NewGoal { .. } | SessionAction::NewPlan { .. }
-        )
-    }
-
-    pub(crate) fn parse_text(text: &str, operation_id: Option<&str>) -> Result<Option<Self>> {
-        let trimmed = text.trim();
-        ensure!(
-            trimmed != "/replan",
-            "select a plan and revision with the /replan picker"
-        );
-        let action = match trimmed {
-            "/plan accept on" => SessionAction::PlanAccept { enabled: true },
-            "/plan accept off" => SessionAction::PlanAccept { enabled: false },
-            _ if trimmed == "/plan accept" || trimmed.starts_with("/plan accept ") => {
-                anyhow::bail!("use /plan accept on or /plan accept off")
-            }
-            "/goal pause" => SessionAction::Pause,
-            "/goal clear" | "/plan cancel" => SessionAction::Clear,
-            "/task resume" | "/goal resume" | "/plan resume" | "/plan retry" => {
-                SessionAction::Resume {
-                    request: ResumeRequest::default(),
-                }
-            }
-            "/goal continue" => SessionAction::ReserveContinuation {
-                completed_turn: None,
-            },
-            _ if trimmed.starts_with("/goal resume ") => SessionAction::Resume {
-                request: ResumeRequest {
-                    message: Some(trimmed[13..].trim().to_owned()),
-                    ..Default::default()
-                },
-            },
-            _ if trimmed.starts_with("/goal ") => SessionAction::NewGoal {
-                text: trimmed[6..].trim().to_owned(),
-            },
-            _ if trimmed.starts_with("/plan ") => SessionAction::NewPlan {
-                text: trimmed[6..].trim().to_owned(),
-            },
-            _ if trimmed.starts_with("/replan ") => {
-                let mut fields = trimmed[8..].split_whitespace();
-                let plan_id = fields
-                    .next()
-                    .context("replan requires a plan identity and revision")?
-                    .to_owned();
-                let revision = fields
-                    .next()
-                    .context("replan requires a selected revision")?
-                    .parse()
-                    .context("invalid selected plan revision")?;
-                ensure!(
-                    fields.next().is_none(),
-                    "replan requires exactly one plan identity and revision"
-                );
-                SessionAction::Replan { plan_id, revision }
-            }
-            _ => return Ok(None),
-        };
-        action.validate()?;
-        Ok(Some(Self {
-            operation_id: operation_id
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            action,
-            response: CommandResponse::Receipt,
-            display_text: Some(text.to_owned()),
-            metadata: BTreeMap::new(),
-        }))
-    }
-
     pub(crate) fn to_request(&self, request_id: u64) -> Result<Request> {
         let mut params = self.action.to_params()?;
         let object = params
@@ -467,19 +340,6 @@ fn operation_id(params: &Value) -> Option<&str> {
         .as_str()
         .or_else(|| params.pointer("/_command/id").and_then(Value::as_str))
         .filter(|id| !id.is_empty())
-}
-
-fn preserve_command_metadata(command: &mut SessionCommand, params: &Value) {
-    if let Some(metadata) = params.get("_command") {
-        command.metadata.insert("_command".into(), metadata.clone());
-    }
-    if command.starts_task()
-        && let Some(attachments) = params.get("attachments")
-    {
-        command
-            .metadata
-            .insert("attachments".into(), attachments.clone());
-    }
 }
 
 #[cfg(test)]

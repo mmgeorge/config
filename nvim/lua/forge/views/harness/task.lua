@@ -74,6 +74,11 @@ function M.title(task)
   return task.plan.artifact.title
 end
 
+local task_method = {
+  goal = "session.goal.set", pause = "session.goal.pause", resume = "session.goal.resume",
+  clear = "session.goal.clear", execute = "session.plan.accept",
+}
+
 ---@param state table
 ---@param action table
 ---@param refresh fun()
@@ -86,7 +91,11 @@ function M.transition(state, action, refresh, settled, method)
   action = vim.deepcopy(action)
   action.operation_id = require("forge.command").identity()
   if action.action == "pause" and state.input then state.input.pause_operation_id = action.operation_id end
-  client.request({ session_id = session_id, method = method or "session.command.apply", params = action }, function(result, failure, detail)
+  method = method or task_method[action.action] or "session.command.apply"
+  if task_method[action.action] == method or method == "session.permission.set" or method == "session.compact" then
+    action.action = nil
+  end
+  client.request({ session_id = session_id, method = method, params = action }, function(result, failure, detail)
     if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then
       settled(failure or "The session changed before command completion", true)
       return

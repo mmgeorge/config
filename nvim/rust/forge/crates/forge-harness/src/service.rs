@@ -3129,6 +3129,7 @@ async fn route_request(
         matches!(
             &operation.action,
             crate::input::InputAction::Submit { .. }
+                | crate::input::InputAction::Compact { .. }
                 | crate::input::InputAction::Retry { .. }
                 | crate::input::InputAction::Resume
         ) && controller
