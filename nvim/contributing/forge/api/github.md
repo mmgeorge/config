@@ -296,7 +296,7 @@ Begin batched review mode.
 
 ### Contract
 
-Requires `document` ([ReviewDocumentParams](native-schemas.md#reviewdocumentparams)); capture arrays are not adopted. Returns [ReviewBatchedDelivery](review-schemas.md#reviewbatcheddelivery): snapshot, mode, and viewed-file paths. This switches the local review to batched mode and persists its draft. It does not submit the review. Invalid document state or draft persistence failure is explicit.
+Requires `document` ([ReviewDocumentParams](native-schemas.md#reviewdocumentparams)). Returns the current snapshot, mode, and viewed-file paths in [ReviewBatchedDelivery](review-schemas.md#reviewbatcheddelivery). The first entry switches the local review to batched mode and persists its draft. Later calls return the existing review, retrying draft persistence if entry did not finish. Submission uses a separate command. Invalid document state or draft persistence failure is explicit.
 
 These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
 
@@ -588,7 +588,7 @@ Render the current native review document for a width profile.
 
 ### Contract
 
-Requires `document` and `width` ([ReviewRenderParams](native-schemas.md#reviewrenderparams)). Returns [ReviewMaterialization](review-schemas.md#reviewmaterialization), with fields, comments, inline anchors, timing values in microseconds, complete buffer snapshot, and optional patch. This performs local diff/syntax projection. It does not fetch missing remote sections or save edits. Width must agree with the oldest live view when one owns the document's presentation. Invalid width, stale ownership, or unavailable analysis fails.
+Requires `document` and `width` ([ReviewRenderParams](native-schemas.md#reviewrenderparams)). Set `overview` to `true` to switch the document to Overview before rendering. The review draft stays available for the next `github.review.document.batch.begin` call. Omit `overview` to render the current mode. Returns [ReviewMaterialization](review-schemas.md#reviewmaterialization), with fields, comments, inline anchors, timing values in microseconds, complete buffer snapshot, and optional patch. This performs local diff/syntax projection. It does not fetch missing remote sections or save edits. Width must agree with the oldest live view when one owns the document's presentation. Invalid width, stale ownership, or unavailable analysis fails.
 
 These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
 

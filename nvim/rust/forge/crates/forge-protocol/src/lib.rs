@@ -15,7 +15,7 @@ pub mod snapshot;
 pub mod transfer;
 
 /// Wire version 69 includes session usage breakdowns.
-pub const WIRE_VERSION: u32 = 73;
+pub const WIRE_VERSION: u32 = 74;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVE_REQUESTS: usize = 256;

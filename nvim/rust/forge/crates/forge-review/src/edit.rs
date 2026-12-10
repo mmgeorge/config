@@ -684,6 +684,11 @@ impl EditStore {
         Ok(())
     }
 
+    /// Check whether the store owns a region.
+    pub(crate) fn contains(&self, region: &RegionId) -> bool {
+        self.field.contains_key(region)
+    }
+
     /// Borrows current text and derives save state without cloning retained field content.
     pub fn snapshot(&self, region: &RegionId) -> Result<FieldSnapshot<'_>, EditError> {
         let field = self.field.get(region).ok_or(EditError::UnknownRegion)?;

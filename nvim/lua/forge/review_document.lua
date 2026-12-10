@@ -44,7 +44,8 @@ local function retain(state)
   if not retained[state.cache_key] and vim.tbl_count(retained) >= CACHE_LIMIT then
     local oldest
     for _, candidate in pairs(retained) do
-      if candidate.hidden and not vim.bo[candidate.replica.buffer].modified and (not oldest or candidate.load_started < oldest.load_started) then oldest = candidate end
+      if candidate.hidden and not vim.bo[candidate.replica.buffer].modified
+        and (not oldest or candidate.load_started < oldest.load_started) then oldest = candidate end
     end
     if oldest then finish_close(oldest, true) end
   end
@@ -348,7 +349,7 @@ function M.sync_dirty(state)
   local replica = state.replica
   if not replica or not replica.editable.native or not state.fields then return end
   vim.api.nvim_buf_clear_namespace(replica.buffer, dirty_namespace, 0, -1)
-  local modified = false
+  local modified = state.parked_review_summary ~= nil
   local fields = vim.list_extend({}, state.fields)
   for _, comment in pairs(state.comment_by_region or {}) do
     if not comment.deleted and type(comment.baseline) == "string" then fields[#fields + 1] = comment end
@@ -397,7 +398,10 @@ function M.refresh(state, callback)
   state.refresh_waiter = state.refresh_waiter or {}
   if callback then state.refresh_waiter[#state.refresh_waiter + 1] = callback end
   if state.rebinding then state.refresh_pending = true return end
-  if state.saving or state.pending_operation then state.refresh_pending = true return end
+  if state.saving or state.pending_operation or state.overview_requested and state.batched_running then
+    state.refresh_pending = true
+    return
+  end
   if state.rendering or state.resizing or state.action_running then state.refresh_pending = true return end
   if state.replica and not state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then
     state.refresh_pending = true
@@ -405,8 +409,9 @@ function M.refresh(state, callback)
   end
   state.refresh_pending, state.rendering = false, true
   local save_generation = state.save_generation
+  local overview = state.overview_requested
   local width = require("forge.width").capture(vim.api.nvim_win_is_valid(state.window) and state.window or vim.api.nvim_get_current_win())
-  request(state, "github.review.document.render", { document = state.document, width = width }, function(delivery, failure)
+  request(state, "github.review.document.render", { document = state.document, width = width, overview = overview or nil }, function(delivery, failure)
     local apply_started = vim.uv.hrtime()
     state.rendering = false
     if failure or type(delivery) ~= "table" then
@@ -430,15 +435,7 @@ function M.refresh(state, callback)
       if applied.kind == "Applied" then state.snapshot_required = nil end
     elseif delivery.patch and delivery.patch ~= vim.NIL then applied = buffer.apply_patch(state.replica, delivery.patch)
     elseif delivery.snapshot and delivery.snapshot.revision == state.replica.revision then
-      if delivery.diff_view then state.diff_view = delivery.diff_view if state.commands then state.commands.refresh() end end
-      if walkthrough_changed then draw_walkthrough(state) end
-      M.sync_editing(state)
-      M.sync_dirty(state)
-      watch_diff_redraw(state)
-      finish_refresh(state, true)
-      settled(state)
-      if state.pending_snapshot then M.refresh_snapshot(state, state.pending_snapshot) end
-      return
+      applied = { kind = "Applied" }
     else
       failed(state, "Native review presentation has a missing revision")
       finish_refresh(state, false)
@@ -456,6 +453,13 @@ function M.refresh(state, callback)
         return
       end
       defer_projection(state)
+    end
+    if applied.kind == "Applied" and overview then
+      state.overview_requested = nil
+      if state.mode ~= "overview" then
+        state.mode = "overview"
+        if state.bind_commands then state.bind_commands() end
+      end
     end
     if applied.kind == "Applied" and delivery.diff_view then state.diff_view = delivery.diff_view if state.commands then state.commands.refresh() end end
     if not state.shown and applied.kind == "Applied" then
@@ -537,6 +541,13 @@ end
 function M.activate(state, action)
   if not state.active or not state.view or state.action_running then return false end
   action = action or (state.activation_pending and state.activation_pending.action) or "activate"
+  if action == "open" and state.local_comment_view then
+    local comment = require("forge.review_comments").selected(state)
+    if comment and require("forge.draft_comments").focus(state.replica.buffer, comment.region) then
+      M.sync_editing(state)
+      return true
+    end
+  end
   if not state.local_comment_view and (action == "expand" or action:match("^source_") or state.snapshot_required)
     and editable.suspend_generated_text(state.replica.editable) then
     failed(state, "PR diff expansion is paused while this buffer has unsaved edits")
@@ -569,7 +580,7 @@ function M.activate(state, action)
       if state.commands then state.commands.refresh() end
     end
     if delivery.effect and delivery.effect ~= vim.NIL then state.effect_pending = delivery.effect end
-    if delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment) end
+    if delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment, true) end
     if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then failed(state, delivery.diagnostic) end
     if delivery.refresh == true then M.read_section(state, "overview") end
     if state.mode == "batched" and (delivery.diff_view or captured.action == "expand" or captured.action == "activate"
@@ -958,13 +969,14 @@ function M.resolve_lifecycle(state, operation_id, resolution, callback)
 end
 
 function M.begin_batched(state, callback)
-  if not state.active or not state.document or state.batched_running then return false end
+  if not state.active or not state.document or state.batched_running or state.overview_requested then return false end
   state.batched_running = true
   request(state, "github.review.document.batch.begin", { document = state.document }, function(delivery, failure)
     state.batched_running = false
     if failure or type(delivery) ~= "table" then
       failed(state, failure or "Missing native batched-review delivery")
       if callback then callback(nil, failure or state.failure) end
+      if state.overview_requested then M.refresh(state) end
       return
     end
     state.mode, state.viewed_file = delivery.mode, delivery.viewed_file or {}
@@ -984,6 +996,7 @@ local function submit_viewed(state, params, viewed, callback)
     if failure or type(delivery) ~= "table" then
       failed(state, failure or "Missing native viewed-state delivery")
       if callback then callback(nil, failure or state.failure) end
+      if state.overview_requested then M.refresh(state) end
       return
     end
     state.mode, state.viewed_file = delivery.mode, delivery.viewed_file or {}
@@ -1119,13 +1132,17 @@ local function pick_mutation_recovery(state, comment)
   end
 end
 
-function M.focus_comment(state, comment)
+function M.focus_comment(state, comment, edit)
   if type(comment) ~= "table" or type(comment.comment) ~= "number" or type(comment.region) ~= "string" then return false end
   state.comment_by_region = state.comment_by_region or {}
   state.comment_by_region[comment.region] = vim.deepcopy(comment)
   state.comment_focus = vim.deepcopy(comment)
   vim.schedule(function()
-    if not state.active or not state.replica or state.comment_focus.region ~= comment.region then return end
+    if not state.active or not state.replica or (state.comment_focus or {}).region ~= comment.region then return end
+    if edit and require("forge.draft_comments").focus(state.replica.buffer, comment.region) then
+      M.sync_editing(state)
+      return
+    end
     local native = state.replica.editable and state.replica.editable.native
     local anchor = native and native.anchor and native.anchor[comment.region]
     if not anchor or not vim.api.nvim_win_is_valid(state.window) then return end
@@ -1271,7 +1288,7 @@ function M.comment(state, command, callback, composer)
       state.comment_by_region[delivery.snapshot.region] = vim.deepcopy(delivery.snapshot)
       if pending.command.operation == "draft_conversation" or pending.command.operation == "draft_inline"
         or pending.command.operation == "draft_reply" then
-        M.focus_comment(state, delivery.snapshot)
+        M.focus_comment(state, delivery.snapshot, true)
       end
     end
     notify_operation(state, pending.callback, delivery, failure)
@@ -1373,7 +1390,7 @@ function M.rebind(state, callback)
         if load_failure then reject(load_failure) return end
         local function materialize()
         request(candidate, "github.review.document.render", { document = candidate.document,
-          width = require("forge.width").capture(state.window) }, function(delivery, presentation_failure)
+          width = require("forge.width").capture(state.window), overview = state.mode == "overview" or nil }, function(delivery, presentation_failure)
           if not state.active or not vim.api.nvim_buf_is_valid(state.replica.buffer) then
             reject("Review buffer was collected during recovery") return
           end
@@ -1560,6 +1577,7 @@ function M.open(options)
   end
   local cached = cache_key and retained[cache_key]
   if cached and cached.active and cached.replica.status ~= "Closed" and vim.api.nvim_buf_is_loaded(cached.replica.buffer) then
+    if options.overview then cached.overview_requested = true end
     cached.window = window
     if origin ~= cached.replica.buffer then cached.origin = origin end
     cached.load_started, cached.load_id = started, tostring(started)
@@ -1568,7 +1586,10 @@ function M.open(options)
     if options.on_error then cached.notice = options.on_error end
     vim.api.nvim_win_set_buf(window, cached.replica.buffer)
     if cached.host_lost or cached.generation ~= require("forge.client").host_get_generation() then
-      M.rebind(cached, options.on_open)
+      M.rebind(cached, function(reopened)
+        if reopened.overview_requested then M.refresh(reopened) end
+        if options.on_open then options.on_open(reopened) end
+      end)
       return cached
     end
     local previous_view = cached.view or cached.closed_view
@@ -1578,6 +1599,7 @@ function M.open(options)
     cached.closed_view, cached.view_ready = nil, false
     M.attach_fold_window(cached, window)
     M.resize(cached)
+    if cached.overview_requested then M.refresh(cached) end
     log.write("pr.cache.hit", { load_id = cached.load_id, document = cached.document,
       elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
     log.watch_redraw(cached.replica.buffer, cached.document, started, "pr.redraw",
@@ -1592,6 +1614,7 @@ function M.open(options)
   local state = {
     active = true, directory = assert(options.directory), window = window,
     mode = "overview", number = options.number or (options.target and options.target.number),
+    overview_requested = options.overview,
     origin = origin, cache_key = cache_key, load_started = started, load_id = tostring(started),
     repository = repository,
     target = options.target and vim.deepcopy(options.target),

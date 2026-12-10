@@ -98,7 +98,8 @@ function M.open_pr(pr, opts)
     return nil
   end
   local cwd = opts.cwd or (session.status and session.status.cwd) or vim.fn.getcwd()
-  return review_document().open({ directory = cwd, repository = repository, number = tonumber(pr.number), initial = pr.snapshot, window = opts.window, started_at = opts.started_at })
+  return review_document().open({ directory = cwd, repository = repository, number = tonumber(pr.number), initial = pr.snapshot, window = opts.window,
+    started_at = opts.started_at, overview = true })
 end
 
 --- Fetches pull request metadata by number and opens the PR overview buffer.

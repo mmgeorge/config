@@ -5,8 +5,10 @@ local source_mapping = require("forge.draft_source")
 local walkthrough = require("forge.review_walkthrough")
 local discussions = require("forge.shared.inline_thread")
 local discussion_cards = require("forge.shared.discussion_cards")
+local source_highlights = require("forge.shared.comment_highlights")
 local diff_selection = require("forge.shared.diff_selection")
 local namespace = vim.api.nvim_create_namespace("ForgeReviewDraftField")
+local source_namespace = vim.api.nvim_create_namespace("ForgeReviewSourceHighlights")
 
 local function anchor_key(anchor)
   if type(anchor) ~= "table" then return nil end
@@ -33,6 +35,7 @@ end
 ---@class ForgeReviewCommentOwner
 ---@field replica table
 ---@field window integer
+---@field notice fun(message: string)
 ---@field comment_by_region table<string, ForgeReviewLocalComment>
 ---@field inline_anchor table<string, ForgeReviewCommentAnchor>
 ---@field local_comment_view? ForgeDraftCommentState
@@ -41,6 +44,8 @@ end
 ---@field walkthrough? ForgeReviewWalkthrough Authored steps whose cards follow their diff rows.
 ---@field discussion_cards? ForgeDiscussionCards
 ---@field discussion_projection? fun()
+---@field overview_requested? boolean
+---@field parked_review_summary? { revision: integer, text: string[] }
 
 ---@class ForgeReviewCommentPresentation
 ---@field snapshot table
@@ -119,6 +124,7 @@ function M.attach(state, delivery, recovery)
       local region = node.id:match("^region:(.+)$") or node.id:match("^label:(.+)$")
       if not excluded[region] then
         local _, canonical = fragment.sequence:position(node.id)
+        local metadata = { decoration = node.entry.metadata.decoration, conceal = node.entry.metadata.conceal }
         for offset, text in ipairs(node.entry.text) do
           local target
           for _, candidate in ipairs(node.entry.metadata.target or {}) do
@@ -131,7 +137,7 @@ function M.attach(state, delivery, recovery)
           end
           rows[#rows + 1] = { id = node.id .. ":" .. offset, text = text,
             source_line = canonical + offset, canonical_row = canonical + offset - 1,
-            block = node.id, position = { row = offset - 1, column = 0 }, target = target }
+            block = node.id, position = { row = offset - 1, column = 0 }, target = target, metadata = metadata }
         end
       end
     end
@@ -248,7 +254,7 @@ function M.attach(state, delivery, recovery)
       for index, text in ipairs(vim.api.nvim_buf_get_lines(replica.buffer, 0, -1, false)) do
         if not excluded[index - 1] then
           local source_row = assert(original[index - 1] or previous, "review source identity is missing")
-          local row = vim.deepcopy(source_row)
+          local row = vim.tbl_extend("force", {}, source_row)
           row.text = source_row.display_text and source_row.text or text
           replacement[#replacement + 1] = row
           previous = row
@@ -345,6 +351,7 @@ function M.attach(state, delivery, recovery)
       end
     end
     editable.reanchor(replica.editable, anchor)
+    source_highlights.source(replica.buffer, source_namespace, source, projection)
     replica.editable.suspended = false
     for _, field in pairs(replica.editable.region) do
       if field.pending then replica.editable.suspended = true end
@@ -357,7 +364,7 @@ function M.attach(state, delivery, recovery)
   for _, row in ipairs(source) do lines[#lines + 1] = row.text end
   local_state = comments.attach(replica.buffer, state.window, lines, annotation, {
     baseline = baseline,
-    heading = "GitHub comment", source_provider = function() return source end, markdown = true,
+    heading = "GitHub comment", source_provider = function() return source end, popup_input = true, markdown = true,
     thread_fold_changed = ai_cards.fold_changed,
     source_label = function(annotation)
       if annotation.walkthrough_label then return annotation.walkthrough_label end
@@ -400,6 +407,7 @@ function M.attach(state, delivery, recovery)
   end
   state.discussion_projection()
   replica.local_projection = true
+  replica.projection_owns_row_marks = true
   source_mapping.attach(replica, local_state, source)
   state.update_comment_source = function(fragment, anchors, incoming)
     snapshot_update = incoming ~= nil
@@ -575,13 +583,17 @@ function M.apply_snapshot(state, delivery)
     local before = replica.projection.source
     local next_source = buffer.fragment(delivery.snapshot, true, before)
     local prepared = { block = next_source.block, position = {}, changed = {}, retired = {} }
+    local parked = state.parked_review_summary
     for id in pairs(before.block) do
       if not next_source.block[id] then prepared.retired[id] = true end
     end
     for region, owner in pairs(before.region_owner) do
       local field = replica.editable.region[region]
       if field and field.pending and next_source.region_owner[region] ~= owner then
-        return { kind = "Deferred" }
+        if region ~= "review_summary" or not state.overview_requested or next_source.region_owner[region] then
+          return { kind = "Deferred" }
+        end
+        parked = { revision = field.revision, text = vim.deepcopy(field.pending.text) }
       end
     end
     for id in pairs(next_source.block) do
@@ -590,6 +602,22 @@ function M.apply_snapshot(state, delivery)
     end
     state.comparison = delivery.comparison
     local applied = publish_source(state, next_source, prepared, delivery.inline_anchor or {}, delivery.comment or {})
+    state.parked_review_summary = parked
+    local anchor = replica.editable.native.anchor.review_summary
+    if parked and anchor then
+      if replica.editable.region.review_summary.revision == parked.revision then
+        local buf = replica.buffer
+        local modifiable = vim.bo[buf].modifiable
+        vim.bo[buf].modifiable = true
+        local restored, failure = pcall(vim.api.nvim_buf_set_text, buf, anchor.start.row, anchor.start.column,
+          anchor.finish.row, anchor.finish.column, parked.text)
+        vim.bo[buf].modifiable = modifiable
+        if not restored then error(failure) end
+        state.parked_review_summary = nil
+      elseif not before.region_owner.review_summary then
+        state.notice("The review summary changed while hidden. The unsaved text is retained in this buffer.")
+      end
+    end
     if state.discussion_projection then state.discussion_projection() end
     return applied
   end)
@@ -631,12 +659,14 @@ function M.detach(state)
   end
   editable.applying(state.replica.editable, true)
   comments.detach(state.replica.buffer, false)
+  vim.api.nvim_buf_clear_namespace(state.replica.buffer, source_namespace, 0, -1)
   editable.applying(state.replica.editable, false)
   for _, name in ipairs({ "locate", "physical_row", "prepare_source", "decoration_location", "fold_location", "project_source" }) do
     state.replica[name] = nil
   end
   state.local_comment_view, state.update_comment_source = nil, nil
   state.replica.local_projection = nil
+  state.replica.projection_owns_row_marks = nil
 end
 
 ---Open a local discussion on the diff or generated walkthrough under the cursor.
@@ -811,7 +841,7 @@ function M.add(state, parent)
   local comment = { region = region, local_draft = true, anchor = anchor and vim.deepcopy(anchor) or nil,
     reply_to = parent and parent.comment or nil, viewer_did_author = true }
   state.comment_by_region[region], state.comment_focus = comment, comment
-  comments.add(state.replica.buffer, { id = region, source_line = line, end_source_line = line, body = "" })
+  comments.add(state.replica.buffer, { id = region, source_line = line, end_source_line = line, body = "" }, true)
   return true
 end
 

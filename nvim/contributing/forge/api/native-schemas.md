@@ -210,6 +210,8 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 struct ReviewRenderParams {
     document: DocumentId,
     width: forge_buffer::width::WidthProfile,
+    #[serde(default)]
+    overview: bool,
 }
 ```
 

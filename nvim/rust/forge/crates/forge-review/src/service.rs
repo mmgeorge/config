@@ -151,10 +151,15 @@ struct ServiceState {
     failed_jobs: usize,
 }
 
+#[derive(Default)]
+struct DocumentPublication {
+    batched_start_pending: bool,
+}
+
 struct DocumentOwner {
     workspace: Option<std::path::PathBuf>,
     document: Mutex<ReviewDocument>,
-    publication: tokio::sync::Mutex<()>,
+    publication: tokio::sync::Mutex<DocumentPublication>,
     section_projection: tokio::sync::Mutex<()>,
     merge_base: tokio::sync::Mutex<Option<file::LocalMergeBase>>,
     remote: Arc<dyn ReviewRemote>,
@@ -220,24 +225,44 @@ pub enum ReviewSelection {
 }
 
 impl ReviewService {
+    /// Show PR Overview while retaining any review draft on its document.
+    pub async fn show_overview(&self, id: &DocumentId) -> Result<()> {
+        let owner = self.owner(id)?;
+        let _publication = owner.publication.lock().await;
+        owner
+            .document
+            .lock()
+            .expect("review document poisoned")
+            .mode = ReviewMode::Overview;
+        Ok(())
+    }
+
+    /// Enter batched mode or get the current review when it is already open.
     pub async fn begin_batched(&self, id: &DocumentId) -> Result<ReviewBatchedDelivery> {
         let owner = self.owner(id)?;
+        let mut publication = owner.publication.lock().await;
         let (delivery, resource, draft) = {
             let mut document = owner.document.lock().expect("review document poisoned");
-            document.begin_batched()?;
-            let resource = forge_github::recovery::RecoveryResource {
-                repository: document.target.repository.clone(),
-                kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
-                number: document.target.number,
-            };
+            if document.mode == ReviewMode::Overview && document.begin_batched()? {
+                publication.batched_start_pending = true;
+            }
             let delivery = ReviewBatchedDelivery {
                 snapshot: document.snapshot()?,
                 mode: document.mode,
                 viewed_file: document.viewed_file.complete().cloned().collect(),
             };
+            if !publication.batched_start_pending {
+                return Ok(delivery);
+            }
+            let resource = forge_github::recovery::RecoveryResource {
+                repository: document.target.repository.clone(),
+                kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
+                number: document.target.number,
+            };
             (delivery, resource, document.draft_payload()?)
         };
         self.github.review_draft_write(resource, draft).await?;
+        publication.batched_start_pending = false;
         Ok(delivery)
     }
 
@@ -248,6 +273,7 @@ impl ReviewService {
         viewed: bool,
     ) -> Result<ReviewBatchedDelivery> {
         let owner = self.owner(id)?;
+        let _publication = owner.publication.lock().await;
         let (delivery, resource, draft) = {
             let mut document = owner.document.lock().expect("review document poisoned");
             document.set_viewed(&selection, viewed)?;
@@ -741,7 +767,7 @@ impl ReviewService {
                 let owner = Arc::new(DocumentOwner {
                     workspace,
                     document: Mutex::new(document),
-                    publication: tokio::sync::Mutex::new(()),
+                    publication: tokio::sync::Mutex::default(),
                     section_projection: tokio::sync::Mutex::new(()),
                     merge_base: tokio::sync::Mutex::new(None),
                     remote,

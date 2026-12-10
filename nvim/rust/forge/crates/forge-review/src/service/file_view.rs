@@ -115,7 +115,10 @@ impl ReviewService {
                             previous.identity == file.identity,
                             "review source changed during control preparation"
                         );
-                        if !document.viewed_file.partial(&file.summary.path)
+                        let split = document
+                            .projected_viewed_progress()
+                            .is_some_and(|progress| progress.partial(&file.summary.path));
+                        if !split
                             && let Some(projection) = projection.as_mut()
                             && let Some(changed) = file_patch(
                                 projection,

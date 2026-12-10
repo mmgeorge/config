@@ -190,11 +190,10 @@ impl ReviewService {
                 owner_width,
                 document.target.repository.repository_name(),
                 document.mode,
-                if document.viewed_comparison.as_ref() == document.comparison() {
-                    document.viewed_file.clone()
-                } else {
-                    Default::default()
-                },
+                document
+                    .projected_viewed_progress()
+                    .cloned()
+                    .unwrap_or_default(),
             )
         };
         for kind in [

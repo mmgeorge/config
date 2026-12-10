@@ -5,6 +5,75 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["reopening a PR shows Overview and preserves the review summary"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local repository_cache = require("github.repo_cache")
+  stub(repository_cache, "enable_user_completion", function() end)
+  stub(repository_cache, "ensure_metadata", function() end)
+  stub(require("github.issue_index"), "ensure_repo", function() end)
+  stub(require("forge.text"), "attach", function() end)
+  local document = "review-mode-fixture"
+  local summary = "Saved finding"
+  local batched, revision = true, 0
+  local metadata = { target = {}, decoration = {}, gutter = {}, fold = {}, editable_region = {} }
+  mock_client.respond({
+    ["github.actor.get"] = { login = "fixture" },
+    ["github.review.document.open"] = { document = document, field = {} },
+    ["github.review.document.header.load"] = {},
+    ["github.review.document.load"] = {},
+    ["github.review.document.view.set"] = vim.NIL,
+    ["github.review.document.close"] = {},
+    ["github.review.document.batch.begin"] = function(_, reply)
+      batched = true
+      reply({ mode = "batched", viewed_file = { "file.lua" } })
+    end,
+    ["github.review.document.render"] = function(spec, reply)
+      if spec.params.overview then batched = false end
+      revision = revision + 1
+      local blocks = { { id = "title", text = { "Pull request" }, metadata = metadata } }
+      local fields = {}
+      if batched then
+        local summary_metadata = vim.deepcopy(metadata)
+        summary_metadata.editable_region = { { id = "review_summary", revision = 1, sequence = 1,
+          range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #summary } } } }
+        blocks[#blocks + 1] = { id = "summary", text = { summary }, metadata = summary_metadata }
+        fields[1] = { region = "review_summary", baseline = summary }
+      end
+      reply({ snapshot = { document = document, revision = revision, block = blocks },
+        field = fields, comment = {}, inline_anchor = {} })
+    end,
+  })
+  local commands = require("forge.views.commands")
+  local review = require("forge.review_document")
+  local pr = { number = 9, repo = "owner/project" }
+  local state = commands.open_pr(pr)
+  local function ready()
+    return state.shown and state.view_ready and state.initial_sections_complete
+      and not state.revalidating and not state.refresh_pending and not state.rendering
+  end
+  wait_until(ready, "PR Overview did not open")
+  local buf = state.replica.buffer
+  MiniTest.expect.equality(buffer.lines(buf), { "Pull request" })
+  keymap.feed("or")
+  wait_until(function() return state.mode == "batched" and ready() end, "PR Review did not open")
+  local anchor = assert(state.replica.editable.native.anchor.review_summary)
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_text(buf, anchor.start.row, anchor.start.column, anchor.finish.row, anchor.finish.column,
+    { "Unsaved finding", "Follow-up" })
+  review.close(state)
+  MiniTest.expect.equality(commands.open_pr(pr) == state, true)
+  wait_until(function() return ready() and not state.overview_requested end, "PR did not return to Overview")
+  MiniTest.expect.equality(state.mode, "overview")
+  MiniTest.expect.equality(buffer.lines(buf), { "Pull request" })
+  keymap.feed("or")
+  wait_until(function() return state.mode == "batched" and ready() end, "PR Review did not resume")
+  local draft = require("forge.editable").capture_draft(state.replica.editable, { review_summary = true })
+  MiniTest.expect.equality(draft[1] and draft[1].text, "Unsaved finding\nFollow-up")
+  MiniTest.expect.equality(state.viewed_file, { "file.lua" })
+end
+
 T["reference_titles_follow_the_cursor"] = function()
   local child = MiniTest.new_child_neovim()
   child.start()
@@ -51,6 +120,8 @@ T["reference_titles_follow_the_cursor"] = function()
 end
 
 T["review_comments"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.markdown_preview"), "request", function() end)
   local forge_buffer = require("forge.buffer")
   local comments = require("forge.review_comments")
   local review = require("forge.review_document")
@@ -97,10 +168,18 @@ T["review_comments"] = function()
   assert(buffer.line(replica.buffer, 1) == "Unsaved title",
     "comment transitions must preserve other unsaved fields")
   local range = state.local_comment_view.range_list[1]
+  local card = buffer.lines(replica.buffer)
   vim.api.nvim_win_set_cursor(window, { range.first_row + 2, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
   review.sync_comment_focus(state)
-  assert(#request == 0 and state.comment_focus.region == region, "re-entry must focus the same local draft")
+  local eq = MiniTest.expect.equality
+  eq(buffer.lines(replica.buffer), card)
+  eq(state.local_comment_view.range_list[1].compact, true)
+  eq(replica.editable.native.anchor[region], nil)
+  eq(state.comment_focus.region, region)
+  eq(review.activate(state, "open"), true)
+  eq(state.local_comment_view.range_list[1].compact, false)
+  eq(#request, 0)
   assert(review.save_comment(state, "save"))
   assert(#request == 1 and request[1].method == "github.review.document.comment")
   assert(request[1].params.command.operation == "save_draft")

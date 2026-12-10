@@ -134,7 +134,7 @@ impl ReviewDocument {
             serde_json::json!({"repo":self.target.repository.repository_name(), "number":self.target.number,
                 "pr_fields":self.snapshot()?, "pr_pending":self.pending_draft(), "pr_operation":self.pending_operation,
                 "native_comments":comments, "batched": self.batched_draft()?,
-                (REVIEW_PROGRESS_KEY): (self.mode == ReviewMode::Batched).then(|| serde_json::json!({
+                (REVIEW_PROGRESS_KEY): self.has_batched_draft().then(|| serde_json::json!({
                     "progress": self.viewed_file,
                     "comparison": self.viewed_comparison,
                 })),
@@ -386,7 +386,7 @@ impl ReviewDocument {
 
     fn batched_draft(&self) -> Result<Option<serde_json::Value>> {
         // The v106 summary reader requires an array here. Hunk progress belongs to its own key.
-        (self.mode == ReviewMode::Batched)
+        self.has_batched_draft()
             .then(|| {
                 Ok(serde_json::json!({
                     "mode": ReviewMode::Batched,
@@ -395,6 +395,17 @@ impl ReviewDocument {
                 }))
             })
             .transpose()
+    }
+
+    fn has_batched_draft(&self) -> bool {
+        self.edits.contains(&RegionId("review_summary".into()))
+    }
+
+    pub(crate) fn projected_viewed_progress(
+        &self,
+    ) -> Option<&forge_diff::presentation::file_review::ReviewProgress> {
+        (self.mode == ReviewMode::Batched && self.viewed_comparison.as_ref() == self.comparison())
+            .then_some(&self.viewed_file)
     }
 
     fn summary_field(&self) -> Result<ReviewField> {
@@ -410,11 +421,16 @@ impl ReviewDocument {
         })
     }
 
-    pub(crate) fn begin_batched(&mut self) -> Result<()> {
+    /// Show the review and report whether it needs an initial draft publication.
+    pub(crate) fn begin_batched(&mut self) -> Result<bool> {
         ensure!(
             self.mode == ReviewMode::Overview,
             "review document is already batched"
         );
+        if self.has_batched_draft() {
+            self.mode = ReviewMode::Batched;
+            return Ok(false);
+        }
         ensure!(
             self.pending.is_empty() && self.pending_comment.is_none(),
             "review outcome requires reconciliation"
@@ -426,7 +442,7 @@ impl ReviewDocument {
         )?;
         self.comments.set_mode(ReviewMode::Batched)?;
         self.mode = ReviewMode::Batched;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn begin_batched_submission(

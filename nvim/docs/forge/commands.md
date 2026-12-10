@@ -291,7 +291,15 @@ deleted from the worktree `Deleted`.
 
 ## Pull request editing
 
+Press `ogp` in ForgeStatus to open PR Overview. Press `or` from any row in Overview,
+including editable fields, to switch the same buffer to Review and resume any existing draft.
+
 Press `A` in the editable PR description to open a line below and start typing.
+
+Inline threads keep their boxed width as the cursor moves over them, as in
+ForgeStatus. Press `Tab` to expand or collapse a thread. Press `Enter` on an
+editable GitHub comment to open its inline editor. In a started review, press
+`C` on a pending comment to reopen its composer.
 
 In the PR overview and review buffers, press Backspace in Insert mode
 immediately after a completed `#` issue number or `@` mention to delete it in

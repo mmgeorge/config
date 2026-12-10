@@ -489,9 +489,7 @@ impl ReviewDocument {
                 if record.remote.is_none() && action == CommentSaveAction::Delete {
                     return Ok(PreparedComment::DeleteLocal(comment));
                 }
-                if self.mode == super::ReviewMode::Batched
-                    && record.remote.is_none() && record.anchor.is_some()
-                {
+                if self.has_batched_draft() && record.remote.is_none() && record.anchor.is_some() {
                     return Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?));
                 }
                 let target = self.comment_target.get(&comment).cloned();

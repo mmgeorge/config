@@ -344,6 +344,9 @@ end
 T["document"] = function()
   local adapter = require("forge.review_document")
   local editable = require("forge.editable")
+  local fallback_review = 0
+  vim.keymap.set("n", "or", function() fallback_review = fallback_review + 1 end)
+  MiniTest.finally(function() pcall(vim.keymap.del, "n", "or") end)
   local pending, closed, save_count = {}, {}, 0
   local revision, current = 0, "initial"
   local restored_sequence = 100
@@ -460,7 +463,7 @@ T["document"] = function()
   assert(vim.wo.wrap and vim.wo.linebreak and not vim.wo.breakindent and vim.wo.statuscolumn == "",
     "PR header did not retain native wrapping without a margin")
   assert(vim.fn.maparg("S", "n", false, true).buffer ~= 1, "overview exposed batched viewed action")
-  assert(vim.fn.maparg("or", "n", false, true).buffer ~= 1, "review shortcut delays native o in editable text")
+  eq(vim.fn.maparg("or", "n", false, true).buffer, 1)
   assert(not state.replica.physical and not state.replica.generated)
   for _, mode in ipairs({ "n", "x" }) do
     local browse = keymap.get("b", { mode = mode })
@@ -540,12 +543,12 @@ T["document"] = function()
   assert(vim.fn.maparg("l", "n", false, true).buffer ~= 1, "l must retain cursor movement, not open a lifecycle picker")
   assert(state.replica.fold.record["fixture:body"].fold.closed,
     "native review did not retain the stable default fold metadata")
-  local batched = false
-  assert(adapter.begin_batched(state, function(delivery, failure)
-    assert(not failure and delivery.mode == "batched")
-    batched = true
-  end))
-  wait_until(function() return batched end, "batched review mode did not settle")
+  vim.api.nvim_win_set_cursor(state.window, { 1, 0 })
+  adapter.sync_editing(state)
+  eq(adapter.editable_region(state), "body")
+  keymap.feed("or")
+  wait_until(function() return state.mode == "batched" and not state.batched_running end, "or did not start review from editable text")
+  eq(fallback_review, 0)
   assert(vim.fn.maparg("S", "n", false, true).buffer ~= 1, "viewed action overrides native editing")
   assert(vim.fn.maparg("or", "n", false, true).buffer ~= 1, "batched review retained overview start action")
   local viewed = false
@@ -911,7 +914,7 @@ T["editing"] = function()
   keys("A @bob<CR><Esc>")
   assert(vim.api.nvim_get_current_line() == "@alice @bob", "reviewer editing failed")
   cursor(5)
-  for _, key in ipairs({ "C", "J", "R", "<CR>", "or" }) do
+  for _, key in ipairs({ "C", "J", "R", "<CR>" }) do
     assert(vim.fn.maparg(key, "n", false, true).buffer ~= 1, "native editing was overridden: " .. key)
   end
   keys("ASecond line<Esc>")
@@ -1119,6 +1122,8 @@ T["editing"] = function()
 end
 
 T["file expansion preserves the newest multiline draft"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.markdown_preview"), "request", function() end)
   local adapter = require("forge.review_document")
   local editable = require("forge.editable")
   local document = "draft-review"
@@ -1540,6 +1545,8 @@ end
 ---@param routes table<string, fun(params: table, reply: fun(result: any, failure: string?))>
 ---@param walkthrough? ForgeReviewWalkthrough
 local function open_walkthrough_review(routes, walkthrough)
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.markdown_preview"), "request", function() end)
   local adapter = require("forge.review_document")
   local document = "walkthrough-review"
   local function block(id, text, rows)
@@ -1588,6 +1595,18 @@ local function open_walkthrough_review(routes, walkthrough)
     for row, line in ipairs(buffer.lines(state.replica.buffer)) do
       if line:find(text, 1, true) then return row end
     end
+  end
+  function fixture.card_heading(row)
+    local position = { row - 1, 0 }
+    local marks = vim.api.nvim_buf_get_extmarks(state.replica.buffer, state.local_comment_view.namespace,
+      position, position, { details = true })
+    for _, mark in ipairs(marks) do
+      local details = mark[4]
+      if details.virt_lines_above then
+        return table.concat(vim.tbl_map(function(chunk) return chunk[1] end, details.virt_lines[1]))
+      end
+    end
+    return ""
   end
   function fixture.winbar()
     return vim.wo[state.window].winbar
@@ -1716,10 +1735,10 @@ T["walkthrough keys reveal each step and move to its card"] = function()
 
   press("z", 0).reply(fixture.reveal(2, fixture.signature))
   settle(1)
-  local signature, card = fixture.row("fn run() {"), fixture.row("1/2 Start the run")
+  local signature, card = fixture.row("fn run() {"), fixture.row("Runs once.")
   eq(card, signature + 1)
-  assert(buffer.lines(state.replica.buffer)[card]:find("Worker::run", 1, true), "card did not name its symbol")
-  assert(fixture.row("Runs once.") > card)
+  assert(fixture.card_heading(card):find("1/2 Start the run", 1, true), "card did not show its title")
+  assert(fixture.card_heading(card):find("Worker::run", 1, true), "card did not name its symbol")
   eq(vim.api.nvim_win_get_cursor(state.window)[1], card)
   assert(fixture.winbar():find("Walkthrough 1/2", 1, true), fixture.winbar())
   assert(not vim.bo[state.replica.buffer].modified, "a walkthrough card marked the review as modified")
@@ -1727,9 +1746,10 @@ T["walkthrough keys reveal each step and move to its card"] = function()
 
   press("]w", 1).reply(fixture.reveal(4, fixture.first_row))
   settle(2)
-  card = fixture.row("2/2 Walkthrough")
+  card = fixture.row("Raises the limit.")
   eq(card, fixture.row("export const limit = 4") + 1)
-  assert(buffer.lines(state.replica.buffer)[card]:find("config.ts", 1, true), "card did not name its file")
+  assert(fixture.card_heading(card):find("2/2 Walkthrough", 1, true), "card did not show its title")
+  assert(fixture.card_heading(card):find("config.ts", 1, true), "card did not name its file")
   eq(vim.api.nvim_win_get_cursor(state.window)[1], card)
   assert(fixture.row("Runs once."), "revealing a later step dropped an earlier card")
 
@@ -1740,7 +1760,7 @@ T["walkthrough keys reveal each step and move to its card"] = function()
   state.walkthrough_step = nil
   press("y", 0).reply({ patch = {}, diagnostic = {}, walkthrough = walkthrough })
   settle(1)
-  eq(vim.api.nvim_win_get_cursor(state.window)[1], fixture.row("1/2 Start the run"))
+  eq(vim.api.nvim_win_get_cursor(state.window)[1], fixture.row("Runs once."))
   press("[w", 0).reply(nil, "The walkthrough describes an earlier head commit. Generate it again.")
   wait_until(function() return #fixture.errors == 1 end, "a failed reveal was not reported")
   assert(not state.action_running)
@@ -1848,7 +1868,9 @@ T["walkthrough generation asks the active session and returns rejected answers t
   answer("[accepted]", delivery)
   wait_until(function() return state.walkthrough ~= nil end, "the accepted walkthrough was not adopted")
   eq({ state.walkthrough, state.walkthrough_run, state.walkthrough_step }, { walkthrough, nil, nil })
-  eq(fixture.row("1/1 Start the run"), fixture.row("fn run() {") + 1)
+  local card = fixture.row("Runs once.")
+  eq(card, fixture.row("fn run() {") + 1)
+  assert(fixture.card_heading(card):find("1/1 Start the run", 1, true), "the generated card did not show its title")
   assert(fixture.winbar():find("Walkthrough 0/1", 1, true), fixture.winbar())
   assert(not vim.bo[state.replica.buffer].modified, "a generated walkthrough marked the review as modified")
   eq({ prompted, #fixture.errors, stopped }, { 3, 2, 3 })

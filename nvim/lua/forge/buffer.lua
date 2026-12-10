@@ -532,7 +532,7 @@ local function install_metadata(session, prepared, replace_all)
   end
 end
 
----Reanchors source layout after a local projection changes physical rows.
+---Reanchor source layout and release row marks owned by the local projection.
 ---@param session table
 ---@param locate fun(row: integer): integer? Returns nil for hidden source rows.
 function M.refresh_source_layout(session, locate)
@@ -546,7 +546,13 @@ function M.refresh_source_layout(session, locate)
     end
     local retained = {}
     for _, handle in ipairs(session.marks[node.id] or {}) do
-      if not previous[handle] then retained[#retained + 1] = handle end
+      if not previous[handle] then
+        if session.projection_owns_row_marks then
+          vim.api.nvim_buf_del_extmark(session.buffer, session.namespace, handle)
+        else
+          retained[#retained + 1] = handle
+        end
+      end
     end
     local _, start = session.sequence:position(node.id)
     local marks = require("forge.content_layout").install(session.buffer, session.namespace, start, node.entry, locate, session.materialized_prefix)

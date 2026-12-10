@@ -356,10 +356,27 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
     let boundary = position("section:Files:Viewed:heading");
     assert!(position(&changed[0].0) > boundary && position(&changed[1].0) < boundary);
     assert_eq!(moved.inline_anchor, frame.inline_anchor);
+    service.show_overview(&document).await.unwrap();
+    let overview = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(overview.inline_anchor, frame.inline_anchor);
+    assert!(
+        changed
+            .iter()
+            .all(|id| overview.snapshot.block.iter().any(|row| &row.id == id))
+    );
+    service.begin_batched(&document).await.unwrap();
+    let resumed = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(resumed.snapshot.block, moved.snapshot.block);
     service
         .set_viewed(
             &document,
-            select(moved.snapshot.revision, changed[0].clone(), true),
+            select(resumed.snapshot.revision, changed[0].clone(), true),
             false,
         )
         .await
@@ -2067,17 +2084,38 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
         "batched_operation": null, "batched_capture": null
     });
     store
-        .review_draft_write(resource.clone(), draft)
+        .review_draft_write(resource.clone(), draft.clone())
         .await
         .unwrap();
     let service = ReviewService::new(github(&remote));
     let restored = service.open_pr(remote.clone(), target()).await.unwrap();
     assert_eq!(restored.summary.unwrap().text, "Keep this finding");
+    let resumed = service.begin_batched(&restored.document).await.unwrap();
+    assert_eq!(resumed.mode, forge_review::review::ReviewMode::Batched);
+    assert_eq!(resumed.snapshot.summary.unwrap().text, "Keep this finding");
+    assert_eq!(
+        store.review_draft(resource.clone()).await.unwrap(),
+        Some(draft)
+    );
+    service.show_overview(&restored.document).await.unwrap();
+    assert!(
+        service
+            .snapshot(&restored.document)
+            .unwrap()
+            .summary
+            .is_none()
+    );
     change(&service, &restored.document, "title", "Edited title").await;
-    service.close_document(&restored.document).unwrap();
     let saved = store.review_draft(resource.clone()).await.unwrap().unwrap();
     assert_eq!(saved["review_progress_v2"]["progress"]["whole"], json!([]));
     assert_eq!(saved["batched"]["summary"]["text"], "Keep this finding");
+    let resumed = service.begin_batched(&restored.document).await.unwrap();
+    assert_eq!(resumed.snapshot.summary.unwrap().text, "Keep this finding");
+    assert_eq!(
+        store.review_draft(resource.clone()).await.unwrap(),
+        Some(saved)
+    );
+    service.close_document(&restored.document).unwrap();
     let progress = json!({
         "progress": {"whole": [], "exceptions": {"src/lib.rs": [{"after": 1}]}},
         "comparison": {"base_commit": "a".repeat(40), "head_commit": "b".repeat(40)}
@@ -2233,12 +2271,24 @@ async fn batched_review_saves_replies_locally_and_submits_the_restored_draft() {
         jobs: 8,
     })));
     let document = service.open_pr(remote.clone(), target()).await.unwrap().document;
-    let restored = service.comment(&document, vec![], vec![],
-        ReviewCommentCommand::Snapshot { comment: saved.comment },
-    ).await.unwrap().snapshot;
+    service.show_overview(&document).await.unwrap();
+    let restored = service
+        .comment(
+            &document,
+            vec![],
+            vec![],
+            ReviewCommentCommand::Save {
+                comment: saved.comment,
+                action: CommentSaveAction::Save,
+            },
+        )
+        .await
+        .unwrap()
+        .snapshot;
     assert_eq!(restored.text, saved.text);
     assert_eq!(restored.reply_to, Some(parent.comment));
     assert!(restored.local_draft);
+    service.begin_batched(&document).await.unwrap();
     remote.section_page.lock().unwrap().push_back(ReviewPage {
         records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title",
             "state":"open", "html_url": "https://github.com/owner/repo/pull/7",

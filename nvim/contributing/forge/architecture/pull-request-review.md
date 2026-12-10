@@ -28,11 +28,18 @@ Opening a PR keeps the current buffer until the title, metadata, and description
 
 Diff workers prepare owned blocks and transfer them into the canonical document. Each retained file records its published block count and keeps prepared rows when its heading is unavailable. A full reflow captures those rows or reads the published range from the document. This preserves expanded files and their action targets across section or width changes.
 
+After thread placement, both PR modes use the same source-row painter as Status and Plan Review. Diff backgrounds and conceal marks follow visible source rows through reflow.
+
 Commentable PR files use the line matcher. GitHub interprets inline targets against its patch for the reviewed revision. A declaration comparison could display a moved line as a removal and offer a left-side target where the remote patch treats that line as context. Changing the PR matcher would require validating the side and line of each target against that revision's remote patch.
 
 Rust validates reviewer names before any field write, so a bad reviewer request cannot cause a partial save. GitHub has no reviewer-operation identity, so recovery closes the unknown operation after observing the current reviewer set.
 
 ## Comments
+
+The PR adapter uses the same boxed thread presentation as Status and Plan Review.
+Cursor movement selects the comment for commands while keeping the card at its
+rendered width. An explicit edit opens authored buffer rows and anchors the
+comment's editable region to them. Batched draft comments use the shared composer.
 
 `CommentStore` gives each comment or draft a stable `CommentId`, and each displayed copy a separate `CommentOccurrenceId`. Focus selects exactly one occurrence, and removing an occurrence never discards its body or reply draft.
 
@@ -46,7 +53,9 @@ Browser actions resolve an explicit comment occurrence or source anchor, so adja
 
 ## Batched review
 
-A `ReviewDocument` is in `Overview` or `Batched` mode. Batched mode adds an editable summary and viewed progress to the durable review draft. Progress applies to one base and head commit pair. Marking changes reviewed updates the local draft, not GitHub.
+A `ReviewDocument` displays `Overview` or `Batched` mode in one buffer. The PR entry point switches to Overview. Batched mode exposes the editable summary and viewed progress from the durable draft. The host keeps the draft across view changes. The editor also retains a locally edited summary while its field is hidden. Progress applies to one base and head commit pair. Marking changes reviewed updates the local draft, not GitHub.
+
+The Start Review mapping stays active in editable Overview fields. The host returns the current summary and viewed progress if it has already restored the review. Entering Batched mode switches to the review command set.
 
 The draft stores hunk progress and its comparison under the top-level `review_progress_v2` key, separate from the batched summary and comments. A draft with only legacy viewed markers opens with no changes marked viewed. A malformed current-format marker is an error, not a reason to overwrite the draft.
 

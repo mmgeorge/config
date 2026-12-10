@@ -23,7 +23,11 @@ function M.source(buffer, namespace, source, projection)
         local column = relative == first.row and first.column or 0
         local finish = relative == last.row and math.min(last.column, #row.text) or #row.text
         local indent = row.display_indent or 0
-        if column <= finish then
+        if conceal.line then
+          vim.api.nvim_buf_set_extmark(buffer, namespace, record.row, 0, {
+            conceal_lines = "", priority = conceal.priority,
+          })
+        elseif column <= finish then
           vim.api.nvim_buf_set_extmark(buffer, namespace, record.row, indent + column, {
             end_row = record.row, end_col = indent + finish,
             conceal = conceal.replacement, priority = conceal.priority,

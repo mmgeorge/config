@@ -220,8 +220,9 @@ pub(super) fn publish_file(
         .file
         .get(&path)
         .map_or(0, |file| file.rows.published_count);
-    let split = document.viewed_comparison.as_ref() == document.comparison()
-        && document.viewed_file.partial(&path);
+    let split = document
+        .projected_viewed_progress()
+        .is_some_and(|progress| progress.partial(&path));
     let batched = document.mode == crate::review::ReviewMode::Batched;
     let patch = match document.projection.as_mut().filter(|_| !split) {
         Some(projection) => file_patch(projection, &mut file, previous, batched)?,

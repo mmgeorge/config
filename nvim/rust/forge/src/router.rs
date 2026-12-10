@@ -123,6 +123,8 @@ struct ReviewDocumentParams {
 struct ReviewRenderParams {
     document: DocumentId,
     width: forge_buffer::width::WidthProfile,
+    #[serde(default)]
+    overview: bool,
 }
 
 #[derive(Deserialize)]
@@ -1262,6 +1264,9 @@ impl HostRouter {
             }
             RoutedMethod::GithubReviewDocumentRender => {
                 let params: ReviewRenderParams = serde_json::from_value(request.params)?;
+                if params.overview {
+                    self.host.review.show_overview(&params.document).await?;
+                }
                 let result = self
                     .host
                     .review

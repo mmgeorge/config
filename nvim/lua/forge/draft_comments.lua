@@ -1297,7 +1297,7 @@ end
 
 ---@param buf integer
 ---@param annotation ForgeDraftComment
----@param start_insert? boolean
+---@param start_insert? boolean Open the inline editor explicitly when true.
 ---@return ForgeDraftComment?
 function M.add(buf, annotation, start_insert)
   local state = state_by_buf[buf]
@@ -1308,12 +1308,13 @@ function M.add(buf, annotation, start_insert)
   local win = displayed_window(state)
   if not win then return nil end
   for _, candidate in ipairs(state.annotation_list) do candidate.focused = false end
-  annotation.focused, annotation.new = not state.popup_input, true
+  local edit = start_insert == true or not state.popup_input
+  annotation.focused, annotation.new = edit, true
   state.annotation_list[#state.annotation_list + 1] = annotation
-  if state.popup_input then state.folded_thread[tostring(thread_root(state, annotation).id)] = false
-  else focus_thread(state, annotation) end
+  if edit then focus_thread(state, annotation)
+  else state.folded_thread[tostring(thread_root(state, annotation).id)] = false end
   render(state, { annotation_id = annotation.id })
-  if not state.popup_input and start_insert ~= false then start_insert_later(state) end
+  if edit and start_insert ~= false then start_insert_later(state) end
   return annotation
 end
 
