@@ -1323,12 +1323,7 @@ impl TimelineStream {
             "timeline revision exhausted"
         );
         let heading_usage = |exchange: &crate::exchange::Exchange| {
-            (
-                exchange.usage(),
-                exchange.metrics.reported_output_tokens,
-                exchange.metrics.reported_response_ms,
-                exchange.metrics.timing_complete,
-            )
+            (exchange.usage(), exchange.model_throughput_measurement())
         };
         let had_final_assistant = exchange.has_final_assistant();
         let previous_activity = exchange.activity();
@@ -1465,11 +1460,7 @@ impl TimelineStream {
             "timeline revision exhausted"
         );
         let heading = |exchange: &crate::exchange::Exchange| {
-            (
-                exchange.usage(),
-                exchange.metrics.reported_output_tokens,
-                exchange.metrics.reported_response_ms,
-            )
+            (exchange.usage(), exchange.model_throughput_measurement())
         };
         let previous = heading(exchange);
         if !exchange.project_usage(mutation, elapsed_ms) {

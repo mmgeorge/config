@@ -527,6 +527,10 @@ pub(crate) struct NativeTurnStart {
 #[derive(Debug)]
 pub(crate) struct TerminalTurn {
     pub turn: crate::turn::TurnCompletion,
+    model_activity: Option<super::model_activity::ModelActivity>,
+    pub(crate) estimated_model_active_ms: u64,
+    native_model_active_spans: Option<Vec<(std::time::Instant, std::time::Instant)>>,
+    pub(crate) native_model_active_ms: Option<u64>,
     pub usage: super::UsageCompletion,
     pub tool_finishes: Vec<crate::turn::ToolTurnFinish>,
     pub tool_blockers: Vec<String>,
@@ -2537,6 +2541,114 @@ impl Exchange {
         Ok(true)
     }
 
+    /// Apply model timing evidence after the accepted native observation commits.
+    pub(crate) fn record_model_activity(
+        &mut self,
+        address: &crate::provider::TurnAddress,
+        event: &forge_provider_api::ProviderEvent,
+        at: std::time::Instant,
+    ) {
+        use forge_provider_api::{
+            ItemEvent, ItemStart, MessageItemEvent, ProviderEvent, ToolItemEvent, TurnEvent,
+        };
+
+        let Some(index) = self.turn_position(address) else {
+            return;
+        };
+        let turn = &mut self.turn[index];
+        if turn.state() != crate::turn::TurnState::Running {
+            return;
+        }
+        if matches!(
+            event,
+            ProviderEvent::Turn {
+                event: TurnEvent::Started(_),
+                ..
+            }
+        ) {
+            turn.model_activity = Some(super::model_activity::ModelActivity::new(at));
+            return;
+        }
+        let ProviderEvent::Item { item_id, event, .. } = event else {
+            return;
+        };
+        let model_output = match event {
+            ItemEvent::Started(ItemStart::Reasoning(start)) => !start.text.is_empty(),
+            ItemEvent::Started(ItemStart::AgentMessage(start)) => !start.text.is_empty(),
+            ItemEvent::Message {
+                event: MessageItemEvent::Delta(text),
+            } if !text.is_empty() => turn
+                .provider_message(item_id)
+                .is_some_and(|message| message.kind() != crate::turn::MessageKind::User),
+            _ => false,
+        };
+        let Some(activity) = turn.model_activity.as_mut() else {
+            return;
+        };
+        match event {
+            ItemEvent::Tool {
+                event: ToolItemEvent::ExecutionStarted,
+            } => activity.tool_started(item_id, at),
+            ItemEvent::Tool {
+                event: ToolItemEvent::Backgrounded,
+            } => activity.tool_backgrounded(item_id),
+            ItemEvent::Completed(_) if tool_event(event) => activity.tool_finished(item_id, at),
+            ItemEvent::Tool {
+                event:
+                    ToolItemEvent::Input(forge_provider_api::tool::ToolInputUpdate::Text(
+                        forge_provider_api::TextUpdate::Append(text),
+                    )),
+            } if !text.is_empty() => activity.model_output(),
+            _ if model_output => activity.model_output(),
+            _ => {}
+        }
+    }
+
+    /// Get the output and union duration for the exchange's measured turns.
+    pub(crate) fn model_throughput_measurement(&self) -> (Option<u64>, u64) {
+        if self.metrics.saved_model_active_ms > 0 {
+            let tokens = self
+                .turn
+                .iter()
+                .filter(|turn| turn.completed_normally() && turn.estimated_model_active_ms > 0)
+                .try_fold(0_u64, |sum, turn| sum.checked_add(turn.usage()?.output?));
+            return (tokens, self.metrics.saved_model_active_ms);
+        }
+        let now = std::time::Instant::now();
+        let mut output = Some(0_u64);
+        let mut spans = Vec::new();
+        for turn in self.turn.iter().filter(|turn| turn.completed_normally()) {
+            let Some(activity) = &turn.model_activity else {
+                continue;
+            };
+            let active = activity.spans(now, false);
+            if super::model_activity::duration_ms(active.iter().copied()) == 0 {
+                continue;
+            }
+            output = output
+                .zip(turn.usage().and_then(|usage| usage.output))
+                .and_then(|(total, tokens)| total.checked_add(tokens));
+            spans.extend(active);
+        }
+        let duration = super::model_activity::duration_ms(spans);
+        (output.filter(|_| duration > 0), duration)
+    }
+
+    /// Merge native active intervals for the same normally completed turns as the shared estimate.
+    pub(crate) fn native_model_active_ms(&self) -> Option<u64> {
+        let mut spans = Vec::new();
+        let mut measured = false;
+        for turn in self
+            .turn
+            .iter()
+            .filter(|turn| turn.completed_normally() && turn.estimated_model_active_ms > 0)
+        {
+            spans.extend_from_slice(turn.native_model_active_spans.as_deref()?);
+            measured = true;
+        }
+        measured.then(|| super::model_activity::duration_ms(spans))
+    }
+
     fn stage_stream_observation(
         &self,
         turn_index: usize,
@@ -2762,8 +2874,33 @@ impl Exchange {
                 })
                 .collect(),
         };
+        let model_activity_finished_at = std::time::Instant::now();
+        let mut model_activity = self
+            .turn_by_address(address)
+            .and_then(|turn| turn.model_activity.as_ref())
+            .cloned();
+        let estimated_model_active_ms = model_activity.as_mut().map_or(0, |activity| {
+            activity.finish(model_activity_finished_at);
+            super::model_activity::duration_ms(activity.spans(model_activity_finished_at, false))
+        });
+        let native_model_active_spans = match result.outcome() {
+            forge_provider_api::turn::TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            } => model_activity
+                .as_ref()
+                .zip(result.native_tool_waits())
+                .and_then(|(activity, waits)| activity.native_spans(waits)),
+            _ => None,
+        };
+        let native_model_active_ms = native_model_active_spans
+            .as_ref()
+            .map(|spans| super::model_activity::duration_ms(spans.iter().copied()));
         Ok(Some(TerminalTurn {
             turn,
+            model_activity,
+            estimated_model_active_ms,
+            native_model_active_spans,
+            native_model_active_ms,
             usage,
             tool_finishes,
             tool_blockers,
@@ -2829,6 +2966,13 @@ impl Exchange {
             .project_usage_completion(&terminal.usage)
             .expect("prepared terminal accounting predecessor");
         self.turn[index].apply_completion(turn);
+        self.turn[index].estimated_model_active_ms = terminal.estimated_model_active_ms;
+        self.turn[index]
+            .native_model_active_spans
+            .clone_from(&terminal.native_model_active_spans);
+        self.turn[index]
+            .model_activity
+            .clone_from(&terminal.model_activity);
         for pending in &terminal.compactions {
             let position = self
                 .content_node_position(&pending.node_id)

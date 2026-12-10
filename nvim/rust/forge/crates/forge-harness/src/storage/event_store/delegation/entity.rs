@@ -252,7 +252,7 @@ pub(in crate::storage::event_store) fn publish_recovered_assignment(
             },
         },
     )?;
-    super::super::exchange_summary::refresh_parent(connection, owner.exchange_id)
+    Ok(())
 }
 
 /// Get the bounded response selected by the saved child summary.

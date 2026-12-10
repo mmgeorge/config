@@ -2807,7 +2807,7 @@ async fn running_children_move_from_status_to_the_agents_summary() -> Result<()>
     assert!(status_agents(&timeline).is_empty());
     let heading =
         agents_heading(&broker)?.context("the settled child has no saved Agents heading")?;
-    assert!(heading.contains("Agents · 0/1 completed"), "{heading}");
+    assert_eq!(heading.trim(), "Agents");
 
     let connection = crate::storage::test::fixture_connection(&broker.store);
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {

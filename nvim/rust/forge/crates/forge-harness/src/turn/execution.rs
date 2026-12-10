@@ -179,6 +179,14 @@ pub struct Turn {
     settled_reported_duration_ms: Option<u64>,
     #[serde(skip)]
     measured_duration_ms: Option<u128>,
+    #[serde(skip)]
+    pub(crate) model_activity: Option<crate::exchange::model_activity::ModelActivity>,
+    /// Settled duration retained without the in-memory monotonic spans.
+    #[serde(skip)]
+    pub(crate) estimated_model_active_ms: u64,
+    /// Model-active intervals from native wait boundaries on the live turn clock.
+    #[serde(skip)]
+    pub(crate) native_model_active_spans: Option<Vec<(std::time::Instant, std::time::Instant)>>,
     #[serde(default)]
     errors: Vec<forge_provider_api::ProviderFailure>,
     #[serde(default)]
@@ -265,6 +273,9 @@ impl Turn {
             resolved_model: None,
             access_label: None,
             started_at_ms: now_ms,
+            model_activity: None,
+            estimated_model_active_ms: 0,
+            native_model_active_spans: None,
             completed_at_ms: None,
             reported_duration_ms: None,
             settled_reported_duration_ms: None,
@@ -316,6 +327,18 @@ impl Turn {
     /// Return the current execution state.
     pub fn state(&self) -> TurnState {
         self.state
+    }
+
+    /// Report whether the provider completed this turn without a limiting stop reason.
+    pub(crate) fn completed_normally(&self) -> bool {
+        matches!(
+            self.state(),
+            TurnState::Finished {
+                outcome: TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+            }
+        )
     }
 
     /// Get the immutable native result and its successful provider collection boundary.
@@ -1208,6 +1231,9 @@ impl TryFrom<TurnWire> for Turn {
             completed_at_ms,
             reported_duration_ms,
             settled_reported_duration_ms: completed_at_ms.and(reported_duration_ms),
+            model_activity: None,
+            estimated_model_active_ms: 0,
+            native_model_active_spans: None,
             measured_duration_ms: usage_reports
                 .values()
                 .filter_map(|report| report.reported_duration_ms().map(u128::from))

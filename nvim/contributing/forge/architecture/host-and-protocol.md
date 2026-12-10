@@ -28,9 +28,11 @@ The client sends `protocol_version` during initialization, and the host requires
 
 Wire version 71 adds `session.performance.get`. A history read worker compares
 completed turns across the selected session and its subagents, the last 24 hours,
-the last seven days, and the last 30 days. The host computes medians from saved text and tool
-timestamps and groups by provider, model, reasoning effort, and the optional
-requested tier saved at turn admission.
+the last seven days, and the last 30 days. The host computes timing medians from
+saved text and tool timestamps, and TPS medians from normally completed turns.
+It groups by provider, model, reasoning effort, and the optional tier in
+`turn.requested_service_tier`, which the admission writer records.
+Supported provider groups add `native_timing_supported` and include `native_tps` for periods with eligible native timing samples. The editor uses these additive fields for the Health timing tabs.
 
 Wire version 63 adds `session.turn.interrupt` and removes the `staging`
 operation from `session.document`. The editor submits each composer draft via

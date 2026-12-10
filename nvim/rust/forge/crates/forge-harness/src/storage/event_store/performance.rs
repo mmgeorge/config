@@ -21,8 +21,9 @@ WITH RECURSIVE family(id) AS (
 ),
 eligible AS (
     SELECT t.id, t.exchange_id, t.provider, t.model_id, t.reasoning_effort,
-           json_extract(t.admitted_input_json, '$.requested_service_tier') AS tier,
-           t.started_at_ms, t.finished_at_ms, e.session_id IN family AS in_session
+           t.requested_service_tier AS tier,
+           t.started_at_ms, t.finished_at_ms, e.session_id IN family AS in_session,
+           t.output_tokens, t.estimated_model_active_ms, t.completion_reason, t.native_model_active_ms
     FROM turn t
     JOIN exchange e ON e.id = t.exchange_id
     JOIN session s ON s.id = e.session_id AND s.deleted = 0
@@ -52,7 +53,8 @@ SELECT provider, model_id, reasoning_effort, tier, in_session, started_at_ms, fi
         WHERE x.exchange_id = t.exchange_id AND x.turn_id = t.id AND x.state = ?6
           AND x.finished_at_ms >= t.started_at_ms
           AND json_extract(x.content_json, '$.content') = 'agent'
-          AND json_extract(x.content_json, '$.classification.role') = 'response')
+          AND json_extract(x.content_json, '$.classification.role') = 'response'),
+       output_tokens, estimated_model_active_ms, completion_reason, native_model_active_ms
 FROM matched t WHERE used_in_session
 "#;
 
@@ -70,6 +72,8 @@ struct ModelGroup {
 pub(crate) struct ModelPerformance {
     #[serde(flatten)]
     group: ModelGroup,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    native_timing_supported: bool,
     session: TurnTiming,
     day: TurnTiming,
     week: TurnTiming,
@@ -81,6 +85,16 @@ struct TurnTiming {
     first_output_ms: Option<i64>,
     first_tool_ms: Option<i64>,
     final_output_ms: Option<i64>,
+    tps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_tps: Option<f64>,
+}
+
+#[derive(Default)]
+struct TurnSamples {
+    timings: [Vec<i64>; 3],
+    tps: Vec<f64>,
+    native_tps: Vec<f64>,
 }
 
 impl SqliteStore {
@@ -102,7 +116,9 @@ impl SqliteStore {
             StateCode(HistoryDisposition::Current),
             StateCode(MessageState::Completed),
         ])?;
-        let mut by_group = BTreeMap::<ModelGroup, [[Vec<i64>; 3]; 4]>::new();
+        let mut by_group = BTreeMap::<ModelGroup, [TurnSamples; 4]>::new();
+        let normal_reason =
+            serde_json::to_string(&forge_provider_api::turn::TurnCompletionReason::Normal)?;
         while let Some(row) = rows.next()? {
             let group = ModelGroup {
                 provider: row.get(0)?,
@@ -120,6 +136,19 @@ impl SqliteStore {
                 row.get(9)?,
                 row.get(10)?,
             ];
+            let output: Option<u64> = row.get(11)?;
+            let active_ms: u64 = row.get(12)?;
+            let reason: Option<String> = row.get(13)?;
+            let native_ms: Option<u64> = row.get(14)?;
+            let (tps, native_tps) = if reason.as_deref() == Some(normal_reason.as_str()) {
+                use crate::exchange::model_activity::tokens_per_second;
+                (
+                    tokens_per_second(output, active_ms),
+                    native_ms.and_then(|ms| tokens_per_second(output, ms)),
+                )
+            } else {
+                (None, None)
+            };
             let windows = by_group.entry(group).or_default();
             for (include, window) in [
                 in_session,
@@ -131,9 +160,11 @@ impl SqliteStore {
             .zip(windows)
             {
                 if include {
-                    for (samples, timestamp) in window.iter_mut().zip(timings) {
+                    for (samples, timestamp) in window.timings.iter_mut().zip(timings) {
                         samples.extend(timestamp.map(|at| at.saturating_sub(start)));
                     }
+                    window.tps.extend(tps);
+                    window.native_tps.extend(native_tps);
                 }
             }
         }
@@ -141,14 +172,21 @@ impl SqliteStore {
             .into_iter()
             .map(|(group, windows)| {
                 let [session, day, week, month] = windows.map(|samples| {
-                    let [first_output_ms, first_tool_ms, final_output_ms] = samples.map(median);
+                    let [first_output_ms, first_tool_ms, final_output_ms] =
+                        samples.timings.map(median);
                     TurnTiming {
                         first_output_ms,
                         first_tool_ms,
                         final_output_ms,
+                        tps: median_rate(samples.tps),
+                        native_tps: median_rate(samples.native_tps),
                     }
                 });
                 ModelPerformance {
+                    native_timing_supported: matches!(
+                        group.provider.as_str(),
+                        "claude" | "copilot"
+                    ),
                     group,
                     session,
                     day,
@@ -170,6 +208,16 @@ fn median(mut samples: Vec<i64>) -> Option<i64> {
     Some(low + (samples[count / 2] - low) / 2)
 }
 
+fn median_rate(mut samples: Vec<f64>) -> Option<f64> {
+    let count = samples.len();
+    if count == 0 {
+        return None;
+    }
+    samples.sort_unstable_by(f64::total_cmp);
+    let low = samples[(count - 1) / 2];
+    Some(low + (samples[count / 2] - low) / 2.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,23 +236,17 @@ mod tests {
              VALUES (1, 'current', 3, 0, 0), (2, 'other', 3, 0, 0)",
         )?;
         for (id, exchange, offset, first_output, input) in [
-            (1, 1, 500, 40, r#"{"requested_service_tier":"fast"}"#),
-            (2, 2, 500, 80, r#"{"requested_service_tier":"fast"}"#),
-            (
-                3,
-                2,
-                2 * DAY_MS,
-                120,
-                r#"{"requested_service_tier":"fast"}"#,
-            ),
-            (4, 2, 500, 5, "{}"),
-            (5, 2, 8 * DAY_MS, 160, r#"{"requested_service_tier":"fast"}"#),
-            (6, 2, 31 * DAY_MS, 10, r#"{"requested_service_tier":"fast"}"#),
+            (1, 1, 500, 40, Some("fast")),
+            (2, 2, 500, 80, Some("fast")),
+            (3, 2, 2 * DAY_MS, 120, Some("fast")),
+            (4, 2, 500, 5, None),
+            (5, 2, 8 * DAY_MS, 160, Some("fast")),
+            (6, 2, 31 * DAY_MS, 10, Some("fast")),
         ] {
             let start = now - offset;
             store.connection.execute(
                 "INSERT INTO turn (id, exchange_id, provider, model_id, reasoning_effort,
-                    state, requested_at_ms, started_at_ms, finished_at_ms, admitted_input_json)
+                    state, requested_at_ms, started_at_ms, finished_at_ms, requested_service_tier)
                  VALUES (?1, ?2, 'codex', 'model', 'medium', ?3, ?4, ?4, ?5, ?6)",
                 params![
                     id,
@@ -240,6 +282,18 @@ mod tests {
                 )?;
             }
         }
+        store.connection.execute(
+            "UPDATE turn SET completion_reason = ?1",
+            [serde_json::to_string(
+                &forge_provider_api::turn::TurnCompletionReason::Normal,
+            )?],
+        )?;
+        store.connection.execute_batch(
+            "UPDATE turn SET output_tokens = 100, estimated_model_active_ms = 2000 WHERE id = 1;
+             UPDATE turn SET output_tokens = 80, estimated_model_active_ms = 1000 WHERE id = 2;
+             UPDATE turn SET output_tokens = 200, estimated_model_active_ms = 4000 WHERE id = 5;
+             UPDATE turn SET output_tokens = 999 WHERE id = 3;",
+        )?;
         let report = store.model_performance("current", now)?;
         let [group] = report.as_slice() else {
             anyhow::bail!("only the tier recorded in this session should be compared");
@@ -250,8 +304,27 @@ mod tests {
         assert_eq!(group.day.first_output_ms, Some(60));
         assert_eq!(group.week.first_output_ms, Some(80));
         assert_eq!(group.month.first_output_ms, Some(100));
+        assert_eq!(group.session.tps, Some(50.0));
+        assert_eq!(group.day.tps, Some(65.0));
+        assert_eq!(group.week.tps, Some(65.0));
+        assert_eq!(group.month.tps, Some(50.0));
         assert_eq!(group.session.first_tool_ms, None);
         assert_eq!(group.week.final_output_ms, Some(180));
+        assert!(!group.native_timing_supported);
+        store.connection.execute_batch(
+            "UPDATE turn SET provider = 'claude';
+             UPDATE turn SET native_model_active_ms = 1000 WHERE id = 1;
+             UPDATE turn SET native_model_active_ms = 2000 WHERE id = 2;
+             UPDATE turn SET native_model_active_ms = 500, completion_reason = '\"token_limit\"' WHERE id = 5;",
+        )?;
+        let report = store.model_performance("current", now)?;
+        let [group] = report.as_slice() else {
+            anyhow::bail!("expected the selected Claude group");
+        };
+        assert!(group.native_timing_supported);
+        assert_eq!(group.session.native_tps, Some(100.0));
+        assert_eq!(group.day.native_tps, Some(70.0));
+        assert_eq!(group.month.native_tps, Some(70.0));
         Ok(())
     }
 }

@@ -3292,14 +3292,20 @@ async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<(
     assert_eq!(exchanges[0].id, parent.id);
     assert_eq!(exchanges[0].turn.len(), 3);
     let report_scope = &exchanges[0].turn[2].provider().scope;
-    let report = SqliteStore::open(&fixture.controller.data_root)?
-        .admitted_turn_input(&fixture.session, &parent.id, report_scope.turn_id.as_str())?
-        .context("the parent's child report input was not retained")?;
+    let report = fixture
+        .controller
+        .provider_handle()
+        .mock_response_control()
+        .context("mock control")?
+        .submitted_inputs(&fixture.session)
+        .into_iter()
+        .find(|input| input.turn_id.as_str() == report_scope.turn_id.as_str())
+        .context("the parent's child report did not reach the provider")?;
     assert!(matches!(
-        report.turn().kind(),
+        report.turn.kind(),
         forge_provider_api::forge::TurnKind::ChildResults
     ));
-    assert_eq!(report.turn().child_results().len(), 1);
+    assert_eq!(report.turn.child_results().len(), 1);
     fixture.finish().await
 }
 

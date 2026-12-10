@@ -253,6 +253,8 @@ pub enum TestControlResult {
 /// Control deterministic normalized test flows without exposing provider protocol details.
 #[async_trait]
 pub trait ProviderTestControl: Send + Sync {
+    /// Read the inputs received by the selected mock provider thread.
+    fn submitted_inputs(&self, thread_id: &ThreadId) -> Vec<TestSubmittedInput>;
     /// Arm, observe, release, or cancel one barrier owned by the selected test session.
     async fn dispatch(
         &self,
@@ -273,6 +275,17 @@ pub trait ProviderTestControl: Send + Sync {
 
     /// Cancel barriers for one owner, or all owners during provider shutdown.
     fn cancel_thread(&self, thread_id: Option<&ThreadId>);
+}
+
+/// Retain the typed input that reached the mock provider boundary.
+#[derive(Clone, Debug, Serialize)]
+pub struct TestSubmittedInput {
+    /// Identify the turn that received the input.
+    pub turn_id: crate::TurnId,
+    /// Preserve the turn input received by the mock.
+    pub turn: crate::forge::TurnInput,
+    /// Preserve the source paths the host prepared for this send.
+    pub attachments: Vec<std::path::PathBuf>,
 }
 
 /// Model the host-issued root thread of the named test namespace.

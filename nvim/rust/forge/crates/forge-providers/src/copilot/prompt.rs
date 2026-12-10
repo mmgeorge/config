@@ -14,7 +14,107 @@ use github_copilot_sdk::session::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc, time::Instant};
+
+#[derive(Default)]
+struct NativeToolWaits {
+    observed: HashSet<String>,
+    running: bool,
+    incomplete: bool,
+    call_finished: Option<Instant>,
+    pending_tools: HashSet<String>,
+    tool_completed: bool,
+    intervals: Vec<(Instant, Instant)>,
+}
+
+impl NativeToolWaits {
+    fn observe(&mut self, event: &github_copilot_sdk::SessionEvent, at: Instant) {
+        let kind = event.event_type.as_str();
+        if event.agent_id.is_some()
+            || !matches!(
+                kind,
+                "model.call_start"
+                    | "model.call_finished"
+                    | "tool.execution_start"
+                    | "tool.execution_complete"
+            )
+            || !self.observed.insert(event.id.clone())
+        {
+            return;
+        }
+        match kind {
+            "model.call_start" => {
+                self.incomplete |= self.running || !self.pending_tools.is_empty();
+                if let Some(start) = self.call_finished.take()
+                    && self.tool_completed
+                {
+                    self.intervals.push((start, at));
+                }
+                self.running = true;
+                self.tool_completed = false;
+            }
+            "model.call_finished" => {
+                self.incomplete |= !self.running;
+                self.running = false;
+                self.call_finished = Some(at);
+            }
+            "tool.execution_start" | "tool.execution_complete" => {
+                let Some(id) = event.data.get("toolCallId").and_then(Value::as_str) else {
+                    self.incomplete = true;
+                    return;
+                };
+                if kind == "tool.execution_start" {
+                    self.incomplete |=
+                        self.call_finished.is_none() || !self.pending_tools.insert(id.into());
+                } else {
+                    self.incomplete |= !self.pending_tools.remove(id);
+                    self.tool_completed = true;
+                }
+            }
+            _ => unreachable!("non-timing event was filtered"),
+        }
+    }
+
+    fn finish(self) -> Option<Vec<(Instant, Instant)>> {
+        (!self.running
+            && !self.incomplete
+            && self.call_finished.is_some()
+            && self.pending_tools.is_empty()
+            && !self.tool_completed)
+            .then_some(self.intervals)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tool_wait_requires_a_complete_gap() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut waits = NativeToolWaits::default();
+        for (second, kind, id) in [
+            (0, "model.call_start", ""),
+            (1, "model.call_finished", ""),
+            (2, "tool.execution_start", "a"),
+            (3, "tool.execution_start", "b"),
+            (4, "tool.execution_complete", "a"),
+            (5, "tool.execution_complete", "b"),
+            (6, "model.call_start", ""),
+            (7, "model.call_finished", ""),
+        ] {
+            let event = serde_json::from_value(serde_json::json!({
+                "id": second.to_string(), "type": kind,
+                "timestamp": "2026-11-02T17:33:08Z", "data": {"toolCallId": id},
+            }))?;
+            waits.observe(&event, at(second));
+        }
+        assert_eq!(waits.finish(), Some(vec![(at(1), at(6))]));
+        assert_eq!(NativeToolWaits::default().finish(), None);
+        Ok(())
+    }
+}
 
 pub struct TurnOptions {
     pub(super) delivery_trace: Arc<super::input::DeliveryTrace>,
@@ -298,6 +398,7 @@ pub async fn run(
         let _ = accepted.send(Ok(()));
     }
     let mut provider_aborted = false;
+    let mut native_tool_waits = NativeToolWaits::default();
     let processing: std::result::Result<super::turn::IdleOutcome, ProviderError> = async {
         loop {
             tokio::select! {
@@ -308,7 +409,8 @@ pub async fn run(
                 },
                 provider_event = subscription.recv() => {
                     let provider_event = provider_event.map_err(|_| native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport))?;
-                    let observed_at_ms = subscription.observed_at(&provider_event);
+                    let (observed_at_ms, observed_at) = subscription.receipt_time(&provider_event);
+                    native_tool_waits.observe(&provider_event, observed_at);
                     normalize_internal(turn_event.observe(&provider_event), ProviderOperation::TurnStart, ProviderFailureKind::Protocol)?;
                     if provider_event.agent_id.is_none()
                         && provider_event.event_type == "user.message"
@@ -410,7 +512,7 @@ pub async fn run(
     };
     decoder.finish_native(native.outcome(), sink).await?;
     drop(active_context);
-    Ok(native)
+    Ok(native.with_native_tool_waits(native_tool_waits.finish()))
 }
 
 fn with_attachment_context(

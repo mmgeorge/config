@@ -333,7 +333,6 @@ fn settle_resident_turn(
 mod tests {
     use crate::{
         attachment::PromptDraft,
-        provider::ProviderInput,
         session::SessionStore,
         storage::{
             authored_insert,
@@ -352,7 +351,7 @@ mod tests {
         store.save_session(&session("session", "workspace"))?;
         let mut kept = running_exchange("kept");
         store.save_allocated_exchange_opening(&mut kept, None, None)?;
-        let mut effective_input = AdmittedTurnInput::new(ProviderInput::from_user_text("work"));
+        let mut effective_input = AdmittedTurnInput::default();
         let kept_boundary = CheckpointId::new("last-native-boundary")?;
         {
             let transaction = store.connection.transaction()?;
@@ -407,8 +406,8 @@ mod tests {
             prompt_id
         };
         store.save_allocated_exchange_opening(&mut exchange, Some(prompt_id), None)?;
-        effective_input.bind_prompt(prompt_id);
-        effective_input.bind_input("original".into());
+        effective_input.authored_prompt_id = Some(prompt_id);
+        effective_input.input_id = Some("original".into());
         let turn_id = {
             let transaction = store.connection.transaction()?;
             let turn_id = allocate_turn(

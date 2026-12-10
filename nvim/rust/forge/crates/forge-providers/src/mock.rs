@@ -228,7 +228,7 @@ pub(crate) struct MockProvider {
 
 impl MockProvider {
     /// Construct a deterministic mock backend without Harness policy or workflow dependencies.
-    pub(crate) fn new() -> Result<Self, ProviderError> {
+    pub(crate) fn new(runtime_root: std::path::PathBuf) -> Result<Self, ProviderError> {
         Ok(Self {
             bindings: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -236,7 +236,10 @@ impl MockProvider {
             closed_bindings: Arc::new(Mutex::new(HashMap::new())),
             receipts: Arc::new(Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
-            control: Arc::new(MockControl::default()),
+            control: Arc::new(MockControl {
+                submitted_inputs: mock_inputs(runtime_root),
+                ..MockControl::default()
+            }),
             operations: Arc::new(MockOperations::new()),
             shutdown_lock: Arc::new(Mutex::new(())),
             pending_inputs: Arc::new(PendingInputs::new()),
@@ -2513,10 +2516,28 @@ enum HeldOperation {
     Rewind,
 }
 
+type MockInputs = std::sync::Mutex<HashMap<ThreadId, Vec<testing::TestSubmittedInput>>>;
+
+/// Share observed input across mock bindings in one history root, including managed children.
+fn mock_inputs(runtime_root: std::path::PathBuf) -> Arc<MockInputs> {
+    static INPUTS: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<std::path::PathBuf, std::sync::Weak<MockInputs>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut inputs = INPUTS.lock().unwrap();
+    inputs.retain(|_, inputs| inputs.strong_count() != 0);
+    if let Some(existing) = inputs.get(&runtime_root).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let log = Arc::new(MockInputs::default());
+    inputs.insert(runtime_root, Arc::downgrade(&log));
+    log
+}
+
 #[derive(Default)]
 struct MockControl {
     holds: std::sync::Mutex<VecDeque<Arc<ResponseHold>>>,
     scripts: std::sync::Mutex<HashMap<ThreadId, VecDeque<testing::TestPromptScript>>>,
+    submitted_inputs: Arc<MockInputs>,
     binding_model_catalog: std::sync::atomic::AtomicBool,
     /// Retain each owner's completed turn checkpoints across bindings, as durable native history.
     histories: std::sync::Mutex<HashMap<ThreadId, Vec<CheckpointId>>>,
@@ -2598,6 +2619,15 @@ impl MockControl {
 
 #[async_trait]
 impl ProviderTestControl for MockControl {
+    fn submitted_inputs(&self, thread_id: &ThreadId) -> Vec<testing::TestSubmittedInput> {
+        self.submitted_inputs
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     async fn dispatch(
         &self,
         owner: &ThreadId,
@@ -2925,6 +2955,21 @@ async fn run_prompt_inner(
         return Err(reject_before_dispatch(&request.receipt, ProviderError::Cancelled).await);
     }
 
+    control
+        .submitted_inputs
+        .lock()
+        .unwrap()
+        .entry(session.owner.clone())
+        .or_default()
+        .push(testing::TestSubmittedInput {
+            turn_id: request.turn_id.clone(),
+            turn: request.input.clone(),
+            attachments: request
+                .attachments
+                .iter()
+                .map(|attachment| attachment.path.clone())
+                .collect(),
+        });
     let owner = session.owner.clone();
     let scope = request.scope.clone();
     let sink = session.sink.invocation_sink(&scope)?.activity_writer();

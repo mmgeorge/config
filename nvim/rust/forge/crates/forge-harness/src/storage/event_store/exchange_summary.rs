@@ -22,17 +22,10 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
     let outcome = ExchangeOutcome::try_from(exchange.state())?;
     let mut summary = record::CompletedExchangeSummary::new(id, outcome);
     summary.measure(exchange)?;
-    let agents = &exchange.metrics.settled_agents;
-    summary.agent_count = agents.count.try_into()?;
-    summary.agent_completed_count = agents.completed_count.try_into()?;
-    summary.agent_tool_count = agents.tool_count.try_into()?;
-    summary.agent_tool_success_count = agents.tool_success_count.try_into()?;
-    summary.agent_tool_denial_count = agents.tool_denial_count.try_into()?;
-    summary.agent_elapsed_ms = agents.wall_ms();
-    summary.agent_tool_duration_ms = agents.tool_ms;
-    summary.agent_token_input_count = agents.usage.input;
-    summary.agent_token_cached_input_count = agents.usage.cached_input;
-    summary.agent_token_output_count = agents.usage.output;
+    let (tokens, duration) = exchange.model_throughput_measurement();
+    summary.response_token_output_count = tokens;
+    summary.estimated_model_active_ms = duration;
+    summary.native_model_active_ms = exchange.native_model_active_ms();
     summary.opening_access_label = exchange.opening_access_label.clone();
     if !exchange.prompt.is_empty() {
         summary.opening_text_end_byte = Some(exchange.prompt.len().try_into()?);
@@ -171,7 +164,7 @@ pub(super) fn apply_sections(
     )?;
     super::check::record::apply_summary(connection, summary)?;
     apply_checklist(connection, summary)?;
-    apply_agents(connection, summary)
+    Ok(())
 }
 
 /// Determine whether the exchange has a saved Thought body.
@@ -235,8 +228,7 @@ pub(super) fn refresh_closed(connection: &Connection, owner: ExchangeOwner<'_>) 
         !connection.is_autocommit(),
         "summary refresh requires a transaction"
     );
-    refresh_local(connection, owner)?;
-    refresh_parent(connection, owner.exchange_id)
+    refresh_local(connection, owner)
 }
 
 /// Update only the summary measurements amended by a resident terminal receipt.
@@ -246,6 +238,25 @@ pub(super) fn update_resident_terminal(
     terminal: &TerminalTurn,
 ) -> Result<()> {
     let usage = exchange.metrics.completion_measurements(&terminal.usage);
+    let mut measured_turn = exchange
+        .turn
+        .iter()
+        .filter(|turn| turn.completed_normally() && turn.estimated_model_active_ms > 0)
+        .peekable();
+    let response_tokens = if measured_turn.peek().is_some() {
+        let corrected: std::collections::HashMap<_, _> = terminal.usage.breakdowns().collect();
+        measured_turn.try_fold(0_u64, |total, turn| {
+            let output = if let Some(breakdown) = corrected.get(&turn.provider().scope.turn_id) {
+                let (count, incomplete) = breakdown[1];
+                u64::try_from(count.filter(|_| !incomplete)?).ok()
+            } else {
+                turn.usage()?.output
+            };
+            total.checked_add(output?)
+        })
+    } else {
+        None
+    };
     let tool_changed = !terminal.tool_finishes.is_empty();
     let mut tools = exchange.tool_counter;
     let mut duration = exchange.tool_duration_index().clone();
@@ -277,19 +288,19 @@ pub(super) fn update_resident_terminal(
     let display_at = exchange.completed_at_ms().unwrap_or(exchange.created_at_ms);
     connection.execute(
         "UPDATE exchange_summary SET token_input_count = ?2, token_cached_input_count = ?3,
-             token_output_count = ?4, response_token_output_count = ?5, response_duration_ms = ?6,
-             tool_count = CASE WHEN ?7 THEN ?8 ELSE tool_count END,
-             tool_success_count = CASE WHEN ?7 THEN ?9 ELSE tool_success_count END,
-             tool_failure_count = CASE WHEN ?7 THEN ?10 ELSE tool_failure_count END,
-             tool_denial_count = CASE WHEN ?7 THEN ?11 ELSE tool_denial_count END,
-             tool_duration_ms = CASE WHEN ?7 THEN ?12 ELSE tool_duration_ms END
+             token_output_count = ?4, response_duration_ms = ?5,
+             tool_count = CASE WHEN ?6 THEN ?7 ELSE tool_count END,
+             tool_success_count = CASE WHEN ?6 THEN ?8 ELSE tool_success_count END,
+             tool_failure_count = CASE WHEN ?6 THEN ?9 ELSE tool_failure_count END,
+             tool_denial_count = CASE WHEN ?6 THEN ?10 ELSE tool_denial_count END,
+             tool_duration_ms = CASE WHEN ?6 THEN ?11 ELSE tool_duration_ms END,
+             response_token_output_count = CASE WHEN estimated_model_active_ms > 0 THEN ?12 END
          WHERE exchange_id = ?1",
         params![
             super::admission::row_id(&exchange.id)?,
             usage.tokens.input,
             usage.tokens.cached_input,
             usage.tokens.output,
-            usage.response_tokens,
             usage.response_duration_ms,
             tool_changed,
             i64::try_from(tools.total)?,
@@ -297,42 +308,23 @@ pub(super) fn update_resident_terminal(
             i64::try_from(tools.failed)?,
             i64::try_from(tools.denied)?,
             duration.elapsed(exchange.tool_instant(display_at)),
+            response_tokens,
         ],
     )?;
     Ok(())
 }
 
-/// Refresh the collapsed managed-agent outcome under the exact assigning exchange.
-pub(super) fn refresh_parent(connection: &Connection, child_exchange_id: &str) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "parent summary refresh requires a transaction"
-    );
-    let parent: Option<i64> = connection
-        .query_row(
-            "SELECT assigning_exchange_id FROM exchange WHERE id = ?1",
-            [super::admission::row_id(child_exchange_id)?],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    if let Some(id) = parent {
-        let existing = connection
-            .query_row(
-                "SELECT saved.*, owner.state AS exchange_outcome,
-                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                owner.closing_checkpoint_id AS file_checkpoint_after_id
-                 FROM exchange_summary AS saved JOIN exchange AS owner ON owner.id = saved.exchange_id
-                 WHERE saved.exchange_id = ?1",
-                [id],
-                record::CompletedExchangeSummary::read,
-            )
-            .optional()?;
-        if let Some(mut summary) = existing {
-            apply_agents(connection, &mut summary)?;
-            summary.write(connection)?;
-        }
-    }
+/// Refresh the measured normal-turn token total after a late usage correction.
+pub(super) fn refresh_model_output(connection: &Connection, exchange_id: i64) -> Result<()> {
+    let normal = serde_json::to_string(&forge_provider_api::turn::TurnCompletionReason::Normal)?;
+    connection.execute(
+        "UPDATE exchange_summary SET response_token_output_count = (
+             SELECT CASE WHEN count(*) = count(output_tokens) THEN sum(output_tokens) END
+             FROM turn WHERE exchange_id = ?1 AND estimated_model_active_ms > 0
+                AND completion_reason = ?2
+         ) WHERE exchange_id = ?1 AND estimated_model_active_ms > 0",
+        params![exchange_id, normal],
+    )?;
     Ok(())
 }
 
@@ -376,44 +368,5 @@ fn measure_assigned_files(
             .map(u64::try_from)
             .transpose()?;
     }
-    Ok(())
-}
-
-fn apply_agents(
-    connection: &Connection,
-    summary: &mut record::CompletedExchangeSummary,
-) -> Result<()> {
-    (
-        summary.agent_count,
-        summary.agent_completed_count,
-        summary.agent_elapsed_ms,
-        summary.agent_tool_count,
-        summary.agent_tool_success_count,
-        summary.agent_tool_denial_count,
-        summary.agent_tool_duration_ms,
-        summary.agent_token_input_count,
-        summary.agent_token_cached_input_count,
-        summary.agent_token_output_count,
-    ) = connection.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE child.state = 3),
-                max(0, max(child.opened_at_ms + saved.exchange_elapsed_ms) -
-                    min(child.opened_at_ms) FILTER (WHERE saved.exchange_elapsed_ms IS NOT NULL)),
-                coalesce(sum(saved.tool_count), 0),
-                coalesce(sum(saved.tool_success_count), 0),
-                coalesce(sum(saved.tool_denial_count), 0),
-                CASE WHEN count(*) = count(saved.tool_duration_ms) THEN sum(saved.tool_duration_ms) END,
-                CASE WHEN count(*) = count(saved.token_input_count) THEN sum(saved.token_input_count) END,
-                CASE WHEN count(*) = count(saved.token_cached_input_count) THEN sum(saved.token_cached_input_count) END,
-                CASE WHEN count(*) = count(saved.token_output_count) THEN sum(saved.token_output_count) END
-         FROM exchange AS child LEFT JOIN exchange_summary AS saved ON saved.exchange_id = child.id
-         WHERE child.assigning_exchange_id = ?1
-           AND child.state IN (3, 4, 5, 6)
-           AND child.history_disposition = 0 AND child.retracted_at_ms IS NULL",
-        [summary.exchange_id],
-        |row| Ok((
-            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
-            row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?,
-        )),
-    )?;
     Ok(())
 }

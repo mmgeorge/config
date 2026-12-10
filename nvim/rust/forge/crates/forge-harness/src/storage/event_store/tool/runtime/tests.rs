@@ -5,7 +5,6 @@ use forge_provider_api::{
 };
 
 use crate::{
-    provider::ProviderInput,
     session::SessionStore,
     storage::{
         event_store::{admission, admitted_input::AdmittedTurnInput},
@@ -32,7 +31,7 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         "mock",
         None,
         9,
-        &AdmittedTurnInput::new(ProviderInput::from_user_text(&exchange.prompt)),
+        &AdmittedTurnInput::default(),
     )?;
     transaction.commit()?;
     address.scope.turn_id = turn_id.clone();

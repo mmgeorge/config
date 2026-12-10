@@ -124,7 +124,6 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     assert!(projected.project_usage_completion(&receipt).is_none());
     assert!(batch.project_usage_completion(&receipt).is_some());
     assert_eq!(totals.tokens, batch.usage());
-    assert_eq!(totals.response_tokens, batch.reported_output_tokens);
     assert_eq!(totals.response_duration_ms, batch.reported_response_ms);
     assert_eq!(
         serde_json::to_value(&projected)?,

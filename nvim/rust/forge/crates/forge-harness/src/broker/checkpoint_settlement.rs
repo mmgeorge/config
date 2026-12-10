@@ -327,7 +327,6 @@ impl HarnessBroker {
                 || approval.is_some()
                 || self.task_owns_exchange_progress(interaction)?))
             || self.task_owns_question_gate(interaction)?;
-        self.capture_settled_child_measurements(interaction)?;
         let mut decision = None;
         fields.swap_into(interaction);
         let committed = interaction.commit_finish(outcome, now, |settled, _| {
@@ -392,7 +391,6 @@ impl HarnessBroker {
         phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<()> {
         self.require_settled_resident_descendants(exchange)?;
-        self.capture_settled_child_measurements(exchange)?;
         let approval = self.approval_prepare(exchange, outcome)?;
         let task_close =
             phase.is_some() || approval.is_some() || self.task_owns_exchange_progress(exchange)?;
@@ -459,7 +457,6 @@ impl HarnessBroker {
         if exchange.checkpoint_after.is_none() {
             let result = self
                 .require_settled_resident_descendants(&exchange)
-                .and_then(|_| self.capture_settled_child_measurements(&mut exchange))
                 .and_then(|_| self.store.save_event_exchange_close(&exchange));
             if let Err(error) = result {
                 self.stopped_exchange = Some(exchange);

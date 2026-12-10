@@ -16,7 +16,7 @@ pub(in crate::storage) fn validate_current(connection: &Connection) -> Result<()
     validate(connection, crate::storage::state::VERSION)
 }
 
-const SCHEMA: &str = include_str!("schema_v111.sql");
+const SCHEMA: &str = include_str!("schema_v113.sql");
 
 /// Create the schema and version marker together in a pristine database.
 ///

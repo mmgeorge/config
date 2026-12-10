@@ -151,7 +151,7 @@ pub(super) fn allocate_turn(
     let turn_row_id: i64 = transaction.query_row(
         "INSERT INTO turn (
              exchange_id, provider, reasoning_effort, state, requested_at_ms,
-             authored_prompt_id, admitted_input_id, admitted_input_json
+             authored_prompt_id, admitted_input_id, requested_service_tier
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          RETURNING id",
         params![
@@ -160,9 +160,13 @@ pub(super) fn allocate_turn(
             reasoning_effort,
             StateCode(Lifecycle::Requested),
             requested_at_ms,
-            input.authored_prompt_id(),
-            input.input_id(),
-            input.serialize()?,
+            input.authored_prompt_id.map(PromptId::get),
+            input.input_id,
+            input.requested_service_tier.map(|tier| match tier {
+                forge_provider_api::ServiceTier::Standard => "default",
+                forge_provider_api::ServiceTier::Fast => "fast",
+                forge_provider_api::ServiceTier::Ultrafast => "ultrafast",
+            }),
         ],
         |row| row.get(0),
     )?;
@@ -224,20 +228,16 @@ fn allocate_scope(
     requested_at_ms: i64,
 ) -> Result<InvocationScope> {
     let owner = request.owner()?;
-    let mut input = AdmittedTurnInput::new(request.input.clone());
-    input.bind_service_tier(request.service_tier);
-    if let Some(prompt_id) = prompt_id.or_else(|| request.input.authored_prompt_id()) {
-        input.bind_prompt(prompt_id);
-    }
-    if let Some(input_id) = request
-        .submission
-        .as_ref()
-        .map(|submission| submission.record())
-        .transpose()?
-        .and_then(|record| record.input_message_id)
-    {
-        input.bind_input(input_id);
-    }
+    let input = AdmittedTurnInput {
+        authored_prompt_id: prompt_id.or_else(|| request.input.authored_prompt_id()),
+        input_id: request
+            .submission
+            .as_ref()
+            .map(|submission| submission.record())
+            .transpose()?
+            .and_then(|record| record.input_message_id),
+        requested_service_tier: Some(request.service_tier),
+    };
     let turn_id = allocate_turn(
         transaction,
         &exchange_id,
@@ -324,9 +324,7 @@ pub(in crate::storage) fn allocate_fixture_turn(
         forge_provider_api::agent::AgentId::new(exchange.agent_id.clone())?,
     )?;
     let exchange_id = ExchangeId::from(exchange.id.clone());
-    let input = AdmittedTurnInput::new(crate::provider::ProviderInput::from_user_text(
-        exchange.prompt.clone(),
-    ));
+    let input = AdmittedTurnInput::default();
     let turn_id = allocate_turn(connection, &exchange_id, "mock", None, now_ms, &input)?;
     Ok(InvocationScope {
         thread_id: owner.into(),
@@ -338,7 +336,6 @@ pub(in crate::storage) fn allocate_fixture_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::ProviderInput;
     use rusqlite::{
         Connection, Transaction,
         hooks::{AuthAction, AuthContext, Authorization},
@@ -352,7 +349,10 @@ mod tests {
             _ => Authorization::Allow,
         }))?;
         let transaction = connection.transaction()?;
-        let input = AdmittedTurnInput::new(ProviderInput::from_user_text("hello"));
+        let input = AdmittedTurnInput {
+            requested_service_tier: Some(forge_provider_api::ServiceTier::Fast),
+            ..Default::default()
+        };
         let exchange_id = open(&transaction)?;
         let first = allocate_turn(&transaction, &exchange_id, "mock", None, 12, &input)?;
         let second = allocate_turn(&transaction, &exchange_id, "mock", Some("high"), 13, &input)?;
@@ -363,7 +363,7 @@ mod tests {
             .context("allocated exchange must have retained opening facts")?;
         assert_eq!(opening.prompt, "hello");
         let mut statement = connection.prepare(
-            "SELECT id, requested_at_ms, admitted_input_json
+            "SELECT id, requested_at_ms, requested_service_tier
              FROM turn WHERE exchange_id = ?1 ORDER BY id",
         )?;
         let requests = statement
@@ -378,8 +378,8 @@ mod tests {
         assert_eq!(
             requests,
             vec![
-                (row_id(first.as_str())?, 12, input.serialize()?),
-                (row_id(second.as_str())?, 13, input.serialize()?)
+                (row_id(first.as_str())?, 12, "fast".to_owned()),
+                (row_id(second.as_str())?, 13, "fast".to_owned())
             ]
         );
         drop(statement);
@@ -400,7 +400,7 @@ mod tests {
     fn rollback_discards_admission_records_and_content() -> Result<()> {
         let mut connection = store()?;
         let transaction = connection.transaction()?;
-        let input = AdmittedTurnInput::new(ProviderInput::from_user_text("hello"));
+        let input = AdmittedTurnInput::default();
         let exchange_id = open(&transaction)?;
         allocate_turn(&transaction, &exchange_id, "mock", None, 12, &input)?;
         assert!(
@@ -487,7 +487,7 @@ mod tests {
     fn store() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v111.sql"))?;
+        connection.execute_batch(include_str!("schema_v113.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                 id, workspace_path, name, session_type, provider, settings,

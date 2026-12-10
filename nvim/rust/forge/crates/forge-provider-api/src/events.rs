@@ -1,4 +1,8 @@
-use std::{fmt, io, time::Duration};
+use std::{
+    fmt, io,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use forge_protocol::outbound::{self, MessageReceiver, MessageSender};
 
@@ -138,6 +142,75 @@ struct EventReceiver {
     transfer: Option<(usize, usize, usize, String)>,
     binding_id: BindingId,
     received: crate::EventSequence,
+}
+
+// Only the in-process provider queue carries these offsets. Durable receipts omit them.
+static NATIVE_WAIT_CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
+const NATIVE_WAIT_FIELD: &str = "native_tool_wait_offsets_ns";
+
+fn native_wait_offset(at: Instant) -> Option<i64> {
+    let origin = *NATIVE_WAIT_CLOCK;
+    let nanoseconds = |duration: Duration| i64::try_from(duration.as_nanos()).ok();
+    if at < origin {
+        nanoseconds(origin.duration_since(at)).map(|value| -value)
+    } else {
+        nanoseconds(at.duration_since(origin))
+    }
+}
+
+fn native_wait_instant(offset: i64) -> Option<Instant> {
+    let duration = Duration::from_nanos(offset.unsigned_abs());
+    if offset < 0 {
+        NATIVE_WAIT_CLOCK.checked_sub(duration)
+    } else {
+        NATIVE_WAIT_CLOCK.checked_add(duration)
+    }
+}
+
+fn native_wait_offsets(event: &ProviderEvent) -> Option<Vec<(i64, i64)>> {
+    let ProviderEvent::Turn {
+        event: crate::TurnEvent::Completed(completed),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    completed
+        .result()
+        .native_tool_waits()?
+        .iter()
+        .map(|&(start, finish)| Some((native_wait_offset(start)?, native_wait_offset(finish)?)))
+        .collect()
+}
+
+fn decode_envelope(mut value: serde_json::Value) -> Result<BoundProviderEvent, EventDeliveryError> {
+    let offsets = value
+        .as_object_mut()
+        .and_then(|object| object.remove(NATIVE_WAIT_FIELD));
+    let mut envelope: BoundProviderEvent =
+        serde_json::from_value(value).map_err(EventDeliveryError::transport)?;
+    if let Some(offsets) = offsets {
+        let ProviderEvent::Turn {
+            event: crate::TurnEvent::Completed(ref mut completed),
+            ..
+        } = envelope.event
+        else {
+            return Err(EventDeliveryError::transport(
+                "native wait intervals require a terminal event",
+            ));
+        };
+        let offsets: Vec<(i64, i64)> =
+            serde_json::from_value(offsets).map_err(EventDeliveryError::transport)?;
+        let waits = offsets
+            .into_iter()
+            .map(|(start, finish)| {
+                Some((native_wait_instant(start)?, native_wait_instant(finish)?))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| EventDeliveryError::transport("invalid native wait clock offsets"))?;
+        completed.set_native_tool_waits(waits);
+    }
+    Ok(envelope)
 }
 
 #[derive(Clone, Debug)]
@@ -849,22 +922,14 @@ impl ProviderEventSink {
     /// Encode and publish an event under the shared delivery lock before advancing its watermark.
     async fn send_encoded(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
         let event = self.envelope(event)?;
-        let transfer = forge_protocol::transfer::JsonTransfer::new(&event).map_err(|error| {
-            self.sender.record_failure(&error);
-            EventDeliveryError::transport(error)
-        })?;
-        if transfer.total_bytes() < forge_protocol::MAX_FRAME_BYTES / 2 {
-            self.sender
-                .send_wait(&event)
-                .await
-                .map_err(EventDeliveryError::queue)?;
+        if let Some(offsets) = native_wait_offsets(&event.event) {
+            let mut encoded =
+                serde_json::to_value(&event).map_err(EventDeliveryError::transport)?;
+            encoded[NATIVE_WAIT_FIELD] =
+                serde_json::to_value(offsets).map_err(EventDeliveryError::transport)?;
+            self.send_payload(&encoded).await?;
         } else {
-            for part in transfer {
-                self.sender
-                    .send_wait(serde_json::json!({"forge_event_part": part}))
-                    .await
-                    .map_err(EventDeliveryError::queue)?;
-            }
+            self.send_payload(&event).await?;
         }
         if let ProviderEvent::Turn {
             thread_id,
@@ -881,6 +946,30 @@ impl ProviderEventSink {
         }
         self.published
             .store(event.sequence.get(), std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn send_payload(
+        &self,
+        payload: &impl serde::Serialize,
+    ) -> Result<(), EventDeliveryError> {
+        let transfer = forge_protocol::transfer::JsonTransfer::new(payload).map_err(|error| {
+            self.sender.record_failure(&error);
+            EventDeliveryError::transport(error)
+        })?;
+        if transfer.total_bytes() < forge_protocol::MAX_FRAME_BYTES / 2 {
+            self.sender
+                .send_wait(payload)
+                .await
+                .map_err(EventDeliveryError::queue)?;
+        } else {
+            for part in transfer {
+                self.sender
+                    .send_wait(serde_json::json!({"forge_event_part": part}))
+                    .await
+                    .map_err(EventDeliveryError::queue)?;
+            }
+        }
         Ok(())
     }
 
@@ -990,7 +1079,7 @@ impl EventReceiver {
                     expected_bytes: *bytes,
                 });
             }
-            let event = serde_json::from_value(value).map_err(EventDeliveryError::transport)?;
+            let event = decode_envelope(value)?;
             return self.accept_envelope(event).map(Some);
         };
         let part: forge_protocol::transfer::JsonPart =
@@ -1034,7 +1123,8 @@ impl EventReceiver {
                 expected_bytes: length,
             });
         }
-        let event = serde_json::from_str(&payload).map_err(EventDeliveryError::transport)?;
+        let value = serde_json::from_str(&payload).map_err(EventDeliveryError::transport)?;
+        let event = decode_envelope(value)?;
         self.accept_envelope(event).map(Some)
     }
 
@@ -1795,6 +1885,50 @@ mod tests {
         let binding = BindingId::new("binding").unwrap();
         let (sink, stream) = channel(binding, scope);
         (sink, stream, address)
+    }
+
+    #[tokio::test]
+    async fn native_wait_intervals_survive_terminal_delivery() -> anyhow::Result<()> {
+        let (sink, mut stream, address) = fixture();
+        let publisher = sink.turn_publisher(address)?;
+        publisher.start_handle().observed(1).await?;
+        let finish = Instant::now();
+        let waits = vec![(finish - Duration::from_millis(250), finish)];
+        let result = crate::TurnResult::new(
+            crate::turn::TurnOutcome::Completed {
+                stop_reason: crate::turn::TurnCompletionReason::Normal,
+            },
+            2,
+            None,
+            vec![],
+            vec![],
+            None,
+        )?
+        .with_native_tool_waits(Some(waits.clone()));
+        publisher.completed(result, 3).await?;
+        assert!(matches!(
+            stream.recv().await?.unwrap().event,
+            ProviderEvent::Turn {
+                event: TurnEvent::Started(_),
+                ..
+            }
+        ));
+        let ProviderEvent::Turn {
+            event: TurnEvent::Completed(completed),
+            ..
+        } = stream.recv().await?.unwrap().event
+        else {
+            anyhow::bail!("expected a collected terminal result");
+        };
+        assert_eq!(
+            completed.result().native_tool_waits(),
+            Some(waits.as_slice())
+        );
+        let stored: crate::CompletedTurn =
+            serde_json::from_value(serde_json::to_value(&completed)?)?;
+        assert_eq!(stored, completed);
+        assert_eq!(stored.result().native_tool_waits(), None);
+        Ok(())
     }
 
     #[tokio::test]

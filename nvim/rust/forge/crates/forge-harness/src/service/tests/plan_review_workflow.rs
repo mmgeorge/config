@@ -2689,29 +2689,13 @@ impl ReviewFixture {
     }
 
     fn submitted_inputs_for(&self, session_id: &str) -> Result<Vec<Value>> {
-        let history = crate::storage::test::raw_connection(&self.controller.data_root)?;
-        let mut statement = history.prepare(
-            "SELECT turn.exchange_id, turn.id
-             FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-             WHERE exchange.session_id = ?1 AND turn.admitted_input_json IS NOT NULL
-             ORDER BY turn.id",
-        )?;
-        let turns = statement.query_map([session_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        let store = crate::storage::HistoryReader::current(&self.controller.data_root)?;
-        turns
-            .map(|turn| {
-                let (exchange_id, turn_id) = turn?;
-                let input = store
-                    .admitted_turn_input(
-                        session_id,
-                        &exchange_id.to_string(),
-                        &turn_id.to_string(),
-                    )?
-                    .context("admitted turn has no saved input")?;
-                Ok(serde_json::to_value(input)?)
-            })
+        self.controller
+            .provider_handle()
+            .mock_response_control()
+            .context("mock control")?
+            .submitted_inputs(session_id)
+            .into_iter()
+            .map(|input| Ok(serde_json::to_value(input)?))
             .collect()
     }
 }

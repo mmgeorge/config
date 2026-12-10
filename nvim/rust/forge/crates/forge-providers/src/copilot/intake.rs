@@ -316,8 +316,8 @@ impl Drop for SessionIntake {
 
 impl TurnReceiver {
     /// Get first SDK receipt time for an event held behind native send acknowledgement.
-    pub(crate) fn observed_at(&self, event: &SessionEvent) -> i64 {
-        self.observation_times.observed_at(event)
+    pub(crate) fn receipt_time(&self, event: &SessionEvent) -> (i64, std::time::Instant) {
+        self.observation_times.receipt_time(event)
     }
 
     /// Preserve sticky observation loss during an auxiliary history read.

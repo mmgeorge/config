@@ -1,5 +1,7 @@
 //! Retained native response-cycle evidence, independent of collection and host commit.
 
+use std::{sync::Arc, time::Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::turn::TurnOutcome;
@@ -33,7 +35,7 @@ impl CoveredInput {
 }
 
 /// Preserve one native outcome and its exact input and accounting coverage.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "TurnResultWire")]
 pub struct TurnResult {
     outcome: TurnOutcome,
@@ -42,7 +44,22 @@ pub struct TurnResult {
     covered_inputs: Vec<CoveredInput>,
     final_usage: Vec<TurnUsageReport>,
     checkpoint_id: Option<CheckpointId>,
+    #[serde(skip)]
+    native_tool_waits: Option<Arc<[(Instant, Instant)]>>,
 }
+
+impl PartialEq for TurnResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.outcome == other.outcome
+            && self.completed_at_ms == other.completed_at_ms
+            && self.reported_duration_ms == other.reported_duration_ms
+            && self.covered_inputs == other.covered_inputs
+            && self.final_usage == other.final_usage
+            && self.checkpoint_id == other.checkpoint_id
+    }
+}
+
+impl Eq for TurnResult {}
 
 /// Carry the retained native result after provider-owned foreground collection succeeds.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -68,6 +85,11 @@ impl CompletedTurn {
     /// Get the collection timestamp independently of native completion time.
     pub fn collected_at_ms(&self) -> i64 {
         self.collected_at_ms
+    }
+
+    /// Restore live monotonic intervals delivered outside the durable receipt.
+    pub(crate) fn set_native_tool_waits(&mut self, waits: Vec<(Instant, Instant)>) {
+        self.result.native_tool_waits = Some(Arc::from(waits));
     }
 
     /// Copy the retained outcome without the live input and attempt identities.
@@ -140,7 +162,19 @@ impl TurnResult {
             covered_inputs: coverage,
             final_usage: reports,
             checkpoint_id,
+            native_tool_waits: None,
         })
+    }
+
+    /// Attach complete monotonic tool-wait observations without changing receipt identity.
+    pub fn with_native_tool_waits(mut self, waits: Option<Vec<(Instant, Instant)>>) -> Self {
+        self.native_tool_waits = waits.map(Arc::from);
+        self
+    }
+
+    /// Get live wait intervals. An empty slice identifies an observed turn with no waits.
+    pub fn native_tool_waits(&self) -> Option<&[(Instant, Instant)]> {
+        self.native_tool_waits.as_deref()
     }
 
     /// Get the native outcome independently of provider collection or host success.

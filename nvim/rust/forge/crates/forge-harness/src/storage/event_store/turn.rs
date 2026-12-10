@@ -368,9 +368,7 @@ pub(super) mod fixture {
             &provider,
             None,
             requested_at_ms,
-            &super::super::admitted_input::AdmittedTurnInput::new(
-                crate::provider::ProviderInput::from_user_text(""),
-            ),
+            &super::super::admitted_input::AdmittedTurnInput::default(),
         )?;
         ensure!(
             turn_id.as_str() == owner.turn_id,

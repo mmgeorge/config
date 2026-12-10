@@ -101,6 +101,11 @@ struct ToolItem {
 #[derive(Default)]
 struct TurnDecoder {
     current_api_message: Option<String>,
+    native_tool_waits: Vec<(std::time::Instant, std::time::Instant)>,
+    native_wait_started: Option<std::time::Instant>,
+    native_message_open: bool,
+    native_message_completed: bool,
+    native_timing_incomplete: bool,
     /// Block kinds by API message and stream index, from `content_block_start`.
     block_kind: HashMap<(String, u64), String>,
     /// Complete `assistant` frames received per API message, which locate each frame's block.
@@ -707,6 +712,19 @@ impl ClaudeSessionState {
         std::mem::take(&mut *self.output.lock().await)
     }
 
+    /// Collect waits from complete API message and tool-result boundaries.
+    pub(crate) async fn take_native_tool_waits(
+        &self,
+    ) -> Option<Vec<(std::time::Instant, std::time::Instant)>> {
+        let mut decoder = self.decoder.lock().await;
+        (decoder.native_message_completed
+            && !decoder.native_message_open
+            && !decoder.native_timing_incomplete
+            && decoder.native_wait_started.is_none()
+            && decoder.tools.values().all(|tool| tool.finished))
+        .then(|| std::mem::take(&mut decoder.native_tool_waits))
+    }
+
     /// Record context usage for the finished turn and publish it on the thread.
     ///
     /// The query runs after `finish` retired the turn, so the retained turn names the thread
@@ -1064,6 +1082,7 @@ impl ClaudeSessionState {
     }
 
     async fn stream_event(&self, event: StreamEvent) -> Result<(), ProviderError> {
+        let received_at = std::time::Instant::now();
         let Some(address) = self.active_address().await else {
             return Ok(());
         };
@@ -1071,6 +1090,9 @@ impl ClaudeSessionState {
             let mut decoder = self.decoder.lock().await;
             match event {
                 StreamEvent::MessageStart { message_id, usage } => {
+                    decoder.native_timing_incomplete |=
+                        decoder.native_message_open || decoder.native_wait_started.is_some();
+                    decoder.native_message_open = true;
                     if let Some(usage) = &usage {
                         record_message_usage(
                             &mut decoder,
@@ -1103,6 +1125,18 @@ impl ClaudeSessionState {
                     }
                 }
                 StreamEvent::MessageDelta { stop_reason, usage } => {
+                    if let Some(reason) = stop_reason.as_deref() {
+                        decoder.native_timing_incomplete |= !decoder.native_message_open;
+                        decoder.native_message_open = false;
+                        decoder.native_message_completed = true;
+                        if decoder.tools.values().any(|tool| !tool.finished) {
+                            if reason == "tool_use" {
+                                decoder.native_wait_started = Some(received_at);
+                            } else {
+                                decoder.native_timing_incomplete = true;
+                            }
+                        }
+                    }
                     if let (Some(message), Some(usage)) =
                         (decoder.current_api_message.clone(), &usage)
                     {
@@ -1241,6 +1275,7 @@ impl ClaudeSessionState {
     }
 
     async fn user(&self, frame: UserFrame) -> Result<(), ProviderError> {
+        let received_at = std::time::Instant::now();
         let blocks = match frame.message.content {
             UserContent::Text(text) => {
                 if !text.starts_with("<local-command")
@@ -1288,6 +1323,11 @@ impl ClaudeSessionState {
                 tool_called |= !completion_events.is_empty();
                 workspace_changed |= changed;
                 events.extend(completion_events);
+            }
+            if decoder.tools.values().all(|tool| tool.finished)
+                && let Some(started_at) = decoder.native_wait_started.take()
+            {
+                decoder.native_tool_waits.push((started_at, received_at));
             }
         }
         if tool_called || workspace_changed {

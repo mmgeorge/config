@@ -523,7 +523,6 @@ impl HarnessBroker {
                         .require_settled_resident_descendants(&exchange)
                         .is_err();
                 if !defer_close {
-                    self.capture_settled_child_measurements(&mut exchange)?;
                 }
                 exchange.commit_stop(self.clock.now_ms(), |stopped, edits| {
                     check_runner.commit_exchange_stop(&exchange_id, &inbox, || {

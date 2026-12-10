@@ -43,9 +43,9 @@ pub struct ExchangeMetrics {
     /// owner and cannot survive a host restart.
     #[serde(skip)]
     pub(crate) user_wait_resume: bool,
-    /// Measurements selected from resident children before their assigning exchange closes.
+    /// Published overlap-adjusted duration used by a hydrated settled exchange.
     #[serde(skip)]
-    pub(crate) settled_agents: SettledAgentMeasurements,
+    pub(crate) saved_model_active_ms: u64,
     tool: BTreeSet<String>,
     blocker: BTreeSet<String>,
     reports: Vec<UsageSample>,
@@ -61,66 +61,6 @@ pub struct ExchangeMetrics {
     /// Cumulative totals the provider threads had reported before this exchange began.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     usage_baseline: Vec<ThreadUsageBaseline>,
-}
-
-/// Roll up direct child outcomes without reading their saved timelines.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SettledAgentMeasurements {
-    pub(crate) count: usize,
-    pub(crate) completed_count: usize,
-    pub(crate) tool_count: usize,
-    pub(crate) tool_success_count: usize,
-    pub(crate) tool_denial_count: usize,
-    pub(crate) tool_ms: Option<u64>,
-    pub(crate) usage: TokenUsage,
-    first_started_at_ms: Option<i64>,
-    last_finished_at_ms: Option<i64>,
-    longest_elapsed_ms: u64,
-}
-
-impl SettledAgentMeasurements {
-    /// Add the terminal measurements of one assigned child.
-    pub(crate) fn record(&mut self, child: &super::Exchange) {
-        let Some(finished_at_ms) = child.completed_at_ms() else {
-            return;
-        };
-        let elapsed_ms = child.elapsed(finished_at_ms);
-        let tool_ms = child.tool_duration(finished_at_ms);
-        let usage = child.usage();
-        if self.count == 0 {
-            self.tool_ms = tool_ms;
-            self.usage = usage;
-        } else {
-            self.tool_ms = self
-                .tool_ms
-                .zip(tool_ms)
-                .and_then(|(previous, next)| previous.checked_add(next));
-            self.usage.accumulate(&usage);
-        }
-        self.count += 1;
-        self.completed_count += usize::from(child.state() == super::ExchangeState::Complete);
-        self.tool_count += child.tool_counter.total;
-        self.tool_success_count += child.tool_counter.completed;
-        self.tool_denial_count += child.tool_counter.denied;
-        self.first_started_at_ms = Some(
-            self.first_started_at_ms
-                .map_or(child.created_at_ms, |previous| {
-                    previous.min(child.created_at_ms)
-                }),
-        );
-        self.last_finished_at_ms = Some(
-            self.last_finished_at_ms
-                .map_or(finished_at_ms, |previous| previous.max(finished_at_ms)),
-        );
-        self.longest_elapsed_ms = self.longest_elapsed_ms.max(elapsed_ms);
-    }
-
-    /// Get elapsed wall time for overlapping child work.
-    pub(crate) fn wall_ms(&self) -> Option<u64> {
-        let (first, last) = self.first_started_at_ms.zip(self.last_finished_at_ms)?;
-        let wall_ms = u64::try_from(last.saturating_sub(first)).unwrap_or_default();
-        Some(wall_ms.max(self.longest_elapsed_ms))
-    }
 }
 
 #[derive(Clone)]
@@ -207,7 +147,6 @@ pub(crate) type UsageBreakdown = [(Option<u128>, bool); 6];
 /// Scalar usage shown by the collapsed exchange after one accounting amendment.
 pub(crate) struct UsageMeasurements {
     pub(crate) tokens: TokenUsage,
-    pub(crate) response_tokens: Option<u64>,
     pub(crate) response_duration_ms: Option<u64>,
 }
 
@@ -1127,7 +1066,7 @@ impl Default for ExchangeMetrics {
             reported_output_tokens: None,
             reported_response_ms: None,
             user_wait_resume: false,
-            settled_agents: SettledAgentMeasurements::default(),
+            saved_model_active_ms: 0,
             tool: BTreeSet::new(),
             blocker: BTreeSet::new(),
             reports: Vec::new(),

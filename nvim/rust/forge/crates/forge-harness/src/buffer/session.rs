@@ -7454,12 +7454,10 @@ mod tests {
                  tool_count, tool_success_count, tool_failure_count, tool_denial_count,
                  check_has_detail, check_run_count, check_definition_count,
                  check_definition_passed_count, check_case_count, check_case_passed_count,
-                 agent_count, agent_completed_count, agent_tool_count,
-                 agent_tool_success_count, agent_tool_denial_count,
                  checklist_item_count, checklist_completed_count, checklist_superseded_count,
                  timeline_has_notices
              )
-             SELECT id, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+             SELECT id, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
              FROM exchange;",
         )?;
         let width = WidthProfile::default();

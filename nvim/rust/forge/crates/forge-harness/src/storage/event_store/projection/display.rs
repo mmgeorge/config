@@ -16,8 +16,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::buffer::identity::DisplayRegistry;
 use crate::buffer::projection::{
     self, ProjectedEntry, ProjectionSource, SettledCheckHeading, SettledHeadingMeasurements,
-    ToolTally, TranscriptAction, retained_agent_label, retained_checklist_label,
-    retained_row_action, retained_saved_question_action, settled_exchange_heading,
+    ToolTally, TranscriptAction, retained_checklist_label, retained_row_action,
+    retained_saved_question_action, settled_exchange_heading,
 };
 use crate::buffer::transcript::TranscriptRenderer;
 use crate::exchange::{ExchangeState, TaskStart};
@@ -56,7 +56,11 @@ const OPENING_COLUMNS: &str = "
                SELECT count(DISTINCT answer.question_id)
                FROM question_message AS answer
                WHERE answer.exchange_id = owner.id AND answer.kind = 2
-           ) END AS answered_count";
+           ) END AS answered_count,
+           EXISTS(SELECT 1 FROM exchange AS child
+                  WHERE child.assigning_exchange_id = owner.id
+                    AND child.history_disposition = 0 AND child.retracted_at_ms IS NULL
+                    AND child.state IN (3, 4, 5, 6)) AS has_agents";
 const VISIBLE_OPENINGS: &str = "
     LEFT JOIN question ON question.id = owner.opening_question_id
     WHERE owner.session_id = ?1 AND owner.history_disposition = 0
@@ -84,6 +88,7 @@ pub(in crate::storage::event_store) struct SavedExchange {
     opened_at_ms: i64,
     opening: Opening,
     opening_stream_id: Option<String>,
+    has_agents: bool,
     summary: DisplaySummary,
     notices: Vec<Notice>,
     questions: Vec<SavedQuestion>,
@@ -140,8 +145,8 @@ struct SavedAgentResult {
     tool_denial_count: u64,
     tool_duration_ms: Option<u64>,
     usage: TokenUsage,
-    response_duration_ms: Option<u64>,
-    response_timing_complete: bool,
+    output_tokens: Option<u64>,
+    estimated_model_active_ms: u64,
 }
 
 #[derive(Default)]
@@ -292,6 +297,7 @@ pub(in crate::storage::event_store) fn capture_open_exchange(
         opened_at_ms: row.get("opened_at_ms")?,
         opening: read_opening(row)?,
         opening_stream_id: row.get("opening_stream_id")?,
+        has_agents: row.get("has_agents")?,
         summary: DisplaySummary::Open(Box::new(summary)),
         notices: notice::current_for_exchanges(connection, &[exchange_id])?,
         questions: saved_question::list(connection, &[exchange_id])?,
@@ -627,7 +633,7 @@ fn render_expanded_sections(
             );
         }
     }
-    if folds.contains(&FoldId(format!("{key}:agents"))) {
+    if exchange.has_agents && folds.contains(&FoldId(format!("{key}:agents"))) {
         let agents = saved_agents(connection, exchange_id)?;
         sections.agents = Some(render_agent_results(
             width,
@@ -1220,6 +1226,7 @@ fn read_exchange(row: &Row<'_>) -> Result<SavedExchange> {
         opened_at_ms: row.get("opened_at_ms")?,
         opening: read_opening(row)?,
         opening_stream_id: row.get("opening_stream_id")?,
+        has_agents: row.get("has_agents")?,
         summary: DisplaySummary::Closed(Box::new(summary)),
         notices: Vec::new(),
         questions: Vec::new(),
@@ -1318,7 +1325,7 @@ fn render_exchange_with_sections(
             &renderer,
             summary,
             owner,
-            show_token_usage,
+            exchange.has_agents,
             &mut sections,
         )?);
     } else if let Some(checklist) = sections.checklist.take() {
@@ -1438,7 +1445,7 @@ fn render_sections(
     renderer: &TranscriptRenderer<'_>,
     summary: &CompletedExchangeSummary,
     owner: ExchangeOwner<'_>,
-    show_token_usage: bool,
+    has_agents: bool,
     sections: &mut ExpandedSections,
 ) -> Result<Vec<ProjectedEntry>> {
     let ExchangeOwner {
@@ -1509,31 +1516,13 @@ fn render_sections(
             summary.check_has_detail,
         )?);
     }
-    if let Some(elapsed) = summary.agent_elapsed_ms {
-        let usage = TokenUsage {
-            input: summary.agent_token_input_count,
-            cached_input: summary.agent_token_cached_input_count,
-            output: summary.agent_token_output_count,
-            reasoning: None,
-        };
-        let heading = retained_agent_label(
-            usize::try_from(summary.agent_count)?,
-            usize::try_from(summary.agent_completed_count)?,
-            elapsed,
-            ToolTally {
-                successful: usize::try_from(summary.agent_tool_success_count)?,
-                denied: usize::try_from(summary.agent_tool_denial_count)?,
-                total: usize::try_from(summary.agent_tool_count)?,
-            },
-            summary.agent_tool_duration_ms,
-            show_token_usage.then_some(&usage),
-        );
+    if has_agents {
         let mut group = render_group(
             width,
             renderer,
             exchange_id,
             "agents",
-            &heading,
+            "Agents",
             sections.agents.is_none(),
         )?;
         if let Some(agents) = sections.agents.take() {
@@ -1571,7 +1560,7 @@ fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedAg
                 saved.file_provider_changed_count, saved.tool_count, saved.tool_success_count,
                 saved.tool_denial_count, saved.tool_duration_ms, saved.token_input_count,
                 saved.token_cached_input_count, saved.response_token_output_count,
-                saved.response_duration_ms, saved.response_timing_complete
+                saved.token_output_count, saved.estimated_model_active_ms
          FROM exchange AS child JOIN session ON session.id = child.session_id
          JOIN subagent ON subagent.session_id = child.session_id
          LEFT JOIN exchange_summary AS saved ON saved.exchange_id = child.id
@@ -1602,13 +1591,11 @@ fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedAg
                 usage: TokenUsage {
                     input: row.get("token_input_count")?,
                     cached_input: row.get("token_cached_input_count")?,
-                    output: row.get("response_token_output_count")?,
+                    output: row.get("token_output_count")?,
                     reasoning: None,
                 },
-                response_duration_ms: row.get("response_duration_ms")?,
-                response_timing_complete: row
-                    .get::<_, Option<bool>>("response_timing_complete")?
-                    .unwrap_or(false),
+                output_tokens: row.get("response_token_output_count")?,
+                estimated_model_active_ms: row.get::<_, Option<u64>>("estimated_model_active_ms")?.unwrap_or_default(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1637,9 +1624,8 @@ fn render_agent_results(
             },
             agent.tool_duration_ms,
             show_token_usage.then_some(&agent.usage),
-            agent
-                .response_duration_ms
-                .filter(|_| agent.response_timing_complete),
+            agent.output_tokens,
+            agent.estimated_model_active_ms,
             agent.provider_changed_file_count,
         );
         let id = BlockId(format!("{exchange_id}:agents:{}", agent.exchange_id));
@@ -1856,11 +1842,11 @@ fn render_thought(
                 usage: TokenUsage {
                     input: summary.token_input_count,
                     cached_input: summary.token_cached_input_count,
-                    output: summary.response_token_output_count,
+                    output: summary.token_output_count,
                     reasoning: None,
                 },
-                response_duration_ms: summary.response_duration_ms,
-                response_timing_complete: summary.response_timing_complete.unwrap_or(false),
+                output_tokens: summary.response_token_output_count,
+                estimated_model_active_ms: summary.estimated_model_active_ms,
             };
             (summary.exchange_outcome.state(), &closed_measurements)
         }

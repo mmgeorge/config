@@ -374,7 +374,7 @@ fn indexed_managed_assignment_restores_settled_agents_fold() -> Result<()> {
             && block
                 .text
                 .row(0)
-                .is_some_and(|heading| heading.contains("Agents · 0/1 completed"))
+                .is_some_and(|heading| heading.trim().ends_with("Agents"))
     }));
     let fold = HashSet::from([FoldId(summary.clone())]);
     let settled = reopened
@@ -682,7 +682,7 @@ fn admit_turn(
     use super::super::super::{admission::allocate_turn, admitted_input::AdmittedTurnInput};
     let exchange_id = forge_provider_api::ExchangeId::from(exchange_id);
     let transaction = store.connection.transaction()?;
-    let request = AdmittedTurnInput::new(crate::provider::ProviderInput::from_user_text("fixture"));
+    let request = AdmittedTurnInput::default();
     let turn_id = allocate_turn(
         &transaction,
         &exchange_id,

@@ -732,7 +732,6 @@ impl AccountingIndex {
         let answer = self.answer.amended_total(&edits);
         UsageMeasurements {
             tokens: tokens.value(),
-            response_tokens: answer.output.value(),
             response_duration_ms: if answer.unknown_boundary {
                 answer.duration.value()
             } else {

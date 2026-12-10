@@ -5660,6 +5660,7 @@ impl HarnessBroker {
         let mut approval_update = None;
         let previous_elapsed_ms = runtime.exchange.metrics.observed_elapsed_ms;
         let observed_at_ms = self.clock.now_ms();
+        let activity_at = std::time::Instant::now();
         match &observation {
             _ if terminal.is_some() => {}
             HarnessEvent::Native { scope, event, .. } => {
@@ -5894,6 +5895,13 @@ impl HarnessBroker {
                     return Err(error);
                 }
             }
+        }
+        if let HarnessEvent::Native { event, .. } = &observation
+            && let Some(address) = native_turn_address(&observation)
+        {
+            runtime
+                .exchange
+                .record_model_activity(&address, event, activity_at);
         }
         let task_was_running = task.state == ExchangeState::Running
             && runtime.exchange.state() == ExchangeState::Running;
@@ -7694,17 +7702,6 @@ impl HarnessBroker {
         if let Some(unsettled) = unresolved {
             return Err(unsettled.into());
         }
-        Ok(())
-    }
-
-    fn capture_settled_child_measurements(&self, parent: &mut Exchange) -> Result<()> {
-        let mut measurements = crate::exchange::SettledAgentMeasurements::default();
-        self.visit_provider_exchanges(parent, |owner, child| {
-            if owner == Some(parent.id.as_str()) {
-                measurements.record(child);
-            }
-        })?;
-        parent.metrics.settled_agents = measurements;
         Ok(())
     }
 
@@ -10179,6 +10176,7 @@ impl HarnessBroker {
         let mut turn_metadata = None;
         let previous_elapsed_ms = interaction.metrics.observed_elapsed_ms;
         let observed_at_ms = self.clock.now_ms();
+        let activity_at = std::time::Instant::now();
         let checklist_tool =
             prepare_provider_tool_attribution(interaction, &runtime.checklist, &observation);
         let applied = match &observation {
@@ -10306,6 +10304,9 @@ impl HarnessBroker {
                 interaction.restore_checklist_tool(&attribution.call, undo, tool_metadata.as_ref());
                 return Err(error);
             }
+            if let HarnessEvent::Native { event, .. } = &observation {
+                interaction.record_model_activity(&attribution.call.turn, event, activity_at);
+            }
             if let HarnessEvent::Native { event, .. } = &observation
                 && let ProviderEvent::Item { item_id, event, .. } = event.as_ref()
             {
@@ -10356,6 +10357,9 @@ impl HarnessBroker {
             return Ok(AppliedProviderEvent::Effects(effects));
         }
         if let Some(update) = &tool_metadata {
+            if let HarnessEvent::Native { event, .. } = &observation {
+                interaction.record_model_activity(&update.call.turn, event, activity_at);
+            }
             let patch = self
                 .presentation
                 .lock()
@@ -10496,6 +10500,11 @@ impl HarnessBroker {
                     runtime.retraction_eligibility.observe_item(item_id, event);
                 }
             }
+        }
+        if let HarnessEvent::Native { event, .. } = &observation
+            && let Some(address) = native_turn_address(&observation)
+        {
+            interaction.record_model_activity(&address, event, activity_at);
         }
         if let Some(SessionUpdate::Runtime { runtime, .. }) = &runtime_update {
             self.retain_resolved_model(runtime.model.clone())?;

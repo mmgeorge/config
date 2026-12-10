@@ -55,12 +55,10 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
              tool_count, tool_success_count, tool_failure_count, tool_denial_count,
              check_has_detail, check_run_count, check_definition_count,
              check_definition_passed_count, check_case_count, check_case_passed_count,
-             agent_count, agent_completed_count, agent_tool_count,
-             agent_tool_success_count, agent_tool_denial_count,
              checklist_item_count, checklist_completed_count, checklist_superseded_count,
              timeline_has_notices
          )
-         SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+         SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
          FROM exchange;
          UPDATE exchange_summary SET opening_text_end_byte = 5,
              response_stream_id = 'answer', response_text_end_byte = 5,
@@ -68,7 +66,8 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
              exchange_elapsed_ms = 4000, tool_count = 1, tool_success_count = 1,
              tool_duration_ms = 1900, token_input_count = 200,
              token_cached_input_count = 100, response_token_output_count = 60,
-             response_duration_ms = 2000, response_timing_complete = 1
+             response_duration_ms = 9000, response_timing_complete = 1,
+             estimated_model_active_ms = 2000, token_output_count = 60
          WHERE exchange_id = 1;
          INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
              settings, deleted, created_at_ms, updated_at_ms)
@@ -118,8 +117,7 @@ fn collapsed_local_history_uses_saved_rows_without_reading_events() -> Result<()
          VALUES (6, 'session', 1, 10, 12, 7, 'Turn refused');
              UPDATE exchange_summary SET timeline_has_notices = 1, checklist_id = 1,
                  checklist_name = 'Fixture checklist', checklist_item_count = 1,
-                 checklist_completed_count = 1, agent_count = 1, agent_completed_count = 1,
-                 agent_elapsed_ms = 3000, check_latest_state = 5,
+                 checklist_completed_count = 1, check_latest_state = 5,
                  file_edits_unavailable_reason = 0, file_edits_diagnostic = 'Fixture patch error'
              WHERE exchange_id = 1;",
     )?;

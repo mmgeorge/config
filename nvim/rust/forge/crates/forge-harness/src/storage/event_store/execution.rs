@@ -146,6 +146,14 @@ pub(in crate::storage) fn commit_terminal(
     );
 
     // Commit the owned terminal facts before the caller publishes this transition.
+    connection.execute(
+        "UPDATE turn SET estimated_model_active_ms = ?2, native_model_active_ms = ?3 WHERE id = ?1",
+        rusqlite::params![
+            super::admission::row_id(owner.turn_id)?,
+            terminal.estimated_model_active_ms,
+            terminal.native_model_active_ms,
+        ],
+    )?;
     owner.retain_terminal_notice(connection, completed_at_ms, &finish)?;
     usage::commit_completion(connection, owner, terminal)?;
     for edit in turn.streaming_messages() {
@@ -236,7 +244,6 @@ impl SqliteStore {
         );
         if exchange.is_finished() {
             super::exchange_summary::update_resident_terminal(&transaction, exchange, terminal)?;
-            super::exchange_summary::refresh_parent(&transaction, owner.exchange_id)?;
         }
         transaction.commit()?;
         Ok(SettledTerminal::Committed {

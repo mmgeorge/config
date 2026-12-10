@@ -100,8 +100,8 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-The v111 host opens only `state/v111/`. v110 sessions, transcripts, and plans remain
-in `state/v110/`, which editors still running the v110 host can continue to use.
+The v113 host opens only `state/v113/`. v112 sessions, transcripts, and plans remain
+in `state/v112/`, which editors still running the v112 host can continue to use.
 `:ForgeHistoryClear` is optional and deletes history in unlocked versions.
 Persistent preferences and permissions stay outside the versioned store.
 
@@ -565,8 +565,10 @@ Use `/autocompact N` to enable automatic compaction for the session's main model
 `N` thousand tokens. For example, `/autocompact 100` sets a 100,000-token threshold.
 Use `/autocompact clear` to disable it without changing the saved threshold.
 The winbar shows the current exchange's output tokens per second immediately before
-the context meter when the provider supplies timing. **System → Token usage**
-controls the timeline heading only, not the winbar.
+the context meter when measured, normally completed turns have matching token
+counts. Forge estimates model-active time by removing inferred tool waits.
+**System → Token usage** controls the timeline heading. The winbar shows its own
+TPS reading.
 
 New interactive sessions start with full reads, workspace writes, and `ask` approval.
 Reopening a session preserves its filesystem access and tool approval independently.
@@ -1158,6 +1160,8 @@ model, thinking level, and recorded service tier across the last 24 hours, seven
 and 30 days, respectively. **First output** starts with the first saved model item, **First
 tool** measures when the first tool starts, and **Final output** measures when
 the final assistant response finishes. All timings measure from turn start.
+The **TPS** row shows median output tokens per second using estimated model-active time.
+For Claude Code and Copilot, **Estimated** and **Native** tabs let you switch the TPS denominator. The Native tab uses turns with native wait measurements and shows only supported providers.
 A dash indicates a missing measurement.
 
 The provider determines which data is available. Claude Code reports the last

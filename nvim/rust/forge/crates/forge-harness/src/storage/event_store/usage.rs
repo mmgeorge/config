@@ -153,7 +153,6 @@ impl SqliteStore {
             .project_usage(mutation.clone())
             .context("accounting lost its report predecessor")?;
         refresh_summary_totals(&transaction, row_id(owner.exchange_id)?, &projected)?;
-        super::exchange_summary::refresh_parent(&transaction, owner.exchange_id)?;
         transaction.commit()?;
         Ok(SettledUsage::Committed {
             exchange_id: owner.exchange_id.to_owned(),
@@ -427,18 +426,17 @@ fn refresh_summary_totals(
     let usage = metrics.usage();
     connection.execute(
         "UPDATE exchange_summary SET token_input_count = ?2, token_cached_input_count = ?3,
-             token_output_count = ?4, response_token_output_count = ?5, response_duration_ms = ?6
+             token_output_count = ?4, response_duration_ms = ?5
          WHERE exchange_id = ?1",
         params![
             exchange_id,
             usage.input,
             usage.cached_input,
             usage.output,
-            metrics.reported_output_tokens,
             metrics.reported_response_ms,
         ],
     )?;
-    Ok(())
+    super::exchange_summary::refresh_model_output(connection, exchange_id)
 }
 
 fn complete_total((total, incomplete): (Option<u128>, bool)) -> Result<Option<i64>> {
@@ -492,7 +490,7 @@ mod tests {
     #[test]
     fn resident_usage_correction_writes_only_changed_totals() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v111.sql"))?;
+        connection.execute_batch(include_str!("schema_v113.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)

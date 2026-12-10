@@ -6825,18 +6825,47 @@ T["health_compares_saved_model_timings"] = function()
       session = { first_output_ms = 5700, first_tool_ms = 168640 },
       day = { first_output_ms = 1190, first_tool_ms = 3020, final_output_ms = 51650 },
       week = { first_output_ms = 1190, final_output_ms = 51650 },
-      month = { final_output_ms = 53750 } },
+      month = { final_output_ms = 53750, tps = 69.6 } },
     { provider = "antigravity", model = "gemini-4-neon", thinking = "high",
       session = { first_output_ms = 10 }, day = {}, week = {} },
   })
   local picker = assert(require("forge.views.picker")._state_for_test())
+  eq(picker.spec.page_navigation, nil)
+  eq(#picker.spec.page_list, 1)
   local page = assert(picker.spec.page_list[1])
   eq(page.column_headers, { "", "Session", "Day", "Wk", "Month" })
   eq(page.option_list[1].section, "gpt-6-luna · Med · Fast")
   eq(page.option_list[2].columns, { "First tool", "2m 48.6s", "3.0s", "—", "—" })
   eq(page.option_list[3].columns, { "Final output", "—", "51.7s", "51.7s", "53.8s" })
-  eq(page.option_list[4].section, "gemini-4-neon · High")
+  eq(page.option_list[4].columns, { "TPS", "—", "—", "—", "70" })
+  eq(page.option_list[5].section, "gemini-4-neon · High")
   eq(buffer.find_row(picker.buf, "gpt-6-luna · Med · Fast") ~= nil, true)
+end
+
+T["health_switches_to_native_tps_for_supported_providers"] = function()
+  local requests = mock_client.record()
+  local win = vim.api.nvim_get_current_win()
+  require("forge.views.harness.health_picker").open({ window_list = { win }, control_win = win }, "incident")
+  assert(requests[1].callback)({
+    { provider = "claude", model = "opus", native_timing_supported = true,
+      session = { tps = 80, native_tps = 60 }, day = { tps = 77 }, week = {}, month = {} },
+    { provider = "codex", model = "luna", session = { tps = 70 }, day = {}, week = {} },
+  })
+  local picker = assert(require("forge.views.picker")._state_for_test())
+  eq(picker.spec.page_navigation, "tabs")
+  local estimated, native = unpack(picker.spec.page_list)
+  eq(estimated.title, "Estimated")
+  eq(estimated.option_list[4].columns, { "TPS", "80", "77", "—", "—" })
+  eq(estimated.option_list[5].section, "luna")
+  eq(native.title, "Native")
+  eq(#native.option_list, 4)
+  eq(native.option_list[4].columns, { "TPS", "60", "—", "—", "—" })
+  keymap.invoke("]", { buffer = picker.buf })
+  eq(picker.state.page_index, 2)
+  eq(buffer.find_row(picker.buf, "luna"), nil)
+  keymap.invoke("[", { buffer = picker.buf })
+  eq(picker.state.page_index, 1)
+  eq(buffer.find_row(picker.buf, "luna") ~= nil, true)
 end
 
 T["usage_formats_copilot_credits_in_thousands"] = function()

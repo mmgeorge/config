@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn retains_admitted_input_and_exchange_checkpoint() -> Result<()> {
+    fn retains_admitted_input_identity_and_exchange_checkpoint() -> Result<()> {
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
         let objects = ObjectStore::open(directory.path())?;
@@ -412,7 +412,7 @@ mod tests {
              INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closing_checkpoint_id)
              VALUES (1, 'live', 3, 1, 0, 'checkpoint');
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
-                               admitted_input_json)
+                               admitted_input_id)
              VALUES (1, 1, 'mock', 2, 1, 2, 'i');",
         )?;
         let retained = retained_history(&transaction, &BTreeSet::new())?;
@@ -420,7 +420,7 @@ mod tests {
         transaction.commit()?;
 
         assert_eq!(
-            values::<String>(&connection, "SELECT admitted_input_json FROM turn", [])?,
+            values::<String>(&connection, "SELECT admitted_input_id FROM turn", [])?,
             ["i"]
         );
         assert!(artifact_get(&connection, manifest.id)?.is_some());
@@ -470,7 +470,7 @@ mod tests {
         )]
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v111.sql"))?;
+        connection.execute_batch(include_str!("../schema_v113.sql"))?;
         Ok(connection)
     }
 }

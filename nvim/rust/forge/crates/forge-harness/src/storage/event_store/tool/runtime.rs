@@ -496,30 +496,12 @@ fn retain_late_outcome(
     }
 
     let exchange_id = row_id(exchange.exchange_id)?;
-    let changed = transaction.execute(
+    transaction.execute(
         "UPDATE exchange_summary SET tool_success_count = tool_success_count + ?2,
            tool_failure_count = tool_failure_count + ?3, tool_denial_count = tool_denial_count + ?4
          WHERE exchange_id = ?1",
         params![exchange_id, success_delta, failure_delta, denial_delta],
     )?;
-    if changed == 1 && (success_delta != 0 || denial_delta != 0) {
-        let parent: Option<i64> = transaction
-            .query_row(
-                "SELECT assigning_exchange_id FROM exchange WHERE id = ?1 AND session_id = ?2
-             AND history_disposition = 0 AND retracted_at_ms IS NULL",
-                params![exchange_id, exchange.session_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten();
-        if let Some(parent) = parent {
-            transaction.execute(
-                "UPDATE exchange_summary SET agent_tool_success_count = agent_tool_success_count + ?2,
-                   agent_tool_denial_count = agent_tool_denial_count + ?3 WHERE exchange_id = ?1",
-                params![parent, success_delta, denial_delta],
-            )?;
-        }
-    }
     Ok(())
 }
 

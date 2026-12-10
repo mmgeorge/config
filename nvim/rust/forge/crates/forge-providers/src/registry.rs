@@ -138,7 +138,7 @@ fn create_provider(
             runtime_root,
         )?),
         "mock" => {
-            let provider = crate::mock::MockProvider::new()?;
+            let provider = crate::mock::MockProvider::new(runtime_root)?;
             test_control = Some(provider.fixture_control());
             Arc::new(provider)
         }

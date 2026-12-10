@@ -236,6 +236,11 @@ mod tests {
         let address = crate::storage::test::indexed_turn_address(&exchange, "1");
 
         start_fixture_turn(&mut store, &mut exchange, &address)?;
+        let now = std::time::Instant::now();
+        exchange.turn[0].model_activity =
+            Some(crate::exchange::model_activity::ModelActivity::new(
+                now - std::time::Duration::from_secs(2),
+            ));
         admit_fixture_message(&mut store, &mut exchange, &address)?;
         admit_fixture_tool(&mut store, &mut exchange, &address, "Foreground tool")?;
         let compaction = crate::provider::Compaction {
@@ -283,11 +288,24 @@ mod tests {
             18,
             Some(7),
             Vec::new(),
-            vec![TurnUsageReport::timing(UsageReportId::new("final")?, 18, 7)],
+            vec![TurnUsageReport::accounting(
+                UsageReportId::new("final")?,
+                18,
+                Some(forge_provider_api::usage::TokenUsage {
+                    output: Some(100),
+                    ..Default::default()
+                }),
+                Some(7),
+            )?],
             None,
         )?;
-        let completed =
-            crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+        let completed = crate::provider::test_support::completed_turn(
+            address.scope.clone(),
+            result.with_native_tool_waits(Some(vec![(
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+                std::time::Instant::now() - std::time::Duration::from_millis(500),
+            )])),
+        )?;
         let preserving = exchange
             .prepare_terminal_turn(&address, &completed, 20)?
             .expect("terminal evidence changes the turn");
@@ -309,6 +327,7 @@ mod tests {
         assert_eq!(before.turn.state, 1);
         assert_eq!(before.turn.finished_at_ms, None);
         assert_eq!(before.turn.usage_report_count, 0);
+        assert_eq!(before.turn.native_model_active_ms, None);
         assert_eq!(before.message_state, 0);
         assert_eq!(before.tool_outcome, None);
         assert_eq!(before.compaction, (0, None));
@@ -341,6 +360,20 @@ mod tests {
         assert_eq!(retained.turn.native_completed_at_ms, Some(18));
         assert_eq!(retained.turn.reported_duration_ms, Some(7));
         assert_eq!(retained.turn.usage_report_count, 1);
+        assert!(terminal.estimated_model_active_ms >= 2_000);
+        assert_eq!(
+            retained.turn.estimated_model_active_ms,
+            terminal.estimated_model_active_ms
+        );
+        assert!(
+            terminal
+                .native_model_active_ms
+                .is_some_and(|ms| ms < terminal.estimated_model_active_ms)
+        );
+        assert_eq!(
+            retained.turn.native_model_active_ms,
+            terminal.native_model_active_ms
+        );
         assert_eq!(retained.message_state, 1);
         assert!(retained.tool_outcome.is_some());
         assert_eq!(retained.compaction, (3, Some(16)));
@@ -355,6 +388,21 @@ mod tests {
             exchange
                 .prepare_terminal_turn(&address, &completed, 21)?
                 .is_none()
+        );
+        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 22)?;
+        store.save_event_exchange_close(&exchange)?;
+        let saved_native: Option<u64> = store.connection().query_row(
+            "SELECT native_model_active_ms FROM exchange_summary WHERE exchange_id = ?1",
+            [&exchange.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(saved_native, terminal.native_model_active_ms);
+        let reopened = store
+            .load_exchange(&exchange.id)?
+            .context("missing settled exchange")?;
+        assert_eq!(
+            reopened.model_throughput_measurement(),
+            (Some(100), terminal.estimated_model_active_ms)
         );
         remove_fixture_source(&store, &exchange.id)?;
         assert!(store.settled_terminal_replay(&exchange.session_id, &address, &completed)?);
@@ -453,7 +501,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
         };
-        let summary = || -> rusqlite::Result<(i64, i64, i64, i64, i64)> {
+        let summary = || -> rusqlite::Result<(i64, i64, Option<i64>, i64, i64)> {
             observer.query_row(
                 "SELECT token_input_count, token_output_count, response_token_output_count,
                         response_duration_ms, tool_count
@@ -471,14 +519,14 @@ mod tests {
             )
         };
         assert_eq!(turn()?, (None, 3, None, 1));
-        assert_eq!(summary()?, (4, 3, 3, 3, 1));
+        assert_eq!(summary()?, (4, 3, None, 3, 1));
         let failure = store
             .save_retained_terminal_turn(&exchange, &terminal)
             .err()
             .context("fixture must reject final usage after staging the native receipt")?;
         assert!(format!("{failure:#}").contains("rejected_late_usage.receipt"));
         assert_eq!(turn()?, (None, 3, None, 1));
-        assert_eq!(summary()?, (4, 3, 3, 3, 1));
+        assert_eq!(summary()?, (4, 3, None, 3, 1));
         assert!(exchange.can_apply_terminal_turn(&terminal));
 
         writer
@@ -494,7 +542,7 @@ mod tests {
                 2
             )
         );
-        assert_eq!(summary()?, (18, 8, 8, expected_duration_ms, 1));
+        assert_eq!(summary()?, (18, 8, None, expected_duration_ms, 1));
         exchange.apply_terminal_turn(&terminal);
         assert_eq!(
             exchange.metrics.reported_response_ms,
@@ -687,13 +735,13 @@ mod tests {
             store.save_settled_terminal_turn("session", &address, &received, 18)?,
             SettledTerminal::Committed { .. }
         ));
-        assert_eq!(summary(&store)?, (Some(14), Some(5), Some(5), Some(6), 0));
+        assert_eq!(summary(&store)?, (Some(14), Some(5), None, Some(6), 0));
         assert!(store.settled_terminal_replay("session", &address, &received)?);
         assert!(matches!(
             store.save_settled_terminal_turn("session", &address, &received, 19)?,
             SettledTerminal::Duplicate
         ));
-        assert_eq!(summary(&store)?, (Some(14), Some(5), Some(5), Some(6), 0));
+        assert_eq!(summary(&store)?, (Some(14), Some(5), None, Some(6), 0));
         Ok(())
     }
 
@@ -714,6 +762,8 @@ mod tests {
         provider_boundary_id: Option<String>,
         interruption_cause: Option<String>,
         usage_report_count: i64,
+        estimated_model_active_ms: u64,
+        native_model_active_ms: Option<u64>,
     }
 
     fn terminal_rows(store: &SqliteStore, turn_id: &str) -> Result<TerminalRows> {
@@ -739,7 +789,8 @@ mod tests {
         Ok(store.connection().query_row(
             "SELECT state, finished_at_ms, native_completed_at_ms, reported_duration_ms,
                     provider_boundary_id, interruption_cause,
-                    (SELECT count(*) FROM json_each(usage_reports_json))
+                    (SELECT count(*) FROM json_each(usage_reports_json)), estimated_model_active_ms,
+                    native_model_active_ms
              FROM turn WHERE id = ?1",
             [turn_id],
             |row| {
@@ -751,6 +802,8 @@ mod tests {
                     provider_boundary_id: row.get(4)?,
                     interruption_cause: row.get(5)?,
                     usage_report_count: row.get(6)?,
+                    estimated_model_active_ms: row.get(7)?,
+                    native_model_active_ms: row.get(8)?,
                 })
             },
         )?)

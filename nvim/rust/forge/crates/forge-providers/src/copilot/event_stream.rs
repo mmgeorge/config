@@ -3,7 +3,7 @@ use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_api::trace::ProviderTrace;
 use github_copilot_sdk::SessionEvent;
 use github_copilot_sdk::subscription::RecvErrorKind;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 /// Distinguish pending initialization from its established native outcome.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -26,7 +26,7 @@ pub(crate) enum StartupOutcome {
 /// Retain first receipt times independently of delayed decoding and send acknowledgements.
 #[derive(Clone, Default)]
 pub(crate) struct ObservationTimes {
-    times: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+    times: Arc<std::sync::Mutex<std::collections::HashMap<String, (i64, Instant)>>>,
 }
 impl ObservationTimes {
     /// Freeze the first SDK receipt time for this native event identity.
@@ -35,10 +35,15 @@ impl ObservationTimes {
             .lock()
             .expect("native observation clock is not poisoned")
             .entry(event.id.clone())
-            .or_insert_with(super::decode::timestamp_ms);
+            .or_insert_with(|| (super::decode::timestamp_ms(), Instant::now()));
     }
     /// Get the original native receipt time without charging later queue or decoder waits.
     pub(crate) fn observed_at(&self, event: &SessionEvent) -> i64 {
+        self.receipt_time(event).0
+    }
+
+    /// Get wall and monotonic clocks from the same SDK receipt.
+    pub(crate) fn receipt_time(&self, event: &SessionEvent) -> (i64, Instant) {
         self.record(event);
         self.times
             .lock()

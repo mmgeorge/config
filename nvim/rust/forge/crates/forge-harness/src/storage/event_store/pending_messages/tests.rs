@@ -162,7 +162,7 @@ fn replacement_owner_loads_exact_inputs_without_a_live_tool_route() -> Result<()
 fn database() -> Result<Connection> {
     let connection = Connection::open_in_memory()?;
     connection.pragma_update(None, "foreign_keys", true)?;
-    connection.execute_batch(include_str!("../schema_v111.sql"))?;
+    connection.execute_batch(include_str!("../schema_v113.sql"))?;
     for id in ["parent", "child"] {
         connection.execute(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,

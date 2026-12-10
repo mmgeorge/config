@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn task_retirement_advances_question_revision_and_releases_required_gate() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v111.sql"))?;
+        connection.execute_batch(include_str!("schema_v113.sql"))?;
         let transaction = connection.transaction()?;
         let exchange = fixture_exchange(&transaction)?;
         let id = QuestionId::try_from("required".to_owned())?;
@@ -635,7 +635,7 @@ mod tests {
         use crate::plan::{PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionSet};
 
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v111.sql"))?;
+        connection.execute_batch(include_str!("schema_v113.sql"))?;
         let transaction = connection.transaction()?;
         let exchange = fixture_exchange(&transaction)?;
         let mut elicitation = PlanElicitation::new(PlanQuestionSet {
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn status_links_are_scoped_to_their_worktree_and_input() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v111.sql"))?;
+        connection.execute_batch(include_str!("schema_v113.sql"))?;
         let transaction = connection.transaction()?;
         let exchange = fixture_exchange(&transaction)?;
         transaction.execute(

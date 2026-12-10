@@ -73,6 +73,8 @@ pub(crate) use history::ConversationSection;
 mod record;
 mod source_sequence;
 pub use source_sequence::SourceSequence;
+mod interval_coverage;
+pub(crate) mod model_activity;
 mod thought;
 pub(crate) mod tool_duration;
 
@@ -85,8 +87,8 @@ pub(crate) use lifecycle::{ExchangeClock, ExchangePhase, ExchangeQuestion, ToolC
 pub use metrics::ExchangeMetrics;
 pub(crate) use metrics::UserWait;
 pub(crate) use metrics::{
-    SettledAgentMeasurements, ThreadUsageBaseline, ToolTiming, UsageBreakdown, UsageCompletion,
-    UsageMutation, WaitBlockerState,
+    ThreadUsageBaseline, ToolTiming, UsageBreakdown, UsageCompletion, UsageMutation,
+    WaitBlockerState,
 };
 pub(crate) use node::PlanSubmissionNodes;
 pub use node::{

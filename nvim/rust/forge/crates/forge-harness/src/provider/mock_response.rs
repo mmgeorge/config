@@ -61,6 +61,16 @@ impl MockResponseControl {
         Self { control }
     }
 
+    /// Read the typed inputs that reached this mock provider session.
+    #[cfg(test)]
+    pub(crate) fn submitted_inputs(
+        &self,
+        session_id: &str,
+    ) -> Vec<forge_provider_api::testing::TestSubmittedInput> {
+        self.control
+            .submitted_inputs(&ThreadOwner::root(session_id).thread_id())
+    }
+
     /// Apply an explicit test operation for one visible Harness session.
     /// Cancel every hold a session armed, because a session that never prompted has no native
     /// binding whose close would release them before service shutdown waits for quiescence.

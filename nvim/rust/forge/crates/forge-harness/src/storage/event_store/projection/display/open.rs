@@ -78,8 +78,8 @@ pub(in crate::storage::event_store::projection) fn unfinished_preview(
             },
             tool_duration_ms: None,
             usage: TokenUsage::default(),
-            response_duration_ms: None,
-            response_timing_complete: false,
+            output_tokens: None,
+            estimated_model_active_ms: 0,
         },
         checklist_id: row.get(5)?,
     };

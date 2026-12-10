@@ -381,14 +381,15 @@ async fn resident_stop(output_free: bool) -> Result<()> {
     if !output_free {
         let tool = ItemId::new("stopped-tool")?;
         steps.extend([
-            TestPromptStep::UnclassifiedMessageStart {
-                item: "stopped-message".into(),
-                text: "Preserve the visible prefix".into(),
-            },
             announced_tool(&tool),
             TestPromptStep::ToolEvent {
                 id: tool,
                 event: TestToolEvent::ExecutionStarted,
+            },
+            // The visible text confirms the host has applied the earlier tool events.
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "stopped-message".into(),
+                text: "Preserve the visible prefix".into(),
             },
         ]);
         fixture

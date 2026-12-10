@@ -443,9 +443,6 @@ impl SqliteStore {
                     entity::settle_unfinished(&transaction, owner, exchange, completed_at_ms)?;
                 }
                 Self::write_event_exchange_close(&transaction, exchange)?;
-                if parent.is_none_or(|parent| parent.finished && !parent.stopped) {
-                    super::super::exchange_summary::refresh_parent(&transaction, &task.id)?;
-                }
                 reports.extend(report);
             }
             let changed = transaction.execute(

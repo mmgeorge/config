@@ -3541,6 +3541,7 @@ async fn run_prompt(
         session.state.observe_native_start(end.completed_at_ms).await?;
         // The `result` already ended the turn, so its reply is classified before the optional
         // context query, which an interrupt or its deadline abandons.
+        let native_tool_waits = session.state.take_native_tool_waits().await;
         session.state.finish(end.outcome).await?;
         if !session.conversation.is_closed().await
             && let Some(usage) = session.conversation.context_usage(&cancellation).await
@@ -3567,6 +3568,7 @@ async fn run_prompt(
             Vec::new(),
             checkpoint,
         )
+        .map(|result| result.with_native_tool_waits(native_tool_waits))
         .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
     }
     .await;

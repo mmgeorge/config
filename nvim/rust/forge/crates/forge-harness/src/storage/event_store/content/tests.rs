@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn saved_body_pages_preserve_utf8_and_embedded_nul() -> Result<()> {
     let connection = Connection::open_in_memory()?;
-    connection.execute_batch(include_str!("../schema_v111.sql"))?;
+    connection.execute_batch(include_str!("../schema_v113.sql"))?;
     connection.execute(
         "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                               deleted, created_at_ms, updated_at_ms)

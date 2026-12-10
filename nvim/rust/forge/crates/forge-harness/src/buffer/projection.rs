@@ -2705,8 +2705,7 @@ impl<'profile> TimelineRenderer<'profile> {
         if finished.is_empty() {
             return Ok(());
         }
-        let heading = agent_group_heading(self.now_ms, latest_runs.len(), &finished);
-        self.literal(identity, &heading, None)?;
+        self.literal(identity, "Agents", None)?;
         let section = self.begin_section(2);
         for delegated in finished {
             self.agent_result(identity, delegated)?;
@@ -4997,84 +4996,6 @@ pub(crate) fn session_event_text(event: &SessionEventKind) -> String {
     }
 }
 
-fn agent_group_heading(
-    now_ms: i64,
-    latest_run_count: usize,
-    finished: &[&DelegatedAgent<'_>],
-) -> String {
-    let completed = finished
-        .iter()
-        .filter(|delegated| delegated.exchange.state() == ExchangeState::Complete)
-        .count();
-    // Children run concurrently, so the heading reports the span from the first child's
-    // creation to the last child's settlement rather than the sum of their durations.
-    let first_created_ms = finished
-        .iter()
-        .map(|delegated| delegated.exchange.created_at_ms)
-        .min();
-    let last_completed_ms = finished
-        .iter()
-        .filter_map(|delegated| delegated.exchange.completed_at_ms())
-        .max();
-    let longest_ms = finished
-        .iter()
-        .map(|delegated| delegated.exchange.elapsed(now_ms))
-        .max()
-        .unwrap_or_default();
-    let wall_ms = match (first_created_ms, last_completed_ms) {
-        (Some(created), Some(completed)) => u64::try_from(completed - created)
-            .unwrap_or_default()
-            .max(longest_ms),
-        _ => longest_ms,
-    };
-    let tally = finished
-        .iter()
-        .fold(ToolTally::default(), |tally, delegated| ToolTally {
-            successful: tally.successful + delegated.exchange.tool_counter.completed,
-            denied: tally.denied + delegated.exchange.tool_counter.denied,
-            total: tally.total + delegated.exchange.tool_counter.total,
-        });
-    let tool_ms = finished
-        .iter()
-        .map(|delegated| {
-            delegated
-                .exchange
-                .metrics
-                .tool_ms(delegated.exchange.elapsed(now_ms))
-        })
-        .sum::<Option<u64>>();
-    let mut usage = finished[0].exchange.usage();
-    for delegated in &finished[1..] {
-        usage.accumulate(&delegated.exchange.usage());
-    }
-    retained_agent_label(
-        latest_run_count,
-        completed,
-        wall_ms,
-        tally,
-        tool_ms,
-        Some(&usage),
-    )
-}
-
-/// Format the Agents heading from the visible child results' aggregate facts.
-pub(crate) fn retained_agent_label(
-    run_count: usize,
-    completed: usize,
-    wall_ms: u64,
-    tally: ToolTally,
-    tool_ms: Option<u64>,
-    usage: Option<&crate::provider::usage::TokenUsage>,
-) -> String {
-    let mut sections = vec![format!(
-        "Agents · {completed}/{run_count} completed · {}s",
-        wall_ms / 1000
-    )];
-    sections.extend(tool_count_label(tally, tool_ms));
-    sections.extend(usage.and_then(token_usage_label));
-    sections.join(" │ ")
-}
-
 fn agent_result_label(now_ms: i64, delegated: &DelegatedAgent<'_>) -> String {
     let exchange = delegated.exchange;
     let (marker, outcome) = agent_result_marker(exchange.state());
@@ -5101,7 +5022,8 @@ pub(crate) fn retained_agent_result_label(
     tools: ToolTally,
     tool_ms: Option<u64>,
     usage: Option<&crate::provider::usage::TokenUsage>,
-    response_duration_ms: Option<u64>,
+    output_tokens: Option<u64>,
+    estimated_model_active_ms: u64,
     changed_files: Option<u64>,
 ) -> String {
     use forge_provider_api::ServiceTier;
@@ -5124,7 +5046,7 @@ pub(crate) fn retained_agent_result_label(
     let tokens = usage.and_then(|usage| {
         response_token_label(
             usage,
-            response_speed(usage.output, response_duration_ms, true),
+            response_speed(output_tokens, estimated_model_active_ms),
         )
     });
     format_exchange_metrics(
@@ -5369,10 +5291,10 @@ pub(crate) struct SettledHeadingMeasurements {
     pub(crate) tool_duration_ms: Option<u64>,
     /// Input totals and output for the provider work covered by response timing.
     pub(crate) usage: crate::provider::usage::TokenUsage,
-    /// Measured provider response duration.
-    pub(crate) response_duration_ms: Option<u64>,
-    /// Whether the duration covers all calls represented by the output count.
-    pub(crate) response_timing_complete: bool,
+    /// Output count available for the model-active estimate.
+    pub(crate) output_tokens: Option<u64>,
+    /// Estimated model-active duration across the exchange.
+    pub(crate) estimated_model_active_ms: u64,
 }
 
 /// Render the Thought heading from the facts committed with an exchange.
@@ -5398,9 +5320,8 @@ pub(crate) fn settled_exchange_heading(
     let tokens = show_token_usage
         .then(|| {
             let speed = response_speed(
-                measurements.usage.output,
-                measurements.response_duration_ms,
-                measurements.response_timing_complete,
+                measurements.output_tokens,
+                measurements.estimated_model_active_ms,
             );
             response_token_label(&measurements.usage, speed)
         })
@@ -5904,20 +5825,15 @@ fn response_token_label(
     }
 }
 
-/// Format throughput only when output and native duration cover the same calls.
+/// Format throughput from the same normally completed turns that supplied the active time.
 pub(super) fn exchange_speed(interaction: &Exchange) -> Option<String> {
-    response_speed(
-        interaction.metrics.reported_output_tokens,
-        interaction.metrics.reported_response_ms,
-        interaction.metrics.timing_complete,
-    )
+    let (output, duration) = interaction.model_throughput_measurement();
+    response_speed(output, duration)
 }
 
-fn response_speed(output: Option<u64>, duration: Option<u64>, complete: bool) -> Option<String> {
-    output
-        .zip(duration)
-        .filter(|(output, duration)| *output > 0 && *duration > 0 && complete)
-        .map(|(output, duration)| format!("{:.0} tps", output as f64 * 1000.0 / duration as f64))
+fn response_speed(output: Option<u64>, duration: u64) -> Option<String> {
+    crate::exchange::model_activity::tokens_per_second(output, duration)
+        .map(|rate| format!("{rate:.0} tps"))
 }
 
 /// Format an exchange's successful and total tool calls with their union execution time.
@@ -6928,7 +6844,7 @@ pub(crate) mod tests {
             agent_by_id: HashMap::new(),
         };
         let heading = project_rows(&entry)?.join("\n");
-        let usage = "300 (80% cached) -> 40 · 20 tps";
+        let usage = "300 (80% cached) -> 40";
         assert!(heading.contains(usage), "{heading}");
         let mut presentation = crate::buffer::session::SessionPresentation::new(session_id);
         presentation.initialize(vec![entry])?;
@@ -6967,7 +6883,7 @@ pub(crate) mod tests {
     /// the call with an event that carries neither. Counting that endpoint as a second call
     /// without timing erased the first call's duration, so the heading lost its rate.
     #[test]
-    fn throughput_survives_a_call_end_without_call_identity() -> anyhow::Result<()> {
+    fn provider_timing_alone_does_not_display_throughput() -> anyhow::Result<()> {
         use forge_provider_api::{ModelCallId, TurnUsageReport, UsageReportId};
         let mut exchange = crate::storage::test::running_exchange("throughput");
         let address = crate::turn::test_support::address(&exchange, "turn");
@@ -7007,7 +6923,7 @@ pub(crate) mod tests {
             1_000,
         )?;
         let reported = heading(&exchange)?;
-        assert!(reported.contains("· 3 tps"), "{reported}");
+        assert!(!reported.contains("tps"), "{reported}");
         exchange.observe_event(
             &usage(TurnUsageReport::interval(
                 UsageReportId::new("copilot:call-end:event")?,
@@ -7019,7 +6935,7 @@ pub(crate) mod tests {
             1_060,
         )?;
         let ended = heading(&exchange)?;
-        assert!(ended.contains("· 3 tps"), "{ended}");
+        assert!(!ended.contains("tps"), "{ended}");
         Ok(())
     }
 
@@ -7337,7 +7253,7 @@ pub(crate) mod tests {
                 "{rows:#?}"
             );
         }
-        assert!(rows.contains(&"Agents · 1/3 completed · 4s"), "{rows:#?}");
+        assert!(rows.contains(&"Agents"), "{rows:#?}");
         assert!(
             rows.iter()
                 .any(|row| row.starts_with("✓ Ran ") && row.ends_with(" · explorer-done"))
@@ -7357,10 +7273,7 @@ pub(crate) mod tests {
             .iter()
             .position(|row| *row == "◇ Spawned explorer-done")
             .unwrap();
-        let summary = rows
-            .iter()
-            .position(|row| *row == "Agents · 1/3 completed · 4s")
-            .unwrap();
+        let summary = rows.iter().position(|row| *row == "Agents").unwrap();
         assert!(spawn < summary, "spawn events precede the exchange summary");
         let agent_block = projected
             .entry
@@ -7452,11 +7365,7 @@ pub(crate) mod tests {
             .flat_map(|block| block.text.wire_rows())
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        assert!(
-            rows.iter()
-                .any(|row| row.starts_with("Agents · 1/1 completed")),
-            "{rows:#?}"
-        );
+        assert!(rows.iter().any(|row| *row == "Agents"), "{rows:#?}");
         let leaves = rows
             .iter()
             .filter(|row| row.starts_with("✓ Ran "))
@@ -7525,9 +7434,7 @@ pub(crate) mod tests {
         );
         let settled = agent_rows(&all_cancelled, Parent::Cancelled)?;
         assert!(
-            settled
-                .first()
-                .is_some_and(|row| row.starts_with("Agents · 0/2 completed")),
+            settled.first().is_some_and(|row| row == "Agents"),
             "{settled:#?}"
         );
         assert_eq!(

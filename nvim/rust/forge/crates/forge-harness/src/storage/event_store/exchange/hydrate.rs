@@ -197,6 +197,16 @@ pub(in crate::storage) fn load(
         super::host_effect::restore(connection, root, &mut exchange)?;
     }
     exchange.metrics = usage::ledger(connection, &exchange.session_id, id)?;
+    if closed_at.is_some() {
+        exchange.metrics.saved_model_active_ms = connection
+            .query_row(
+                "SELECT estimated_model_active_ms FROM exchange_summary WHERE exchange_id = ?1",
+                [exchange_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+    }
     exchange.metrics.observed_elapsed_ms = elapsed;
     exchange.restore_turn_usage();
     let owner = ExchangeOwner {
@@ -236,7 +246,8 @@ fn restore_turns(
     exchange_id: i64,
 ) -> Result<HashMap<i64, usize>> {
     let mut statement = connection.prepare_cached(
-        "SELECT id, started_at_ms, access_label, resolved_model_json, diagnostics_json
+        "SELECT id, started_at_ms, access_label, resolved_model_json, diagnostics_json,
+                estimated_model_active_ms
          FROM turn WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL ORDER BY id",
     )?;
     let rows = statement.query_map([exchange_id], |row| {
@@ -246,12 +257,13 @@ fn restore_turns(
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
             row.get::<_, String>(4)?,
+            row.get::<_, u64>(5)?,
         ))
     })?;
     let thread_id = ThreadOwner::root(exchange.session_id.as_str()).thread_id();
     let mut turns = HashMap::new();
     for row in rows {
-        let (row_id, started_at, access, model, diagnostics) = row?;
+        let (row_id, started_at, access, model, diagnostics, model_active_ms) = row?;
         let local_id = row_id.to_string();
         let owner = TurnOwner {
             session_id: &exchange.session_id,
@@ -273,6 +285,7 @@ fn restore_turns(
         turns.insert(row_id, exchange.turn.len());
         exchange.start_turn(address.clone(), started_at)?;
         let turn = exchange.turn_mut(&address)?;
+        turn.estimated_model_active_ms = model_active_ms;
         turn.record_access_label(access.as_deref());
         turn.restore_metadata_history(
             model.as_deref().map(serde_json::from_str).transpose()?,
