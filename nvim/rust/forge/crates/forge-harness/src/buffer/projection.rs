@@ -2888,7 +2888,7 @@ impl<'profile> TimelineRenderer<'profile> {
         if depth == 0 && self.leading_separator {
             self.literal(&format!("{id}:separator"), "", None)?;
         }
-        let layout = super::layout::ExchangeLayout::scoped(section)?;
+        let layout = super::layout::ExchangeLayout::new(section)?;
         self.content_nodes(
             section,
             agents,

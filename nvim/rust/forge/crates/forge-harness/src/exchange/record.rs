@@ -5489,6 +5489,49 @@ mod test {
     }
 
     #[test]
+    fn replaced_response_yields_to_the_first_streaming_text() -> anyhow::Result<()> {
+        use crate::turn::test_support;
+
+        let mut exchange = interaction();
+        exchange.resume(1)?;
+        let original = running_turn(&mut exchange, "original", 1);
+        exchange.observe_event(
+            &test_support::message(
+                &original,
+                "answer",
+                Some(AgentMessageRole::Response),
+                "Original response",
+            ),
+            2,
+        )?;
+        exchange.observe_event(
+            &test_support::message_completed(&original, "answer", "Original response"),
+            2,
+        )?;
+        assert_eq!(exchange.response().unwrap().1.text(), "Original response");
+
+        exchange.pause_for_restart(3)?;
+        exchange.retire_responses_through(0);
+        assert!(exchange.response().is_none());
+        exchange.resume(4)?;
+        let replacement = running_turn(&mut exchange, "replacement", 4);
+        assert!(exchange.response().is_none());
+        exchange.observe_event(
+            &test_support::message(
+                &replacement,
+                "answer",
+                Some(AgentMessageRole::Response),
+                "Replacement response",
+            ),
+            5,
+        )?;
+        let (_, response) = exchange.response().unwrap();
+        assert_eq!(response.state(), crate::turn::MessageState::Streaming);
+        assert_eq!(response.text(), "Replacement response");
+        Ok(())
+    }
+
+    #[test]
     fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::Result<()> {
         use crate::turn::test_support;
 

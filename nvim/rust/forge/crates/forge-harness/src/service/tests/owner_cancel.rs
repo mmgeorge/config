@@ -1847,8 +1847,13 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
 #[tokio::test]
 async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
+    use forge_buffer::{
+        identity::{DocumentId, ViewId},
+        width::WidthProfile,
+    };
     use forge_provider_api::testing::{
-        TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal, TestToolEvent,
+        TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
+        TestToolEvent,
     };
 
     let fixture = MockOwnerFixture::start("active-write-scope").await?;
@@ -1857,6 +1862,37 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
         .trace
         .configure_default(crate::trace::LogLevel::Trace)?;
     let control = fixture.control()?;
+    let document = DocumentId("write-scope-restart".into());
+    fixture
+        .controller
+        .presentation
+        .lock()
+        .unwrap()
+        .open(
+            document.clone(),
+            ViewId("transcript".into()),
+            WidthProfile::default(),
+        )?;
+    let old_reply_is_response = || -> Result<bool> {
+        let snapshot = fixture
+            .controller
+            .presentation
+            .lock()
+            .unwrap()
+            .snapshot(&document)?;
+        Ok(snapshot.block.iter().any(|block| {
+            block
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref())
+                .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")
+                && block
+                    .text
+                    .rows()
+                    .any(|row| row.contains("Reply from the replaced turn"))
+        }))
+    };
     let written = fixture.root.path().join("written.txt");
     let path = written.to_string_lossy().into_owned();
     let tool = forge_provider_api::ItemId::new("in-flight")?;
@@ -1887,6 +1923,10 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
                         TestPromptStep::ToolEvent {
                             id: tool.clone(),
                             event: TestToolEvent::ExecutionStarted,
+                        },
+                        TestPromptStep::Message {
+                            content: TestMessageContent::Response,
+                            text: "Reply from the replaced turn".into(),
                         },
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("while-tool-runs")?,
@@ -1948,6 +1988,9 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
         .session_events()
         .tool_watchdog(&address.scope)?
         .context("running turn has no tool watchdog")?;
+    while !old_reply_is_response()? {
+        tokio::task::yield_now().await;
+    }
     control
         .dispatch(
             &fixture.session,
@@ -2018,6 +2061,7 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
         "attached evidence"
     );
     change.await?;
+    assert!(!old_reply_is_response()?);
     control
         .dispatch(
             &fixture.session,
@@ -2031,6 +2075,21 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
     assert_eq!(exchanges.len(), 1);
     let exchange = &exchanges[0];
     assert_eq!(exchange.prompt, original);
+    assert!(exchange.response().is_none());
+    let response_stream: Option<String> = crate::storage::test::raw_connection(
+        &fixture.controller.data_root,
+    )?.query_row(
+        "SELECT response_stream_id FROM exchange_summary WHERE exchange_id = ?1",
+        [&exchange.id],
+        |row| row.get(0),
+    )?;
+    assert!(response_stream.is_none());
+    assert!(
+        exchange.turn[0]
+            .messages()
+            .iter()
+            .any(|message| message.text() == "Reply from the replaced turn")
+    );
     assert_eq!(
         exchange
             .turn

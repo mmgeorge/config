@@ -1266,6 +1266,8 @@ or failed, so the exchange never rests on `Paused` waiting for a resume that not
 It runs again with the input it was given, also after a model, thinking-level, or permission
 change: a plan revision keeps your change request, saved comments, and edits, and a turn that
 was fixing failed checks keeps those checks and their output.
+When Forge restarts a turn, a reply the old turn had completed moves into the exchange's
+activity fold. The replacement reply appears below the fold as soon as it starts streaming.
 A tool approval still waiting when a stop such as `/compact` ends the turn is cancelled, not
 denied: the call reads as interrupted, and the turn that runs again may request it afresh.
 Enable **Thoughts** in `/config` under **Display** to show the latest thought beside the

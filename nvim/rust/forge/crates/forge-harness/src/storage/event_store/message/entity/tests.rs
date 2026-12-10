@@ -94,12 +94,14 @@ fn message_writes_only_the_completed_body_without_selects() -> Result<()> {
     let SavedMessageRow {
         id,
         turn_id,
+        response_replaced,
         message,
     } = retained
         .pop()
         .context("expected the original saved message")?;
     assert!(retained.is_empty());
     assert_eq!((id, turn_id), (1, 1));
+    assert!(!response_replaced);
     assert_eq!(message.id(), item_id);
     assert_eq!(message.provider_id().as_str(), "native-message");
     assert_eq!(message.text(), "終");

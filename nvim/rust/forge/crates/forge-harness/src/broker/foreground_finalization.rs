@@ -368,6 +368,14 @@ impl ForegroundFinalization {
                 .store
                 .save_event_restart_pause(exchange, previous_clock, now_ms)?;
         }
+        if let Some(replaced) = exchange.turn.len().checked_sub(1) {
+            exchange.retire_responses_through(replaced);
+            let patch = broker.reconcile_committed_live_interaction(exchange)?;
+            if !patch.is_empty() {
+                self.events
+                    .push(broker.event("document_changed", patch.notification())?);
+            }
+        }
         broker.save_session_completion_metadata()?;
         self.phase = FinalizationPhase::Checks;
         Ok(ForegroundAction::Wait)

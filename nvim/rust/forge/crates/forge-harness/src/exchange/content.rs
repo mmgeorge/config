@@ -181,6 +181,8 @@ pub(crate) struct ContentIndex {
     commentary: BTreeSet<EntryPosition>,
     check_owner: HashMap<String, EntryPosition>,
     responses: BTreeSet<SourcePosition>,
+    selected_response: Option<SourcePosition>,
+    response_start_turn: usize,
     has_final_assistant: bool,
     check_results: HashMap<String, BTreeSet<SourcePosition>>,
     layout_response_boundaries: BTreeSet<SourcePosition>,
@@ -514,7 +516,9 @@ impl Exchange {
                 && let Some(message) = self.turn[turn_index].message(id)
             {
                 let displayed = self.displays_node(node);
-                if super::thought::is_visible_response(message) {
+                if turn_index >= self.content_index.response_start_turn
+                    && super::thought::is_visible_response(message)
+                {
                     self.content_index.responses.insert(position.clone());
                 }
                 self.content_index
@@ -522,6 +526,7 @@ impl Exchange {
             }
             self.content_index.index_node(&position, node);
         }
+        self.refresh_selected_response();
         self.content_index.boundaries.clear();
         self.content_index.commentary.clear();
         self.content_index.check_owner.clear();
@@ -716,6 +721,9 @@ impl Exchange {
                 .index_layout_response(&position, message, displayed);
         }
         self.content_index.index_node(&position, node);
+        if node.complete_check_results().next().is_some() {
+            self.refresh_selected_response();
+        }
         if let Some(entry) = entry {
             self.insert_entry(Some(position.order), entry);
         }
@@ -778,6 +786,9 @@ impl Exchange {
         let position = self.node_list.position(handle);
         let node = &self.node_list[handle];
         self.content_index.index_node(&position, node);
+        if node.complete_check_results().next().is_some() {
+            self.refresh_selected_response();
+        }
         self.relocate_content_entry(position);
     }
 
@@ -808,6 +819,9 @@ impl Exchange {
         let position = self.node_list.position(handle);
         self.content_index
             .index_node(&position, &self.node_list[handle]);
+        if self.node_list[handle].complete_check_results().next().is_some() {
+            self.refresh_selected_response();
+        }
         self.relocate_content_entry(position);
     }
 
@@ -887,6 +901,9 @@ impl Exchange {
                     unreachable!("staged input tail contains only inputs");
                 };
                 self.content_index.unindex_input(&position, &row, prompt);
+                if row.complete_check_results().next().is_some() {
+                    self.refresh_selected_response();
+                }
             }
             self.entry.next = entry_next;
         }
@@ -1109,11 +1126,88 @@ impl Exchange {
             })
     }
 
-    pub(super) fn response_nodes(&self) -> impl DoubleEndedIterator<Item = &ExchangeNode> {
+    /// Borrow the selected response from its existing transcript node.
+    pub(crate) fn response(&self) -> Option<(&ExchangeNode, &crate::turn::Message)> {
+        let position = self.content_index.selected_response.as_ref()?;
+        let node = &self.node_list[position.handle];
+        Some((node, self.message_for_node(node)?))
+    }
+
+    /// Choose an eligible response within a transcript subset when it excludes the selected node.
+    pub(super) fn response_where(
+        &self,
+        mut includes: impl FnMut(&ExchangeNode) -> bool,
+    ) -> Option<(&ExchangeNode, &crate::turn::Message)> {
+        let selected = self.response()?;
+        if includes(selected.0) {
+            return Some(selected);
+        }
         self.content_index
             .responses
             .iter()
-            .map(|position| &self.node_list[position.handle])
+            .rev()
+            .find_map(|position| {
+                let node = &self.node_list[position.handle];
+                if !includes(node) {
+                    return None;
+                }
+                self.eligible_response(position).map(|message| (node, message))
+            })
+    }
+
+    /// Retire responses owned by turns through the replaced invocation.
+    pub(crate) fn retire_responses_through(&mut self, turn_index: usize) {
+        self.content_index.response_start_turn =
+            self.content_index.response_start_turn.max(turn_index + 1);
+        if self.content_index.response_start_turn >= self.turn.len() {
+            self.content_index.selected_response = None;
+            self.content_index.responses.clear();
+        } else {
+            self.refresh_selected_response();
+        }
+    }
+
+    fn eligible_response(&self, position: &SourcePosition) -> Option<&crate::turn::Message> {
+        let node = &self.node_list[position.handle];
+        let ExchangeNode::TurnContent { turn_id, .. } = node else {
+            return None;
+        };
+        if *self.content_index.turn.get(turn_id)? < self.content_index.response_start_turn {
+            return None;
+        }
+        let message = self.message_for_node(node)?;
+        (!self.awaits_check_result(node, message)).then_some(message)
+    }
+
+    fn refresh_selected_response(&mut self) {
+        self.content_index.selected_response = self
+            .content_index
+            .responses
+            .iter()
+            .rev()
+            .find(|position| self.eligible_response(position).is_some())
+            .cloned();
+    }
+
+    fn refresh_response_candidate(&mut self, position: &SourcePosition, visible: bool) {
+        if visible {
+            self.content_index.responses.insert(position.clone());
+            if self
+                .content_index
+                .selected_response
+                .as_ref()
+                .is_none_or(|current| position >= current)
+                && self.eligible_response(position).is_some()
+            {
+                self.content_index.selected_response = Some(position.clone());
+                return;
+            }
+        } else {
+            self.content_index.responses.remove(position);
+        }
+        if self.content_index.selected_response.as_ref() == Some(position) {
+            self.refresh_selected_response();
+        }
     }
 
     pub(crate) fn message_for_node(&self, node: &ExchangeNode) -> Option<&crate::turn::Message> {
@@ -1269,15 +1363,12 @@ impl Exchange {
         };
         let source = self.node_list.position(handle);
         let displayed = self.displays_node(&self.node_list[handle]);
-        let visible = super::thought::is_visible_response(message);
-        if visible {
-            self.content_index.responses.insert(source.clone());
-        } else {
-            self.content_index.responses.remove(&source);
-        }
+        let visible = turn_index >= self.content_index.response_start_turn
+            && super::thought::is_visible_response(message);
         let role = message.has_visible_text.then(|| message.role()).flatten();
         self.content_index
             .index_layout_response(&source, message, displayed);
+        self.refresh_response_candidate(&source, visible);
         let existing = self.entry.by_id.get(&id).cloned();
         if let Some(position) = &existing
             && matches!(&self.entry.ordered[position], ExchangeEntry::Commentary { commentary }
@@ -1292,7 +1383,7 @@ impl Exchange {
                 commentary: Commentary {
                     id,
                     source: CommentarySource::Provider {
-                        turn_id: turn.id().to_owned(),
+                        turn_id: self.turn[turn_index].id().to_owned(),
                         message_id: message_id.to_owned(),
                     },
                     tool: Vec::new(),
@@ -1365,7 +1456,6 @@ impl Exchange {
             }
             self.content_index
                 .index_layout_response(&source, message, false);
-            self.content_index.responses.remove(&source);
             remove_placement(&mut self.content_index.turn_nodes, turn.id(), &source);
             self.content_index.nodes.remove(node.id());
             if let Some(position) = self.entry.by_id.get(node.id()).cloned() {
@@ -1373,6 +1463,7 @@ impl Exchange {
                 self.content_index.boundaries.remove(&position);
                 self.content_index.commentary.remove(&position);
             }
+            self.refresh_response_candidate(&source, false);
             self.node_list.pop();
         }
         self.turn[turn_index].restore_message_admission(item);

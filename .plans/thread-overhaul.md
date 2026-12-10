@@ -1,45 +1,31 @@
 # Forge inline thread overhaul
 
-## Problem
-
-ForgeStatus, PR Review, and Plan Review share [`forge.draft_comments`](../nvim/lua/forge/draft_comments.lua) for inline rendering, but they use it for different things: agent questions and answers, human review comments, and generated walkthrough cards. The shared unit should be a thread with an opening message and optional replies, not just a rendered block.
-
-## Proposed model
-
-`Thread` owns the source anchor, opening message, and ordered replies. `ThreadView` renders the thread and shares placement, folding, focus, and navigation across views. A block is a visual element, not the conversation itself.
-
-`AgentThread` and `ReviewThread` use the same thread model and view, but route submissions differently. An agent thread sends prompts to Harness and adds the answers to the thread. A PR review thread uses the existing GitHub review draft and submission flow. The view supplies the destination, and agent input uses Forge's shared prompt editor.
-
-A `WalkthroughThread` specializes `AgentThread` by starting with a **read-only walkthrough card as its head**. The card is an agent-authored opening comment anchored to the diff, just as a person can open a thread with a PR review comment. The thread can start with no replies and uses the same agent composer and turn handling as any other `AgentThread`.
-
 ## Interaction
 
-The thread action opens and focuses a composer at the selected anchor. On a new anchor, the composer appears as the first message in an inline thread. On an existing compatible thread, it appears beneath the existing messages as a follow-up. Saving a draft or sending a prompt updates that same thread rather than creating a neighboring block.
+ForgeStatus, Plan Review, and PR Review share [inline comment rendering](../nvim/lua/forge/draft_comments.lua). Give each discussion an opening message, a source anchor, and ordered replies. `A` opens a read-only agent discussion. `C` is the inline action for requesting a change or drafting review feedback. Both actions work on a source selection, on a generated walkthrough card before anyone has replied, and within an existing discussion.
 
-The rendered thread and its composer share an outer width, including borders, of 80% of the owning split's usable text width, excluding gutters. Both resize with the split and stay within its text area. Opening or closing the composer does not change the thread's width. This replaces the fixed 84-column interior cap.
+`ThreadView` owns placement, folding, focus, and navigation. Opening a composer on a source selection places it at that anchor. Opening it from a card places it beneath that thread. The rendered thread and composer share an outer width, including borders, of 80% of the owning split's usable text width, excluding gutters. Both resize with the split and stay within its text area. The thread keeps its width when the composer closes.
 
-### AgentThread
+## Read-only discussions
 
-`A` is the only key for opening an agent prompt. In ForgeStatus, it replaces the separate `A` (Ask) and `C` (Request changes) prompt paths. The shared composer exposes the normal session `Shift+Tab` write-mode control and shows the effective mode before send. Harness enforces that mode and tells the agent what access it has. That replaces the need for a synthetic “just respond to the question” instruction as a write restriction, but does not change the meaning of the user's prompt.
+Each `AgentThread` owns one durable Harness fork. Status and PR Review require an active Harness session to start a discussion and capture its identity when the composer opens. Plan Review uses the session that owns the plan. First send assigns the fork using the [Plan Review question-chain lifecycle](../nvim/contributing/forge/architecture/plan-review.md). Reopening a discussion resumes its fork. Switching the active session cannot redirect a follow-up.
 
-The agent composer window uses a red border for read-only mode and a green border when writes are enabled. Its header shows the effective write mode in text, the selected model, and the thinking level when the model supports one. The shared prompt editor updates the border and header in place when those settings change, so the user can confirm what applies before sending.
+Harness enforces read-only access throughout the fork's lifetime. The shared agent composer uses a red border and shows **Read-only**, the selected model, and the thinking level when supported. It updates the model and thinking level in place. Omit the write-mode toggle from the inline composer and its help.
 
-`AgentThread` owns the send and steer behavior, not `ThreadView` or the `A` keybinding. `Ctrl+S` sends the first prompt without closing or unfocusing the composer. Pressing `Ctrl+S` with new input while that thread's turn is still running steers that turn, rather than starting another one. Once the turn finishes, `Ctrl+S` sends a follow-up in the same thread. `Esc` closes the composer without interrupting the agent or removing the thread.
+The first prompt carries the captured source excerpt. A `WalkthroughThread` starts with the generated card as its read-only head and includes that card with the excerpt. Later prompts continue the fork's conversation with the user's new text, attachments, and any explicitly selected quote. Asking from an earlier reply continues at the tip of the fork. The fork supplies conversation history, so the view sends the source context once.
 
-Build on [ForgeStatus's existing follow-up routing](../nvim/lua/forge/views/status/diff_questions.lua), which carries parent IDs and prior messages, rather than introducing a second agent conversation backend.
+`Ctrl+S` sends and keeps the composer focused. While the fork's turn is running, new input steers that turn. After it finishes, new input starts a follow-up in the same fork. `Esc` closes the composer while the discussion and any running turn remain available.
 
-### WalkthroughThread
+## Change requests and review feedback
 
-On a walkthrough head, `A` opens the composer directly beneath the generated comment and includes that comment and its diff context. The composer stays open after `Ctrl+S` and uses the same steer, follow-up, and `Esc` behavior as `AgentThread`. The question and answer appear in the `WalkthroughThread` itself without posting to GitHub or creating a separate conversation.
+`C` opens a composer that names its destination. A source selection supplies the excerpt. A walkthrough head adds the generated comment. Invoking `C` from a reply includes the discussion through that message as context for the request.
 
-### Timeline navigation
+- **ForgeStatus.** Open **Request changes** for the originating session, or the active session when starting from a bare diff. On confirmation, send the authored request and its context as a new exchange under that session's ordinary permissions. If the agent is busy, queue it. Link the exchange from the Status thread.
+- **Plan Review.** Save the authored feedback and its source and discussion context for the existing plan review submission flow. A successful draft save closes the composer and leaves the feedback visible.
+- **PR Review.** Show the source and discussion as reference while drafting. Save the reviewer's authored text to the local review draft and close the composer after a successful save. The explicit review submission publishes the authored text to GitHub. The agent discussion stays local.
 
-In both `AgentThread` and `WalkthroughThread`, `Enter` on a submitted prompt jumps to that prompt in its Harness exchange. `Enter` on an agent response jumps to the corresponding response. Each message targets its own timeline entry in the session where it ran, so follow-ups do not send the user back to the first exchange or to whichever session happens to be active.
+## Timeline navigation and restoration
 
-Resolve jumps by entry identity, not by the rendered row or message text. An unsent draft or a walkthrough head with no recorded timeline entry has no jump target. This action applies to rendered thread content, not to `Enter` inside the composer.
+`Enter` on a rendered prompt or response opens its timeline entry in the fork where it ran. Resolve each target by session and entry identity. Several steers may share one eventual response, which appears once. Unsent drafts and walkthrough heads without a recorded entry have no jump target. The composer keeps its own editing bindings.
 
-### Draft-only comments
-
-`ReviewThread` is for human-authored review comments, not prompts to an agent. A successful draft save finishes the editing action, so the composer closes automatically and leaves the comment visible in the thread. Saving does not publish the review or start an agent turn.
-
-Drafting feedback is a separate action from setting write mode. In Plan Review, `C` saves feedback for the plan review submission. It does not start an agent turn or change session permissions. Likewise, drafting a human PR review comment does not start a turn or publish the review. Keep `C` for draft-only actions unless `A` becomes the single entry point for all composers. In that case, make **Save draft** and **Send to agent** explicit choices rather than overloading `Shift+Tab`.
+Retain the association between the source anchor, fork, and opening input so the view can restore the inline discussion. Preserve [Status anchor matching](../nvim/lua/forge/views/status/diff_questions.lua) across refreshes. When a hunk disappears or a walkthrough is regenerated, keep the conversation accessible in Harness. Reattach a walkthrough discussion only to its original version and step. A reused step number alone cannot identify that card.

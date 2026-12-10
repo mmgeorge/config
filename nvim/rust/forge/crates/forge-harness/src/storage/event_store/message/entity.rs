@@ -28,6 +28,8 @@ pub(in crate::storage::event_store) struct SavedMessageRow {
     pub(in crate::storage::event_store) id: i64,
     /// The original local turn that owns the row.
     pub(in crate::storage::event_store) turn_id: i64,
+    /// Whether a committed replacement retired this message from answer selection.
+    pub(in crate::storage::event_store) response_replaced: bool,
     /// Saved message presented by explicit inspection.
     pub(in crate::storage::event_store) message: Message,
 }
@@ -236,6 +238,29 @@ pub(in crate::storage::event_store) fn interrupt_detached_for_exchange(
     Ok(())
 }
 
+/// Keep completed prose in history while retiring it from the exchange answer.
+pub(in crate::storage::event_store) fn retire_replaced_responses(
+    connection: &Connection,
+    exchange_id: i64,
+) -> Result<()> {
+    require_transaction(connection)?;
+    connection.execute(
+        "UPDATE exchange_text
+         SET kind = ?3, content_json = json_set(content_json, '$.response_replaced', 1)
+         WHERE exchange_id = ?1 AND state = ?2 AND kind IN (?3, ?4)
+           AND json_extract(content_json, '$.classification') = ?5
+           AND json_extract(content_json, '$.response_replaced') IS NULL",
+        params![
+            exchange_id,
+            StateCode(MessageState::Completed),
+            StateCode(TextKind::Commentary),
+            StateCode(TextKind::EarlierAnswer),
+            serde_json::to_string(&MessageClassification::Known(AgentMessageRole::Response))?,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Get the resident response range and display time for an exchange summary.
 pub(in crate::storage::event_store) fn resident_response(
     exchange: &Exchange,
@@ -260,7 +285,8 @@ pub(in crate::storage::event_store) fn read_exchange(
 ) -> Result<Vec<SavedMessageRow>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, turn_id, item_id, native_item_id, display_at_ms, content_json,
-                pending_check_ids_json, state, body, text_end_byte
+                pending_check_ids_json, state, body, text_end_byte,
+                coalesce(json_extract(content_json, '$.response_replaced'), 0) AS response_replaced
          FROM exchange_text WHERE exchange_id = ?1 ORDER BY display_at_ms, id",
     )?;
     let mut rows = statement.query([exchange_id])?;
@@ -286,6 +312,7 @@ pub(in crate::storage::event_store) fn read_exchange(
         messages.push(SavedMessageRow {
             id: row.get("id")?,
             turn_id: row.get("turn_id")?,
+            response_replaced: row.get("response_replaced")?,
             message,
         });
     }

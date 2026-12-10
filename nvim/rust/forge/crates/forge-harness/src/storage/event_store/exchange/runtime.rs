@@ -156,6 +156,10 @@ impl SqliteStore {
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
             |transaction| {
                 super::stop::interrupt_unsettled_execution(transaction, exchange, now_ms, None)?;
+                super::super::message::entity::retire_replaced_responses(
+                    transaction,
+                    row_id(&exchange.id)?,
+                )?;
                 let owner = ExchangeOwner {
                     session_id: &exchange.session_id,
                     exchange_id: &exchange.id,

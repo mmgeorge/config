@@ -108,15 +108,6 @@ impl<'source> ExchangeContentView<'source> {
 }
 
 impl Exchange {
-    /// Select the latest visible answer by transcript order. Empty yields and interrupted drafts
-    /// leave the previous answer in place.
-    pub(crate) fn response(&self) -> Option<(&ExchangeNode, &Message)> {
-        self.response_nodes().rev().find_map(|node| {
-            let message = self.message_for_node(node)?;
-            (!self.awaits_check_result(node, message)).then_some((node, message))
-        })
-    }
-
     /// A delayed acknowledgement can place a result before a message that already streamed.
     pub(crate) fn awaits_check_result(&self, node: &ExchangeNode, message: &Message) -> bool {
         message
@@ -150,12 +141,9 @@ impl<'source> ConversationSection<'source> {
     /// Choose among indexed response candidates that belong to the requested question branch.
     pub(crate) fn response_where(
         &self,
-        mut includes: impl FnMut(&ExchangeNode) -> bool,
+        includes: impl FnMut(&ExchangeNode) -> bool,
     ) -> Option<(&'source ExchangeNode, &'source Message)> {
-        self.exchange.response_nodes().rev().find_map(|node| {
-            let message = self.exchange.message_for_node(node)?;
-            (includes(node) && !self.awaits_check_result(node, message)).then_some((node, message))
-        })
+        self.exchange.response_where(includes)
     }
 
     pub(crate) fn awaits_check_result(&self, node: &ExchangeNode, message: &Message) -> bool {

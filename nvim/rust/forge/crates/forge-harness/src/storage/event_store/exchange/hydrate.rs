@@ -367,6 +367,16 @@ fn restore_nodes(
             }),
     );
     nodes.sort_by_key(|(position, _)| *position);
+    let replaced = nodes
+        .iter()
+        .filter_map(|(_, node)| match node {
+            SavedNode::Message(row) if row.response_replaced => Some(row.turn_id),
+            _ => None,
+        })
+        .max();
+    if let Some(replaced) = replaced {
+        exchange.retire_responses_through(turn_index(turns, replaced)?);
+    }
     for (_, node) in nodes {
         match node {
             SavedNode::Message(row) => {

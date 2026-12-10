@@ -26,7 +26,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
     /// response's turn ended, such as a revision the user accepted between two turns, is not a
     /// result of that turn and keeps its place after the response.
     /// Question clarifications retain their branch ownership. Missing turn or message references fail.
-    pub fn scoped(section: ConversationSection<'exchange>) -> Result<Self> {
+    pub fn new(section: ConversationSection<'exchange>) -> Result<Self> {
         let exchange = section.exchange;
         let nodes = section.nodes().collect::<Vec<_>>();
         let questions = QuestionHistory::scoped(section, &nodes);
@@ -523,7 +523,7 @@ mod test {
             "{rows:#?}"
         );
         assert!(!rows.iter().any(|row| row.contains(text)), "{rows:#?}");
-        let layout = super::ExchangeLayout::scoped(super::ConversationSection::whole(&exchange))?;
+        let layout = super::ExchangeLayout::new(super::ConversationSection::whole(&exchange))?;
         assert!(layout.thinking.part.iter().any(|part| matches!(part,
             crate::exchange::EntryPart::Event(nodes) if nodes.iter().any(|node| matches!(node,
                 crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.text == text))
@@ -609,8 +609,8 @@ mod test {
             }).collect::<Vec<_>>()
         };
         let retained: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
-        let borrowed = super::ExchangeLayout::scoped(ConversationSection::whole(&exchange))?;
-        let rebuilt = super::ExchangeLayout::scoped(ConversationSection::whole(&retained))?;
+        let borrowed = super::ExchangeLayout::new(ConversationSection::whole(&exchange))?;
+        let rebuilt = super::ExchangeLayout::new(ConversationSection::whole(&retained))?;
         assert_eq!(shape(&borrowed), shape(&rebuilt));
         assert_eq!(
             borrowed.response.map(|(_, message)| message.text()),
