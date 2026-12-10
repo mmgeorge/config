@@ -35,7 +35,7 @@ The main task change is to remove text-based dispatch from Rust. A task start ca
 | `/task clear`, `/goal clear`, `/plan cancel` | Normal submit sends the task `clear` action. | Normalize to `session.goal.clear`. Keep the separate plan-review cancellation RPC for review decisions. |
 | `/task` | Shows current task controls or falls back to the plans picker. | No RPC to open current controls. Send the chosen action on confirmation. |
 | `/task new` | Opens a Lua chooser for Plan, Implement, or Goal. | Plan and Goal prepare a draft. Implement lists saved plans and starts the selected revision through `session.plan.accept`. |
-| `/task refresh` | Refreshes the session snapshot. | Keep `session.state.get`. |
+| `/task refresh` | Refreshes the session snapshot. | Remove the slash command and its completion entry. Keep the shared `session.state.get` RPC for automatic state synchronization and other callers. Remove any command-only code left unused. |
 | `/compact` | Normal submit sends a structured action. Ctrl-Q queues literal `/compact` for Rust to recognize. | Use `session.compact` for immediate execution. Add a typed compact operation to `session.input.apply` for Ctrl-Q so it retains its queue position. |
 | `/queue clear` | Discards local drafts and removes host-owned queue entries individually. | Keep `session.input.apply` with a `remove` action per host entry. |
 | `/goal continue`, `/replan <plan-id> <revision>` | Rust recognizes these forms, but the composer does not expose corresponding commands. | Do not add completion entries just to preserve the parser. Use typed continuation for internal callers and `session.command.apply` with `{action: "replan", plan_id, revision}` where an explicit replan is needed. |
@@ -99,6 +99,8 @@ Keeping both parsers preserves existing raw callers but leaves submission-key be
 ## Risks and mitigations
 
 Removing text parsing before updating every submission path can turn a task command into a provider prompt. Cover Ctrl-S, Ctrl-Q, steer, and queue editing at the Lua boundary. Verify that recognized commands either emit the expected structured request or preserve the draft with a rejection. Cover `/goal resume <message>`, attachments on task start, completion, and Insert-mode behavior explicitly.
+
+Reject the retired `/task refresh` spelling rather than forwarding it as chat. Verify that automatic session synchronization still works without the manual command.
 
 Keep queued compaction in FIFO order. It must not become an immediate RPC just because the legacy text parser is removed. Preserve ordinary prompt and path handling, and keep provider skill invocation separate from built-in Harness slash syntax.
 
