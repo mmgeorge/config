@@ -11,7 +11,9 @@ use super::{
 /// Select the head turn or an exact local turn within its exchange.
 pub(super) enum Boundary<'target> {
     Latest,
-    LatestCommitted { stops_at_compaction: bool },
+    LatestCommitted {
+        stops_at_compaction: bool,
+    },
     Turn {
         exchange_id: &'target str,
         turn_id: &'target str,
@@ -67,7 +69,9 @@ pub(super) fn admit(
             }
             None => None,
         },
-        Boundary::LatestCommitted { stops_at_compaction } => {
+        Boundary::LatestCommitted {
+            stops_at_compaction,
+        } => {
             let turn = transaction
                 .prepare_cached(
                     "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
@@ -80,20 +84,20 @@ pub(super) fn admit(
                 )?
                 .query_row([source_id], read_turn)
                 .optional()?;
-            if let Some(turn) = turn {
-                Some(select(transaction, &source, turn, stops_at_compaction)?)
-            } else {
-                let has_exchange: bool = transaction.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM exchange WHERE session_id = ?1
-                       AND history_disposition = 0 AND retracted_at_ms IS NULL)",
-                    [source_id],
-                    |row| row.get(0),
-                )?;
-                ensure!(
-                    !has_exchange && source.provider_thread_id.is_none(),
-                    "source session has no forkable committed turn"
-                );
-                None
+            match (turn, source.provider_thread_id.as_deref()) {
+                (Some(turn), Some(_)) => {
+                    let finished_at_ms = turn
+                        .finished_at_ms
+                        .context("committed turn has no finish time")?;
+                    if stops_at_compaction
+                        && compacted_after(transaction, source_id, finished_at_ms)?
+                    {
+                        None
+                    } else {
+                        Some(select(transaction, &source, turn, false)?)
+                    }
+                }
+                (None, _) | (Some(_), None) => None,
             }
         }
         Boundary::Turn {
@@ -303,6 +307,21 @@ mod tests {
             .context("a replaced native boundary must not create a child")?;
         assert!(error.to_string().contains("context was compacted"));
         assert!(session::get(&transaction, "child")?.is_none());
+
+        let mut discussion = child("discussion");
+        discussion.parent = session::SessionParent::InlineDiscussion("source".to_owned());
+        let discussion = admit(
+            &transaction,
+            "source",
+            discussion,
+            Boundary::LatestCommitted {
+                stops_at_compaction: true,
+            },
+        )?;
+        let lineage = discussion.fork.context("discussion lost its origin")?;
+        assert_eq!(lineage.parent_id, "source");
+        assert!(lineage.source_turn_id.is_none());
+        assert!(lineage.state.is_none());
 
         let row = admit(&transaction, "source", child("child"), boundary(false))?;
         let fork = row.fork.context("child should pin the selected turn")?;

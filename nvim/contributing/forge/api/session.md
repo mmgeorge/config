@@ -1394,13 +1394,15 @@ Requires nonempty `text`, optional root `target`, and optional attachment input 
 
 ## `thread.open`
 
-Reserve or reopen a read-only discussion fork under the originating session.
+Reserve or reopen a read-only discussion under the originating session.
 Supply the source session ID in the envelope. Parameters contain
 `fork_session_id` (UUID), `source_label`, and `reservation` with `scope`,
 `anchor`, and `opening_input_id`. The reservation and child commit together.
-The host waits for native fork readiness and returns `{ "fork_session_id": "…" }`.
-Retry with the same IDs and reservation to reuse the child. The caller submits
-prompts to the returned fork through the ordinary input queue.
+If the source has a usable committed checkpoint, the host waits for the native
+fork and reports any fork failure. Otherwise the child starts with no native
+history. On success the host returns `{ "fork_session_id": "…" }`. Retry with
+the same IDs and reservation to reuse the child. Submit prompts to the child
+through the ordinary input queue.
 
 ## `thread.list`
 

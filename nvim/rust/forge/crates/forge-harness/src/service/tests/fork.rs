@@ -715,6 +715,94 @@ async fn fork_of_a_running_session_uses_the_active_history_boundary() -> Result<
 }
 
 #[tokio::test]
+async fn inline_discussion_opens_fresh_when_the_origin_has_not_run_a_turn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = super::bootstrap::service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let origin_id = registry.initial_session_id().to_owned();
+    let origin = registry.resolve(&origin_id).await?;
+    let origin_provider_id = "unused-native-origin";
+    // MockProvider does not persist a native ID at startup, unlike Copilot.
+    crate::storage::test::raw_connection(&origin.data_root)?.execute(
+        "UPDATE session SET provider_thread_id = ?2 WHERE id = ?1",
+        rusqlite::params![origin_id, origin_provider_id],
+    )?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let origin_session = registry.saved_root(&origin_id)?;
+    assert_eq!(
+        origin_session.provider_session_id.as_deref(),
+        Some(origin_provider_id)
+    );
+
+    let discussion_id = uuid::Uuid::new_v4().to_string();
+    service
+        .dispatch(
+            Some(origin_id.clone()),
+            Request {
+                id: 21,
+                method: "thread.open".into(),
+                params: json!({
+                    "fork_session_id": discussion_id,
+                    "source_label": "Diff discussion",
+                    "reservation": {
+                        "scope": {"kind": "status", "workspace": root.path(), "base": "base"},
+                        "anchor": {"kind": "status", "path": "src/lib.rs", "fingerprint": "raw:new:0"},
+                        "opening_input_id": "discussion-opening",
+                    },
+                }),
+            },
+            &sink,
+        )
+        .await?;
+    let opened = super::response_for(&mut output, 21).await?;
+    assert_eq!(
+        opened["result"]["fork_session_id"], discussion_id,
+        "{opened}"
+    );
+    let saved = registry.saved_root(&discussion_id)?;
+    assert_eq!(
+        saved.purpose,
+        crate::session::SessionPurpose::InlineDiscussion
+    );
+    assert_eq!(saved.access.write_access, crate::session::WriteScope::Off);
+    assert_eq!(saved.provider, origin_session.provider);
+    assert_eq!(
+        saved.provider_fork_state,
+        crate::session::ProviderForkState::Ready
+    );
+    assert!(saved.provider_session_id.is_none());
+
+    let discussion = registry.resolve(&discussion_id).await?;
+    submit_input(
+        &service,
+        &discussion,
+        &discussion_id,
+        22,
+        "discussion-opening",
+        "Explain this change.",
+        &sink,
+    )
+    .await?;
+    let submission = super::response_for(&mut output, 22).await?;
+    assert!(
+        submission["error"].is_null() && submission["result"]["error"].is_null(),
+        "{submission}"
+    );
+    settle_exchanges(&discussion, &discussion_id, 1).await?;
+    let saved = registry.saved_root(&discussion_id)?;
+    assert_ne!(
+        saved
+            .provider_session_id
+            .as_deref()
+            .context("discussion provider ID")?,
+        origin_provider_id
+    );
+    service.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
 async fn inline_discussion_reuses_its_reserved_fork_at_the_committed_boundary() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
