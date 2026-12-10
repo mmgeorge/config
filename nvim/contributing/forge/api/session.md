@@ -1409,8 +1409,8 @@ through the ordinary input queue.
 
 Read the confirmed thread links in a source comparison. Supply the scope as
 the parameter object. Each link contains `fork_session_id`, `opening_input_id`,
-the typed `source_anchor`, and the discussion's model settings. Links with an
-origin also contain `origin_session_id` and `origin_name`. The read spans
+the typed `source_anchor`, the discussion's `read_only` state, and its model
+settings. Links with an origin also contain `origin_session_id` and `origin_name`. The read spans
 standalone and chat-originated discussions and needs no session lease.
 When Forge has the original selected line range, `source_anchor.line_range`
 contains the two one-based endpoints for display.

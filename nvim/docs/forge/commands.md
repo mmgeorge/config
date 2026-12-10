@@ -239,7 +239,7 @@ keeps the stash available.
 ### Diff questions
 
 Press `A` on a changed line, a diff selection, or a loaded file heading to open
-a read-only discussion. The first `Ctrl-S` sends the question and its captured
+a discussion. The first `Ctrl-S` sends the question and its captured
 diff excerpt to a discussion linked to the chat that was active when the
 composer opened. The discussion forks that chat's latest usable checkpoint
 or starts with fresh context on the same provider if there is none. Without an
@@ -247,9 +247,10 @@ active chat, it starts a standalone discussion on the configured provider.
 `Ctrl-S` closes the composer after Harness accepts the prompt. If sending fails,
 the draft stays open. Press `A` again to continue the discussion or `Esc` to
 dismiss a draft. Press `C` on a diff
-selection to queue a request for changes under the active session's permissions.
-On a discussion card, `C` sends to the originating chat and is unavailable when
-the discussion has no origin.
+selection to queue a request for changes under the `/active` session's permissions.
+On a discussion card, `C` uses the `/active` session if one is selected. Otherwise,
+sending enables workspace writes in the discussion's own session and queues the
+request there without changing its approval mode.
 
 Restored discussions start collapsed. Press `Tab` on a card to load its
 questions and answers, or `A` to continue the discussion. Select text in a card
@@ -263,7 +264,9 @@ Press `Enter` or `.` on a question or answer to jump to it in the discussion's
 timeline. Forge reuses an open tab and resumes the discussion if it needs to
 open the session. If another editor holds the lease, Forge shows the saved
 transcript. Jump again after the lease is released to resume in the same tab.
-The discussion's composer can send prompts with read-only workspace access.
+Use the timeline's jump-back command (`,` by default) to return to the source message.
+Discussions start read-only. Their workspace access can be changed through the
+normal session permission controls.
 
 Diff card headers show the filename and original line or range, such as
 `Diff • worker.rs:42-47`.
@@ -311,8 +314,9 @@ including editable fields, to switch the same buffer to Review and resume any ex
 
 Press `A` in the editable PR description to open a line below and start typing.
 
-Inline threads keep their boxed width as the cursor moves over them, as in
-ForgeStatus. Press `Tab` to expand or collapse a thread. Press `Enter` on an
+Inline thread boxes use 90% of the narrowest split's text width, as in
+ForgeStatus. Their width does not change as the cursor moves over them.
+Press `Tab` to expand or collapse a thread. Press `Enter` on an
 editable GitHub comment to open its inline editor. In a started review, press
 `C` on a pending comment to reopen its composer.
 
@@ -1659,8 +1663,9 @@ compaction. Main and Background include their own Compact toggle and threshold:
 64k, 128k, 256k, or 512k. Once the provider
 reports the main model's context window, the Main threshold offers only values below it.
 A Background settings failure disables only the Background rows.
-Inline discussions created with `A` show **Read-only** and the discussion's
-selected model and thinking level. Use the model and thinking shortcuts in
+Inline discussion composers opened with `A` show **Read-only** on the left
+when writes are off and the selected model and thinking level on the right.
+The thread header identifies the source. Use the model and thinking shortcuts in
 the composer, or type `/model` on its own line. `/fast` and `/ultrafast` toggle
 supported speeds for the discussion. The first send copies the originating
 conversation through its latest usable committed checkpoint, or starts fresh on

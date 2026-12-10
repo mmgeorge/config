@@ -66,6 +66,10 @@ T["discussion navigation retries a lease conflict and reuses the saved timeline"
   local session = require("forge.session")
   session.activate_session("origin", "fixture")
   local navigation = require("forge.views.harness.saved_navigation")
+  local source_buffer = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(source_buffer, 0, -1, false, { "Discussion", "Answer in Status" })
+  vim.api.nvim_win_set_cursor(source, { 2, 4 })
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
   local function conflict(request_index, exchange_id, stream_id)
     navigation.open_message({ session_id = "saved", exchange_id = exchange_id, stream_id = stream_id }, source)
     eq(requests[request_index].spec, { method = "session.resume", session_id = "saved", params = { session_id = "saved" } })
@@ -85,7 +89,9 @@ T["discussion navigation retries a lease conflict and reuses the saved timeline"
   eq(vim.api.nvim_get_current_line(), "Answer")
   local timeline_window = vim.api.nvim_get_current_win()
   local timeline_buffer = vim.api.nvim_get_current_buf()
-  vim.api.nvim_set_current_win(source)
+  keymap.invoke(",", { buffer = timeline_buffer })
+  eq(vim.api.nvim_get_current_win(), source)
+  eq(vim.api.nvim_win_get_cursor(source), { 2, 4 })
 
   local refreshed = saved({ block("prompt", "Prompt"), block("response", "Answer"), block("newest", "New answer") })
   refreshed.focus_block = "newest"
@@ -95,6 +101,11 @@ T["discussion navigation retries a lease conflict and reuses the saved timeline"
   eq(vim.api.nvim_get_current_buf(), timeline_buffer)
   eq(session.active_session_id(), "origin")
   eq(#requests, 4)
+  vim.api.nvim_buf_set_lines(source_buffer, 0, 0, false, { "New row above the discussion" })
+  vim.api.nvim_win_set_cursor(source, { 3, 4 })
+  keymap.invoke(",", { buffer = timeline_buffer })
+  eq(vim.api.nvim_get_current_win(), source)
+  eq(vim.api.nvim_win_get_cursor(source), { 3, 4 })
 end
 
 T["collapsed_section_and_its_reopened_request_ignore_the_old_reply"] = function()

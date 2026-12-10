@@ -101,7 +101,7 @@ T["a replaced source row restores the tracked cursor before painting"] = functio
   MiniTest.expect.equality(vim.api.nvim_win_get_cursor(window), cursor_at_paint)
 end
 
-T["a card and its composer use eighty percent of the narrowest split's text width"] = function()
+T["a card and its composer use ninety percent of the narrowest split's text width"] = function()
   local comments = require("forge.draft_comments")
   local buf = buffer_support.scratch()
   local window = vim.api.nvim_get_current_win()
@@ -115,7 +115,7 @@ T["a card and its composer use eighty percent of the narrowest split's text widt
     for _, split in ipairs(vim.fn.win_findbuf(buf)) do
       usable = math.min(usable, vim.api.nvim_win_get_width(split) - vim.fn.getwininfo(split)[1].textoff)
     end
-    return math.floor(usable * 4 / 5)
+    return math.floor(usable * 9 / 10)
   end
   comments.attach(buf, window, { "Source" }, {
     { id = "draft", heading = "Feedback", source_line = 1, end_source_line = 1, body = "Comment body" },

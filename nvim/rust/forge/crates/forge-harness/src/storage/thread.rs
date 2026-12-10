@@ -241,6 +241,7 @@ pub(crate) struct ThreadLink {
     source_anchor: SourceAnchor,
     provider: String,
     workspace: String,
+    read_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,7 +432,8 @@ impl SqliteStore {
                     coalesce(parent.name, child.parent_id), child.provider, child.workspace_path,
                     json_extract(child.settings, '$.applied.model'),
                     json_extract(child.settings, '$.applied.effort'),
-                    json_extract(child.settings, '$.applied.service_tier')
+                    json_extract(child.settings, '$.applied.service_tier'),
+                    json_extract(child.settings, '$.applied.access.write_access') = 'off'
              FROM thread JOIN session AS child ON child.id = thread.fork_session_id
              LEFT JOIN session AS parent ON parent.id = child.parent_id
              WHERE thread.source_kind = ?1 AND thread.source_scope = ?2 AND child.deleted = 0
@@ -467,6 +469,7 @@ impl SqliteStore {
                 model: row.get(7)?,
                 effort: row.get(8)?,
                 service_tier: row.get(9)?,
+                read_only: row.get(10)?,
             });
         }
         Ok(links)
@@ -611,8 +614,10 @@ mod tests {
             "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
                  settings, deleted, created_at_ms, updated_at_ms)
              VALUES ('origin', 'repo', 'Origin', 0, NULL, 'mock', '{}', 0, 1, 1),
-                    ('first', 'repo', 'First', 6, 'origin', 'mock', '{}', 0, 2, 2),
-                    ('pending', 'repo', 'Pending', 6, 'origin', 'mock', '{}', 0, 3, 3);
+                    ('first', 'repo', 'First', 6, 'origin', 'mock',
+                     json_object('applied', json_object('access', json_object('write_access', 'off'))), 0, 2, 2),
+                    ('pending', 'repo', 'Pending', 6, 'origin', 'mock',
+                     json_object('applied', json_object('access', json_object('write_access', 'off'))), 0, 3, 3);
              INSERT INTO fork (session_id, state) VALUES ('first', 0), ('pending', 0);
              INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
                  opening_input_id, opening_stream_id, opening_text)

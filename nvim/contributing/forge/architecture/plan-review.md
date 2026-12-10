@@ -114,7 +114,8 @@ lines stable across display changes. For a generated walkthrough, the
 anchor also identifies the step within that saved revision. The card retains
 its generated head when the discussion opens.
 
-`A` opens the shared read-only composer on the selected plan source or walkthrough.
+`A` opens the shared discussion composer on the selected plan source or walkthrough.
+New discussion sessions start read-only.
 The first send uses the owning plan session as the fork source and includes
 the captured plan selection. The generated walkthrough text is included
 when the discussion starts on that card. Subsequent prompts use the fork's

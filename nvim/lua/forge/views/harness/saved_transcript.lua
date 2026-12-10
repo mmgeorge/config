@@ -181,6 +181,10 @@ local function commands(view, retry)
   command_set.register(set, "collapse_saved", function() view.details.collapse() end)
   command_set.register(set, "previous_prompt", function() navigate_prompt(view, true) end)
   command_set.register(set, "next_prompt", function() navigate_prompt(view, false) end)
+  command_set.register(set, "timeline_back", function()
+    local jump = require("forge.infra.jump")
+    if not jump.back(vim.api.nvim_get_current_win()) then jump.native_back() end
+  end)
   local provider = client.provider_map()[view.session.provider]
   if provider and provider.capability and provider.capability.native_fork == true then
     command_set.register(set, "fork_saved", function() request_fork(view) end)

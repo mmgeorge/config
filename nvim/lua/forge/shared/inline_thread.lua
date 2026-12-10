@@ -17,6 +17,7 @@ local M = {}
 ---@field source_anchor table
 ---@field provider? string
 ---@field workspace? string
+---@field read_only? boolean
 ---@field model? string
 ---@field effort? string
 ---@field service_tier? string

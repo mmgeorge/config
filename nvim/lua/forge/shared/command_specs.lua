@@ -194,7 +194,7 @@ M.view_specs = {
       prompt_slash = "/info", prompt_picker = "open_info_picker" },
     { id = "background", label = "terminals", desc = "Open running background terminals", modes = "n", pinned = false },
     { id = "open_timeline", label = "open", desc = "Open the linked item or load its diagnostics into quickfix", modes = "n", pinned = false },
-    { id = "timeline_back", label = "jump back", desc = "Return from a linked child timeline or jump back in Neovim", modes = "n", pinned = false },
+    { id = "timeline_back", label = "jump back", desc = "Return to the discussion or parent timeline, or jump back in Neovim", modes = "n", pinned = false },
     { id = "reopen_question", label = "feedback", desc = "Reopen pending Harness questions", modes = "n", pinned = false,
       prompt_slash = "/questions", prompt_picker = "reopen_question",
       hints = { question_status = function() return "open question" end,

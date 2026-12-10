@@ -1,6 +1,7 @@
 local M = {}
 local replica = require("forge.buffer")
 local client = require("forge.client")
+local jump = require("forge.infra.jump")
 local layout = require("forge.views.harness.layout")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
@@ -118,7 +119,7 @@ function M.open_message(address, source_window)
   end
   local function leave_source()
     message_attempt[source_window] = nil
-    vim.api.nvim_win_call(source_window, function() vim.cmd("normal! m'") end)
+    return jump.push(source_window)
   end
   local function focus_row(window, row)
     vim.api.nvim_set_current_win(window)
@@ -168,9 +169,11 @@ function M.open_message(address, source_window)
         failed(missing)
         return
       end
-      leave_source()
+      local origin = leave_source()
       if not view.destination then attach_tab(view, true) end
-      focus_row(assert(view.destination).window, row)
+      local window = assert(view.destination).window
+      jump.link(window, origin)
+      focus_row(window, row)
     end
     local view = saved_view(address.session_id)
     if not view then
@@ -204,7 +207,7 @@ function M.open_message(address, source_window)
     and not require("forge.views.harness.activity").unavailable_reason(live) then
     resolve_message(function(block_id)
       if not session_open.is_displayed(destination) then return end
-      leave_source()
+      jump.link(destination.window, leave_source())
       vim.api.nvim_set_current_win(destination.window)
       show_live(live, block_id)
     end)
@@ -225,8 +228,12 @@ function M.open_message(address, source_window)
     live = function(result)
       generation = client.host_get_generation()
       resolve_message(function(block_id)
-        local function on_open(state) show_live(state, block_id) end
-        leave_source()
+        local origin = leave_source()
+        local function on_open(state)
+          local opened = live_destination(state)
+          if opened then jump.link(opened.window, origin) end
+          show_live(state, block_id)
+        end
         local view = saved_view(address.session_id)
         if view then
           vim.api.nvim_set_current_win(assert(view.destination).window)

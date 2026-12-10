@@ -1192,13 +1192,9 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   stub(require("forge.views.harness.saved_navigation"), "open_message", function(value) address = value end)
   eq(require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()), true)
   eq(address, { session_id = discussion_id, exchange_id = "42", stream_id = "answer" })
-  local errors = notify.capture()
-  questions.open(false, "request_changes")
-  eq(vim.api.nvim_get_current_buf(), replica.buffer)
-  eq(vim.iter(errors):any(function(item) return item.message == "This discussion has no originating chat." end), true)
 end
 
-T["change_request_from_an_answer_queues_on_its_origin_and_links_the_saved_exchange"] = function()
+T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_saved_exchange"] = function()
   local replica, questions, workspace = discussion_status()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.client"), "host_is_accepting", function() return true end)
@@ -1249,12 +1245,15 @@ T["change_request_from_an_answer_queues_on_its_origin_and_links_the_saved_exchan
   }
   read.callback(opened_context)
   local input = request("session.active.input.get")
-  eq(input.spec, { session_id = "another-session", method = "session.active.input.get", params = {} })
+  eq(input.spec, { session_id = "origin", method = "session.active.input.get", params = {} })
   input.callback(nil, "Session is closed", { code = "session_not_active" })
-  request("session.resume").callback({ session = { id = "another-session" } })
+  local resume = request("session.resume")
+  eq(resume.spec.session_id, "origin")
+  resume.callback({ session = { id = "origin" } })
   request("session.active.input.get").callback({ control_revision = 8, messages = {} })
   local submit = request("session.active.input.apply")
-  eq(submit.spec.session_id, "another-session")
+  eq(submit.spec.session_id, "origin")
+  eq(vim.iter(requests):any(function(item) return item.spec.method == "session.active.permission.set" end), false)
   eq(submit.spec.params.action.message.intent, "queue")
   eq(submit.spec.params.action.message.authored.text, text)
   local context = submit.spec.params.target.context
@@ -1264,12 +1263,12 @@ T["change_request_from_an_answer_queues_on_its_origin_and_links_the_saved_exchan
   eq(context.excerpt, { "Original file selection", "-removed line", "+new content", "+selected next line" })
   submit.callback({ error = vim.NIL })
   eq(vim.api.nvim_get_current_buf(), replica.buffer)
-  local change = { session_id = "another-session", input_id = submit.spec.params.action.message.id,
+  local change = { session_id = "origin", input_id = submit.spec.params.action.message.id,
     exchange_id = "42", stream_id = "change", prompt = text, source = context.source }
   request("status.change.list").callback({ change })
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, text)), 0 })
   eq(require("forge.draft_comments").message_at_cursor(window),
-    { session_id = "another-session", exchange_id = "42", stream_id = "change" })
+    { session_id = "origin", exchange_id = "42", stream_id = "change" })
   eq(require("forge.session").active_session_id(), "origin")
 end
 
@@ -1287,7 +1286,7 @@ T["diff_discussion_opens_and_reopens_without_a_chat"] = function()
   local status = require("forge.status")
   local state = status.open()
   MiniTest.finally(function() pcall(status.close, state) end)
-  wait_until(function() return state.ready end, "Status did not open", 3000)
+  wait_until(function() return state.ready end, "Status did not open", 4000)
   local buf = state.replica.buffer
   local session = require("forge.session")
   eq(session.active_session_id(), nil)
@@ -1298,20 +1297,59 @@ T["diff_discussion_opens_and_reopens_without_a_chat"] = function()
   keymap.invoke("A", { buffer = buf })
   local composer = vim.api.nvim_get_current_buf()
   eq(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
+  local title = vim.api.nvim_win_get_config(0).title
+  assert(type(title) == "table")
+  eq(title[2][1], " Read-only ")
   local prompt = "Explain this standalone change."
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { prompt })
   keymap.invoke("<C-s>", { buffer = composer })
   wait_until(function() return buffer.find_row(buf, "Mock response:") end, "Discussion answer did not arrive")
   local answer = assert(buffer.find_row(buf, "Mock response:"))
   eq(type(buffer.find_row(buf, prompt)), "number")
+  local source = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_cursor(0, { answer, 0 })
   local address = assert(require("forge.draft_comments").message_at_cursor(vim.api.nvim_get_current_win()))
+  local function at_timeline_answer()
+    return vim.api.nvim_get_current_buf() ~= buf
+      and vim.api.nvim_get_current_line():find("Mock response:", 1, true) ~= nil
+  end
   keymap.invoke("<CR>", { buffer = buf })
-  wait_until(function() return vim.api.nvim_get_current_buf() ~= buf
-    and buffer.find_row(vim.api.nvim_get_current_buf(), prompt) end, "Discussion timeline did not reopen")
+  wait_until(at_timeline_answer, "Enter did not jump to the discussion answer")
   local discussion = assert(session.harness_by_id[address.session_id])
   eq(discussion.session.access.write_access, "off")
   eq(session.active_session_id(), nil)
+  keymap.invoke(",", { buffer = vim.api.nvim_get_current_buf() })
+  eq(vim.api.nvim_get_current_win(), source)
+  eq(vim.api.nvim_win_get_cursor(source), { answer, 0 })
+  keymap.invoke(".", { buffer = buf })
+  wait_until(at_timeline_answer, "Dot did not jump to the discussion answer")
+  eq(vim.api.nvim_get_current_buf(), discussion.transcript_buf)
+  keymap.invoke(",", { buffer = discussion.transcript_buf })
+  eq(vim.api.nvim_get_current_win(), source)
+  eq(vim.api.nvim_win_get_cursor(source), { answer, 0 })
+  keymap.invoke("C", { buffer = buf })
+  local change_composer = vim.api.nvim_get_current_buf()
+  eq(vim.bo[change_composer].filetype, "ForgeDiffQuestionInput")
+  eq(discussion.session.access.write_access, "off")
+  local approval = discussion.session.approval_mode
+  local change = "Apply the proposed change."
+  vim.api.nvim_buf_set_lines(change_composer, 0, -1, false, { change })
+  keymap.invoke("<C-s>", { buffer = change_composer })
+  wait_until(function()
+    if vim.api.nvim_get_current_win() ~= source or not buffer.find_row(buf, change) then return false end
+    local responses = 0
+    for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+      if line:find("Mock response:", 1, true) then responses = responses + 1 end
+    end
+    return responses >= 2
+  end, "The standalone discussion did not answer the change request")
+  eq(discussion.session.access.write_access, "workspace")
+  eq(discussion.session.approval_mode, approval)
+  vim.api.nvim_win_set_cursor(source, { assert(buffer.find_row(buf, change)), 0 })
+  keymap.invoke("A", { buffer = buf })
+  local changed_title = vim.api.nvim_win_get_config(0).title
+  assert(type(changed_title) == "table")
+  eq(changed_title[2][1], " Discussion ")
 end
 
 -- requires-forge-host

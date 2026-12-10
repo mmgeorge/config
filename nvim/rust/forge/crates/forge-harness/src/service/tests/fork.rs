@@ -910,7 +910,49 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
         "standalone-thread-link.json",
         &listed["result"],
     );
-    service.shutdown(Duration::from_secs(5)).await
+    service
+        .dispatch(
+            Some(id.clone()),
+            Request {
+                id: 7,
+                method: "session.active.permission.set".into(),
+                params: json!({"operation_id":"enable-discussion-writes",
+                    "change":{"kind":"enable_workspace_writes"}}),
+            },
+            &sink,
+        )
+        .await?;
+    let enabled = super::response_for(&mut output, 7).await?;
+    assert_eq!(enabled["result"]["state"], "completed", "{enabled}");
+    let writable = registry.saved_root(&id)?;
+    assert_eq!(
+        writable.access.write_access,
+        crate::session::WriteScope::Workspace
+    );
+    assert_eq!(writable.approval_mode, saved.approval_mode);
+    service.shutdown(Duration::from_secs(5)).await?;
+
+    let reopened = super::bootstrap::service();
+    reopened
+        .initialize_services(1, initialize(&root, "mock"))
+        .await?;
+    reopened
+        .dispatch(
+            Some(id.clone()),
+            Request {
+                id: 8,
+                method: "session.resume".into(),
+                params: json!({"session_id": id}),
+            },
+            &sink,
+        )
+        .await?;
+    let resumed = super::response_for(&mut output, 8).await?;
+    assert_eq!(
+        resumed["result"]["session"]["access"]["write_access"], "workspace",
+        "{resumed}"
+    );
+    reopened.shutdown(Duration::from_secs(5)).await
 }
 
 /// Surface the native provider's rejected checkpoint instead of starting fresh.

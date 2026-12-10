@@ -3013,9 +3013,22 @@ impl HarnessBroker {
         session.updated_at_ms = now_ms;
         let mut settings = crate::settings::SettingsStore::open(&data_root)?;
         let shared = settings.get(&session.workspace, &session.id, &session.provider)?;
+        let discussion_writes = (!created_session
+            && session.purpose == crate::session::SessionPurpose::InlineDiscussion)
+            .then(|| {
+                (
+                    session.access.write_access,
+                    session.access.writable_directory.clone(),
+                )
+            });
         shared
             .desired
             .apply(&mut session, provider_descriptor.capability.native_compact)?;
+        if let Some((scope, directories)) = discussion_writes {
+            // Inherited settings must not grant writes when resuming a read-only discussion.
+            session.access.write_access = scope;
+            session.access.writable_directory = directories;
+        }
         if let Some(source) = policy_source {
             crate::settings::PortableSettings {
                 approval_mode: Some(source.approval_mode),
@@ -3028,10 +3041,10 @@ impl HarnessBroker {
             let workspace_choice = store.load_preference(&session.workspace, &session.provider)?;
             shared.apply_provider_defaults(&mut session, workspace_choice.as_ref())?;
         }
-        if request.background || session.purpose == crate::session::SessionPurpose::InlineDiscussion {
+        if request.background || discussion.is_some() {
             session.access.write_access = crate::session::WriteScope::Off;
         }
-        if session.purpose == crate::session::SessionPurpose::InlineDiscussion {
+        if discussion.is_some() {
             session.access.writable_directory.clear();
             provider_descriptor
                 .capability
@@ -13372,7 +13385,7 @@ impl HarnessBroker {
         &self,
         mut access: crate::session::AccessPolicy,
     ) -> crate::session::AccessPolicy {
-        if self.question_discussion || self.session.purpose == crate::session::SessionPurpose::InlineDiscussion {
+        if self.question_discussion {
             access.write_access = crate::session::WriteScope::Off;
             access.writable_directory.clear();
         }

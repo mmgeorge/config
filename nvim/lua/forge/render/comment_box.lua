@@ -105,7 +105,7 @@ end
 ---@param window_width integer
 ---@return integer
 function M.inner_width(window_width)
-  return math.max(3, math.floor(window_width * 4 / 5) - 2)
+  return math.max(3, math.floor(window_width * 9 / 10) - 2)
 end
 
 local function top_border(text, inner_width, style, continuation, thread)

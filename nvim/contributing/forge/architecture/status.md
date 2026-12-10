@@ -80,14 +80,15 @@ editor actions, not the last timeline viewed. The active-session statusline
 shows the preview while Harness debounces and applies the selection.
 
 Status captures the selected anchor and any active Harness chat when `A`
-opens the read-only discussion composer. The first send reserves a discussion
+opens the discussion composer. The first send reserves a read-only discussion
 session and delivers the original diff excerpt once. Without a chat, the
 discussion starts fresh on the configured provider. Follow-ups go to the same
-discussion regardless of the currently active session. On a bare diff, `C` queues a
-request for changes in the captured active session. On a discussion card, it
-includes the discussion through the selected message and queues in the
-originating chat. A standalone discussion has no such destination. Both use
-the destination session's ordinary permissions.
+discussion regardless of the currently active session. `C` captures the editor's
+in-memory active session when opening the change-request composer. From a
+discussion card, it includes the discussion through the selected message. When
+there is no active session, it targets the discussion itself and uses the
+ordinary permission command to enable workspace writes on send. The command keeps
+approval mode unchanged. The originating chat is not a fallback.
 When reopened, the card reads the original selected diff excerpt from the
 fork's opening input at confirmation.
 
@@ -95,7 +96,7 @@ The input journal keeps confirmed change requests in `pending_messages` while
 they wait for their own exchange. Admission moves the link into the exchange's
 opening metadata in the same transaction. Status finds queued and admitted
 requests by worktree and base and attaches them to the matching anchor. Enter
-on an admitted request opens that exchange in the originating session.
+on an admitted request opens that exchange in the receiving session.
 
 Status queries discussion links by worktree and base when either changes. The
 shared comment projection starts restored cards collapsed and loads saved

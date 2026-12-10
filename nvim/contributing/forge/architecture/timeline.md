@@ -44,8 +44,14 @@ for the fork, synchronizing it if the block has yet to render. Otherwise it
 tries to resume the fork through the same session opening path as the session
 picker. A lease conflict opens or refreshes a saved timeline at the addressed
 block. If a later jump acquires the lease, the editor adds the composer in
-that tab. The fork retains its read-only workspace access and the editor's
-active session for source actions stays selected.
+that tab. The discussion retains its configured workspace access and the
+editor's active session for source actions stays selected.
+
+When a jump leaves its source window, the editor records the departure in
+that window's native jumplist and links the destination window to the origin.
+The timeline's jump-back command consumes that link before falling back to
+timeline or native jump history. If the source buffer changed, the return
+uses the source window's current cursor rather than restoring an obsolete row.
 
 The read-only Harness view uses the same indexed projection after a lease
 conflict. It renders the committed facts available at open, including the
