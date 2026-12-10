@@ -25,6 +25,13 @@ to the captured screen row. A missing match leaves the cursor and folds alone.
 If the receiving view changes during the lookup, Lua can still install a
 valid body delivery but does not apply the navigation.
 
+On refresh, Status captures the displayed file and source row immediately before
+publishing an inventory that replaces them. If the file survives, Status lands
+on its heading while the replacement diff loads, then restores the matching or
+nearest displayed source row if the cursor is still on that heading. If the file
+disappears, Status uses the nearest surviving file heading instead. The reload
+carries only a logical target, not a cursor or viewport snapshot.
+
 For the first inventory, Lua writes every file heading as actual buffer text.
 It prepares context, history and section endpoints with the ordinary fold
 renderer. The remaining collapsed files each contribute one row, without a

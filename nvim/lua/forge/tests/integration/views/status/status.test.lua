@@ -126,6 +126,54 @@ T["open_reveals_exact_changed_line_at_invoking_screen_row"] = function()
 end
 
 -- requires-forge-host
+T["refocus_keeps_the_diff_location_or_the_nearest_file_heading"] = function()
+  local directory = vim.fn.getcwd()
+  MiniTest.finally(function() pcall(vim.fn.chdir, directory) end)
+  local repository = git_repository.create({ files = {
+    ["a.txt"] = { "old first" }, ["b.txt"] = { "old target" }, ["c.txt"] = { "old last" },
+  } })
+  host.start({ config = true })
+  dofile("nvim/lua/forge/tests/support/stub.lua")(package.loaded, "forge.views.status.status_context", {
+    attach = function() return { refresh = function() end, refocus = function() end, close = function() end } end,
+    producer_handlers = function() return {} end,
+  })
+  local forge = require("forge")
+  vim.fn.chdir(repository.path)
+  local function write(path, lines) vim.fn.writefile(lines, repository.path .. "/" .. path) end
+  write("b.txt", { "changed target" })
+  write("c.txt", { "changed last" })
+  local origin = vim.api.nvim_get_current_tabpage()
+  local state = assert(forge.open())
+  local tab = vim.api.nvim_get_current_tabpage()
+  MiniTest.finally(function() pcall(require("forge.status").close, state) end)
+  wait_until(function() return state.ready end, "Status did not open", 3000)
+  local buf = state.replica.buffer
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "b.txt")), 0 })
+  keymap.feed("<Tab>")
+  wait_until(function() return buffer.find_row(buf, "changed target") end, "Target diff did not open")
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "changed target")), 0 })
+
+  vim.api.nvim_set_current_tabpage(origin)
+  write("a.txt", { "changed first" })
+  write("b.txt", { "inserted above", "changed target" })
+  eq(forge.open(), state)
+  wait_until(function() return buffer.find_row(buf, "inserted above") end, "Shifted diff did not open")
+  eq(vim.api.nvim_win_get_cursor(0)[1], buffer.find_row(buf, "changed target"))
+
+  vim.api.nvim_set_current_tabpage(origin)
+  write("b.txt", { "inserted above", "updated target" })
+  vim.api.nvim_set_current_tabpage(tab)
+  wait_until(function() return buffer.find_row(buf, "updated target") end, "Replacement diff did not open")
+  eq(vim.api.nvim_win_get_cursor(0)[1], buffer.find_row(buf, "updated target"))
+
+  vim.api.nvim_set_current_tabpage(origin)
+  write("b.txt", { "old target" })
+  vim.api.nvim_set_current_tabpage(tab)
+  wait_until(function() return not buffer.find_row(buf, "b.txt") end, "Removed file remained in Status")
+  eq(vim.api.nvim_win_get_cursor(0)[1], buffer.find_row(buf, "c.txt"))
+end
+
+-- requires-forge-host
 T["open_reveals_staged_and_unstaged_rows_from_worktree_coordinates"] = function()
   local lines = {}
   for index = 1, 120 do lines[index] = "line " .. index end

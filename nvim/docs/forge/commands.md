@@ -181,6 +181,10 @@ When invoked from a saved file on a changed line, it opens the matching diff row
 and keeps it as close as possible to the original row on the screen. Unstaged
 changes take priority over staged changes. If no exact row is available, Status
 opens normally or keeps its previous position.
+When you return to an existing Status tab after the diff changes, Status keeps
+your file expanded and returns to the same diff row where possible. If that row
+is gone, it uses the nearest row in the same file. If the file no longer appears
+in Status, it uses the nearest remaining file heading.
 Press `?` to see commands sorted by key sequence.
 
 Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to
