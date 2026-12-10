@@ -1032,8 +1032,9 @@ open until that session has rendered, then the session replaces it in one step.
 If the chosen session already has a tab, `Shift-Enter` focuses it. Startup recovery
 and the provider switch's **Resume session…** share the session navigation shortcuts.
 On first launch, recovery opens the session in the new tab already waiting for it.
-The destination composer takes the mode yours had when you opened the picker. Opening a
-detached session shows its saved transcript without starting the provider. Forge closes
+Selecting a session opens it in Normal mode. Cancelling the picker restores the
+mode you were in when it opened. Opening a detached session shows its saved
+transcript without starting the provider. Forge closes
 unfinished exchanges, pauses active tasks, and keeps unconfirmed deliveries as context for
 the next new exchange. It does not resend the original prompt or rerun checks. Selecting a
 live session leaves its work running.

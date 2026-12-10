@@ -23,7 +23,6 @@ local stopping = {}
 ---@class ForgeHarnessSessionSelection
 ---@field action "resume"|"fork"
 ---@field open_mode "current"|"tab"
----@field insert boolean
 ---@field close fun() Dismiss the picker when the selection is accepted.
 
 ---@param entry table
@@ -104,14 +103,15 @@ end
 
 ---@param instance table
 ---@param preserve_focus? boolean
-local function dismiss(instance, preserve_focus)
+---@param origin_mode? string
+local function dismiss(instance, preserve_focus, origin_mode)
   if active ~= instance then return end
   local host_window = instance.host.transcript_win
   local background = preserve_focus and host_window and vim.api.nvim_win_is_valid(host_window)
     and vim.api.nvim_win_get_tabpage(host_window) ~= vim.api.nvim_get_current_tabpage()
   local origin = background and popup_window.capture_origin() or nil
   active = nil
-  picker.close(false)
+  picker.close(false, nil, origin_mode)
   session_preview.close()
   if origin then popup_window.restore_origin(origin) end
 end
@@ -130,12 +130,12 @@ local function resume_session(instance, entry, selection)
     -- Keep the picker open until the destination session has loaded.
     local started = require("forge.views.harness").switch_provider(entry.provider, {
       kind = "resume", session_id = entry.id, persist_default = false, open_mode = open_mode,
-      insert = selection.insert, on_settled = open_mode == "current" and selection.close or nil,
+      on_settled = open_mode == "current" and selection.close or nil,
     })
     if started and open_mode == "tab" then selection.close() end
     return
   end
-  local activation = { open_mode = open_mode, insert = selection.insert }
+  local activation = { open_mode = open_mode }
   if open_mode == "tab" then
     selection.close()
   else
@@ -231,7 +231,7 @@ local function dispatch_selection(instance, entry, action, open_mode)
     return
   end
   instance.on_select(entry, {
-    action = action, open_mode = open_mode, insert = instance.composer_insert, close = function() dismiss(instance) end,
+    action = action, open_mode = open_mode, close = function() dismiss(instance, false, "n") end,
   })
 end
 
@@ -496,9 +496,6 @@ function SessionPicker.open(host, options)
     workspace = (session.harness.session and session.harness.session.workspace) or vim.fn.getcwd(),
     include = options.include or function() return true end,
     on_cancel = options.on_cancel,
-    -- The picker returns focus to the composer in this mode, and a chosen session's composer
-    -- takes it over.
-    composer_insert = vim.fn.mode(1):sub(1, 1) == "i",
   }
   instance.on_select = options.on_select or function(entry, selection)
     if selection.action == "fork" then fork_session(instance, entry, selection)

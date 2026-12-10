@@ -1362,9 +1362,11 @@ end
 ---it, passes `"user"` as well; any other close discards the keys typed in the next interval.
 ---@param notify? boolean
 ---@param reason? "user"|"programmatic"
-function Picker.close(notify, reason)
+---@param origin_mode? string Mode to restore when returning to the picker's origin.
+function Picker.close(notify, reason, origin_mode)
   local instance = active
   if not instance then return end
+  if origin_mode then instance.origin.mode = origin_mode end
   local resume = Picker.capture_state()
   if instance.timer then instance.timer:stop() instance.timer:close() instance.timer = nil end
   if input_settle and input_settle.instance == instance then

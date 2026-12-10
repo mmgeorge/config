@@ -5264,6 +5264,7 @@ client.request = function(request, callback)
     result = { deleted = params.session_id }
   elseif method == "session.resume" then result = { session = session_record(params.session_id) }
   elseif method == "session.active.state.get" then result = { session = session_record(request.session_id) }
+  elseif method == "text.initialize" then result = { profile = params.profile, profile_revision = 1 }
   elseif method == "session.active.document" then
     if params.operation ~= "close" then
       document_request_by_session[request.session_id] = (document_request_by_session[request.session_id] or 0) + 1
@@ -5378,9 +5379,8 @@ do
       :format(tab_count, #vim.api.nvim_list_tabpages()))
   assert(vim.api.nvim_get_current_tabpage() == foxtrot_tab, "the tab-closed session opened outside the current tab")
 
-  -- Choosing a session that already has a tab returns the composer to the mode it had when the
-  -- picker opened, as opening a session without a tab does. Entering the other composer runs its
-  -- Normal-mode entry guard, so the mode must be restored after the switch.
+  -- Opening a session from the picker leaves the destination composer in Normal mode,
+  -- even when the picker interrupted typing in the source composer.
   local golf = create_session("golf")
   local hotel = create_session("hotel")
   local mode_command_list = {}
@@ -5408,10 +5408,10 @@ do
   mode_command_list = {}
   keymap.invoke("<CR>", { mode = "i" })
   wait_until(function() return session.harness == hotel and not picker.is_open() end, "hotel did not open")
-  local last = mode_command_list[#mode_command_list]
-  assert(last and last.command:find("^startinsert") and last.window == hotel.composer_win
-    and vim.api.nvim_get_current_win() == hotel.composer_win,
-    "the composer of the chosen session did not return to Insert mode: " .. vim.inspect(mode_command_list))
+  eq(vim.api.nvim_get_current_win(), hotel.composer_win)
+  eq(vim.api.nvim_get_mode().mode, "n")
+  eq(vim.tbl_filter(function(entry) return entry.command:find("^startinsert") end, mode_command_list), {},
+    { fail_reason = "opening the chosen session should not schedule Insert mode" })
   vim.cmd = original_cmd
 
   -- The preview draws over the transcript and leaves its window alone. Swapping the window's

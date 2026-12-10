@@ -263,7 +263,7 @@ end
 ---@field kind "new"|"resume"
 ---@field session_id? string
 ---@field open_mode? "current"|"tab" Place the destination in the current view by default.
----@field insert? boolean Restore the composer's mode from before its picker opened.
+---@field insert? boolean Restore the composer's mode when opening a new chat.
 ---@field on_settled? fun() Dismiss the picker once the destination replaces the source panes.
 ---@field persist_default? boolean Save `provider` as the default provider once the switch succeeds.
 ---  Defaults to true, for an explicit provider choice. A caller that only follows a chosen
@@ -331,10 +331,13 @@ function M.switch_provider(provider, destination)
       return
     end
     local focus = session.selected_harness() == state and state.timeline_tab == vim.api.nvim_get_current_tabpage()
-    local insert = destination.insert
-    if insert == nil then
-      insert = focus and vim.api.nvim_get_current_win() == state.composer_win
-        and vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
+    local insert
+    if destination.kind == "new" then
+      insert = destination.insert
+      if insert == nil then
+        insert = focus and vim.api.nvim_get_current_win() == state.composer_win
+          and vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
+      end
     end
     if open_mode == "tab" then
       settle()

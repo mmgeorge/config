@@ -589,7 +589,7 @@ end
 -- A fork the host refuses creates no session. A tab opened while the request was in flight was
 -- drawn for a frame before the refusal closed it, and its focus change left Insert mode and its
 -- submission emptied the composer. The editor now asks first: no tab or buffer appears before the
--- host answers or after it refuses, and the command stays in the composer in the mode it had.
+-- host answers or after it refuses. The reply restores the command and keeps the composer's mode.
 T["refused_fork_draws_no_tab_and_keeps_the_draft"] = function()
   local child = MiniTest.new_child_neovim()
   child.start({ "-u", "NONE" })
@@ -626,6 +626,8 @@ T["refused_fork_draws_no_tab_and_keeps_the_draft"] = function()
   child.type_keys("i", "/fork", "<F2>")
   eq(child.lua_get([[{ #_G.requests, _G.requests[1].spec.method }]]), { 1, "session.fork" })
   eq(child.lua_get([[vim.deep_equal(_G.window_state(), _G.before)]]), true)
+  eq(child.api.nvim_get_mode().mode, "n")
+  child.type_keys("i")
   child.lua([[_G.requests[1].callback(nil, "cannot fork a forked session during its first turn")]])
   eq(child.lua_get([[vim.deep_equal(_G.window_state(), _G.before)]]), true)
   eq(child.lua_get([[vim.api.nvim_buf_get_lines(_G.source.composer_buf, 0, -1, false)]]), { "/fork" })
@@ -763,10 +765,8 @@ T["new_session_composer_owns_its_keys_before_the_host_answers"] = function()
   eq(child.api.nvim_get_mode().mode, "i")
 end
 
--- Choosing a session from Insert mode returns its composer in Insert mode. The chosen composer's
--- entry guard ran `stopinsert` when focus reached it, and a `startinsert` issued while Insert mode
--- is still active, as in a reply that arrives after the picker restored it, is ignored, so the
--- deliberate focus must not trigger the guard at all.
+-- A caller that explicitly preserves Insert mode bypasses the composer's entry guard.
+-- Neovim ignores `startinsert` while Insert mode is active.
 T["insert_focus_does_not_trigger_the_composer_entry_guard"] = function()
   local session = require("forge.session")
   local layout = require("forge.views.harness.layout")

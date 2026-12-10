@@ -3440,7 +3440,7 @@ function M.select_provider()
                   return
                 end
                 local started = harness.switch_provider(provider, {
-                  kind = "resume", session_id = entry.id, open_mode = selection.open_mode, insert = composer_insert,
+                  kind = "resume", session_id = entry.id, open_mode = selection.open_mode,
                   on_settled = selection.open_mode == "current" and selection.close or nil,
                 })
                 if started and selection.open_mode == "tab" then selection.close() end

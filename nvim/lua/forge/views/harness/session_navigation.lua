@@ -53,8 +53,7 @@ local function restore_focus(window, state)
 end
 
 ---@param state ForgeHarnessPresentationState
----@param insert? boolean Return the composer to Insert mode, as the picker that chose the session
----  was invoked from it. Entering a composer otherwise leaves Insert mode.
+---@param insert? boolean Explicitly restore Insert mode in the focused composer.
 local function focus_state(state, insert)
   if not valid_view(state) then return false end
   local target = state.composer_win
@@ -63,8 +62,7 @@ local function focus_state(state, insert)
     if target and vim.api.nvim_win_is_valid(target) then vim.api.nvim_set_current_win(target) end
   end
   if insert and target and vim.api.nvim_win_is_valid(target) then
-    -- Entering the composer keeps Insert mode when the user chose the session from it; a mode
-    -- that has already ended, as after a picker, starts again.
+    -- Keep Insert mode through composer entry, or restart it if it already ended.
     layout.enter_composer_in_insert(enter)
     if vim.api.nvim_get_mode().mode:sub(1, 1) ~= "i" then vim.cmd("startinsert!") end
   else
@@ -272,8 +270,7 @@ end
 ---@field focus? boolean Preserve the selected session when completing a background request.
 ---@field source_state? ForgeHarnessPresentationState The view that issued the request, captured when it
 ---  was issued; defaults to `state`, then to the selected view at completion.
----@field insert? boolean The composer was in Insert mode when the user chose this session, so the
----  composer that ends focused returns to Insert mode.
+---@field insert? boolean Explicitly restore Insert mode in the focused composer.
 ---@field on_settled? fun() Runs once the chosen session is on screen or the activation has ended
 ---  without it, so the picker that chose it stays over the source until the target replaces it.
 ---@field on_open? fun(state: ForgeHarnessPresentationState) Receives the destination after its panes are bound.

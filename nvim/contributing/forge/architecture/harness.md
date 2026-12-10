@@ -86,9 +86,10 @@ list scopes return the membership flag. The session picker filters
 on that flag when switching between unarchived and archived sessions.
 
 `/sessions` and provider switching share the session picker. Its selection
-handler receives the selected row, action, and tab destination. The provider
-switch filters rows by destination provider and worktree. When opening Harness
-encounters a lease held by another editor, the requested tab receives the saved
+handler receives the selected row, action, and tab destination. The picker
+restores Normal mode when it closes for an accepted session selection. The
+provider switch filters rows by destination provider and worktree. When opening
+Harness encounters a lease held by another editor, the requested tab receives the saved
 transcript. `c-r` explicitly retries the same session. A successful resume owns
 the controller at the host. If its tab closed while waiting, the session list
 still exposes the local owner and its unload action.
