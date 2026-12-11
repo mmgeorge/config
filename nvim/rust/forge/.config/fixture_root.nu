@@ -10,7 +10,9 @@
 # Each run gets its own directory, so concurrent runs never share or delete each other's fixtures.
 # A live run keeps creating entries in its directory, which refreshes the directory's modification
 # time. A directory unmodified for a day therefore belongs to a finished run, and the next run
-# removes it. Fixtures live under the OS temporary directory, never inside the checkout, because a
+# removes it. That cleanup is best-effort: concurrent runs can find the same stale directory, and on
+# Windows listing a directory another run is deleting fails with "Access is denied". A failed
+# cleanup must not fail the run, because the next run retries it. Fixtures live under the OS temporary directory, never inside the checkout, because a
 # nested repository there would surface in later status and checkpoint scans.
 #
 # Creating a repository costs three `git` launches, which dominates short broker tests on Windows,
@@ -19,10 +21,10 @@
 def main [] {
   let runs = ($nu.temp-dir | path join "forge-tests")
   mkdir $runs
-  ls $runs
-  | where type == dir and modified < ((date now) - 1day)
-  | each {|stale| rm --recursive --force $stale.name }
-  | ignore
+  let stale = try {
+    ls $runs | where type == dir and modified < ((date now) - 1day)
+  } catch { [] }
+  $stale | each {|entry| try { rm --recursive --force $entry.name } } | ignore
 
   # Checkpoint recovery files nest two 64-character digests below their store, so the run
   # directory takes only the run ID's first eight characters to stay inside Windows `MAX_PATH`.
