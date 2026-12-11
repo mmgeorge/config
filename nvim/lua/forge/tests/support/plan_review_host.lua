@@ -28,6 +28,7 @@ local plan_review_host = {}
 ---@field session_id? string defaults to "plan-session"
 ---@field rename? table the `rename` result of a `rename_entity` action
 ---@field open_path? table<string, string> workspace files by their heading block ID
+---@field file_path? table<integer, string> Canonical paths by file heading or walkthrough row.
 ---@field use_harness_controller? boolean Keep the real Harness controller while mocking host requests.
 ---@field freshness? fun(spec: table, callback: function)
 ---@field discussion_links? ForgeInlineThreadLink[]
@@ -65,6 +66,7 @@ function plan_review_host.start(options)
       end
       source_row[index] = { id = id, target = id, text = text, source_line = index, block = id,
         position = { row = 0, column = 0 }, metadata = metadata,
+        file_path = options.file_path and options.file_path[index],
         walkthrough_note = options.walkthrough and options.walkthrough[index] }
       block[index] = { id = id, text = { text }, metadata = metadata }
     end

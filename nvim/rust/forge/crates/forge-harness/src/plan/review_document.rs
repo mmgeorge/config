@@ -2372,8 +2372,17 @@ impl ReadOnlyPlanReview {
         for block in &self.document {
             let walkthrough = self.walkthrough_index(&block.id);
             let walkthrough_file = walkthrough.map(|index| &self.walkthrough[index].file);
+            let walkthrough_step = walkthrough.and_then(|index| {
+                self.source
+                    .document
+                    .design
+                    .as_ref()?
+                    .document
+                    .walkthrough
+                    .get(index)
+            });
             let walkthrough_note = walkthrough.and_then(|index| {
-                let step = &self.source.document.design.as_ref()?.document.walkthrough[index];
+                let step = walkthrough_step?;
                 let title = step
                     .title
                     .as_deref()
@@ -2441,6 +2450,14 @@ impl ReadOnlyPlanReview {
                         .then_some(anchor.path.as_ref())
                         .flatten()
                     });
+                let file_path = walkthrough_step.map(|step| &step.path).or_else(|| {
+                    target
+                        .and_then(|target| self.target.get(&target.id))
+                        .and_then(|anchor| match &anchor.target {
+                            super::PlanReviewTarget::File { path } => Some(path),
+                            _ => None,
+                        })
+                });
                 let id = format!("{}:{}", block.id.0, position);
                 let mut anchor = serde_json::json!({"id":id,"source_line":line,"test":test,"check":check,
                     "test_change":test_change,"test_file":test_file,
@@ -2448,6 +2465,9 @@ impl ReadOnlyPlanReview {
                         .or_else(|| test_file.and_then(|path| file_summary.get(path.as_str())))});
                 if let Some(file) = walkthrough_file {
                     anchor["walkthrough_file"] = serde_json::json!(file);
+                }
+                if let Some(path) = file_path {
+                    anchor["file_path"] = serde_json::json!(path);
                 }
                 if let Some(note) = &walkthrough_note {
                     anchor["walkthrough_note"] = note.clone();
@@ -3070,6 +3090,10 @@ mod tests {
         assert_eq!(authored(0)["heading"], "1/6 Walkthrough");
         assert_eq!(authored(2)["heading"], "3/6 Acquire the lease");
         assert!(authored(2)["body"].as_str().unwrap().contains('`'));
+        assert_eq!(
+            review.source_anchor[&format!("{}:0", steps[2].0)]["file_path"],
+            "worker.rs"
+        );
         let anchor = &blocks[index(&steps[2])];
         assert_eq!(anchor.text.row_count(), 1);
         assert!(anchor.metadata.editable_region.is_empty());
@@ -3186,6 +3210,13 @@ mod tests {
                 full.document.block(&id).unwrap().text
             );
         }
+        let heading = format!("{public}:0");
+        let source_edit = review.source_edit();
+        let row = source_edit["upsert"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == heading))
+            .context("missing deferred file heading in source delivery")?;
+        assert_eq!(row["file_path"], "Rounds.rs");
         let mut jumped = open(true, false)?;
         let destination = crate::declaration::DeclarationDestination {
             path: jumped

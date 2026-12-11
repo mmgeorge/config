@@ -1614,6 +1614,47 @@ local function open_walkthrough_review(routes, walkthrough)
   return fixture
 end
 
+T["PR diff discussion names a removed range without a visual selection"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.text"), "attach", function() end)
+  local fixture = open_walkthrough_review({})
+  local state = fixture.state
+  state.repository = { hostname = "github.com", owner = "Owner", name = "Project" }
+  state.comparison = { base_commit = "base", head_commit = "head" }
+  local session = require("forge.session")
+  session.harness.session = { id = "pr-origin", provider = "mock", model = "mock-model" }
+  session.harness_by_id["pr-origin"] = session.harness
+  session.activate_session("pr-origin", "Mock")
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+    ["thread.list"] = {},
+    ["thread.open"] = function(spec, reply) reply({ fork_session_id = spec.params.fork_session_id }) end,
+    ["session.active.input.get"] = { control_revision = 0 },
+    ["session.active.input.apply"] = {},
+  })
+  local removed = fixture.signature
+  removed.metadata.target = {
+    { id = "inline:removed", range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } },
+  }
+  local delivery = fixture.reveal(2, removed)
+  require("forge.review_comments").apply_patch(state, delivery.patch[1], {
+    ["inline:removed"] = { revision = "head", path = "src/worker.rs", side = "left", first_line = 8, last_line = 12 },
+  })
+  vim.api.nvim_win_set_cursor(state.window, { assert(fixture.row("fn run() {")), 0 })
+  keymap.invoke("A", { buffer = state.replica.buffer })
+  local composer = vim.api.nvim_get_current_buf()
+  eq(vim.bo[composer].filetype, "ForgePlanCommentInput")
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Why was this removed?" })
+  keymap.invoke("<C-s>", { buffer = composer })
+  local input
+  wait_until(function()
+    input = vim.iter(requests):find(function(request) return request.spec.method == "session.active.input.apply" end)
+    return input
+  end, "PR diff discussion did not submit")
+  local opening = vim.iter(requests):find(function(request) return request.spec.method == "thread.open" end)
+  eq(opening.spec.params.source_label, "pr#9@worker.rs:base:8-12")
+  assert(input.spec.params.action.message.text:find("fn run() {", 1, true))
+end
+
 T["PR Overview and Review share local discussions and only Review binds C"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.text"), "attach", function() end)
@@ -1668,6 +1709,7 @@ T["PR Overview and Review share local discussions and only Review binds C"] = fu
   end, "PR did not open a local fork")
   eq(opening.spec.session_id, "pr-origin")
   eq(opening.spec.params.reservation.anchor.walkthrough.step, 1)
+  eq(opening.spec.params.source_label, "pr#9@worker.rs:step-1")
   local fork = opening.spec.params.fork_session_id
   opening.callback({ fork_session_id = fork })
   requests[#requests].callback({ control_revision = 0 })

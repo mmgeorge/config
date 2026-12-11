@@ -1398,6 +1398,7 @@ Reserve or reopen a read-only discussion. Supply the originating session ID
 in the envelope when a chat started the discussion. Parameters contain
 `fork_session_id` (UUID), `source_label`, and `reservation` with `scope`,
 `anchor`, and `opening_input_id`. The reservation and child commit together.
+The host uses `source_label` to name a newly created discussion.
 If the origin has a usable committed checkpoint, the host waits for the native
 fork and reports any fork failure. Without a checkpoint, the discussion starts
 fresh on the origin's provider. Without an origin, it starts fresh on the

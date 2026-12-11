@@ -6,7 +6,8 @@ local M = {}
 ---@class ForgeInlineThreadSource
 ---@field scope table The comparison identity passed to Harness.
 ---@field anchor table The source row identity within the comparison.
----@field label string Source label for the session picker.
+---@field label string Display caption for the source.
+---@field session_name? string Name captured for a newly created discussion.
 ---@field context? string Source excerpt and any generated walkthrough head.
 
 ---@class ForgeInlineThreadLink
@@ -288,7 +289,7 @@ function M.send(thread, draft, done, selection)
       end)
   end
   client.request({ session_id = link.origin_session_id, method = "thread.open", params = {
-    fork_session_id = link.fork_session_id, source_label = source.label,
+    fork_session_id = link.fork_session_id, source_label = source.session_name or source.label,
     reservation = { scope = source.scope, anchor = link.source_anchor, opening_input_id = link.opening_input_id },
   } }, function(result, failure)
     if failure or not result or result.fork_session_id ~= link.fork_session_id then

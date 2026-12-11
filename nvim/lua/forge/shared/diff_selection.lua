@@ -1,14 +1,20 @@
 local M = {}
 
+---Format an optional one-based source range as a name suffix.
+---@param range? integer[]
+---@return string
+function M.line_suffix(range)
+  if not range then return "" end
+  local first, last = range[1], range[2]
+  return ":" .. first .. (first ~= last and "-" .. last or "")
+end
+
 ---Format the file and one-based line range shown on a diff card.
 ---@param path string
 ---@param range? integer[]
 ---@return string
 function M.label(path, range)
-  local name = vim.fs.basename(path)
-  if not range then return name end
-  local first, last = range[1], range[2]
-  return name .. ":" .. first .. (first ~= last and "-" .. last or "")
+  return vim.fs.basename(path) .. M.line_suffix(range)
 end
 
 ---Format a selection in a rendered plan.

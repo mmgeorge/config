@@ -1671,8 +1671,14 @@ supported speeds for the discussion. The first send copies the originating
 conversation through its latest usable committed checkpoint, or starts fresh on
 the same provider if there is no usable checkpoint. Without an originating
 chat, the first send opens a fresh conversation on the configured provider.
-Sent discussions also appear in `/sessions`
-under their source labels.
+Sent discussions appear in `/sessions` under names based on where they started,
+whether or not Forge copied a conversation. Status uses `diff@parquet.ts:2-3`.
+Plan Review uses names such as `plan@overview:4-6`, `plan@flow:12-15`, and
+`plan-diff@parquet.ts:2-3`. Plan prose uses saved source lines, not screen rows.
+File headings omit the range. PR Review includes the PR number, as in
+`pr#412@parquet.ts:2-3`, `pr#412@parquet.ts:base:8-12` for removed lines,
+or `pr#412@parquet.ts:step-3` for a walkthrough step. Existing sessions keep
+their names.
 
 **Permissions** groups read/write scopes and extra directories under **Access**.
 Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,

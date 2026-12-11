@@ -579,7 +579,8 @@ function M.attach(replica)
         discussion = discussions.capture({
           scope = { kind = "status", workspace = scope.workspace, base = scope.base },
           anchor = { kind = "status", path = anchor.path, fingerprint = anchor.fingerprint, line_range = anchor.line_range },
-          label = caption or anchor.path, context = context .. "\n" .. table.concat(excerpt, "\n"),
+          label = caption or anchor.path, session_name = "diff@" .. diff_selection.label(anchor.path, anchor.line_range),
+          context = context .. "\n" .. table.concat(excerpt, "\n"),
         }, active_id)
       else
         local origin = discussion.link.origin_session_id
