@@ -7,7 +7,7 @@
 //! turn delivers every section again.
 
 use forge_provider_api::forge::{
-    Aside, ChildAgent, ExecuteTask, GoalTask, PausedTask, Permissions, Task, TurnContext,
+    Aside, ChildAgent, ExecuteTask, GoalTask, Handoff, PausedTask, Permissions, Task, TurnContext,
 };
 
 /// Delivery state for one native binding's standing sections.
@@ -34,6 +34,9 @@ pub(crate) struct StandingSections<'request> {
     /// Present only in a child agent's conversation.
     pub(crate) agent: Option<&'request ChildAgent>,
     pub(crate) task: Option<StandingTask<'request>>,
+    /// Present only while a continued chat's conversation has not received its source's record.
+    /// The record never filters it: saved turns, not acceptance in memory, decide delivery.
+    pub(crate) handoff: Option<&'request Handoff>,
 }
 
 /// Resolve a task section while borrowing the instructions already owned by the request.
@@ -101,6 +104,8 @@ impl ContextDelivery {
             task: sections
                 .task
                 .and_then(|task| task.pending(self.task.as_ref())),
+            // A handoff passes through unfiltered; the broker supplies it only while it is owed.
+            handoff: sections.handoff.cloned(),
         }
     }
 
@@ -111,6 +116,7 @@ impl ContextDelivery {
             aside,
             agent,
             task,
+            handoff,
         } = sections;
         TurnContext {
             record: self.record.clone(),
@@ -118,6 +124,7 @@ impl ContextDelivery {
             aside,
             agent: agent.cloned(),
             task: task.and_then(|task| task.pending(None)),
+            handoff: handoff.cloned(),
         }
     }
 
@@ -167,6 +174,7 @@ mod tests {
             task: Some(StandingTask::Owned(Task::Goal(GoalTask {
                 objective: objective.into(),
             }))),
+            handoff: None,
         }
     }
 
@@ -338,5 +346,32 @@ mod tests {
             (true, true)
         );
         assert_ne!(ContextDelivery::new().record, delivery.record);
+    }
+
+    /// Pass a supplied handoff through on every selection, including after acceptance.
+    #[test]
+    fn handoff_passes_through_delivery_filtering() {
+        let handoff = Handoff {
+            source_session_id: "source".into(),
+            source_name: "retry fixes".into(),
+            from_provider: "codex".into(),
+            from_model: "gpt".into(),
+            exchanges: Vec::new(),
+            omitted: Vec::new(),
+            checks: Vec::new(),
+        };
+        let with_handoff = || StandingSections {
+            handoff: Some(&handoff),
+            ..sections("ship", ApprovalMode::Ask)
+        };
+        let mut delivery = ContextDelivery::new();
+        let first = delivery.pending(with_handoff());
+        assert_eq!(first.handoff.as_ref(), Some(&handoff));
+        assert_eq!(delivery.all(with_handoff()).handoff.as_ref(), Some(&handoff));
+        delivery.commit(&first);
+        let next = delivery.pending(with_handoff());
+        assert_eq!(next.handoff.as_ref(), Some(&handoff));
+        assert!(!next.is_empty());
+        assert!(delivery.pending(sections("ship", ApprovalMode::Ask)).handoff.is_none());
     }
 }

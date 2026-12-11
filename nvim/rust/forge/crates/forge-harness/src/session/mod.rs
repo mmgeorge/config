@@ -86,6 +86,10 @@ pub(crate) enum ForkCreation {
         native_fork: bool,
         stops_at_compaction: bool,
     },
+    /// Continue an idle root chat on another provider. The child gets a fresh native
+    /// conversation, records the source as its fork parent with no selected turn, and receives
+    /// the source's conversation as a one-time `<handoff>`.
+    Continuation,
 }
 
 /// Names the session an aside was forked from.

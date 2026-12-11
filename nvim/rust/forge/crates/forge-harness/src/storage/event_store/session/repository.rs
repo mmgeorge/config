@@ -7,7 +7,7 @@ use crate::{
     task::Task,
 };
 
-use super::super::{configuration, fork, session};
+use super::super::{configuration, continuation, fork, session};
 use super::{NativeForkOutcome, SessionParent, SessionRow, SessionSettings, observation, record};
 
 impl SqliteStore {
@@ -527,7 +527,23 @@ impl SqliteStore {
             !has_managed_work,
             "cannot fork while child agents are running; wait for them to finish or interrupt them"
         );
+        if matches!(creation, ForkCreation::Continuation) {
+            // The durable half of "completely idle"; the service checks the live queue and permit.
+            ensure!(
+                selected_turn.is_none(),
+                "a continuation selects no turn"
+            );
+            ensure!(
+                !continuation::source_has_open_exchange(&transaction, source_id)?,
+                "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
+            );
+            ensure!(
+                !continuation::source_has_active_check(&transaction, source_id)?,
+                "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
+            );
+        }
         let default_boundary = match &creation {
+            ForkCreation::Continuation => fork::Boundary::Continuation,
             ForkCreation::InlineDiscussion {
                 native_fork: true,
                 stops_at_compaction,
@@ -551,7 +567,9 @@ impl SqliteStore {
         let mut child = SessionRow::from_session(child, None);
         child.workspace_path = canonical_workspace(&child.workspace_path);
         child.parent = match &creation {
-            ForkCreation::Fork => SessionParent::Fork(source_id.to_owned()),
+            ForkCreation::Fork | ForkCreation::Continuation => {
+                SessionParent::Fork(source_id.to_owned())
+            }
             ForkCreation::Aside => SessionParent::Aside(source_id.to_owned()),
             ForkCreation::InlineDiscussion { .. } => {
                 SessionParent::InlineDiscussion(Some(source_id.to_owned()))

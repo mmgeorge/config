@@ -484,7 +484,8 @@ impl CheckToolScope {
             "check_list" => self.runner.active_summaries()?,
             "check_detail" => {
                 let request = super::DetailRequest::deserialize(arguments)?;
-                let run = self.runner.status(&request.run_id, 0, false).await?;
+                // A run another session in this workspace saved, such as one a handoff cites, is readable too.
+                let run = self.runner.detail_run(&request.run_id).await?;
                 tokio::task::spawn_blocking(move || super::response::detail(&run, &request))
                     .await
                     .context("read completed check details")??

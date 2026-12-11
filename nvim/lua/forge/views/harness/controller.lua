@@ -3408,7 +3408,8 @@ end
 function M.select_provider()
   local state = harness_state()
   local harness = require("forge.views.harness")
-  local refusal = harness.provider_switch_refusal()
+  -- The picker opens while the session works; only the fork choice later requires an idle source.
+  local refusal = harness.provider_open_refusal()
   if refusal then
     notifications.warn(refusal, "Harness provider")
     return
@@ -3437,12 +3438,16 @@ function M.select_provider()
       if provider == current or not current_source() then return end
       local function destination_picker()
         if not current_source() then return end
-        open_choice_picker(state, "Select Chat", client.provider_map()[provider].label, {
+        local provider_label = client.provider_map()[provider].label
+        open_choice_picker(state, "Select Chat", provider_label, {
+          { id = "fork", label = "Fork to " .. provider_label, value = "fork" },
           { id = "new", label = "New chat", value = "new" },
           { id = "resume", label = "Resume session…", value = "resume" },
         }, function(destination)
           if not current_source() then return end
-          if destination == "new" then
+          if destination == "fork" then
+            harness.switch_provider(provider, { kind = "fork", insert = composer_insert })
+          elseif destination == "new" then
             harness.switch_provider(provider, { kind = "new", insert = composer_insert })
           else
             require("forge.views.harness.session_picker").open(picker_host(state), {

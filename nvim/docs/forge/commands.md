@@ -1662,9 +1662,11 @@ tier is available. Main and Background each start with a **Provider** field that
 which models the section lists. Activating
 Main's Provider opens the same picker as `/provider`. From an empty chat, selecting a
 different provider opens a new chat immediately. If the current chat has exchanges,
-choose **New chat** or **Resume session…** after selecting the provider. Finish or
-cancel running or queued work and submit or clear any unsent draft in the current
-tab before switching. Other tabs
+choose **Fork to *provider*** (a fresh conversation on that provider seeded with a handoff
+of this chat), **New chat**, or **Resume session…** after selecting the provider. Only
+Fork to *provider* requires the current tab to be idle: finish or cancel running or queued
+work and submit or clear any unsent draft before forking. New chat and Resume session…
+leave running work in the current tab going in the background. Other tabs
 can keep working. The current tab shows the destination once its provider opens, and
 Forge saves that provider as the default for later editor starts. If another
 editor still owns a session you choose to resume, Forge opens its saved

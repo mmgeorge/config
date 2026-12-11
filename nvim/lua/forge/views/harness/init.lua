@@ -219,6 +219,22 @@ function M.provider_switch_refusal()
   end
 end
 
+---Explain why this tab cannot open a new chat or resume another session. A busy source keeps
+---running in the background, so only a missing or still-loading session refuses here.
+---@return string?
+function M.provider_open_refusal()
+  local state = session.harness
+  if state.session == nil then
+    return "Cannot switch providers yet: Harness is still opening this tab's session."
+  end
+  if state.state_sync_pending then
+    return "Cannot switch providers yet: Harness is still loading this tab's session."
+  end
+  if state.switching_provider == true then
+    return "Cannot switch providers yet: this tab has a provider switch in progress. Wait for it to finish."
+  end
+end
+
 ---@return boolean
 function M.provider_switch_available()
   return M.provider_switch_refusal() == nil
@@ -260,7 +276,8 @@ function M.reconnect(state, require_live)
 end
 
 ---@class ForgeHarnessProviderDestination
----@field kind "new"|"resume"
+---@field kind "new"|"resume"|"fork" A fork starts a fresh native conversation for the provider,
+---  seeded by a one-time handoff of the source chat, and needs an idle source.
 ---@field session_id? string
 ---@field open_mode? "current"|"tab" Place the destination in the current view by default.
 ---@field insert? boolean Restore the composer's mode when opening a new chat.
@@ -275,9 +292,9 @@ end
 ---@return boolean started
 function M.switch_provider(provider, destination)
   local state = session.harness
-  if not destination or (destination.kind ~= "new" and destination.kind ~= "resume")
+  if not destination or (destination.kind ~= "new" and destination.kind ~= "resume" and destination.kind ~= "fork")
     or (destination.kind == "resume" and not destination.session_id) then
-    notifications.error("Select a new chat or a session to resume", "Harness provider")
+    notifications.error("Select a new chat, a fork, or a session to resume", "Harness provider")
     return false
   end
   local provider_config = client.provider_map()[provider]
@@ -285,7 +302,9 @@ function M.switch_provider(provider, destination)
     notifications.error("Unknown Harness provider: " .. tostring(provider), "Harness provider")
     return false
   end
-  local refusal = M.provider_switch_refusal()
+  -- Only a fork reads the source conversation, so only a fork needs it idle. New and resume
+  -- leave a busy source running in the background.
+  local refusal = destination.kind == "fork" and M.provider_switch_refusal() or M.provider_open_refusal()
   if refusal then
     notifications.warn(refusal, "Harness provider")
     return false
@@ -357,7 +376,10 @@ function M.switch_provider(provider, destination)
     })
   end
 
-  client.session_create({ source_session_id = source_id, provider = provider, name = "", wait_for_provider = true }, complete)
+  client.session_create({
+    source_session_id = source_id, provider = provider, name = "", wait_for_provider = true,
+    fork = destination.kind == "fork" or nil,
+  }, complete)
   return true
 end
 

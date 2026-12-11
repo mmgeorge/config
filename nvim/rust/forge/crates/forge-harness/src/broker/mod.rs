@@ -2144,6 +2144,10 @@ enum SessionStartup<'source> {
         id: Uuid,
         reservation: &'source crate::storage::thread::Reservation,
     },
+    /// Fork an idle source chat onto the request's provider: provider defaults and the source's
+    /// access policy, like a provider destination, saved as a fork of the source with no selected
+    /// turn so its first prompts carry the source's `<handoff>`.
+    Continuation(&'source HarnessSession),
 }
 
 /// Keeps an adapter and its execution owners under the same lifetime.
@@ -2675,6 +2679,9 @@ pub struct HarnessBroker {
     plan_file: Arc<PlanFileStore>,
     check_runner: Arc<crate::checks::CheckSupervisor>,
     check_setup: bool,
+    /// The session is a chat forked to another provider, so its turns ask storage whether the
+    /// source conversation's `<handoff>` is still owed.
+    provider_fork: bool,
     /// Retain the exchange that an output-free cancellation removed through confirmed retraction,
     /// so the exchange owner distinguishes that removal from lost history.
     retracted_exchange_id: Option<String>,
@@ -2844,6 +2851,22 @@ impl HarnessBroker {
         )
     }
 
+    /// Fork an idle source chat onto the request's provider with a one-time handoff of its
+    /// conversation.
+    pub(crate) fn initialize_provider_continuation(
+        request: InitializeRequest,
+        runtime: Arc<BrokerRuntime>,
+        source: &HarnessSession,
+    ) -> Result<Self> {
+        Self::initialize_with_runtime_and_clock(
+            request,
+            runtime,
+            Arc::new(SystemClock),
+            Some(SessionStartup::Continuation(source)),
+            None,
+        )
+    }
+
     /// Create a read-only discussion using the host's configured provider.
     pub(crate) fn initialize_inline_discussion(
         mut request: InitializeRequest,
@@ -2871,12 +2894,15 @@ impl HarnessBroker {
         startup: Option<SessionStartup<'_>>,
         presentation: Option<Arc<std::sync::Mutex<SessionPresentation>>>,
     ) -> Result<Self> {
-        let (policy_source, discussion) = match startup {
-            Some(SessionStartup::ProviderDestination(source)) => (Some(source), None),
+        // A continuation takes the source's approval mode and access exactly like a provider
+        // destination; only its final write differs.
+        let (policy_source, discussion, continuation) = match startup {
+            Some(SessionStartup::ProviderDestination(source)) => (Some(source), None, None),
+            Some(SessionStartup::Continuation(source)) => (Some(source), None, Some(source)),
             Some(SessionStartup::InlineDiscussion { id, reservation }) => {
-                (None, Some((id, reservation)))
+                (None, Some((id, reservation)), None)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
@@ -3099,6 +3125,17 @@ impl HarnessBroker {
             crate::provider::submission::SubmissionStore::open(&data_root, trace.clone())?;
         if let Some((_, reservation)) = discussion {
             store.event_standalone_discussion_create(&session, reservation)?;
+        } else if let Some(source) = continuation {
+            // One transaction refuses a busy source and records the source as the fork parent;
+            // the owned save that follows publishes the new session like any other.
+            store.event_session_fork(
+                &source.id,
+                &session,
+                crate::session::ForkCreation::Continuation,
+                None,
+                || Ok(()),
+            )?;
+            store.save_session(&session)?;
         } else {
             store.save_session(&session)?;
         }
@@ -3272,7 +3309,12 @@ impl HarnessBroker {
             "services_created_ms",
             startup_started.elapsed().as_secs_f64() * 1000.0,
         );
+        // Decided once: only a chat forked to another provider ever owes a handoff, so other
+        // sessions never read history while preparing a turn.
+        let provider_fork = crate::storage::HistoryReader::current(&data_root)?
+            .event_is_continuation(&session.id)?;
         let mut broker = Self {
+            provider_fork,
             question_model: None,
             question_discussion: false,
             question_events: None,
@@ -3458,6 +3500,16 @@ impl HarnessBroker {
                 .ok()
         });
         let callback_snapshot = self.task_controller.callback_snapshot().ok();
+        // Only a chat continued from another provider whose own conversation has no started
+        // turn receives its source's record; storage decides from saved turns.
+        // Read through the shared read pool: live history forbids reads on the history writer.
+        let handoff = if self.provider_fork {
+            crate::storage::HistoryReader::current(&self.data_root)?
+                .event_continuation_handoff(&self.session.id)?
+                .map(Arc::new)
+        } else {
+            None
+        };
         Ok(crate::tools::ControlTurnContext {
             provider_completion: Default::default(),
             questions: Some(self.questions.clone()),
@@ -3564,6 +3616,7 @@ impl HarnessBroker {
             lsp: None,
             aside: crate::tools::AsideToolScope::open(&self.session, &self.session_messages),
             execution: None,
+            handoff,
         })
     }
 

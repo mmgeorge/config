@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     checks::{CheckRun, CheckState, completion::result_message_id},
@@ -476,6 +476,68 @@ fn prepare_partial_result(
         run.owner.session_id().to_owned(),
         &ProviderInput::kind(TurnKind::CheckResult { result }),
     )
+}
+
+impl SqliteStore {
+    /// Load one saved exchange check by its run identity, from a live session in `workspace`.
+    ///
+    /// Run identities are random UUIDs, so the identity alone selects the row. The owning session
+    /// must share the caller's workspace and be undeleted; otherwise the run reads as unknown, so
+    /// the lookup reveals nothing outside the workspace.
+    pub(crate) fn event_check_run(&self, run_id: &str, workspace: &str) -> Result<Option<CheckRun>> {
+        // Sessions store their workspace canonicalized, so compare against the same form.
+        let workspace = dunce::canonicalize(workspace)
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or_else(|| workspace.to_owned());
+        self.read_snapshot(|| {
+            saved_run_by_id(&self.connection, &self.objects, run_id, Some(&workspace))
+        })
+    }
+}
+
+impl CheckOwner<'_> {
+    /// Load a saved exchange check of any live session by identity, for a handoff that cites it.
+    ///
+    /// `None` means no undeleted session owns the run, or, with `workspace`, none in that
+    /// workspace. The caller holds the read snapshot.
+    pub(in crate::storage::event_store) fn saved_by_id(
+        connection: &Connection,
+        objects: &ObjectStore,
+        run_id: &str,
+        workspace: Option<&str>,
+    ) -> Result<Option<CheckRun>> {
+        saved_run_by_id(connection, objects, run_id, workspace)
+    }
+}
+
+fn saved_run_by_id(
+    connection: &Connection,
+    objects: &ObjectStore,
+    run_id: &str,
+    workspace: Option<&str>,
+) -> Result<Option<CheckRun>> {
+    let owner: Option<(String, String)> = connection
+        .prepare_cached(
+            "SELECT CAST(run.exchange_id AS TEXT), exchange.session_id FROM \"check\" AS run
+             JOIN exchange ON exchange.id = run.exchange_id
+             JOIN session ON session.id = exchange.session_id
+             WHERE run.id = ?1 AND session.deleted = 0
+               AND (?2 IS NULL OR session.workspace_path = ?2)",
+        )?
+        .query_row(params![run_id, workspace], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((exchange_id, session_id)) = owner else {
+        return Ok(None);
+    };
+    let owner = CheckOwner {
+        exchange: ExchangeOwner {
+            session_id: &session_id,
+            exchange_id: &exchange_id,
+        },
+        check_id: run_id,
+    };
+    retained_run(connection, objects, owner).map(Some)
 }
 
 /// Rebuild results from the committed artifacts and lifecycle of this session's runs.

@@ -10,6 +10,74 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+---Capture the picker spec the provider chooser opens and updates, with picker close stubbed out.
+local function capture_picker(stub)
+  local picker = require("forge.views.picker")
+  local captured = {}
+  stub(picker, "open", function(spec) captured.spec = spec end)
+  stub(picker, "update", function(spec) captured.spec = spec end)
+  stub(picker, "is_open", function() return false end)
+  stub(picker, "close", function() end)
+  return captured
+end
+
+T["select_provider_offers_fork_for_a_chat_with_exchanges"] = function()
+  dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
+  local controller = require("forge.views.harness.controller")
+  local client = require("forge.client")
+  local session = require("forge.session")
+  local harness = require("forge.views.harness")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local state = session.harness
+  state.session = { id = "source", provider = "fixture_alpha", workspace = "workspace" }
+  state.timeline_tab = vim.api.nvim_get_current_tabpage()
+  state.composer_win = vim.api.nvim_get_current_win()
+  stub(require("forge.views.harness.controller"), "render", function() end)
+  stub(client, "request", function(request, callback)
+    eq(request.method, "session.exchange.list")
+    callback({ { id = "1" } })
+  end)
+  local switched
+  stub(harness, "switch_provider", function(provider, destination) switched = { provider = provider, destination = destination } end)
+  local captured = capture_picker(stub)
+
+  controller.select_provider()
+  local function choose(spec, value)
+    for _, option in ipairs(spec.page_list[1].option_list) do
+      if option.value == value then spec.on_confirm({ option = option }) return end
+    end
+    error("missing option " .. value)
+  end
+  choose(captured.spec, "fixture_beta")
+  local options = captured.spec.page_list[1].option_list
+  eq({ options[1].id, options[1].label, options[2].id, options[3].id },
+    { "fork", "Fork to Fixture 2", "new", "resume" })
+  choose(captured.spec, "fork")
+  eq(switched, { provider = "fixture_beta", destination = { kind = "fork", insert = false } })
+end
+
+T["select_provider_opens_while_the_chat_is_busy"] = function()
+  dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
+  local controller = require("forge.views.harness.controller")
+  local session = require("forge.session")
+  local harness = require("forge.views.harness")
+  local activity = dofile("nvim/lua/forge/tests/support/activity.lua")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local state = session.harness
+  state.session = { id = "source", provider = "fixture_alpha", workspace = "workspace" }
+  state.timeline_tab = vim.api.nvim_get_current_tabpage()
+  state.composer_win = vim.api.nvim_get_current_win()
+  stub(require("forge.views.harness.controller"), "render", function() end)
+  activity.set_busy(state, true)
+  local switched = false
+  stub(harness, "switch_provider", function() switched = true end)
+  local captured = capture_picker(stub)
+
+  controller.select_provider()
+  eq(captured.spec.page_list[1].title, "Select Harness")
+  eq(switched, false)
+end
+
 T["detach_removes_the_selected_source_path_without_submitting"] = function()
   local controller = require("forge.views.harness.controller")
   local attachment = require("forge.views.harness.attachment")

@@ -363,6 +363,207 @@ async fn session_list_includes_a_session_new_created() -> Result<()> {
     Ok(())
 }
 
+/// Handoffs the alternate fixture provider received, one per prompt.
+type RecordedHandoffs = Arc<std::sync::Mutex<Vec<Option<forge_provider_api::forge::Handoff>>>>;
+
+/// Install a completing `claude` fixture provider that records each prompt's handoff.
+fn install_recording_alternate(
+    registry: &super::super::SessionControllerRegistry,
+) -> Result<(String, RecordedHandoffs, Arc<Semaphore>)> {
+    let alternate = forge_providers::registry::select("claude")?;
+    let descriptor = forge_providers::registry::descriptor(&alternate)?;
+    let handoffs: RecordedHandoffs = Arc::default();
+    let prompted = Arc::new(Semaphore::new(0));
+    let native = crate::provider::test_support::EventFixtureProvider::new(descriptor, {
+        let handoffs = handoffs.clone();
+        let prompted = prompted.clone();
+        move |request, _, start, _| {
+            let handoffs = handoffs.clone();
+            let prompted = prompted.clone();
+            async move {
+                handoffs
+                    .lock()
+                    .expect("handoff recording poisoned")
+                    .push(request.context.handoff.clone());
+                start.observed(1).await?;
+                prompted.add_permits(1);
+                Ok(crate::provider::test_support::native_result(
+                    &request,
+                    forge_provider_api::turn::TurnOutcome::Completed {
+                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    },
+                ))
+            }
+        }
+    });
+    native.with_models(vec![serde_json::from_value(json!({
+        "id":"alternate-model", "reasoning":[], "context_window":[],
+        "vision":false, "is_default":true,
+    }))?]);
+    crate::broker::test::install_root_provider_fixture(&registry.runtime, native.registration());
+    Ok((alternate.to_string(), handoffs, prompted))
+}
+
+/// Fork an idle mock chat to the alternate provider: the fork is a fork of the source on the
+/// other provider, its first prompt carries `<handoff>` with the source's prompt, its second
+/// prompt carries none, and the source still accepts prompts on its own provider.
+#[tokio::test]
+async fn forking_a_chat_to_another_provider_delivers_the_handoff_once() -> Result<()> {
+    Box::pin(verify_provider_fork_handoff()).await
+}
+
+async fn verify_provider_fork_handoff() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    crate::checks::configure_fixture(fixture.path());
+    let host = service();
+    host.open_session(1, initialize(&fixture, "mock")).await?;
+    let registry = host.registry().await?;
+    let source = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&source).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    finish_first_exchange(&host, &controller, &source, &sink).await?;
+    let (alternate, handoffs, prompted) = install_recording_alternate(&registry)?;
+
+    Box::pin(host.dispatch(
+        Some(source.clone()),
+        Request {
+            id: 20,
+            method: "session.new".into(),
+            params: json!({
+                "source_session_id": source, "provider": alternate,
+                "fork": true, "wait_for_provider": true,
+            }),
+        },
+        &sink,
+    ))
+    .await?;
+    let response = response_for(&mut output, 20).await?;
+    let fork_id = response["result"]["session"]["id"]
+        .as_str()
+        .with_context(|| format!("fork session missing: {response}"))?
+        .to_owned();
+    assert_eq!(response["result"]["session"]["provider"], alternate.as_str());
+
+    let fork = registry.resolve(&fork_id).await?;
+    fork.attach_input(&sink).await?;
+    for (count, (request_id, input_id, text)) in [
+        (21, "fork-first", "Which word did I ask you to remember?"),
+        (22, "fork-second", "Thanks."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Box::pin(submit_input(&host, &fork, &fork_id, request_id, input_id, text, &sink)).await?;
+        prompted.acquire().await?.forget();
+        settle_exchanges(&fork, &fork_id, count + 1).await?;
+    }
+    let recorded = handoffs.lock().expect("handoff recording poisoned").clone();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    let handoff = recorded[0].as_ref().context("first prompt carried no handoff")?;
+    assert_eq!(handoff.source_session_id, source);
+    assert_eq!(handoff.from_provider, "mock");
+    let prompts: Vec<_> = handoff
+        .exchanges
+        .iter()
+        .flat_map(|exchange| &exchange.entries)
+        .filter_map(|entry| match entry {
+            forge_provider_api::forge::HandoffEntry::Prompt { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["Remember the word harbor"], "{handoff:?}");
+    assert!(recorded[1].is_none(), "the handoff was sent twice");
+
+    // The original chat keeps working on its own provider.
+    Box::pin(submit_input(
+        &host,
+        &controller,
+        &source,
+        23,
+        "source-after-fork",
+        "Still here?",
+        &sink,
+    ))
+    .await?;
+    settle_exchanges(&controller, &source, 2).await?;
+    assert_eq!(controller.provider_handle().descriptor().kind.as_str(), "mock");
+    host.shutdown(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// Refuse a provider fork while the source's turn runs with input queued behind it, and refuse
+/// one to the same provider, leaving no new session behind.
+#[tokio::test]
+async fn forking_a_busy_chat_or_to_the_same_provider_is_refused() -> Result<()> {
+    Box::pin(verify_busy_provider_fork_refused()).await
+}
+
+async fn verify_busy_provider_fork_refused() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    crate::checks::configure_fixture(fixture.path());
+    let host = service();
+    host.open_session(1, initialize(&fixture, "mock")).await?;
+    let registry = host.registry().await?;
+    let source = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&source).await?;
+    let script = controller
+        .provider_handle()
+        .mock_response_control()
+        .context("mock controls missing")?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move { while let Ok(Some(_)) = output.recv().await {} });
+    let (alternate, handoffs, _) = install_recording_alternate(&registry)?;
+    let data_root = std::path::Path::new(&registry.initialize.data_root);
+    let sessions_before = SqliteStore::open(data_root)?.list_session(None)?.len();
+
+    let hold = script
+        .dispatch(&source, MockResponseCommand::Hold { mode: None, any_session: false })
+        .await?;
+    let hold_id = hold["id"].as_str().context("hold id missing")?.to_owned();
+    controller.start_provider(&sink).await;
+    controller.attach_input(&sink).await?;
+    Box::pin(submit_input(&host, &controller, &source, 2, "held", "Keep running", &sink)).await?;
+    script
+        .dispatch(&source, MockResponseCommand::Wait { id: hold_id.clone() })
+        .await?;
+    Box::pin(submit_input(&host, &controller, &source, 3, "queued", "Then this", &sink)).await?;
+
+    for (id, provider, reason) in [
+        (4, alternate.as_str(), "while the chat is working"),
+        (5, "mock", "only when the provider differs"),
+    ] {
+        let refused = Box::pin(host.dispatch(
+            Some(source.clone()),
+            Request {
+                id,
+                method: "session.new".into(),
+                params: json!({
+                    "source_session_id": source, "provider": provider,
+                    "fork": true, "wait_for_provider": true,
+                }),
+            },
+            &sink,
+        ))
+        .await
+        .expect_err("a busy or same-provider fork was admitted");
+        assert!(format!("{refused:#}").contains(reason), "{refused:#}");
+    }
+    assert_eq!(
+        SqliteStore::open(data_root)?.list_session(None)?.len(),
+        sessions_before,
+        "a refused fork left a session behind"
+    );
+    assert!(handoffs.lock().expect("handoff recording poisoned").is_empty());
+
+    script
+        .dispatch(&source, MockResponseCommand::Release { id: hold_id })
+        .await?;
+    settle_exchanges(&controller, &source, 2).await?;
+    host.shutdown(Duration::from_secs(5)).await?;
+    reader.abort();
+    Ok(())
+}
+
 /// Stop a live session and reopen its history with an empty queue and authored recall.
 #[test]
 fn session_stop_preserves_saved_work_until_explicit_resume() -> Result<()> {

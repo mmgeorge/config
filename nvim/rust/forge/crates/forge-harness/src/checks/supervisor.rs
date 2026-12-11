@@ -537,6 +537,22 @@ impl CheckSupervisor {
         }
     }
 
+    /// Read a run for `check_detail`: this session's run when it owns one, otherwise a saved run
+    /// of another live session in the same workspace.
+    ///
+    /// The fallback is read-only and returns only settled, saved state, so an agent can read the
+    /// run a handoff or an earlier session cited but can never wait on, cancel, or watch it.
+    pub(crate) async fn detail_run(&self, id: &str) -> Result<CheckRun> {
+        if let Ok(owned) = self.status(id, 0, false).await {
+            return Ok(owned);
+        }
+        let workspace = self.workspace.display().to_string();
+        let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        store
+            .event_check_run(id, &workspace)?
+            .with_context(|| format!("unknown check run {id}"))
+    }
+
     pub(crate) fn active_summaries(&self) -> Result<serde_json::Value> {
         let state = self
             .state
@@ -3200,5 +3216,67 @@ mod tests {
         assert_eq!(status.running[2].run_id, "fix");
         assert_eq!(status.running.len(), 3);
         Ok(())
+    }
+
+    /// Read another live session's saved run in the same workspace, and report a run in another
+    /// workspace or a deleted session as unknown.
+    #[test]
+    fn detail_run_reads_saved_runs_from_sessions_in_the_same_workspace() -> Result<()> {
+        use crate::session::SessionStore;
+
+        let workspace = tempfile::tempdir()?;
+        let elsewhere = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let mut store = crate::storage::test::event_history(data.path())?;
+        for (session, run_id, path) in [
+            ("source", "source-run", workspace.path()),
+            ("foreign", "foreign-run", elsewhere.path()),
+            ("removed", "removed-run", workspace.path()),
+        ] {
+            let mut opened = crate::storage::test::running_exchange(&format!("{session}-exchange"));
+            opened.session_id = session.into();
+            opened.agent_id = crate::session::HarnessSession::primary_agent_id(session);
+            store.save_session(&crate::storage::test::session(
+                session,
+                &path.display().to_string(),
+            ))?;
+            store.save_allocated_exchange_opening(&mut opened, None, None)?;
+            let run: CheckRun = serde_json::from_value(serde_json::json!({
+                "id": run_id, "owner": {"kind":"exchange", "session_id": session,
+                    "exchange_id": opened.id, "node_count": 0},
+                "revision":0, "shell":"system", "workspace":".", "environment_digest":"fixture",
+                "started_at_ms":30, "completed_at_ms":40, "state":"failed", "workspace_digest":{},
+                "commands":[], "progress":crate::plan::execution::SemanticProgress::default()
+            }))?;
+            ensure!(store.event_check_write(&run, None)?.is_some());
+        }
+        store.delete_session("removed")?;
+        drop(store);
+
+        let mut presentation = SessionPresentation::new("fork".into());
+        presentation.initialize(Vec::new())?;
+        let runner = CheckSupervisor::open(
+            CheckSupervisorContext {
+                session_id: "fork".into(),
+                data_root: data.path().into(),
+                workspace: workspace.path().into(),
+                root: data.path().join("fork-checks"),
+            },
+            Arc::new(Mutex::new(presentation)),
+            Arc::new(crate::trace::TraceStore::open(data.path())?),
+        )?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let run = runner.detail_run("source-run").await?;
+                assert_eq!(run.id, "source-run");
+                assert_eq!(run.state, CheckState::Failed);
+                for unknown in ["foreign-run", "removed-run", "missing-run"] {
+                    let error = runner.detail_run(unknown).await.expect_err(unknown);
+                    assert!(format!("{error:#}").contains("unknown check run"), "{error:#}");
+                }
+                Ok(())
+            })
     }
 }

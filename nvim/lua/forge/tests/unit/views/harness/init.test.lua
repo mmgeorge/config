@@ -98,23 +98,23 @@ T["provider_switch_keeps_the_source_on_failure_and_guards_its_work"] = function(
   stub(require("forge.views.harness.controller"), "render", function() end)
   stub(require("forge.views.harness.session_navigation"), "activate", function() error("failed switch activated") end)
   activity.set_busy(state, true)
-  eq(harness.switch_provider("fixture_beta", { kind = "new" }), false)
+  eq(harness.switch_provider("fixture_beta", { kind = "fork" }), false)
   activity.set_busy(state, false)
   state.status = { kind = "awaiting_approval" }
   eq(harness.provider_switch_refusal(), "Cannot switch providers yet: this tab has a turn waiting for an approval. "
     .. "Finish or cancel it first.")
   state.status = { kind = "idle" }
   state.queue = { { id = "source-prompt", text = "queued here" } }
-  eq(harness.switch_provider("fixture_beta", { kind = "new" }), false)
+  eq(harness.switch_provider("fixture_beta", { kind = "fork" }), false)
   state.queue = {}
   vim.api.nvim_buf_set_lines(state.composer_buf, 0, -1, false, { "keep this draft" })
-  eq(harness.switch_provider("fixture_beta", { kind = "new" }), false)
+  eq(harness.switch_provider("fixture_beta", { kind = "fork" }), false)
   eq(#requests, 0)
   eq(vim.api.nvim_buf_get_lines(state.composer_buf, 0, -1, false), { "keep this draft" })
   vim.api.nvim_buf_set_lines(state.composer_buf, 0, -1, false, { "" })
   local importing = true
   stub(require("forge.views.harness.attachment"), "pending", function() return importing end)
-  eq(harness.switch_provider("fixture_beta", { kind = "new" }), false)
+  eq(harness.switch_provider("fixture_beta", { kind = "fork" }), false)
   eq(#requests, 0)
   importing = false
 
@@ -130,6 +130,66 @@ T["provider_switch_keeps_the_source_on_failure_and_guards_its_work"] = function(
   eq(vim.tbl_contains(notices:messages(), message), true)
   eq(harness.switch_provider("fixture_beta", { kind = "new" }), true)
   eq(health.notice(state).text, "Switching Harness to Fixture 2")
+end
+
+T["switch_provider_fork_requests_a_provider_fork"] = function()
+  dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local state = require("forge.session").harness
+  local harness = require("forge.views.harness")
+  state.session = { id = "source", provider = "fixture_alpha" }
+  state.timeline_tab = vim.api.nvim_get_current_tabpage()
+  state.composer_win = vim.api.nvim_get_current_win()
+  stub(require("forge.views.harness.controller"), "render", function() end)
+  local destination, activation
+  stub(require("forge.views.harness.session_navigation"), "activate", function(result, options)
+    destination, activation = result.session, options
+  end)
+  eq(harness.switch_provider("fixture_beta", { kind = "fork", persist_default = false }), true)
+  eq(requests[1].spec, { method = "session.new", params = { name = "", source_session_id = "source",
+    provider = "fixture_beta", wait_for_provider = true, fork = true } })
+  eq(destination, nil)
+  requests[1].callback({ session = { id = "forked", provider = "fixture_beta" } })
+  eq(destination.id, "forked")
+  eq(activation.source_state, state)
+  eq(activation.open_mode, "current")
+  eq(#requests, 1)
+end
+
+T["switch_provider_fork_requires_an_idle_tab"] = function()
+  dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local activity = dofile("nvim/lua/forge/tests/support/activity.lua")
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local state = require("forge.session").harness
+  local harness = require("forge.views.harness")
+  state.session = { id = "source", provider = "fixture_alpha" }
+  state.composer_win = vim.api.nvim_get_current_win()
+  stub(require("forge.views.harness.controller"), "render", function() end)
+  activity.set_busy(state, true)
+  eq(harness.provider_switch_refusal() ~= nil, true)
+  eq(harness.switch_provider("fixture_beta", { kind = "fork" }), false)
+  eq(#requests, 0)
+  eq(state.switching_provider ~= true, true)
+end
+
+T["switch_provider_new_chat_leaves_busy_work_running"] = function()
+  dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local activity = dofile("nvim/lua/forge/tests/support/activity.lua")
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local state = require("forge.session").harness
+  local harness = require("forge.views.harness")
+  state.session = { id = "source", provider = "fixture_alpha" }
+  state.composer_win = vim.api.nvim_get_current_win()
+  stub(require("forge.views.harness.controller"), "render", function() end)
+  activity.set_busy(state, true)
+  eq(harness.provider_open_refusal(), nil)
+  eq(harness.switch_provider("fixture_beta", { kind = "new" }), true)
+  eq(requests[1].spec, { method = "session.new", params = { name = "", source_session_id = "source",
+    provider = "fixture_beta", wait_for_provider = true } })
+  eq(harness.provider_switch_refusal() ~= nil, true)
 end
 
 T["provider_switch_resumes_a_saved_root_without_changing_the_default_from_sessions"] = function()

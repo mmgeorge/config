@@ -4,6 +4,7 @@
     "bash": {
       "= agy --help": "allow",
       "= agy acp --help": "allow",
+      "= claude --help": "allow",
       "= codex --version": "allow",
       "= copilot --version": "allow",
       "= git --version": "allow",

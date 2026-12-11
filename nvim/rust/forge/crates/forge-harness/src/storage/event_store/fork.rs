@@ -20,6 +20,9 @@ pub(super) enum Boundary<'target> {
         turn_id: &'target str,
         stops_at_compaction: bool,
     },
+    /// Continue the source on a different provider: no native copy and no selected turn. The
+    /// child's creation time bounds the source history its handoff covers.
+    Continuation,
 }
 
 struct SelectedTurn {
@@ -49,16 +52,36 @@ pub(super) fn admit(
         "fork source is still preparing"
     );
     ensure!(
-        source.provider == child.provider && source.workspace_path == child.workspace_path,
-        "fork child and source disagree on provider or workspace"
+        source.workspace_path == child.workspace_path,
+        "fork child and source disagree on workspace"
     );
+    if matches!(boundary, Boundary::Continuation) {
+        // Only a user's own root chat or an ordinary fork of one can be continued elsewhere.
+        ensure!(
+            matches!(
+                source.parent,
+                session::SessionParent::Conversation | session::SessionParent::Fork(_)
+            ),
+            "only a root chat or a fork can fork to another provider"
+        );
+        ensure!(
+            source.provider != child.provider,
+            "a continued chat must use a different provider"
+        );
+    } else {
+        ensure!(
+            source.provider == child.provider,
+            "fork child and source disagree on provider"
+        );
+    }
     ensure!(
         !child.deleted && child.fork.is_none(),
         "fork child already has a history boundary"
     );
 
     let selection = match boundary {
-        Boundary::Fresh => None,
+        // A continuation selects no turn and copies no native history, so its fork is Ready.
+        Boundary::Fresh | Boundary::Continuation => None,
         Boundary::Latest => match latest_local_turn(transaction, source_id)? {
             Some(turn) => Some(select(transaction, &source, turn, false)?),
             None if source
@@ -402,6 +425,39 @@ mod tests {
             })
         );
         transaction.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_admits_a_ready_fork_on_a_different_provider() -> Result<()> {
+        let mut connection = database()?;
+        let transaction = connection.transaction()?;
+        let mut other = child("child");
+        other.provider = "other-provider".to_owned();
+        let admitted = admit(&transaction, "source", other, Boundary::Continuation)?;
+        let fork = admitted.fork.context("continuation lost its fork lineage")?;
+        assert_eq!(fork.parent_id, "source");
+        assert_eq!(fork.source_turn_id, None);
+        assert!(fork.state.is_none(), "a continuation is saved Ready");
+        assert!(session::get(&transaction, "child")?.is_some());
+
+        let same = admit(&transaction, "source", child("same"), Boundary::Continuation)
+            .err()
+            .context("a continuation onto the same provider must be refused")?;
+        assert!(same.to_string().contains("different provider"));
+        assert!(session::get(&transaction, "same")?.is_none());
+
+        // An aside shares its origin's provider and is admitted as a fresh history-inheriting child.
+        let mut aside = child("aside");
+        aside.parent = session::SessionParent::Aside("source".to_owned());
+        admit(&transaction, "source", aside, Boundary::Fresh)?;
+        let mut from_aside = child("from-aside");
+        from_aside.parent = session::SessionParent::Fork("aside".to_owned());
+        from_aside.provider = "other-provider".to_owned();
+        let refused = admit(&transaction, "aside", from_aside, Boundary::Continuation)
+            .err()
+            .context("a continuation from an aside must be refused")?;
+        assert!(refused.to_string().contains("root chat or a fork"));
         Ok(())
     }
 

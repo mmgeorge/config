@@ -70,6 +70,12 @@ impl ProviderRequest {
                 .map(|scope| scope.section()),
             agent: self.child_agent.as_ref(),
             task: Some(self.task()),
+            // The broker resolves the handoff into the control context only while the continued
+            // chat still owes it.
+            handoff: self
+                .control_context
+                .as_ref()
+                .and_then(|context| context.handoff.as_deref()),
         }
     }
 
@@ -192,6 +198,7 @@ mod tests {
                 aside: sections.aside,
                 agent: sections.agent.cloned(),
                 task: sections.task.and_then(|task| task.pending(None)),
+                handoff: sections.handoff.cloned(),
             },
             &TurnInput::user(forge_provider_api::PromptInput::Text(String::new())),
             ContextChannel::UserMessage,
@@ -309,5 +316,31 @@ mod tests {
             request.open_instructions(Default::default()),
             super::super::BACKGROUND_SYSTEM_MESSAGE
         );
+    }
+
+    /// Render a supplied handoff as data after the turn's instructions, and nothing when the
+    /// control context carries none.
+    #[test]
+    fn continued_chat_turns_carry_the_handoff_once_supplied() {
+        let mut request = request(PromptMode::Chat);
+        assert!(!rendered(&request).contains("<handoff"));
+        let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
+        assert!(context.handoff.is_none());
+        context.handoff = Some(std::sync::Arc::new(forge_provider_api::forge::Handoff {
+            source_session_id: "source-1".into(),
+            source_name: "retry fixes".into(),
+            from_provider: "codex".into(),
+            from_model: "gpt".into(),
+            exchanges: Vec::new(),
+            omitted: Vec::new(),
+            checks: Vec::new(),
+        }));
+        request.control_context = Some(context);
+        let text = rendered(&request);
+        assert!(text.contains("<handoff"), "{text}");
+        assert!(text.contains("source_session_id=\"source-1\""), "{text}");
+        let handoff = text.find("<handoff").unwrap();
+        assert!(text.find("</permissions>").unwrap() < handoff, "{text}");
+        assert!(handoff < text.find("<task").unwrap(), "{text}");
     }
 }

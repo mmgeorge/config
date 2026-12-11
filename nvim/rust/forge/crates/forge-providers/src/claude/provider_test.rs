@@ -310,6 +310,7 @@ fn prompt_texts_place_the_forge_block_before_the_input() {
         task: Some(Task::Goal(GoalTask {
             objective: "Ship.".into(),
         })),
+        handoff: None,
     };
     request.input = TurnInput::new(TurnKind::PlanDiscussion {
         input: forge_provider_api::input::PromptInput::Text("why?".into()),

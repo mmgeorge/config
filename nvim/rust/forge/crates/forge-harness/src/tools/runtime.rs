@@ -64,6 +64,9 @@ pub struct ControlTurnContext {
     /// Present only in an aside session: names its origin and carries messages there.
     pub(crate) aside: Option<Arc<super::origin::AsideToolScope>>,
     pub execution: Option<crate::plan::execution::ExecutionControlSender>,
+    /// Present only for a continued chat whose conversation has not yet received its source
+    /// chat's record; the prompt builder renders it as `<handoff>`.
+    pub(crate) handoff: Option<Arc<forge_provider_api::forge::Handoff>>,
 }
 
 impl std::fmt::Debug for ControlTurnContext {
@@ -242,6 +245,7 @@ impl ControlTurnContext {
             lsp: None,
             aside: None,
             execution: None,
+            handoff: None,
         }
     }
 }
@@ -1089,6 +1093,7 @@ mod test {
             lsp: None,
             aside: None,
             execution: None,
+            handoff: None,
         }
     }
 }

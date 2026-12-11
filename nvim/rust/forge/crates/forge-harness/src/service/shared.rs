@@ -871,7 +871,45 @@ async fn list_sessions(
     Ok(())
 }
 
+/// Refuse to fork a source chat that is doing anything, and hold its idle permit.
+///
+/// A resident source must have no running turn (its execution permit is free), no queued or
+/// suspended input, no pending or running check, and no active child agent. A source no editor
+/// has open has none of those live, and the storage transaction checks its saved exchanges and
+/// checks. The returned permit keeps a turn from starting until creation commits.
+async fn require_idle_source(
+    registry: &SessionControllerRegistry,
+    source_id: &str,
+) -> Result<Option<crate::command::ExecutionPermit>> {
+    let Some(controller) = registry.controller_by_id.read().await.get(source_id).cloned() else {
+        return Ok(None);
+    };
+    let permit = controller.coordinator.execution.try_acquire().map_err(|_| {
+        anyhow::anyhow!(
+            "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
+        )
+    })?;
+    ensure!(
+        !controller.coordinator.submissions.has_pending()?.1,
+        "cannot fork to another provider while the chat has queued input; send or clear it first"
+    );
+    ensure!(
+        controller.checks.active()?.is_none(),
+        "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
+    );
+    ensure!(
+        controller.agent_coordinator.active_count() == 0,
+        "cannot fork to another provider while child agents are running; wait for them to finish or interrupt them"
+    );
+    Ok(Some(permit))
+}
+
 /// Create a chat under the selected provider or inherit the source chat's provider.
+///
+/// With `fork: true`, the new chat forks the source chat onto the selected provider: it requires
+/// a source and a different provider, refuses unless the source is completely idle, and receives
+/// the source's conversation as a one-time `<handoff>`. Without it, a new chat on another provider
+/// opens while the source keeps running, as before.
 pub(super) async fn create_session(
     registry: Arc<SessionControllerRegistry>,
     session_id: Option<String>,
@@ -903,6 +941,16 @@ pub(super) async fn create_session(
         source.is_none() || workspace.is_none(),
         "an inherited session uses its source workspace"
     );
+    let forking = request.params.get("fork").and_then(Value::as_bool) == Some(true);
+    if forking {
+        let (Some(source), Some(selected)) = (&source, selected) else {
+            anyhow::bail!("forking a chat to another provider requires its source and a provider");
+        };
+        ensure!(
+            selected != source.provider,
+            "a chat forks to another provider only when the provider differs"
+        );
+    }
     if let Some(source) = &source
         && selected.is_none_or(|provider| provider == source.provider)
     {
@@ -940,8 +988,16 @@ pub(super) async fn create_session(
             .unwrap_or_default()
             .to_owned(),
     );
+    // Hold the source's idle permit through creation so no turn can start in between.
+    let idle = match (&source, forking) {
+        (Some(source), true) => require_idle_source(&registry, &source.id).await?,
+        _ => None,
+    };
     let runtime = registry.runtime.clone();
     let broker = tokio::task::spawn_blocking(move || match source {
+        Some(source) if forking => {
+            HarnessBroker::initialize_provider_continuation(initialize, runtime, &source)
+        }
         Some(source) => {
             HarnessBroker::initialize_provider_destination(initialize, runtime, &source)
         }
@@ -949,6 +1005,7 @@ pub(super) async fn create_session(
     })
     .await
     .context("new session initialization worker failed")??;
+    drop(idle);
     let controller = SessionController::new(broker).await?;
     let started = std::time::Instant::now();
     let session_id = controller.observer.session_id().to_owned();

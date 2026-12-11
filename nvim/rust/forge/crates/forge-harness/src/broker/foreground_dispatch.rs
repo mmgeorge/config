@@ -3099,6 +3099,7 @@ mod tests {
                 aside: None,
                 agent: None,
                 task: sections.task.and_then(|task| task.pending(None)),
+                handoff: None,
             },
             request.input.turn(),
             forge_provider_api::forge::ContextChannel::UserMessage,
