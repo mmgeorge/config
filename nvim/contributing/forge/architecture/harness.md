@@ -113,8 +113,10 @@ The broker runs once per Neovim process, inside the shared Forge host. `client.l
 The interactive host resolves each root session to its own provider. It creates a shared runtime for each provider on first use and reuses that runtime for roots on the same provider. A saved session supplies its provider from storage. `/new` inherits the source session's provider, and forks and asides stay on their source provider. A provider fork is the only fork that changes provider: it starts a fresh native conversation for the destination provider, and the first prompt carries a one-time `<handoff>` of the source conversation. The editor decides whether there is a handoff from the source's saved started turns.
 
 `/provider` opens a new chat or resumes a saved chat in the current tab. After
-provider selection, the editor reads the source session's exchange list from
-the host. An empty list starts a new chat directly. Otherwise the editor opens
+provider selection, the editor closes the picker and restores focus before
+capturing the source selection and requesting its exchange list. A session
+selection made while the request is pending invalidates the reply. An empty
+list starts a new chat directly. Otherwise the editor opens
 the destination picker, which offers **Fork to *provider*** first, then **New chat** and **Resume session…**. The activity and draft guard belongs to the source tab,
 so work in other tabs can continue on their own sessions. Only the fork choice
 requires an idle source tab, because a fork reads the source conversation. **New

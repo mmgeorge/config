@@ -3471,6 +3471,10 @@ function M.select_provider()
           end
         end)
       end
+      -- Returning focus to the composer selects its session again. Capture the selection after
+      -- the picker closes so only later navigation invalidates the exchange lookup.
+      picker.close(false, "user")
+      if not current_source() then return end
       local source_selection = session.harness_selection()
       client.request({ session_id = source_session_id, method = "session.exchange.list", params = {} },
         function(exchanges, request_error)
