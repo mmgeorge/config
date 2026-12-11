@@ -159,9 +159,13 @@ impl HarnessBroker {
                 SessionPurpose::Conversation,
                 Uuid::new_v4(),
                 if params.get("aside").and_then(Value::as_bool) == Some(true) {
-                    ForkCreation::Aside
+                    ForkCreation::Aside {
+                        stops_at_compaction: capability.conversation_rewind_stops_at_compaction,
+                    }
                 } else {
-                    ForkCreation::Fork
+                    ForkCreation::Fork {
+                        stops_at_compaction: capability.conversation_rewind_stops_at_compaction,
+                    }
                 },
             ),
             ForkTarget::InlineDiscussion { id, reservation } => (
@@ -207,14 +211,15 @@ impl HarnessBroker {
                 )
             }),
             || {
-                let execution = source_execution.context(
-                    "the inherited native fork head requires an idle source reservation",
-                )?;
-                idle_reservation = Some(execution.try_acquire().map_err(|_| {
+                // The source has completed no turn of its own, so its inherited history has no
+                // checkpoint and only its idle live conversation can be copied.
+                let busy = || {
                     anyhow::anyhow!(
-                        "the inherited native fork head requires an idle source reservation"
+                        "cannot fork until this chat completes its first turn; wait for it to finish"
                     )
-                })?);
+                };
+                let execution = source_execution.ok_or_else(busy)?;
+                idle_reservation = Some(execution.try_acquire().map_err(|_| busy())?);
                 Ok(())
             },
         )?;

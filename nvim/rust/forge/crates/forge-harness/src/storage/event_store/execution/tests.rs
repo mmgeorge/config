@@ -12,7 +12,7 @@ use crate::{
 
 use super::super::{
     exchange::ExchangeOwner,
-    fork::{self, Boundary},
+    fork,
     schema,
     session::{self, ForkState, SessionRow},
 };
@@ -429,11 +429,18 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
         .message
         .context("missing accepted message opening")?;
     commit_message(&transaction, &exchange, 11, &opening)?;
+    // Admission no longer pins a running turn; save the waiting child an earlier host admitted.
     let mut child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
     child.parent = session::SessionParent::Fork(owner.session_id.to_owned());
-    let admitted = fork::admit(&transaction, owner.session_id, child, Boundary::Latest)?;
-    let pin = admitted.fork.and_then(|fork| fork.state);
-    assert!(matches!(pin, Some(ForkState::WaitingForTurn { turn_id }) if turn_id == owner.turn_id));
+    child.fork = Some(session::ForkLineage {
+        parent_id: owner.session_id.to_owned(),
+        source_turn_id: Some(owner.turn_id.parse()?),
+        copied_native_history: false,
+        state: Some(ForkState::WaitingForTurn {
+            turn_id: owner.turn_id.to_owned(),
+        }),
+    });
+    session::create(&transaction, &child)?;
     let pending = pending_messages::PendingMessage::prepare(
         "owed-input".into(),
         owner.session_id.into(),

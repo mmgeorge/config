@@ -514,21 +514,23 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let has_managed_work: bool = transaction.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM exchange AS parent
-                 JOIN exchange AS child ON child.assigning_exchange_id = parent.id
-                 WHERE parent.session_id = ?1 AND child.state IN (0, 1, 2)
-             )",
-            [source_id],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            !has_managed_work,
-            "cannot fork while child agents are running; wait for them to finish or interrupt them"
-        );
         if matches!(creation, ForkCreation::Continuation) {
             // The durable half of "completely idle"; the service checks the live queue and permit.
+            // Native forks copy a finished turn's checkpoint, so running child agents never
+            // block them; only a continuation needs the whole source to be idle.
+            let has_managed_work: bool = transaction.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM exchange AS parent
+                     JOIN exchange AS child ON child.assigning_exchange_id = parent.id
+                     WHERE parent.session_id = ?1 AND child.state IN (0, 1, 2)
+                 )",
+                [source_id],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                !has_managed_work,
+                "cannot fork to another provider while child agents are running; wait for them to finish or interrupt them"
+            );
             ensure!(
                 selected_turn.is_none(),
                 "a continuation selects no turn"
@@ -554,7 +556,14 @@ impl SqliteStore {
             ForkCreation::InlineDiscussion {
                 native_fork: false, ..
             } => fork::Boundary::Fresh,
-            ForkCreation::Aside | ForkCreation::Fork => fork::Boundary::Latest,
+            ForkCreation::Aside {
+                stops_at_compaction,
+            }
+            | ForkCreation::Fork {
+                stops_at_compaction,
+            } => fork::Boundary::Latest {
+                stops_at_compaction: *stops_at_compaction,
+            },
         };
         let boundary = selected_turn.map_or(
             default_boundary,
@@ -567,10 +576,10 @@ impl SqliteStore {
         let mut child = SessionRow::from_session(child, None);
         child.workspace_path = canonical_workspace(&child.workspace_path);
         child.parent = match &creation {
-            ForkCreation::Fork | ForkCreation::Continuation => {
+            ForkCreation::Fork { .. } | ForkCreation::Continuation => {
                 SessionParent::Fork(source_id.to_owned())
             }
-            ForkCreation::Aside => SessionParent::Aside(source_id.to_owned()),
+            ForkCreation::Aside { .. } => SessionParent::Aside(source_id.to_owned()),
             ForkCreation::InlineDiscussion { .. } => {
                 SessionParent::InlineDiscussion(Some(source_id.to_owned()))
             }

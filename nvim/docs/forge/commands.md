@@ -958,19 +958,23 @@ from the source conversation through the selected checkpoint. The child starts
 with its own task, question, and agent state. `/fork` and `/btw` require native
 fork support, which Antigravity lacks.
 
-`/fork` works while the source is running a turn. The source keeps running and
-the child prepares its provider conversation when the selected turn finishes and
-saves a usable checkpoint. The child opens only after Forge accepts the request.
-If the source has running child agents, the refusal appears in the tab where you
-typed `/fork` and the command remains in the composer. An accepted fork opens in
-the foreground while you are still in the issuing tab, or in the background if
-you moved elsewhere. Messages sent to a preparing child wait until it is ready.
-If native fork preparation fails, the child keeps its tab. Sending or retrying
-a message there attempts preparation again.
+`/fork` forks at the source's last completed turn, so it never waits for a turn that
+is still running: the source keeps running, and the child's conversation ends
+before that turn. A source that has not completed a turn yet opens a child on a
+fresh provider conversation. A fork of a fork that has not completed a turn of
+its own is refused until that first turn finishes. Claude also refuses when its
+context was compacted after the last completed turn. Running child agents never
+block a fork. A refusal appears in the tab where you typed `/fork` and the command
+remains in the composer. An accepted fork opens in the foreground while you are
+still in the issuing tab, or in the background if you moved elsewhere. Messages
+sent to a preparing child wait until it is ready. If native fork preparation
+fails, the child keeps its tab. Sending or retrying a message there attempts
+preparation again.
 
 `/fork-at` lists finished exchanges and starts on the newest one that can be forked.
 Moving the selection scrolls to and highlights that exchange. Press Enter to open
 a child whose provider conversation continues from the exchange's final turn.
+It works while the source is running and while it has running child agents.
 If that turn has no usable checkpoint, Forge explains why instead of falling back
 to an earlier turn. Codex, GitHub
 Copilot, and Claude Code support this command. Claude cannot fork through a
@@ -989,8 +993,8 @@ only where it agrees with what you asked in the origin, and the message cannot w
 origin's permissions. An
 aside is an ordinary session in every other respect: continue the conversation, give
 it unrelated work, or resume it later from `/sessions`. A fork of an aside remains an
-aside of the same origin. `/btw` follows the same rules as `/fork` for a running
-source.
+aside of the same origin. Like `/fork`, `/btw` forks at the origin's last completed
+turn, so its question runs at once even while the origin is running.
 
 | Command | Arguments | Behavior |
 | --- | --- | --- |

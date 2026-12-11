@@ -154,14 +154,18 @@ fn aside_forks_resolve_their_origin_name_when_reopened() -> Result<()> {
     let aside = store.event_session_fork(
         "source",
         &session("aside", workspace),
-        ForkCreation::Aside,
+        ForkCreation::Aside {
+            stops_at_compaction: false,
+        },
         None,
         || Ok(()),
     )?;
     let fork = store.event_session_fork(
         &aside.id,
         &session("fork", workspace),
-        ForkCreation::Fork,
+        ForkCreation::Fork {
+            stops_at_compaction: false,
+        },
         None,
         || Ok(()),
     )?;
@@ -211,7 +215,9 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
     let admitted = admission.event_session_fork(
         "source",
         &child,
-        crate::session::ForkCreation::Fork,
+        crate::session::ForkCreation::Fork {
+            stops_at_compaction: false,
+        },
         Some(("1", "1", false)),
         || anyhow::bail!("checkpoint admission must not reserve live execution"),
     )?;
@@ -230,18 +236,20 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
         "UPDATE exchange SET assigning_exchange_id = 1 WHERE id = 3",
         [],
     )?;
-    let blocked = session("blocked", workspace);
-    let error = admission
-        .event_session_fork(
-            "source",
-            &blocked,
-            crate::session::ForkCreation::Fork,
-            Some(("1", "1", false)),
-            || Ok(()),
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("child agents are running"));
-    assert!(admission.load_session("blocked")?.is_none());
+    // A running child agent never blocks a fork at a finished turn's checkpoint.
+    let alongside = admission.event_session_fork(
+        "source",
+        &session("alongside", workspace),
+        crate::session::ForkCreation::Fork {
+            stops_at_compaction: false,
+        },
+        Some(("1", "1", false)),
+        || anyhow::bail!("checkpoint admission must not reserve live execution"),
+    )?;
+    assert!(matches!(
+        alongside.provider_fork_state,
+        ProviderForkState::Preparing { .. }
+    ));
 
     admission.acquire_session_lease("fork", "editor")?;
     admission.event_session_settle_fork("fork", "editor", &point, Ok("native-fork"), 4)?;
@@ -264,7 +272,9 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
         .event_session_fork(
             "fork",
             &grandchild,
-            crate::session::ForkCreation::Fork,
+            crate::session::ForkCreation::Fork {
+                stops_at_compaction: false,
+            },
             Some(("1", "1", false)),
             || anyhow::bail!("a foreign address must not reserve the native head"),
         )

@@ -91,9 +91,10 @@ pub(super) async fn interrupted_fork(
     Ok((child, preparation.child.id))
 }
 
-/// A first-turn fork follows the waiting boundary of its history store.
+/// A fork during the source's first turn has no completed turn to inherit, so it opens at once
+/// on a fresh provider conversation instead of waiting for that turn.
 #[tokio::test]
-async fn fork_of_a_first_turn_uses_the_active_history_boundary() -> Result<()> {
+async fn fork_during_a_first_turn_opens_without_waiting() -> Result<()> {
     let fixture = owner_transition_fixture().await?;
     let registry = fixture.service.registry().await?;
     let (child, gate) = super::super::start_session_fork(
@@ -106,15 +107,12 @@ async fn fork_of_a_first_turn_uses_the_active_history_boundary() -> Result<()> {
     )
     .await?;
 
-    {
-        assert!(matches!(
-            child.broker.lock().await.provider_fork_state(),
-            crate::session::ProviderForkState::WaitingForTurn { source_session_id, .. }
-                if source_session_id == fixture.session
-        ));
-        assert!(gate.outcome.lock().await.is_none());
-        return Ok(());
-    }
+    assert_eq!(
+        child.broker.lock().await.provider_fork_state(),
+        crate::session::ProviderForkState::Ready
+    );
+    gate.wait().await?;
+    Ok(())
 }
 
 /// Spawn through the provider tool while the parent turn is still open.
@@ -355,8 +353,17 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
         assert_eq!(options.len(), 1);
 
         let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
-        let exchanges = store.list_exchange(&fixture.session_id)?;
-        let running = &exchanges[1];
+        // The held turn's row commits after the provider reports the hold, so wait for it.
+        let running = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let exchanges = store.list_exchange(&fixture.session_id)?;
+                if let Some(running) = exchanges.get(1).filter(|exchange| !exchange.turn.is_empty()) {
+                    return Ok::<_, anyhow::Error>(running.clone());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
         let running_fork = super::super::start_session_fork(
             fixture.service.registry().await?,
             fixture.session_id.clone(),
@@ -717,14 +724,13 @@ impl RunningSourceFixture {
     }
 }
 
-/// A fork taken while the source executes keeps the boundary selected by its history store.
+/// A fork taken while the source executes copies the last completed turn without waiting for the
+/// running one.
 #[tokio::test]
-async fn fork_of_a_running_session_uses_the_active_history_boundary() -> Result<()> {
+async fn fork_of_a_running_session_uses_the_last_completed_turn() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
-    {
-        let scenario = assert_running_turn_pin(&fixture).await;
-        return fixture.finish(scenario).await;
-    }
+    let scenario = assert_last_completed_turn_fork(&fixture).await;
+    fixture.finish(scenario).await
 }
 
 #[tokio::test]
@@ -1042,11 +1048,11 @@ async fn inline_discussion_reuses_its_reserved_fork_at_the_committed_boundary() 
         assert_eq!(fixture.native_checkpoints(&fork_id).await?, fixture.native_checkpoints(&fixture.session_id).await?);
         let fork = registry.resolve(&fork_id).await?;
         {
+            // A discussion opens read-only, and the user may still turn writes on.
             let broker = fork.broker.lock().await;
-            let refusal = broker.prepare_permission_configuration(&json!({
+            broker.prepare_permission_configuration(&json!({
                 "change": {"kind": "toggle_write_enabled"},
-            })).err().context("discussion accepted writable permissions")?;
-            assert!(refusal.to_string().contains("read-only"), "{refusal:#}");
+            })).context("a discussion refused a user's write permission change")?;
         }
         let control = fork.coordinator.submissions.snapshot()?.control_revision;
         fixture.service.dispatch(
@@ -1168,10 +1174,13 @@ async fn inline_discussion_reuses_its_reserved_fork_at_the_committed_boundary() 
     fixture.finish(scenario).await
 }
 
-/// Read the acknowledged fork while its source turn is still held by the mock provider.
-async fn assert_running_turn_pin(fixture: &RunningSourceFixture) -> Result<()> {
+/// Fork while the source turn is still held by the mock provider, and expect the child to copy the
+/// last completed turn before the held turn finishes.
+async fn assert_last_completed_turn_fork(fixture: &RunningSourceFixture) -> Result<()> {
     use crate::session::ProviderForkState;
 
+    let completed = fixture.native_checkpoints(&fixture.session_id).await?;
+    assert_eq!(completed.len(), 1);
     let registry = fixture.service.registry().await?;
     let (child, gate) = super::super::start_session_fork(
         registry,
@@ -1185,59 +1194,34 @@ async fn assert_running_turn_pin(fixture: &RunningSourceFixture) -> Result<()> {
     let child_id = child.observer.session_id().to_owned();
     let response = fixture.response(20).await;
     assert_eq!(response["result"]["session"]["id"], child_id);
-    assert_eq!(
-        response["result"]["fork_performance"]["provider_pending"],
-        true
-    );
     let pending = child.broker.lock().await.provider_fork_state();
     assert!(
-        matches!(
-            &pending,
-            ProviderForkState::WaitingForTurn { source_session_id, turn_id }
-                if source_session_id == &fixture.session_id && !turn_id.is_empty()
-        ),
+        !matches!(pending, ProviderForkState::WaitingForTurn { .. }),
         "{pending:?}"
     );
-    assert!(gate.outcome.lock().await.is_none());
+
+    // The source turn stays held: the fork settles without it.
+    gate.wait().await?;
     assert_eq!(
-        fixture.native_checkpoints(&fixture.session_id).await?.len(),
-        1
+        child.broker.lock().await.provider_fork_state(),
+        ProviderForkState::Ready
     );
-    let waiting = fixture.transcript(&child_id).await?;
-    assert!(!waiting.contains(r#""transcript_exchange":"#), "{waiting}");
+    assert_eq!(fixture.native_checkpoints(&child_id).await?, completed);
 
     fixture
         .release(&fixture.session_id, &fixture.hold_id)
         .await?;
     settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
-    let selected = fixture.native_checkpoints(&fixture.session_id).await?;
-    assert_eq!(selected.len(), 2);
-    submit_input(
-        &fixture.service,
-        &fixture.controller,
-        &fixture.session_id,
-        21,
-        "after-fork",
-        "Advance the source past the fork",
-        &fixture.sink,
-    )
-    .await?;
-    settle_exchanges(&fixture.controller, &fixture.session_id, 3).await?;
-    gate.wait().await?;
-    assert_eq!(fixture.native_checkpoints(&child_id).await?, selected);
-
+    assert_eq!(fixture.native_checkpoints(&child_id).await?, completed);
     let ready = fixture.transcript(&child_id).await?;
     assert!(!ready.contains("Keep working on the task"), "{ready}");
-    assert!(
-        !ready.contains("Advance the source past the fork"),
-        "{ready}"
-    );
     Ok(())
 }
 
-/// A forked session can admit a child during its first turn once the store can pin that turn.
+/// A source that never completed a turn of its own has only its inherited native head, which
+/// cannot be copied while its first turn runs. The fork refuses instead of waiting.
 #[tokio::test]
-async fn fork_of_a_fork_during_its_first_turn_uses_the_active_history_boundary() -> Result<()> {
+async fn fork_of_a_fork_during_its_first_turn_is_refused_until_it_completes() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
@@ -1265,26 +1249,35 @@ async fn fork_of_a_fork_during_its_first_turn_uses_the_active_history_boundary()
         )
         .await;
 
-        {
-            let (nested, gate) = forked?;
-            assert!(matches!(
-                nested.broker.lock().await.provider_fork_state(),
-                crate::session::ProviderForkState::WaitingForTurn { source_session_id, .. }
-                    if source_session_id == child_id
-            ));
-            assert!(gate.outcome.lock().await.is_none());
-            assert_eq!(store.list_session(None)?.len(), session_count + 1);
-            fixture.release(&child_id, &hold).await?;
-            settle_exchanges(&child, &child_id, 1).await?;
-            gate.wait().await?;
-            assert_eq!(
-                fixture
-                    .native_checkpoints(nested.observer.session_id())
-                    .await?,
-                fixture.native_checkpoints(&child_id).await?
-            );
-            Ok(())
-        }
+        let Err(error) = forked else {
+            anyhow::bail!("a fork of an unfinished inherited head must be refused");
+        };
+        assert!(
+            error.to_string().contains("completes its first turn"),
+            "{error:#}"
+        );
+        assert_eq!(store.list_session(None)?.len(), session_count);
+
+        // Once that turn completes, its own checkpoint is the last completed turn.
+        fixture.release(&child_id, &hold).await?;
+        settle_exchanges(&child, &child_id, 1).await?;
+        let (nested, gate) = super::super::start_session_fork(
+            fixture.service.registry().await?,
+            child_id.clone(),
+            json!({"session_id": child_id}),
+            None,
+            crate::broker::ForkTarget::Conversation,
+            &fixture.sink,
+        )
+        .await?;
+        gate.wait().await?;
+        assert_eq!(
+            fixture
+                .native_checkpoints(nested.observer.session_id())
+                .await?,
+            fixture.native_checkpoints(&child_id).await?
+        );
+        Ok(())
     }
     .await;
     fixture.finish(scenario).await

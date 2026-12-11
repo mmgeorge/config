@@ -4808,17 +4808,13 @@ local success, failure = xpcall(function()
   eq(vim.api.nvim_get_current_tabpage(), aside_state.timeline_tab)
   assert(origin_state.timeline_tab ~= aside_state.timeline_tab, "the aside replaced its origin's tab")
 
+  -- The aside forks the origin's last completed turn, so it never waits for the running one.
   local fork_state = aside_state.session.provider_fork_state
-  eq(fork_state.state, "waiting_for_turn")
-  eq(fork_state.source_session_id, origin_id)
-  assert(type(fork_state.turn_id) == "string" and fork_state.turn_id ~= "", "the aside did not pin an origin turn")
-  eq(aside_state.session.provider_session_id, nil)
+  assert(not fork_state or fork_state.state ~= "waiting_for_turn", "the aside waited for its origin's running turn")
   assert(not (transcript_text(aside_state) or ""):find(held_prompt, 1, true),
-    "the aside displayed the pinned turn before it finished")
-  -- Releasing a cancelled hold fails, so release proves the fork left the origin running.
-  origin_hold:release()
+    "the aside displayed the origin's running turn")
 
-  -- The question runs in the aside's own provider conversation.
+  -- The question runs in the aside's own provider conversation while the origin's turn is held.
   local aside_pending = aside_hold:wait()
   eq(aside_pending.prompt, aside_prompt)
   -- The hold reports its owner's runtime key, which embeds the session ID.
@@ -4832,6 +4828,8 @@ local success, failure = xpcall(function()
   local aside_transcript = assert(transcript_text(aside_state))
   eq(aside_transcript:find("● Describe the fixture", 1, true), nil)
   eq(aside_transcript:find("● " .. held_prompt, 1, true), nil)
+  -- Releasing a cancelled hold fails, so release proves the fork left the origin running.
+  origin_hold:release()
   aside_hold:release()
   wait_until(function() return not activity.busy(origin_state) and not activity.busy(aside_state) end,
     "the origin and its aside did not settle", wait_options)

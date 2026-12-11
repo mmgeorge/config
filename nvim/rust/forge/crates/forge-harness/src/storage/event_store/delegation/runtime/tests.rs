@@ -22,7 +22,9 @@ fn nested_assignment_restores_under_its_coordinating_fork() -> Result<()> {
     let root = store.event_session_fork(
         "source",
         &session("fork", workspace),
-        crate::session::ForkCreation::Fork,
+        crate::session::ForkCreation::Fork {
+            stops_at_compaction: false,
+        },
         None,
         || Ok(()),
     )?;

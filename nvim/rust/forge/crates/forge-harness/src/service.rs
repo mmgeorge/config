@@ -3587,13 +3587,6 @@ async fn start_session_fork(
         .await
         .get(source_session_id)
         .cloned();
-    if let Some(source) = &source {
-        // Native fork rejects a thread whose children still execute.
-        anyhow::ensure!(
-            source.agent_coordinator.active_count() == 0,
-            "cannot fork while child agents are running; wait for them to finish or interrupt them"
-        );
-    }
     let provider = match &source {
         Some(controller) => controller.provider_handle(),
         None => registry

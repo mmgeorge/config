@@ -8,9 +8,14 @@ use super::{
     session::{self, ForkLineage, ForkState, SessionRow},
 };
 
-/// Select the source head or the final turn of a finished exchange.
+/// Select the source's last completed turn or the final turn of a finished exchange.
 pub(super) enum Boundary<'target> {
-    Latest,
+    /// The newest finished turn with a native checkpoint, even while a later turn still runs.
+    /// A source that never completed a local turn forks its inherited native head, or starts
+    /// fresh when it holds no native history.
+    Latest {
+        stops_at_compaction: bool,
+    },
     Fresh,
     LatestCommitted {
         stops_at_compaction: bool,
@@ -33,9 +38,9 @@ struct SelectedTurn {
 
 /// Admit a child from the source's addressed turn in the caller's write transaction.
 ///
-/// The caller checks provider capability and managed child activity before admission.
-/// A running turn stays pinned while an already confirmed boundary can fork immediately.
-/// If the native copy never ran a local turn, the caller reserves the source head.
+/// The caller checks provider capability before admission. Every boundary names a finished
+/// turn's checkpoint, so admission never waits for a running turn or for child agents. If the
+/// native copy never ran a local turn, the caller reserves the source head.
 pub(super) fn admit(
     transaction: &Connection,
     source_id: &str,
@@ -82,8 +87,20 @@ pub(super) fn admit(
     let selection = match boundary {
         // A continuation selects no turn and copies no native history, so its fork is Ready.
         Boundary::Fresh | Boundary::Continuation => None,
-        Boundary::Latest => match latest_local_turn(transaction, source_id)? {
-            Some(turn) => Some(select(transaction, &source, turn, false)?),
+        Boundary::Latest {
+            stops_at_compaction,
+        } => match latest_committed_turn(transaction, source_id)? {
+            Some(turn) => {
+                let finished_at_ms = turn
+                    .finished_at_ms
+                    .context("committed turn has no finish time")?;
+                ensure!(
+                    !stops_at_compaction
+                        || !compacted_after(transaction, source_id, finished_at_ms)?,
+                    "cannot fork at the last completed turn because the provider compacted its context after it; wait for the current turn to finish"
+                );
+                Some(select(transaction, &source, turn, false)?)
+            }
             None if source
                 .fork
                 .as_ref()
@@ -97,18 +114,7 @@ pub(super) fn admit(
         Boundary::LatestCommitted {
             stops_at_compaction,
         } => {
-            let turn = transaction
-                .prepare_cached(
-                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
-                     FROM exchange JOIN turn ON turn.exchange_id = exchange.id
-                     WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
-                       AND exchange.retracted_at_ms IS NULL AND turn.finished_at_ms IS NOT NULL
-                       AND turn.provider_boundary_id IS NOT NULL
-                     ORDER BY exchange.opened_at_ms DESC, exchange.id DESC,
-                              turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
-                )?
-                .query_row([source_id], read_turn)
-                .optional()?;
+            let turn = latest_committed_turn(transaction, source_id)?;
             match (turn, source.provider_thread_id.as_deref()) {
                 (Some(turn), Some(_)) => {
                     let finished_at_ms = turn
@@ -231,26 +237,25 @@ pub(super) fn advance_waiting(
     session::get(transaction, child_id)?.context("advanced fork child is unavailable")
 }
 
-fn latest_local_turn(connection: &Connection, session_id: &str) -> Result<Option<SelectedTurn>> {
-    let exchange_id: Option<i64> = connection
+/// Find the newest finished turn in visible history that saved a native checkpoint.
+///
+/// A later turn may still be running; it never delays or changes the selection.
+fn latest_committed_turn(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Option<SelectedTurn>> {
+    Ok(connection
         .prepare_cached(
-            "SELECT id FROM exchange WHERE session_id = ?1 AND history_disposition = 0
-         AND retracted_at_ms IS NULL ORDER BY opened_at_ms DESC, id DESC LIMIT 1",
+            "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
+             FROM exchange JOIN turn ON turn.exchange_id = exchange.id
+             WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
+               AND exchange.retracted_at_ms IS NULL AND turn.finished_at_ms IS NOT NULL
+               AND turn.provider_boundary_id IS NOT NULL
+             ORDER BY exchange.opened_at_ms DESC, exchange.id DESC,
+                      turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
         )?
-        .query_row([session_id], |row| row.get(0))
-        .optional()?;
-    let Some(exchange_id) = exchange_id else {
-        return Ok(None);
-    };
-    let turn = connection
-        .prepare_cached(
-            "SELECT id, finished_at_ms, provider_boundary_id FROM turn
-         WHERE exchange_id = ?1 ORDER BY requested_at_ms DESC, id DESC LIMIT 1",
-        )?
-        .query_row([exchange_id], read_turn)
-        .optional()?
-        .with_context(|| format!("newest exchange {exchange_id} has no provider turn"))?;
-    Ok(Some(turn))
+        .query_row([session_id], read_turn)
+        .optional()?)
 }
 
 fn read_turn(row: &Row<'_>) -> rusqlite::Result<SelectedTurn> {
@@ -272,14 +277,7 @@ fn select(
         finished_at_ms,
         provider_boundary_id,
     } = turn;
-    let Some(finished_at_ms) = finished_at_ms else {
-        return Ok((
-            Some(id),
-            ForkState::WaitingForTurn {
-                turn_id: id.to_string(),
-            },
-        ));
-    };
+    let finished_at_ms = finished_at_ms.context("fork requires a completed turn")?;
     ensure!(
         !stops_at_compaction || !compacted_after(connection, &source.id, finished_at_ms)?,
         "The provider cannot fork before its context was compacted"
@@ -378,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_pins_the_latest_running_turn_and_resumes_from_its_finish() -> Result<()> {
+    fn latest_fork_uses_the_last_completed_turn_while_a_later_turn_runs() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
@@ -387,11 +385,78 @@ mod tests {
              VALUES (1, 1, 'codex', 2, 2, 3, 'previous-checkpoint'),
                     (2, 1, 'codex', 1, 4, NULL, NULL);",
         )?;
-        let admitted = admit(&transaction, "source", child("child"), Boundary::Latest)?;
+        let latest = Boundary::Latest {
+            stops_at_compaction: true,
+        };
+        let admitted = admit(&transaction, "source", child("child"), latest)?;
+        let fork = admitted.fork.context("child lost its fork boundary")?;
+        assert_eq!(fork.source_turn_id, Some(1));
+        assert_eq!(
+            fork.state,
+            Some(ForkState::Preparing {
+                point: ProviderForkPoint {
+                    provider_session_id: Some("native-source".to_owned()),
+                    checkpoint_id: Some("previous-checkpoint".to_owned()),
+                },
+            })
+        );
+
+        // A compaction after the last completed turn makes its checkpoint unreachable.
+        transaction.execute_batch(
+            "INSERT INTO compaction (
+                session_id, item_id, provider_thread_id, provider_operation_id,
+                display_at_ms, observed_at_ms, result_json, state, manual, turn_restarted
+             ) VALUES ('source', 'compact', 'native-source', 'compact', 5, 5, '{}', 1, 0, 0);",
+        )?;
+        let refused = admit(
+            &transaction,
+            "source",
+            child("compacted"),
+            Boundary::Latest {
+                stops_at_compaction: true,
+            },
+        )
+        .err()
+        .context("a compacted checkpoint must not create a child")?;
+        assert!(refused.to_string().contains("compacted its context"), "{refused:#}");
+        assert!(session::get(&transaction, "compacted")?.is_none());
+        let unaffected = admit(
+            &transaction,
+            "source",
+            child("unaffected"),
+            Boundary::Latest {
+                stops_at_compaction: false,
+            },
+        )?;
+        assert_eq!(
+            unaffected.fork.and_then(|fork| fork.source_turn_id),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_fork_from_an_earlier_host_resumes_from_its_pinned_finish() -> Result<()> {
+        let mut connection = database()?;
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(
+            "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
+                               finished_at_ms, provider_boundary_id)
+             VALUES (1, 1, 'codex', 2, 2, 3, 'previous-checkpoint'),
+                    (2, 1, 'codex', 1, 4, NULL, NULL);",
+        )?;
+        // Admission no longer pins a running turn; build the row an earlier host saved.
         let expected = Some(ForkState::WaitingForTurn {
             turn_id: "2".to_owned(),
         });
-        assert_eq!(admitted.fork.and_then(|fork| fork.state), expected);
+        let mut waiting = child("child");
+        waiting.fork = Some(ForkLineage {
+            parent_id: "source".to_owned(),
+            source_turn_id: Some(2),
+            copied_native_history: false,
+            state: expected.clone(),
+        });
+        session::create(&transaction, &waiting)?;
         assert_eq!(
             advance_waiting(&transaction, "child", 5, false)?
                 .fork

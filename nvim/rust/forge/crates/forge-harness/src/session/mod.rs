@@ -78,8 +78,11 @@ pub enum SessionPurpose {
 
 /// Distinguish the creation intent of a history-inheriting session.
 pub(crate) enum ForkCreation {
-    Fork,
-    Aside,
+    /// Fork at the source's last completed turn. `stops_at_compaction` refuses a turn the
+    /// provider's later compaction made unreachable.
+    Fork { stops_at_compaction: bool },
+    /// An aside forks at the same boundary as `Fork`.
+    Aside { stops_at_compaction: bool },
     /// Reserve the source link and opening input on the same transaction as the fork.
     InlineDiscussion {
         reservation: crate::storage::thread::Reservation,
