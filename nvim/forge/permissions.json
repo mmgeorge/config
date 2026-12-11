@@ -208,6 +208,7 @@
       "fzf *": "allow",
       "gh": "deny",
       "gh *": "deny",
+      "git *": "allow",
       "git --no-pager blame": "allow",
       "git --no-pager blame *": "allow",
       "git --no-pager diff": "allow",
