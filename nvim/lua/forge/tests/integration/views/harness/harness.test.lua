@@ -4944,6 +4944,35 @@ T["session_picker_preview_draws_the_live_timeline_guides"] = function()
   eq(session.harness, caller)
 end
 
+-- requires-forge-host
+T["provider_switch_skips_destination_for_empty_chat"] = function()
+  host.start({ config = true })
+  vim.fn.chdir(temp.directory("provider-switch"))
+  require("forge").setup({ harness = { provider = "mock" } })
+  local harness = require("forge.views.harness")
+  local controller = require("forge.views.harness.controller")
+  harness.open()
+  local state = require("forge.session").harness
+  wait_until(function()
+    return state.presentation and state.presentation.ready and harness.provider_switch_available()
+  end, "Harness did not open")
+  eq(state.session.provider, "mock")
+
+  local picker, switched
+  stub(require("forge.views.picker"), "open", function(spec) picker = spec end)
+  stub(harness, "switch_provider", function(provider, destination)
+    switched = { provider = provider, kind = destination.kind }
+    return true
+  end)
+  buffer.set(state.composer_buf, "/provider")
+  controller.submit()
+  local provider_picker = picker
+  local option = assert(provider_picker.page_list[1].option_list[1])
+  provider_picker.on_confirm({ option = option })
+  wait_until(function() return switched or picker ~= provider_picker end, "Provider selection did not settle")
+  eq(switched, { provider = option.value, kind = "new" })
+end
+
 T["provider_destination"] = function()
 local session = require('forge.session')
 local client = require('forge.client')
@@ -4980,6 +5009,11 @@ client.request = function(request_specification, callback)
   local method = request_specification.method
   local params = request_specification.params or {}
 
+  if method == 'session.exchange.list' then
+    assert(request_specification.session_id == 'source')
+    callback({ { id = '1' } })
+    return
+  end
   if method == 'session.preview' then
     assert(request_specification.session_id == nil, 'preview should only identify the saved timeline in params')
     preview_request_list[#preview_request_list + 1] = vim.deepcopy(request_specification)

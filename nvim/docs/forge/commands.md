@@ -1624,9 +1624,11 @@ choices are global and do not reconfigure the current chat. Speed choices follow
 selected provider and model; Main and Commit keep Speed visible when only the default
 tier is available. Main and Background each start with a **Provider** field that decides
 which models the section lists. Activating
-Main's Provider opens the same picker as `/provider`. Choose a provider, then start a new
-chat or choose **Resume session…**. Finish or cancel running or queued work and submit
-or clear any unsent draft in the current tab before switching. Other tabs
+Main's Provider opens the same picker as `/provider`. From an empty chat, selecting a
+different provider opens a new chat immediately. If the current chat has exchanges,
+choose **New chat** or **Resume session…** after selecting the provider. Finish or
+cancel running or queued work and submit or clear any unsent draft in the current
+tab before switching. Other tabs
 can keep working. The current tab shows the destination once its provider opens, and
 Forge saves that provider as the default for later editor starts. If opening fails, Forge
 reports the reason and keeps your current chat and saved default. Forge also reports

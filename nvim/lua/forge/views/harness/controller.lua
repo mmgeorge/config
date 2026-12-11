@@ -3450,7 +3450,17 @@ function M.select_provider()
           end
         end)
       end
-      destination_picker()
+      local source_selection = session.harness_selection()
+      client.request({ session_id = source_session_id, method = "session.exchange.list", params = {} },
+        function(exchanges, request_error)
+          if session.harness_selection() ~= source_selection or not current_source() then return end
+          if not request_error and type(exchanges) == "table" and #exchanges == 0 then
+            harness.switch_provider(provider, { kind = "new", insert = composer_insert })
+            return
+          end
+          if request_error then notifications.warn(request_error, "Harness provider") end
+          destination_picker()
+        end)
     end)
 end
 

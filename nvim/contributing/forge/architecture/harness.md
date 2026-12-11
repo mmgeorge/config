@@ -107,7 +107,17 @@ The broker runs once per Neovim process, inside the shared Forge host. `client.l
 
 The interactive host resolves each root session to its own provider. It creates a shared runtime for each provider on first use and reuses that runtime for roots on the same provider. A saved session supplies its provider from storage. `/new` inherits the source session's provider, and forks and asides stay on their source provider.
 
-`/provider` opens a new chat or resumes a saved chat in the current tab. The activity and draft guard belongs to the source tab, so work in other tabs can continue on their own sessions. The source view stays in place while the destination provider opens. On success, the editor presents the destination and saves its provider as the startup default. On failure, the source view stays usable and the default stays as it was. `/sessions` resolves a saved chat through the same host using the chat's stored provider, with the startup default independent of that selection. The [timeline chapter](timeline.md) describes how the destination replaces the source once it renders.
+`/provider` opens a new chat or resumes a saved chat in the current tab. After
+provider selection, the editor reads the source session's exchange list from
+the host. An empty list starts a new chat directly. Otherwise the editor opens
+the destination picker. The activity and draft guard belongs to the source tab,
+so work in other tabs can continue on their own sessions. The source view stays
+in place while the destination provider opens. On success, the editor presents
+the destination and saves its provider as the startup default. On failure, the
+source view stays usable and the default stays as it was. `/sessions` resolves a
+saved chat through the same host using the chat's stored provider, with the
+startup default independent of that selection. The [timeline chapter](timeline.md)
+describes how the destination replaces the source once it renders.
 
 Each session has a `SessionCoordinator`. Provider work needs its `ExecutionPermit`, while control commands and input admission do not, so one session never waits behind another's provider work and a busy session can still accept input. The permit lasts from request preparation through execution finalization and is released before the final response or input update publishes readiness. A delayed input snapshot must not leave the editor busy after native work has settled. The exchange owner serializes mutation commands and retains their asynchronous jobs, so dropping a request waiter cannot abandon cleanup or publish a later result out of order. Transport admission reserves capacity for control requests during saturation.
 
