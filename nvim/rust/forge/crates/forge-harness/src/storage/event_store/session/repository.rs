@@ -542,7 +542,7 @@ impl SqliteStore {
         };
         let boundary = selected_turn.map_or(
             default_boundary,
-            |(exchange_id, turn_id, stops_at_compaction)| fork::Boundary::Turn {
+            |(exchange_id, turn_id, stops_at_compaction)| fork::Boundary::FinishedExchange {
                 exchange_id,
                 turn_id,
                 stops_at_compaction,

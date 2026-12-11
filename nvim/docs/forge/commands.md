@@ -960,10 +960,11 @@ you moved elsewhere. Messages sent to a preparing child wait until it is ready.
 If native fork preparation fails, the child keeps its tab. Sending or retrying
 a message there attempts preparation again.
 
-`/fork-at` lists settled turns by exchange and starts on the newest usable
-checkpoint. Moving the selection scrolls to and highlights the owning exchange.
-Press Enter to open a child whose provider conversation continues from the end
-of the selected turn. A turn without a usable checkpoint shows why it is unavailable. Codex, GitHub
+`/fork-at` lists finished exchanges and starts on the newest one that can be forked.
+Moving the selection scrolls to and highlights that exchange. Press Enter to open
+a child whose provider conversation continues from the exchange's final turn.
+If that turn has no usable checkpoint, Forge explains why instead of falling back
+to an earlier turn. Codex, GitHub
 Copilot, and Claude Code support this command. Claude cannot fork through a
 checkpoint made unreachable by compaction. Antigravity does not support native forks.
 

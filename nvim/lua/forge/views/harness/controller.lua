@@ -2062,7 +2062,7 @@ function M.open_fork_at_picker(restore_draft)
     notifications.warn("The current provider does not support session fork", "ForgeHarness")
     return
   end
-  session_fork.pick_turn({
+  session_fork.pick_exchange({
     id = session_id,
     host = function() return picker_host(state) end,
     current = function()

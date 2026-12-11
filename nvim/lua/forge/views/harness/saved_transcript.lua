@@ -189,7 +189,7 @@ local function commands(view, retry)
   if provider and provider.capability and provider.capability.native_fork == true then
     command_set.register(set, "fork_saved", function() request_fork(view) end)
     command_set.register(set, "fork_saved_at", function()
-      session_fork.pick_turn({
+      session_fork.pick_exchange({
         owner = view.transcript.document, id = view.session.id, host = function() return picker_host(view) end,
         current = function() return M.is_displayed(view)
           and vim.api.nvim_get_current_tabpage() == assert(view.destination).tab end,

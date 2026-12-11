@@ -46,7 +46,7 @@ end
 ---@field choose fun(boundary: ForgeSessionForkBoundary)
 
 ---@param options ForgeSessionForkPicker
-function M.pick_turn(options)
+function M.pick_exchange(options)
   local generation = client.host_get_generation()
   local function current()
     return options.current() and client.host_get_generation() == generation
@@ -62,7 +62,6 @@ function M.pick_turn(options)
     exchange_picker.append(choices, rows or {}, function(exchange)
       return {
         value = { id = exchange.id, turn_id = exchange.turn_id },
-        suffix = " · Turn " .. exchange.turn_ordinal,
         unavailable = exchange.fork_unavailable,
         disabled_reason = exchange.fork_unavailable,
       }
@@ -83,7 +82,7 @@ function M.pick_turn(options)
         wrap_selection = false,
         column_headers = { "Time", "Edits", "Details" },
         flexible_column = 3,
-        empty_text = "This session has no settled turns available to fork.",
+        empty_text = "This session has no finished exchanges available to fork.",
       } },
       on_change = preview and function(context)
         local destination = context.option and context.option.value

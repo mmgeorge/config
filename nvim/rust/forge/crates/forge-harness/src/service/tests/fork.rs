@@ -354,11 +354,24 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
         let options = listed["result"].as_array().with_context(|| format!("missing fork options: {listed}"))?;
         assert_eq!(options.len(), 1);
 
+        let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+        let exchanges = store.list_exchange(&fixture.session_id)?;
+        let running = &exchanges[1];
+        let running_fork = super::super::start_session_fork(
+            fixture.service.registry().await?,
+            fixture.session_id.clone(),
+            json!({"exchange_id": running.id, "turn_id": running.turn[0].provider().scope.turn_id}),
+            None,
+            crate::broker::ForkTarget::Conversation,
+            &fixture.sink,
+        )
+        .await;
         fixture
             .release(&fixture.session_id, &fixture.hold_id)
             .await?;
         settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
-        let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+        let refused = running_fork.err().context("historical fork accepted an unfinished exchange")?;
+        assert!(refused.to_string().contains("finished exchange"), "{refused:#}");
         let exchanges = store.list_exchange(&fixture.session_id)?;
         let retained = &exchanges[0];
         assert_eq!(options[0]["id"], retained.id);

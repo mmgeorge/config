@@ -442,7 +442,7 @@ No parameter fields. Returns the selected session's saved exchange metadata as a
 
 ## `session.fork.turn.list`
 
-Read settled turns for the explicit source session. Each row includes the owning exchange ID, turn ID, and any `fork_unavailable` refusal. Pass the selected IDs to `session.fork`, which checks the exact boundary again when admitting the child.
+Read the final completed turn of each finished exchange in the explicit source session. Each row includes the exchange ID, final turn ID, and any `fork_unavailable` refusal. Pass both IDs to `session.fork`, which checks that the exchange is finished and the turn is still its final turn before admitting the child.
 
 ## `session.active.exchange.recovery`
 

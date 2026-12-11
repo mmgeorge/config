@@ -115,17 +115,18 @@ The controller publishes its initial snapshot and opens native history independe
 
 `/new` and `:ForgeHarnessNew` open their tab before provider work finishes. `session_navigation.begin_new` binds the composer command set to that tab's composer at once, because creation can take seconds and keys typed there meanwhile would otherwise fall through to the user's own mappings; a submit before the session exists keeps the draft through `admit_composer_input`. The reply does not change the mode or focus of a composer the user is already in: `focus_state` leaves Insert mode only through the composer's entry guard when focus moves, and `/clear`, which keeps the focused composer, leaves Insert mode in `new_session` when it is submitted. A request the host refuses created no session, so `session_navigation.fail_pending` closes that tab with its buffers, mappings, and autocommands and reports the refusal in the view that issued the request. `/fork` and `/btw` open no tab until the host answers, because a refusal, such as a source with running children, would otherwise briefly draw a tab. `controller.fork_session` takes the command out of the composer with `composer_draft.take` and returns it on refusal; `session_navigation.open_fork` opens the accepted fork's tab under the child's id and focuses it only while the issuing view is still selected. `layout.rename_buffer` binds a placeholder-named view to its session without leaving the former name behind: Neovim keeps a renamed buffer's former name on a new unlisted buffer, which otherwise remained in `:ls!` for every `/new` and startup view. A tab whose session a switch is moving into another tab keeps the session's label until it closes, because `tabline` also resolves a tab by the transcript buffer a visible window in it shows. `:ForgeHarness` focuses its existing panes or opens them in a new tab. `/clear` replaces the session in the current Harness panes after creation succeeds. A fork first persists the child with its source session and selected native turn or checkpoint. The child shows its own timeline while it waits for native readiness. Provider preparation then runs outside the parent's lock, so a slow fork cannot stall the parent. A prompt sent early waits only on that child's fork gate. While the child reads `preparing`, `SessionPhase::preparing_fork` replaces its idle phase with `PreparingFork`, so the status split names the copy that the waiting prompt's `[submitting]` entry depends on; a retry that reopens a failed fork and the outcome of every attempt redraw that status through `HarnessBroker::provider_fork_status_events`, because they change only the session record and no exchange publication follows them. The host registers the gate before it opens the child and starts the fork task before it sends the response or `session_created`, so a failed delivery cannot leave the gate pending; the task holds its outcome event until that announcement finishes, which keeps the outcome after it. A `preparing` child with no gate belongs to a fork that a previous host quit or that failed before its task started, so resolving it records the fork as failed. The child starts with its own task, question, and agent state.
 
-`/fork-at` selects the native boundary of an exact local turn. The writer checks
-the session, exchange, and turn together and reads `turn.provider_boundary_id`.
-If the selected turn is still running, the source turn stays pinned until its
-commit. `/fork` selects the newest local turn and applies the same pinning rule.
+`/fork-at` selects the native boundary of the final turn in a finished exchange.
+The writer checks that the exchange is still finished and the addressed turn is
+still its last one before reading `turn.provider_boundary_id`. `/fork` instead
+selects the newest local turn and waits for it to commit if it is still running.
 The provider adapter receives the source conversation and its saved boundary.
 Later source turns leave that selection intact. A missing boundary or a
 compaction that replaced the provider's history makes the selection unavailable.
 
 Each child starts with an empty local timeline. The native copy carries the
 provider conversation through the selected turn. After native success the fork
-row releases its source-turn pin and records that native history was copied.
+row clears its preparation and records that native history was copied. The same
+source-turn reference retains the turn and its exchange until the fork is deleted.
 Forking an unused native copy reserves that source's idle provider binding while
 the adapter copies its head. A source with no local turns or copied native
 history gives the child a fresh provider binding.

@@ -355,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_fork_pins_only_its_selected_exchange_and_releases_it_after_copy() -> Result<()> {
+    fn fork_retains_only_its_selected_exchange_until_deleted() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
@@ -378,18 +378,20 @@ mod tests {
         assert_eq!(waiting.turns, [1].into());
         assert!(waiting.artifacts.is_empty());
 
-        transaction.execute(
-            "UPDATE fork SET state = 5, source_turn_id = NULL WHERE session_id = 'fork'",
-            [],
-        )?;
+        transaction.execute("UPDATE fork SET state = 5 WHERE session_id = 'fork'", [])?;
         let copied = retained_history(&transaction, &deleting)?;
-        assert!(copied.exchanges.is_empty());
-        assert!(copied.turns.is_empty());
+        assert_eq!(copied.exchanges, [2].into());
+        assert_eq!(copied.turns, [1].into());
         assert!(copied.artifacts.is_empty());
         assert!(
             copied.sessions.contains("source"),
             "the parent remains addressable"
         );
+
+        transaction.execute("UPDATE session SET deleted = 1 WHERE id = 'fork'", [])?;
+        let deleted = retained_history(&transaction, &["source".into(), "fork".into()].into())?;
+        assert!(deleted.exchanges.is_empty());
+        assert!(deleted.turns.is_empty());
         transaction.commit()?;
         Ok(())
     }

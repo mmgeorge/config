@@ -978,9 +978,10 @@ preview only applies the latest selection.
 
 `/undo` and `/fork-at` share transcript preview behavior. Both lists follow
 transcript order and navigation stops at either end. `/undo` lists exchanges and
-presents rollback scopes on confirmation. `/fork-at` lists settled turns within
-their exchanges and initially selects the newest available boundary. Confirmation
-sends the selected exchange and turn to `session.fork`. The presentation resolves the opening by block identity, marks
+presents rollback scopes on confirmation. `/fork-at` lists finished exchanges
+with a provider turn and initially selects the newest exchange with a usable
+final checkpoint. Confirmation sends the exchange and its final turn to
+`session.fork`. The presentation resolves the opening by block identity, marks
 its first row, and uses the picker's uncovered height when scrolling and
 clamping the window. It opens folded top-level responses in that exchange
 through the normal section expansion request. The picker retains focus, and
