@@ -2,7 +2,9 @@
 
 use forge_provider_api::{
     ProviderCapability, ProviderDescriptor, ProviderId, ProviderIntegration,
-    capability::{CapabilityId, CapabilityRestriction, FeatureLimitation, Support},
+    capability::{
+        CapabilityApplication, CapabilityId, CapabilityRestriction, FeatureLimitation, Support,
+    },
 };
 use forge_provider_api::{
     approval::ApprovalMode, catalog::CatalogCapability, compaction::CompactionCapability,
@@ -357,6 +359,7 @@ fn capability(id: &str) -> ProviderCapability {
                             CapabilityRestriction::UnconfinedReads,
                         ],
                     },
+                    application: None,
                 }],
                 ..Default::default()
             },
@@ -425,6 +428,20 @@ fn capability(id: &str) -> ProviderCapability {
                 mcp_runtime_status: true,
                 mcp_tool_catalog: true,
                 resource_target: Some("claudecode".into()),
+                // Claude replaces its CLI process, resuming the same session, when skills or MCP
+                // servers change.
+                limitations: vec![
+                    FeatureLimitation {
+                        id: CapabilityId::SkillMutation,
+                        support: Support::Supported,
+                        application: Some(CapabilityApplication::Restart),
+                    },
+                    FeatureLimitation {
+                        id: CapabilityId::McpMutation,
+                        support: Support::Supported,
+                        application: Some(CapabilityApplication::Restart),
+                    },
+                ],
                 ..Default::default()
             },
             native_fork: true,
@@ -462,26 +479,31 @@ fn capability(id: &str) -> ProviderCapability {
                         support: Support::Limited {
                             restrictions: vec![CapabilityRestriction::UnstructuredDiffs],
                         },
+                        application: None,
                     },
                     FeatureLimitation {
                         id: CapabilityId::PermissionCallbacks,
                         support: Support::Limited {
                             restrictions: vec![CapabilityRestriction::EnterpriseTerminalPolicy],
                         },
+                        application: None,
                     },
                     FeatureLimitation {
                         id: CapabilityId::SkillCatalog,
                         support: Support::Limited {
                             restrictions: vec![CapabilityRestriction::InheritedSkills],
                         },
+                        application: None,
                     },
                     FeatureLimitation {
                         id: CapabilityId::SkillMutation,
                         support: Support::Unsupported,
+                        application: None,
                     },
                     FeatureLimitation {
                         id: CapabilityId::McpMutation,
                         support: Support::Unsupported,
+                        application: None,
                     },
                 ],
                 ..Default::default()

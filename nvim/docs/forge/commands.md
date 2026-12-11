@@ -496,6 +496,9 @@ file list but have no excerpts, including license files with Markdown or text ex
 `Alt+,` and `Alt+.` preview each thinking-level step immediately in the winbar.
 Harness applies the final selection after 400 ms without another step, so stepping
 through an intermediate level does not restart a running turn twice.
+Forge sends one settings change at a time: changes you make while one is being
+applied wait and go out together as one change, with the last value of each
+setting winning, so a burst of changes restarts a running turn at most twice.
 When a running turn restarts, Harness keeps it in the same exchange and reuses
 its original input with the new thinking level. If the restart fails after the
 change applies, Harness reports that the settings changed but the turn did not resume.
@@ -655,9 +658,10 @@ entry queued with Ctrl-Q, from the moment it is queued until its hand-off applie
 and a change made with the effort keys or a picker during a turn, which restarts the
 turn on the new settings, until that restart applies it. A change made while the turn's
 prompt is still being sent waits until the provider has started the turn, then restarts it
-the same way. When children run or the
-turn waits for them, the restart first stops the children, which end `Cancelled` as
-after Ctrl-C, and the restarted turn may start children again. An idle or paused change shows
+the same way. Running children keep the settings they started with, and running checks
+continue. When children run or the turn waits for them, the change waits until that turn
+ends and applies before the next one, without stopping the children. Only a skill or MCP
+change on Claude stops children and checks first, because Claude restarts to load it. An idle or paused change shows
 its value at once and no marker, though the host takes a second or two to check it
 against the provider's model list before it applies. The marker disappears when all
 selected values are applied, and a rejected change leaves the field with the applied

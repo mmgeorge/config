@@ -3491,6 +3491,72 @@ function M.toggle_write()
   M.task_transition({ action = "permission", change = { kind = "toggle_write_enabled" } })
 end
 
+---Merge a later configuration change over an earlier one. Nested settings merge by field, so a
+---partial access change keeps the earlier change's other access fields; lists are replaced whole.
+---@param earlier table
+---@param later table
+---@return table
+function M.merge_configuration_change(earlier, later)
+  local merged = vim.deepcopy(earlier)
+  for key, value in pairs(later) do
+    local current = merged[key]
+    if type(current) == "table" and type(value) == "table" and not vim.islist(current) and not vim.islist(value) then
+      merged[key] = M.merge_configuration_change(current, value)
+    else
+      merged[key] = vim.deepcopy(value)
+    end
+  end
+  return merged
+end
+
+---Send every unsent configuration change of one session and generation as a single request.
+---
+---The host stops and replays a running turn for each settings command it applies, so changes made
+---while one request is in flight wait and leave together: three quick changes restart the turn at
+---most twice, and the last value of each field wins.
+---@param state ForgeHarnessPresentationState
+---@param session_id string
+---@param generation integer
+function M.send_configuration_batch(state, session_id, generation)
+  local batch, change = {}, nil
+  for _, request in ipairs(state.configuration_requests or {}) do
+    if request.session_id == session_id and request.generation == generation then
+      if request.sent then return end
+      batch[#batch + 1] = request
+      change = change and M.merge_configuration_change(change, request.change) or vim.deepcopy(request.change)
+    end
+  end
+  if #batch == 0 then return end
+  for _, request in ipairs(batch) do request.sent = true end
+  client.request({ session_id = session_id, method = "session.active.configure", params = change }, function(_, failure, detail)
+    for _, request in ipairs(batch) do
+      for index, candidate in ipairs(state.configuration_requests or {}) do
+        if candidate == request then table.remove(state.configuration_requests, index) break end
+      end
+    end
+    local current = state.session and state.session.id == session_id and client.host_get_generation() == generation
+    if not current then
+      if harness_state() == state then M.refresh_winbar() end
+      for _, request in ipairs(batch) do
+        if request.completed then request.completed(false) end
+      end
+      return
+    end
+    -- The winbar rejection describes the latest settings attempt, so an accepted change retires it.
+    if not failure then state.configuration_error = nil
+    elseif detail and detail.code == "configuration_resume_failed" then
+      state.configuration_error = nil
+      notifications.error(failure, "ForgeHarness")
+    elseif not detail or detail.code ~= "command_interrupted" then report_configuration_error(failure) end
+    for _, request in ipairs(batch) do
+      if request.completed then request.completed(not failure) end
+    end
+    M.send_configuration_batch(state, session_id, generation)
+    M.with_state(state, M.refresh_winbar)
+    if harness_state() == state then M.render() end
+  end)
+end
+
 ---@param next_config table
 ---@param completed? fun(applied: boolean)
 configure_now = function(next_config, completed)
@@ -3506,29 +3572,11 @@ configure_now = function(next_config, completed)
     if earlier.waiting and earlier.session_id == session_id and earlier.generation == generation then waiting = true end
   end
   local request = { change = vim.deepcopy(next_config), waiting = waiting,
-    session_id = session_id, generation = generation }
+    session_id = session_id, generation = generation, completed = completed }
   state.configuration_requests = state.configuration_requests or {}
   table.insert(state.configuration_requests, request)
   M.refresh_winbar()
-  client.request({ session_id = session_id, method = "session.active.configure", params = vim.deepcopy(next_config) }, function(_, failure, detail)
-    for index, candidate in ipairs(state.configuration_requests or {}) do
-      if candidate == request then table.remove(state.configuration_requests, index) break end
-    end
-    if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then
-      if harness_state() == state then M.refresh_winbar() end
-      if completed then completed(false) end
-      return
-    end
-    -- The winbar rejection describes the latest settings attempt, so an accepted change retires it.
-    if not failure then state.configuration_error = nil
-    elseif detail and detail.code == "configuration_resume_failed" then
-      state.configuration_error = nil
-      notifications.error(failure, "ForgeHarness")
-    elseif not detail or detail.code ~= "command_interrupted" then report_configuration_error(failure) end
-    if completed then completed(not failure) end
-    M.with_state(state, M.refresh_winbar)
-    if harness_state() == state then M.render() end
-  end)
+  M.send_configuration_batch(state, session_id, generation)
 end
 
 ---@param next_config table

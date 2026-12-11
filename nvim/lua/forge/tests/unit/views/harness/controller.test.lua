@@ -1605,11 +1605,48 @@ T["model_command_resolves_display_names_and_refuses_unknown_names_before_sending
   eq(buffer.line(state.composer_buf, 1), "")
   buffer.set(state.composer_buf, { "/model HAIKU 5.5 high" })
   controller.submit()
+  -- The second change waits for the first request's answer, then leaves on its own.
+  eq(#requests, 1)
+  requests[1].callback({})
   local configured = {}
   for _, request in ipairs(requests) do configured[#configured + 1] = { request.spec.method, request.spec.params } end
   eq(configured, { { "session.active.configure", { model = "haiku" } },
     { "session.active.configure", { model = "haiku", effort = "high" } } })
   eq(#error_list, 3)
+end
+
+-- Two thinking changes about a second apart each stopped and replayed the running turn, and the
+-- second interrupted the first one's replay. Changes made while a request is in flight now leave
+-- as one merged request once it answers.
+T["configuration_changes_made_during_a_request_leave_as_one_merged_request"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local requests = mock_client.record()
+  local applied = {}
+  controller.refresh_winbar = function() end
+  controller.render = function() end
+  state.session = { id = "merged-configuration", provider = "mock", model = "opus", effort = "low" }
+  controller.configure({ effort = "high" }, function(ok) applied[#applied + 1] = { "first", ok } end)
+  controller.configure({ effort = "medium" }, function(ok) applied[#applied + 1] = { "second", ok } end)
+  controller.configure({ access = { write_access = "off" } }, function(ok) applied[#applied + 1] = { "third", ok } end)
+  eq(#requests, 1)
+  eq(requests[1].spec.params, { effort = "high" })
+  eq(#state.configuration_requests, 3)
+  requests[1].callback({})
+  eq(#requests, 2)
+  eq(requests[2].spec.params, { effort = "medium", access = { write_access = "off" } })
+  eq(applied, { { "first", true } })
+  requests[2].callback({})
+  eq(applied, { { "first", true }, { "second", true }, { "third", true } })
+  eq(#state.configuration_requests, 0)
+end
+
+T["merge_configuration_change_keeps_earlier_nested_fields_and_replaces_lists"] = function()
+  local controller = require("forge.views.harness.controller")
+  eq(controller.merge_configuration_change(
+    { effort = "low", access = { write_access = "off", readable_directory = { "a", "b" } } },
+    { effort = "high", access = { readable_directory = { "c" } } }
+  ), { effort = "high", access = { write_access = "off", readable_directory = { "c" } } })
 end
 
 T["input_render_burst"] = function()
@@ -3477,10 +3514,13 @@ T["configuration_during_a_turn_shows_marker_until_applied"] = function()
   state.status = { kind = "working", activity = "responding", duration_ms = 0 }
   controller.configure({ effort = "high" })
   controller.configure({ effort = "low" })
-  eq(#requests, 2)
+  -- The second change waits unsent behind the first and leaves once that one answers.
+  eq(#requests, 1)
   assert(header():find("test low*", 1, true), header())
   state.session.effort = "high"
   requests[1].callback({})
+  eq(#requests, 2)
+  eq(requests[2].spec.params, { effort = "low" })
   assert(header():find("test low*", 1, true), header())
   state.session.effort = "low"
   requests[2].callback({})
@@ -3513,11 +3553,12 @@ T["idle_configuration_shows_the_chosen_level_without_marker"] = function()
   -- The host is applying the first change; no turn runs.
   state.activity = { revision = 2, phase = "working" }
   controller.configure({ effort = "xhigh" })
-  eq(#requests, 2)
+  eq(#requests, 1)
   local pending = header()
   assert(pending:find("test xhigh", 1, true) and not pending:find("*", 1, true), pending)
   state.session.effort = "high"
   requests[1].callback({})
+  eq(#requests, 2)
   state.session.effort = "xhigh"
   requests[2].callback({})
   local applied = header()

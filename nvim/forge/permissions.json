@@ -18,6 +18,7 @@
       "ConvertFrom-Json *": "allow",
       "ConvertTo-Json": "allow",
       "ConvertTo-Json *": "allow",
+      "Copy-Item *": "allow",
       "Format-List": "allow",
       "Format-List *": "allow",
       "Format-Table": "allow",
@@ -226,6 +227,7 @@
       "git cat-file": "allow",
       "git cat-file *": "allow",
       "git check-ignore *": "allow",
+      "git checkout *": "deny",
       "git commit": "deny",
       "git commit *": "deny",
       "git config *": "allow",
@@ -464,6 +466,7 @@
       "chrome-devtools/*": "allow",
       "docs/*": "allow",
       "github/*": "allow",
+      "microsoft-learn/*": "allow",
       "play-mcp/*": "allow",
       "sem/*": "allow",
       "terminal-mcp/*": "allow"

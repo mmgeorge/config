@@ -329,8 +329,8 @@ impl SettingsRun {
                     self.stage = SettingsStage::AwaitingCollection;
                     return Ok(SettingsProgress::WriteScope);
                 }
-                ConfigurationEffect::ReplaceRoot => Some(ChildCollectionPolicy::Preserve),
-                ConfigurationEffect::ReplaceTree => Some(ChildCollectionPolicy::Collect),
+                ConfigurationEffect::Settled => Some(ChildCollectionPolicy::Preserve),
+                ConfigurationEffect::Restart => Some(ChildCollectionPolicy::Collect),
             };
             if let Some(children) = children {
                 self.stage = SettingsStage::AwaitingCollection;

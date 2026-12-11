@@ -27,7 +27,7 @@ pub use coordinator::{
 };
 pub use profile::{AgentProfileAccess, AgentProfileStore};
 pub use selection::{AgentPromptSelection, AgentSelection};
-pub(crate) use selection::{effective_access, repository_access};
+pub(crate) use selection::repository_access;
 pub use task::{AgentMessage, AgentSource, AgentTask, MessageDelivery};
 
 pub use capability::AgentCapability;

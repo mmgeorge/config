@@ -2,16 +2,22 @@ use super::*;
 use crate::exchange::command::ConfigurationRejection;
 
 /// Select affected execution from the effective candidate, never request labels or provider names.
+///
+/// The provider's capability manifest declares how each changed capability applies, so this
+/// effect follows the adapter's declaration rather than per-field rules. Running children are
+/// never changed: they keep the settings they were spawned with.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConfigurationEffect {
-    /// Commit future policy or presentation without collecting native work.
+    /// Commit Harness-owned policy without a native call or collection.
     Local,
-    /// Interrupt and resume the root invocation on its existing native binding.
+    /// Drain host tool callbacks and resume the root on its existing native binding.
     WriteScope,
-    /// Replace the root invocation while preserving independent child work.
-    ReplaceRoot,
-    /// Collect descendants whose inherited execution authority would change.
-    ReplaceTree,
+    /// Configure the idle root binding: stop and replay a running root turn, keep children and
+    /// checks, and wait for the root turn to end instead while children are running.
+    Settled,
+    /// Configure a change that replaces the native process or session: stop the root turn, its
+    /// children, and its checks first.
+    Restart,
 }
 
 /// Remember the portable selections sampled for the existing binding.
@@ -221,9 +227,8 @@ pub(crate) struct ConfigurationCandidate {
     session_tools: Option<bool>,
     status_thoughts: Option<bool>,
     question_model: Option<crate::settings::AskModel>,
-    delegation_registry_changed: bool,
-    /// Whether child work was running or queued when the candidate was validated.
-    child_work_admitted: bool,
+    /// The binding's effective capability manifest, which declares how each change applies.
+    manifest: forge_provider_api::CapabilityManifest,
     update_model_preference: bool,
     resource_selection: Option<crate::settings::PortableSettings>,
     reconciled: Arc<std::sync::atomic::AtomicBool>,
@@ -250,50 +255,52 @@ impl ConfigurationCandidate {
         self.resource_selection.is_some()
     }
 
-    /// Get the execution scope affected by this validated effective change.
-    pub(crate) fn effect(&self) -> ConfigurationEffect {
+    /// Get the provider capabilities whose native configuration this change alters.
+    ///
+    /// Shell, approval mode, toolsets, timeouts, and check policy are Harness-owned: Harness
+    /// enforces them itself, so they touch no provider capability.
+    fn changed_capabilities(&self) -> Vec<forge_provider_api::capability::CapabilityId> {
+        use forge_provider_api::capability::CapabilityId;
         let previous = &self.authority.session;
         let selected = &self.configured;
-        // The approval mode is Harness policy that every adapter leaves to Harness callbacks, so
-        // changing it alone is local: running callbacks and pending requests follow it at once.
+        let mut changed = Vec::new();
+        if selected.model != previous.model
+            || selected.resolved_model != previous.resolved_model
+            || selected.context_window != previous.context_window
+        {
+            changed.push(CapabilityId::ModelSelection);
+        }
+        if selected.effort != previous.effort {
+            changed.push(CapabilityId::EffortSelection);
+        }
+        if selected.service_tier != previous.service_tier {
+            changed.push(CapabilityId::FastMode);
+        }
+        if self.resource_selection.is_some() {
+            changed.extend([CapabilityId::SkillMutation, CapabilityId::McpMutation]);
+        }
         let mut previous_access = previous.access.clone();
         previous_access.write_access = selected.access.write_access;
-        if selected.access != previous_access || selected.shell != previous.shell {
-            return ConfigurationEffect::ReplaceTree;
+        if selected.access != previous_access {
+            changed.push(CapabilityId::FilesystemAccess);
+            if selected.access.sandbox != previous.access.sandbox {
+                changed.push(CapabilityId::OsSandbox);
+            }
         }
-        let provider_changed = selected.model != previous.model
-            || selected.resolved_model != previous.resolved_model
-            || selected.effort != previous.effort
-            || selected.context_window != previous.context_window
-            || selected.service_tier != previous.service_tier
-            || self.resource_selection.is_some();
-        if selected.access.write_access != previous.access.write_access {
-            return if provider_changed || self.delegation_registry_changed {
-                ConfigurationEffect::ReplaceTree
-            } else {
-                ConfigurationEffect::WriteScope
-            };
-        }
-        if provider_changed {
-            // Replacing the root restarts its turn. While child work is admitted, the parent
-            // either delegates or waits for those children, and its restart can only settle once
-            // the delegation tree has: the change stops the children as a user stop does, and the
-            // restarted turn may delegate again under the new setting.
-            return if self.child_work_admitted {
-                ConfigurationEffect::ReplaceTree
-            } else {
-                ConfigurationEffect::ReplaceRoot
-            };
-        }
-        // A provider receives the root's tool set when a turn starts, so a toolset toggle restarts
-        // the running turn to replace it. While child work is admitted, that restart would finalize
-        // the parent over an unsettled delegation tree and fail it, so the toggle commits locally:
-        // every tool call reads the committed flag, and the next turn start, which comes after the
-        // children settle, receives the new tool set.
-        if self.delegation_registry_changed && !self.child_work_admitted {
-            return ConfigurationEffect::ReplaceRoot;
-        }
-        ConfigurationEffect::Local
+        changed
+    }
+
+    /// Get the execution scope affected by this validated effective change.
+    ///
+    /// The strictest application the binding's manifest declares among the changed capabilities
+    /// decides the effect. A capability without a declared application is treated as settled,
+    /// because Harness reconciles native configuration only on an idle binding.
+    pub(crate) fn effect(&self) -> ConfigurationEffect {
+        configuration_effect(
+            &self.changed_capabilities(),
+            self.configured.access.write_access != self.authority.session.access.write_access,
+            &self.manifest,
+        )
     }
 
     /// Preserve observations committed after preparation while applying only configuration fields.
@@ -324,6 +331,97 @@ impl ConfigurationCandidate {
         rebased.approval_timeout = selected.approval_timeout;
         rebased.tool_timeout = selected.tool_timeout;
         *self.configured = rebased;
+    }
+}
+
+/// Select the effect of a change from the provider capabilities it alters.
+///
+/// A write-scope change alone needs no native call: Harness enforces write scope in its own
+/// callbacks, so it drains them and resumes the root.
+fn configuration_effect(
+    changed: &[forge_provider_api::capability::CapabilityId],
+    write_scope_changed: bool,
+    manifest: &forge_provider_api::CapabilityManifest,
+) -> ConfigurationEffect {
+    use forge_provider_api::capability::CapabilityApplication;
+    if changed.is_empty() {
+        return if write_scope_changed {
+            ConfigurationEffect::WriteScope
+        } else {
+            ConfigurationEffect::Local
+        };
+    }
+    if changed
+        .iter()
+        .any(|capability| manifest.application(*capability) == Some(CapabilityApplication::Restart))
+    {
+        ConfigurationEffect::Restart
+    } else {
+        ConfigurationEffect::Settled
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::{ConfigurationEffect, configuration_effect};
+    use forge_provider_api::CapabilityManifest;
+    use forge_provider_api::capability::{
+        CapabilityApplication, CapabilityId, FeatureLimitation, Support,
+    };
+
+    fn manifest(restart: &[CapabilityId]) -> CapabilityManifest {
+        let mut descriptor =
+            forge_providers::registry::descriptor(&forge_providers::registry::nonselectable_id().unwrap())
+                .unwrap();
+        descriptor.capability.integration.limitations = restart
+            .iter()
+            .map(|id| FeatureLimitation {
+                id: *id,
+                support: Support::Supported,
+                application: Some(CapabilityApplication::Restart),
+            })
+            .collect();
+        CapabilityManifest::from_descriptor(descriptor)
+    }
+
+    #[test]
+    fn harness_owned_changes_commit_locally() {
+        assert_eq!(
+            configuration_effect(&[], false, &manifest(&[])),
+            ConfigurationEffect::Local
+        );
+    }
+
+    #[test]
+    fn write_scope_alone_drains_host_callbacks() {
+        assert_eq!(
+            configuration_effect(&[], true, &manifest(&[])),
+            ConfigurationEffect::WriteScope
+        );
+    }
+
+    #[test]
+    fn provider_changes_settle_on_the_existing_process() {
+        assert_eq!(
+            configuration_effect(
+                &[CapabilityId::ModelSelection, CapabilityId::EffortSelection],
+                true,
+                &manifest(&[]),
+            ),
+            ConfigurationEffect::Settled
+        );
+    }
+
+    #[test]
+    fn a_declared_restart_wins_over_settled_changes() {
+        assert_eq!(
+            configuration_effect(
+                &[CapabilityId::ModelSelection, CapabilityId::EffortSelection],
+                false,
+                &manifest(&[CapabilityId::EffortSelection]),
+            ),
+            ConfigurationEffect::Restart
+        );
     }
 }
 
@@ -1135,10 +1233,6 @@ impl HarnessBroker {
             .get("status_thoughts")
             .map(|value| serde_json::from_value::<bool>(value.clone()))
             .transpose()?;
-        let delegation_registry_changed = subagent_tools
-            .is_some_and(|enabled| enabled != self.agent_coordinator.enabled())
-            || lsp_tools.is_some_and(|enabled| enabled != self.lsp.enabled(&self.session.id))
-            || session_tools.is_some_and(|enabled| enabled != self.session_tools_enabled);
         // The candidate persists the requested policy as the saved preference, while the session
         // runs with the subset this provider can enforce, so an unsupported sandbox stays selected.
         // Isolation modes come only from the provider's advertised list, so an unknown mode is a
@@ -1171,8 +1265,11 @@ impl HarnessBroker {
             session_tools,
             status_thoughts,
             question_model,
-            delegation_registry_changed,
-            child_work_admitted: self.agent_coordinator.collection_count().has_work(),
+            manifest: self.latest_manifest.clone().unwrap_or_else(|| {
+                forge_provider_api::CapabilityManifest::from_descriptor(
+                    self.provider.descriptor().clone(),
+                )
+            }),
             update_model_preference,
             resource_selection,
             reconciled,
@@ -2246,6 +2343,25 @@ mod owned_tests {
         Ok(())
     }
 
+    /// Offer the session's model with two reasoning levels, so an effort change reaches the
+    /// provider. Toolset toggles are Harness-owned and commit without native reconciliation.
+    fn effort_catalog(broker: &HarnessBroker) -> Vec<crate::provider::ProviderModel> {
+        vec![crate::provider::ProviderModel {
+            id: broker.session.model.clone(),
+            label: None,
+            service_tiers: vec![crate::provider::ServiceTier::Standard],
+            reasoning: vec!["low".into(), "high".into()],
+            default_reasoning: Some("low".into()),
+            selected_reasoning: None,
+            context_window: Vec::new(),
+            default_context_window: None,
+            selected_context_window: None,
+            vision: false,
+            description: None,
+            is_default: true,
+        }]
+    }
+
     /// Preserve authoritative rejection without weakening the fence for uncertain writes.
     #[tokio::test]
     async fn configuration_native_rejection_preserves_binding_while_uncertainty_fences()
@@ -2322,8 +2438,9 @@ mod owned_tests {
                 .await?;
             let original = serde_json::to_value(&broker.session)?;
             reject.store(true, Ordering::Release);
-            let preparation = broker.prepare_configuration(json!({"session_tools":false}))?;
-            let candidate = broker.build_configuration_candidate(preparation, &[])?;
+            let models = effort_catalog(&broker);
+            let preparation = broker.prepare_configuration(json!({"effort":"high"}))?;
+            let candidate = broker.build_configuration_candidate(preparation, &models)?;
             let error = broker
                 .prepare_candidate_reconcile(&candidate)?
                 .unwrap()
@@ -2346,8 +2463,8 @@ mod owned_tests {
                 registry.collect_cleanup().await?;
                 assert!(engine.is_healthy().await);
                 reject.store(false, Ordering::Release);
-                let preparation = broker.prepare_configuration(json!({"session_tools":false}))?;
-                let mut candidate = broker.build_configuration_candidate(preparation, &[])?;
+                let preparation = broker.prepare_configuration(json!({"effort":"high"}))?;
+                let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
                 let result = broker
                     .prepare_candidate_reconcile(&candidate)?
                     .unwrap()
@@ -2464,11 +2581,12 @@ mod owned_tests {
                     broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
                 )
                 .await?;
-            let preparation = broker.prepare_configuration(json!({"session_tools":false}))?;
-            let mut candidate = broker.build_configuration_candidate(preparation, &[])?;
+            let models = effort_catalog(&broker);
+            let preparation = broker.prepare_configuration(json!({"effort":"high"}))?;
+            let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
             let result = broker
                 .prepare_candidate_reconcile(&candidate)?
-                .context("tool change has no native reconciliation")?
+                .context("effort change has no native reconciliation")?
                 .run()
                 .await?;
             assert!(
@@ -2483,12 +2601,12 @@ mod owned_tests {
                         broker.session.provider_session_id.as_deref(),
                         Some("configured-history-0")
                     );
-                    let preparation =
-                        broker.prepare_configuration(json!({"session_tools":true}))?;
-                    let mut candidate = broker.build_configuration_candidate(preparation, &[])?;
+                    let preparation = broker.prepare_configuration(json!({"effort":"low"}))?;
+                    let mut candidate =
+                        broker.build_configuration_candidate(preparation, &models)?;
                     let result = broker
                         .prepare_candidate_reconcile(&candidate)?
-                        .context("second tool change has no reconciliation")?
+                        .context("second effort change has no reconciliation")?
                         .run()
                         .await?;
                     broker.certify_candidate_reconcile(&mut candidate, result)?;

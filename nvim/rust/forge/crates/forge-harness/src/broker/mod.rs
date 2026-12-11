@@ -1976,12 +1976,50 @@ pub(crate) struct ExchangeRuntime {
     last_turn_input: Option<(crate::provider::InvocationScope, ProviderInput)>,
     checklist: ChecklistTracker,
     retraction_eligibility: RetractionEligibility,
+    /// The latest invocation that streamed items, and whether any of them was model output.
+    ///
+    /// The exchange-wide `retraction_eligibility` stays consumed after the exchange's first
+    /// output, so it cannot tell whether a replayed or continued turn has started. A settings
+    /// change read it and interrupted a replayed Claude turn the provider had accepted but not
+    /// yet started; the adapter rewound that prompt as unsent and the exchange failed.
+    invocation_output: Option<(crate::provider::InvocationScope, RetractionEligibility)>,
     active_wait: Option<ActiveWait>,
 }
 
 impl ExchangeRuntime {
     fn tools_blocked(&self) -> bool {
         self.tool_gate.as_ref().is_some_and(|gate| !gate.ready())
+    }
+
+    /// Classify one native item for exchange retraction and for its own invocation's start.
+    fn observe_native_item(
+        &mut self,
+        scope: &forge_provider_api::EventScope,
+        item_id: &forge_provider_api::ItemId,
+        event: &forge_provider_api::ItemEvent,
+    ) {
+        self.retraction_eligibility.observe_item(item_id, event);
+        let forge_provider_api::EventScope::Invocation { invocation } = scope else {
+            return;
+        };
+        if self
+            .invocation_output
+            .as_ref()
+            .is_none_or(|(current, _)| current != invocation)
+        {
+            self.invocation_output =
+                Some((invocation.clone(), RetractionEligibility::output_free()));
+        }
+        if let Some((_, output)) = &mut self.invocation_output {
+            output.observe_item(item_id, event);
+        }
+    }
+
+    /// Get whether `scope` has streamed no model output, which leaves its send unsettled.
+    fn invocation_output_free(&self, scope: &crate::provider::InvocationScope) -> bool {
+        self.invocation_output
+            .as_ref()
+            .is_none_or(|(current, output)| current != scope || output.is_output_free())
     }
 }
 
@@ -7341,6 +7379,7 @@ impl HarnessBroker {
                 .map(ChecklistTracker::from_snapshot)
                 .unwrap_or_default(),
             retraction_eligibility: RetractionEligibility::for_opening(&interaction.opening),
+            invocation_output: None,
             active_wait: None,
         });
         Ok(())
@@ -7481,6 +7520,7 @@ impl HarnessBroker {
                 .map(ChecklistTracker::from_snapshot)
                 .unwrap_or_default(),
             retraction_eligibility: RetractionEligibility::Consumed,
+            invocation_output: None,
             active_wait: None,
         });
         Ok(())
@@ -10310,7 +10350,7 @@ impl HarnessBroker {
                 ProviderEvent::Item { item_id, event, .. }
                     if checklist_tool.is_none() && stream_undo.is_none() =>
                 {
-                    runtime.retraction_eligibility.observe_item(item_id, event);
+                    runtime.observe_native_item(observation.scope(), item_id, event);
                 }
                 ProviderEvent::Provider { .. }
                 | ProviderEvent::Thread { .. }
@@ -10364,10 +10404,10 @@ impl HarnessBroker {
             if let HarnessEvent::Native { event, .. } = &observation {
                 interaction.record_model_activity(&attribution.call.turn, event, activity_at);
             }
-            if let HarnessEvent::Native { event, .. } = &observation
+            if let HarnessEvent::Native { scope, event, .. } = &observation
                 && let ProviderEvent::Item { item_id, event, .. } = event.as_ref()
             {
-                runtime.retraction_eligibility.observe_item(item_id, event);
+                runtime.observe_native_item(scope, item_id, event);
             }
             let status = self.live_interaction_status(Some(interaction))?;
             let patch = if let Some(tool) = &tool_lifecycle {
@@ -10456,10 +10496,10 @@ impl HarnessBroker {
             }
         };
         if stream_handled
-            && let HarnessEvent::Native { event, .. } = &observation
+            && let HarnessEvent::Native { scope, event, .. } = &observation
             && let ProviderEvent::Item { item_id, event, .. } = event.as_ref()
         {
-            runtime.retraction_eligibility.observe_item(item_id, event);
+            runtime.observe_native_item(scope, item_id, event);
         }
         match (
             &observation,
@@ -10551,10 +10591,10 @@ impl HarnessBroker {
                     return Err(error);
                 }
                 if stream_undo.is_some()
-                    && let HarnessEvent::Native { event, .. } = &observation
+                    && let HarnessEvent::Native { scope, event, .. } = &observation
                     && let ProviderEvent::Item { item_id, event, .. } = event.as_ref()
                 {
-                    runtime.retraction_eligibility.observe_item(item_id, event);
+                    runtime.observe_native_item(scope, item_id, event);
                 }
             }
         }

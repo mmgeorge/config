@@ -71,9 +71,9 @@ fn nested_assignment_restores_under_its_coordinating_fork() -> Result<()> {
 #[test]
 fn captured_agent_headers_do_not_read_session_events() -> Result<()> {
     use crate::{
-        agent::{BuiltinAgentId, effective_access},
+        agent::BuiltinAgentId,
         provider::{ProviderId, ServiceTier},
-        session::{ApprovalMode, DirectoryScope, WriteScope},
+        session::{ApprovalMode, WriteScope},
     };
 
     let directory = tempfile::tempdir()?;
@@ -189,14 +189,6 @@ fn captured_agent_headers_do_not_read_session_events() -> Result<()> {
     assert_eq!(selection.service_tier, ServiceTier::Fast);
     assert_eq!(selection.approval_mode, ApprovalMode::Deny);
     assert_eq!(selection.access.write_access, WriteScope::Workspace);
-    let current_root = crate::session::AccessPolicy {
-        write_access: WriteScope::Off,
-        read_access: DirectoryScope::Full,
-        ..root.access
-    };
-    let effective = effective_access(&current_root, &selection.access);
-    assert_eq!(effective.write_access, WriteScope::Off);
-    assert_eq!(effective.read_access, DirectoryScope::Full);
     reopened
         .connection
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;

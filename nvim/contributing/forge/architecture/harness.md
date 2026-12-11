@@ -229,6 +229,32 @@ pause prevents an earlier change from restarting work. If the settings commit
 but the provider does not accept the replacement, the command reports a
 restart failure without treating the settings as rejected.
 
+A settings change never changes a running child agent, and it stops children
+and checks only when applying it replaces a provider process.
+`ConfigurationCandidate::effect` maps each changed field to the provider
+capabilities it alters and reads how each applies from the binding's
+capability manifest, which every adapter declares (see
+[Providers](providers.md)). Shell, approval mode, toolsets, timeouts, and check
+policy are Harness-owned and alter no capability, so they commit as `Local`. A
+write-scope change alone is `WriteScope`: Harness drains its own tool callbacks
+and resumes the root. Any other change is `Settled` unless a changed capability
+declares `Restart`:
+
+- `Settled` configures the idle root binding. A running root turn is stopped
+  and replayed with the new settings while children and checks keep running.
+  If the root turn has children running, the command instead waits until the
+  root turn ends (`AwaitingRootIdle`), because stopping a root that waits for
+  its children would finalize it over an unsettled delegation tree.
+- `Restart` collects the root turn, its children, and running checks before it
+  configures the binding. Claude declares skill and MCP changes as `Restart`,
+  because the CLI restarts to load them.
+
+A command waits until the provider starts the turn it dispatched before it can
+stop that turn (`DispatchStage`). Only output of that invocation counts as a
+start: a replayed or continued turn inherits its exchange's earlier output, and
+treating that as a start once let a second thinking change interrupt a replay
+the provider had accepted but not begun.
+
 Permission toggles compose with the preceding pending selection. Approval-mode
 changes apply directly to bound callbacks and their pending mode-governed
 requests. Proposal reviews and their own decisions keep their workflow authority.

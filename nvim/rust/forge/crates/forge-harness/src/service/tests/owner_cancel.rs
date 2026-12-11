@@ -2580,15 +2580,14 @@ async fn agent_tools_off_while_a_child_runs_keeps_the_exchange_running() -> Resu
     fixture.finish().await
 }
 
-/// A reasoning change while the parent waits for its children stops and restarts the turn.
+/// A reasoning change while the parent waits for its children leaves the children running.
 ///
-/// The parent's own turn had already completed and parked for its children. The restart woke
-/// that parked result while the children still ran, finalization then refused to capture a
-/// checkpoint over the unsettled delegation tree, the exchange failed, and the change was lost.
-/// The change instead cancels and settles the children first, runs the parent again with the
-/// new setting, and commits the setting.
+/// The parent's own turn had already completed and parked for its children. Restarting it then
+/// would finalize the parent over an unsettled delegation tree, and an earlier fix cancelled the
+/// children to avoid that. A settings change never stops a running child, so the change waits
+/// until the parent's turn ends and commits the setting without cancelling the child.
 #[tokio::test]
-async fn reasoning_change_while_the_parent_waits_for_children_restarts_the_turn() -> Result<()> {
+async fn reasoning_change_while_the_parent_waits_for_children_keeps_them_running() -> Result<()> {
     let mut fixture = MockOwnerFixture::start("wait-configure").await?;
     fixture.wait_until_parent_releases_turn().await?;
     let command = super::super::native_settings::decode_command(&Request {
@@ -2596,17 +2595,28 @@ async fn reasoning_change_while_the_parent_waits_for_children_restarts_the_turn(
         method: "session.active.configure".into(),
         params: json!({"effort":"high"}),
     })?;
-    fixture
-        .controller
-        .exchange_owner
-        .execute_identified(command, fixture.sink.clone())
-        .await
-        .context("the reasoning change failed")?;
+    let configuring = {
+        let controller = fixture.controller.clone();
+        let sink = fixture.sink.clone();
+        tokio::spawn(async move {
+            controller
+                .exchange_owner
+                .execute_identified(command, sink)
+                .await
+        })
+    };
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
     ensure!(
-        fixture.controller.agent_coordinator.active_count() == 0,
-        "the reasoning change left the child running"
+        fixture.controller.agent_coordinator.active_count() == 1,
+        "the reasoning change stopped the running child"
     );
     fixture.reservation.take();
+    tokio::time::timeout(Duration::from_secs(30), configuring)
+        .await
+        .context("the reasoning change never applied after the child finished")??
+        .context("the reasoning change failed")?;
     super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
     let effort = fixture
         .controller
@@ -2622,16 +2632,15 @@ async fn reasoning_change_while_the_parent_waits_for_children_restarts_the_turn(
     );
     let exchanges = fixture.exchanges()?;
     ensure!(
-        exchanges[0].state() == crate::exchange::ExchangeState::Complete
-            && exchanges[0].turn.len() == 2,
-        "the parent did not run again with the new setting: {}",
+        exchanges[0].state() == crate::exchange::ExchangeState::Complete,
+        "the parent did not complete: {}",
         exchange_summary(&exchanges[0])
     );
     let children =
         SqliteStore::read_only(&fixture.controller.data_root)?.list_agent_task(&fixture.session)?;
     ensure!(
-        children.len() == 1 && children[0].parent_reported,
-        "the replacement turn did not accept the cancelled child's report"
+        children.len() == 1 && children[0].parent_reported && children[0].cancelled_by.is_none(),
+        "the child was cancelled or its report never reached the parent"
     );
     ensure!(
         exchanges[0].collection.is_none(),

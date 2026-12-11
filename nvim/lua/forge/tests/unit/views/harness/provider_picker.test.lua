@@ -129,7 +129,7 @@ T["provider_catalog"] = function()
       assert(params.scope == "workspace" and params.resource_id == "import:workspace-walkthrough",
         "skill toggle must preserve the selected resource identity and workspace scope")
       skill_enabled[params.name] = params.enabled
-      callback({ name = params.name, enabled = params.enabled, restart_required = false })
+      callback({ name = params.name, enabled = params.enabled })
     end,
     ["session.active.provider.mcp.list"] = function(_, callback)
       callback({
@@ -168,7 +168,7 @@ T["provider_catalog"] = function()
           "global MCP toggle must preserve the selected resource identity and scope")
         mcp_enabled = params.enabled
       end
-      callback({ name = params.name, enabled = params.enabled, restart_required = false })
+      callback({ name = params.name, enabled = params.enabled })
     end,
   })
 
@@ -433,7 +433,7 @@ T["provider_catalog"] = function()
   mock_client.respond({
     ["settings.mcp.set_enabled"] = function(_, callback)
       fail_refresh = true
-      callback({ name = "server", enabled = true, restart_required = true })
+      callback({ name = "server", enabled = true })
     end,
     ["session.active.provider.mcp.list"] = function(_, callback)
       if fail_refresh then
@@ -447,8 +447,8 @@ T["provider_catalog"] = function()
   mcp_picker = picker._state_for_test()
   mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
   mcp_picker.spec.action_list[1].callback({ option = mcp_page.option_list[1] })
-  assert(mutation and mutation.restart_required,
-    "successful mutation must reach the restart coordinator even if status refresh fails")
+  assert(mutation and mutation.enabled,
+    "successful mutation must reach its observer even if status refresh fails")
   picker.close(false)
 end
 

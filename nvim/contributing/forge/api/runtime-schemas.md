@@ -879,10 +879,12 @@ Source: [capability.rs](../../../rust/forge/crates/forge-provider-api/src/capabi
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityApplication {
+    /// Applies live, even during a turn.
     Immediate,
-    Idle,
-    /// Apply complete configuration after invocation settlement.
+    /// Needs an idle binding; keeps the same native process and session.
     Settled,
+    /// Replaces the binding's native process or session and ends its native background work.
+    Restart,
 }
 ```
 

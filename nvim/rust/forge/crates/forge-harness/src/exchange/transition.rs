@@ -75,8 +75,18 @@ impl StopIntent {
         }
     }
 
+    /// Get whether collection stops running checks.
+    ///
+    /// Checks run in their own processes, so only Stop and a change that restarts the provider,
+    /// which also collects children, stop them; a settled reconfiguration keeps them running.
     fn collects_checks(self) -> bool {
-        matches!(self, Self::Cancel(_) | Self::Reconfigure { .. })
+        matches!(
+            self,
+            Self::Cancel(_)
+                | Self::Reconfigure {
+                    children: ChildCollectionPolicy::Collect
+                }
+        )
     }
 
     /// Get retraction intent; internal reconfiguration never restores the user's draft.

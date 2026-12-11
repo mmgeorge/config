@@ -1688,6 +1688,7 @@ fn failed_live_commit_never_publishes_dependent_observations() -> Result<()> {
         last_turn_input: None,
         checklist: ChecklistTracker::default(),
         retraction_eligibility: RetractionEligibility::output_free(),
+        invocation_output: None,
         active_wait: None,
     };
     let item_id = ItemId::new("stream-message")?;
@@ -3324,6 +3325,7 @@ fn checklist_tool_output_stays_resident_until_settlement() -> Result<()> {
         last_turn_input: None,
         checklist,
         retraction_eligibility: RetractionEligibility::output_free(),
+        invocation_output: None,
         active_wait: None,
     };
     let item = ItemId::new("checklist-tool")?;

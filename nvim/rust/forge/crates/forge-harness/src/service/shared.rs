@@ -617,7 +617,7 @@ async fn settings(
         native_settings::apply(&controller, &request, message_sink).await?;
         return Ok(());
     }
-    message_sink.send_response(Response::success(request.id, json!({"id":operation_id,"state":"saved","revision":mutation.revision,"restart_required":false}))?).await?;
+    message_sink.send_response(Response::success(request.id, json!({"id":operation_id,"state":"saved","revision":mutation.revision}))?).await?;
     Ok(())
 }
 

@@ -479,6 +479,56 @@ async fn child_writers_and_readers_start_before_any_child_finishes() -> Result<(
     Ok(())
 }
 
+/// A root narrowing its write scope while a child runs does not change the child's dispatch.
+///
+/// Each dispatch once intersected the child's captured scope with the live root's, so the
+/// child's next request lost writes the root had revoked after the spawn.
+#[tokio::test]
+async fn child_dispatch_ignores_root_write_scope_changes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    crate::storage::layout::prepare(directory.path())?;
+    let (observed, configuration) = tokio::sync::oneshot::channel();
+    let observed = std::sync::Mutex::new(Some(observed));
+    let native = crate::provider::test_support::EventFixtureProvider::new(
+        forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().unwrap(),
+        )?,
+        move |request, _writer, start, _cancel| {
+            if let Some(observed) = observed.lock().unwrap().take() {
+                observed.send(request.configuration.clone()).unwrap();
+            }
+            async move {
+                start.observed(1).await?;
+                Ok(crate::provider::test_support::native_result(
+                    &request,
+                    forge_provider_api::turn::TurnOutcome::Completed {
+                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    },
+                ))
+            }
+        },
+    );
+    let services = RuntimeServices::open(directory.path())?;
+    let mut fixture =
+        RuntimeFixture::with_services(directory.path(), native, "child", None, &services)?;
+    fixture.runtime.request.access.write_access = crate::session::WriteScope::Workspace;
+    fixture.runtime.request.approval_mode = ApprovalMode::Allow;
+    // The fixture's root session is "session"; revoke its writes after the child's spawn.
+    services
+        .permission
+        .apply_write_scope("session", crate::session::WriteScope::Off);
+    let coordinator = fixture.coordinator.clone();
+    fixture.runtime.run().await?;
+    let configuration = configuration.await?;
+    assert_eq!(
+        configuration.access.write_access,
+        crate::session::WriteScope::Workspace
+    );
+    assert_eq!(configuration.approval, ApprovalMode::Allow);
+    completion(&coordinator)?.0.map_err(|error| error.context("child turn succeeds"))?;
+    Ok(())
+}
+
 /// A child's native terminal does not complete its task before provider collection finishes.
 ///
 /// The coordinator learns a task is finished only from `Completed`, and checkpoint settlement

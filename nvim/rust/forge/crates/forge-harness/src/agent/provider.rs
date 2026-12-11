@@ -418,11 +418,17 @@ impl AgentProviderFactory {
             effort: selection.reasoning_effort.clone(),
             context_window: selection.context_window.clone(),
             service_tier: selection.service_tier,
-            // Capability resolution runs after narrowing the captured write scope.
+            // The child runs on the access and approval mode captured at spawn: the live root's
+            // settings never reach an existing child. The active task's workflow roots are not a
+            // setting, so a Plan task keeps its children inside the plan's authoring directory.
             access: forge_providers::registry::resolve(&selection.provider)?
                 .capability
-                .resolve_access(super::effective_access(&root.access, &selection.access)),
-            approval_mode: narrow_permission(root.approval_mode, selection.approval_mode),
+                .resolve_access(crate::session::AccessPolicy {
+                    effective_write_roots: root.access.effective_write_roots.clone(),
+                    effective_read_roots: root.access.effective_read_roots.clone(),
+                    ..selection.access.clone()
+                }),
+            approval_mode: selection.approval_mode,
             provider_session_id: agent
                 .provider_thread_id
                 .clone()
@@ -477,14 +483,3 @@ fn resolve_spawn_write_scope(
     }
 }
 
-fn narrow_permission(
-    root: crate::session::ApprovalMode,
-    selected: crate::session::ApprovalMode,
-) -> crate::session::ApprovalMode {
-    use crate::session::ApprovalMode;
-    match (root, selected) {
-        (ApprovalMode::Deny, _) | (_, ApprovalMode::Deny) => ApprovalMode::Deny,
-        (ApprovalMode::Ask, _) | (_, ApprovalMode::Ask) => ApprovalMode::Ask,
-        _ => ApprovalMode::Allow,
-    }
-}

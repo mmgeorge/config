@@ -111,12 +111,13 @@ pub enum CapabilityId {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityApplication {
-    /// No additional deferred application phase is advertised; operation preconditions still apply.
+    /// The change applies live, even during a turn.
     Immediate,
-    /// Host scheduling waits for no active execution and still honors operation-specific collection barriers.
-    Idle,
-    /// Apply complete configuration after invocation settlement.
+    /// The change needs an idle binding and keeps the binding's native process and session.
     Settled,
+    /// The change replaces the binding's native process or session and ends its native
+    /// background work.
+    Restart,
 }
 
 /// Report one provider capability's support and when a change to it takes effect.
@@ -201,15 +202,15 @@ impl CapabilityManifest {
             (
                 CapabilityId::ModelSelection,
                 flags.model_selection,
-                Immediate,
+                Settled,
             ),
             (
                 CapabilityId::EffortSelection,
                 flags.effort_selection,
-                Immediate,
+                Settled,
             ),
-            (CapabilityId::FastMode, flags.fast_mode, Immediate),
-            (CapabilityId::UltrafastMode, flags.ultrafast_mode, Immediate),
+            (CapabilityId::FastMode, flags.fast_mode, Settled),
+            (CapabilityId::UltrafastMode, flags.ultrafast_mode, Settled),
             (CapabilityId::SkillCatalog, flags.catalog.skill, Immediate),
             (CapabilityId::McpCatalog, flags.catalog.mcp, Immediate),
             (
@@ -277,6 +278,9 @@ impl CapabilityManifest {
                 && !matches!(entry.support, Support::Unsupported)
             {
                 entry.support = limitation.support.clone();
+                if let Some(application) = limitation.application {
+                    entry.application = application;
+                }
             }
         }
         Self {
@@ -295,6 +299,18 @@ impl CapabilityManifest {
             .iter()
             .find(|capability| capability.id == id)
             .map(|capability| &capability.support)
+    }
+
+    /// Get how a change to one capability takes effect on this binding.
+    ///
+    /// Returns `None` when the capability is absent or unsupported, because an unsupported
+    /// change is rejected before any application phase.
+    pub fn application(&self, id: CapabilityId) -> Option<CapabilityApplication> {
+        self.capability
+            .iter()
+            .find(|capability| capability.id == id)
+            .filter(|capability| !matches!(capability.support, Support::Unsupported))
+            .map(|capability| capability.application)
     }
 
     /// Report whether one capability is available, fully or with typed restrictions.
@@ -394,4 +410,95 @@ pub struct FeatureLimitation {
     pub id: CapabilityId,
     /// Typed supported subset; this cannot upgrade an unsupported baseline feature.
     pub support: Support,
+    /// Replaces the baseline application when this adapter applies the change differently.
+    #[serde(default)]
+    pub application: Option<CapabilityApplication>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ProviderCapability, ProviderIntegration};
+
+    fn manifest(
+        capability: ProviderCapability,
+    ) -> CapabilityManifest {
+        CapabilityManifest::from_descriptor(ProviderDescriptor {
+            kind: ProviderId::new("test").expect("valid id"),
+            label: "Test".into(),
+            capability,
+        })
+    }
+
+    fn selectable() -> ProviderCapability {
+        ProviderCapability {
+            model_selection: true,
+            effort_selection: true,
+            fast_mode: true,
+            ultrafast_mode: true,
+            catalog: crate::catalog::CatalogCapability {
+                skill: true,
+                mcp: true,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn baseline_selection_and_resource_changes_settle() {
+        let manifest = manifest(selectable());
+        for id in [
+            CapabilityId::ModelSelection,
+            CapabilityId::EffortSelection,
+            CapabilityId::FastMode,
+            CapabilityId::UltrafastMode,
+            CapabilityId::SkillMutation,
+            CapabilityId::McpMutation,
+            CapabilityId::FilesystemAccess,
+        ] {
+            assert_eq!(
+                manifest.application(id),
+                Some(CapabilityApplication::Settled),
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limitation_overrides_application_and_keeps_support() {
+        let mut capability = selectable();
+        capability.integration = ProviderIntegration {
+            limitations: vec![FeatureLimitation {
+                id: CapabilityId::SkillMutation,
+                support: Support::Supported,
+                application: Some(CapabilityApplication::Restart),
+            }],
+            ..Default::default()
+        };
+        let manifest = manifest(capability);
+        assert_eq!(
+            manifest.application(CapabilityId::SkillMutation),
+            Some(CapabilityApplication::Restart)
+        );
+        assert_eq!(
+            manifest.application(CapabilityId::McpMutation),
+            Some(CapabilityApplication::Settled)
+        );
+    }
+
+    #[test]
+    fn application_is_absent_for_unsupported_capabilities() {
+        let mut capability = selectable();
+        capability.integration = ProviderIntegration {
+            limitations: vec![FeatureLimitation {
+                id: CapabilityId::SkillMutation,
+                support: Support::Unsupported,
+                application: Some(CapabilityApplication::Restart),
+            }],
+            ..Default::default()
+        };
+        let manifest = manifest(capability);
+        assert_eq!(manifest.application(CapabilityId::SkillMutation), None);
+        assert_eq!(manifest.application(CapabilityId::NativeFork), None);
+    }
 }

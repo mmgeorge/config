@@ -3670,6 +3670,89 @@ async fn a_resource_change_before_the_first_turn_keeps_the_binding() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+fn remote_mcp_launch() -> forge_provider_api::McpLaunch {
+    forge_provider_api::McpLaunch {
+        name: "remote".into(),
+        transport: forge_provider_api::McpTransport::Http {
+            url: "https://mcp.example.invalid".into(),
+            headers: Default::default(),
+        },
+        timeout: None,
+        working_directory: None,
+        tools: None,
+    }
+}
+
+/// The registry declares the application the adapter performs: a skill or MCP change replaces
+/// the CLI process, so the manifest says `Restart`.
+#[tokio::test]
+async fn declared_restart_matches_a_resource_change_replacing_the_cli() {
+    use forge_provider_api::capability::{CapabilityApplication, CapabilityId};
+    let directory = tempfile::tempdir().unwrap();
+    let peers = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
+    let provider = ClaudeProvider::with_launcher(
+        Arc::new(TranscriptlessLauncher {
+            peers: peers.clone(),
+        }),
+        directory.path().join("runtime"),
+    );
+    let opened = provider
+        .thread_open(operation_context(), session_request(directory.path()))
+        .await
+        .unwrap();
+    for id in [CapabilityId::SkillMutation, CapabilityId::McpMutation] {
+        assert_eq!(
+            opened.capabilities.application(id),
+            Some(CapabilityApplication::Restart),
+            "{id:?}"
+        );
+    }
+    let launches_before = peers.record.lock().unwrap().launches.len();
+    let mut configuration = session_request(directory.path()).configuration;
+    configuration.resources.mcp.push(remote_mcp_launch());
+
+    provider
+        .thread_configure(operation_context(), &opened.binding.id, configuration)
+        .await
+        .unwrap();
+
+    assert!(peers.record.lock().unwrap().launches.len() > launches_before);
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// A model-only configure is declared `Settled` and keeps the CLI process.
+#[tokio::test]
+async fn declared_settled_matches_a_model_change_keeping_the_cli() {
+    use forge_provider_api::capability::{CapabilityApplication, CapabilityId};
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
+    let (provider, opened) = open(launcher.clone(), directory.path()).await;
+    for id in [
+        CapabilityId::ModelSelection,
+        CapabilityId::EffortSelection,
+    ] {
+        assert_eq!(
+            opened.capabilities.application(id),
+            Some(CapabilityApplication::Settled),
+            "{id:?}"
+        );
+    }
+    let launches_before = launcher.record.lock().unwrap().launches.len();
+    let mut configuration = session_request(directory.path()).configuration;
+    configuration.model.model = Some("default".into());
+
+    provider
+        .thread_configure(operation_context(), &opened.binding.id, configuration)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        launcher.record.lock().unwrap().launches.len(),
+        launches_before
+    );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A conversation whose turn ran is on disk, so a failed resume of it is a real failure: starting
 /// it again under the same id would replace the history Harness still shows.
 #[tokio::test]

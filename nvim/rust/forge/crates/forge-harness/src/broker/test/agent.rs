@@ -2592,6 +2592,94 @@ async fn write_off_child_dispatch_denies_writes_under_a_shared_reservation() -> 
     Ok(())
 }
 
+/// A running child keeps the access and approval mode it was spawned with when the root's
+/// settings change; a child spawned afterwards captures the root's current settings.
+#[tokio::test]
+async fn child_requests_keep_spawn_access_and_approval_after_root_changes() -> Result<()> {
+    use crate::session::{ApprovalMode, DirectoryScope, WriteScope};
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.agent_coordinator.set_enabled(true);
+    let mut parent = open_model_parent(&mut broker, "Delegating parent", 100)?;
+    let admitted = admit_model_task(
+        &mut broker,
+        &mut parent,
+        crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+            fork: false,
+            profile: Some("worker".into()),
+            access: None,
+            text: "Work".into(),
+        }),
+    )?;
+    let spawn_root = broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?;
+    assert_ne!(spawn_root.access.write_access, WriteScope::Off);
+    assert_ne!(spawn_root.approval_mode, ApprovalMode::Deny);
+    let spawn_access = admitted
+        .agent
+        .selection
+        .as_ref()
+        .context("admitted child has a selection")?
+        .access
+        .clone();
+
+    // Narrow the root after the child was spawned.
+    let mut narrowed_root = spawn_root.clone();
+    narrowed_root.access.write_access = WriteScope::Off;
+    narrowed_root.access.read_access = DirectoryScope::Workspace;
+    narrowed_root.access.readable_directory.clear();
+    narrowed_root.approval_mode = ApprovalMode::Deny;
+    broker
+        .permission_coordinator
+        .apply_write_scope(&broker.session.id, WriteScope::Off);
+
+    let task = |id: &str| forge_provider_api::forge::AgentTask {
+        builtin_prompt: None,
+        task_id: id.into(),
+        from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
+        text: "Work".into(),
+        messages: Vec::new(),
+    };
+    let request = broker.agent_provider_factory.request(
+        &narrowed_root,
+        &admitted_request_fixture(&broker, admitted.agent.clone())?,
+        task("running"),
+    )?;
+    assert_eq!(request.access.write_access, spawn_access.write_access);
+    assert_eq!(request.access.read_access, spawn_access.read_access);
+    assert_eq!(
+        request.access.readable_directory,
+        spawn_access.readable_directory
+    );
+    assert_eq!(
+        request.approval_mode,
+        admitted
+            .agent
+            .selection
+            .as_ref()
+            .context("admitted child has a selection")?
+            .approval_mode
+    );
+
+    // A child spawned now takes the narrowed root's settings.
+    let later = broker
+        .agent_provider_factory
+        .resolve(
+            &narrowed_root,
+            crate::provider::ProviderId::new(broker.session.provider.as_str())?,
+            &crate::agent::SpawnAgentRequest {
+                fork: false,
+                profile: Some("code-explorer".into()),
+                access: None,
+                text: "Later".into(),
+            },
+        )
+        .await?;
+    assert_eq!(later.approval_mode, ApprovalMode::Deny);
+    assert_eq!(later.access.write_access, WriteScope::Off);
+    Ok(())
+}
+
 /// Cancelling admitted work that holds no execution slot terminalizes it durably, so the parent
 /// settles, and the next prompt tells the model once that the child was cancelled and will not
 /// report, without any result to report.

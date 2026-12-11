@@ -214,25 +214,14 @@ impl PermissionCoordinator {
             .clone()
     }
 
-    /// Limit subsequent requests from retained invocations and independently owned children.
+    /// Limit subsequent requests from the root's retained invocations.
+    ///
+    /// A child's policy is keyed by its own session, so a root's scope never reaches it.
     pub(crate) fn apply_write_scope(&self, session: &str, scope: crate::session::WriteScope) {
         *self
             .root_write_scope(session)
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = scope;
-    }
-
-    /// Bound the selected child policy by the root scope at the next dispatch.
-    pub(crate) fn limit_write_scope(
-        &self,
-        session: &str,
-        selected: crate::session::WriteScope,
-    ) -> crate::session::WriteScope {
-        let root = *self
-            .root_write_scope(session)
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        selected.intersection(root)
     }
 
     /// Record the approval mode an owner's newly bound callbacks apply.

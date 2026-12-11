@@ -380,18 +380,24 @@ impl TurnTransaction {
                     // before the turn it then runs anyway. Only the native start the provider
                     // reports for this invocation, output of the turn, or the end of native
                     // work settles the send. Claude Code reports reasoning before the turn's
-                    // start, so output counts.
+                    // start, so output counts, but only this invocation's own output: a replayed
+                    // or continued turn inherits the exchange's earlier output.
                     Ok(Some(_))
                         if matches!(self, Self::Running { .. })
-                            && self.output_free()
-                            && !self.invocation_scope().ok().flatten().is_some_and(|scope| {
-                                transaction
-                                    .state
-                                    .interaction
-                                    .turn
-                                    .iter()
-                                    .any(|turn| turn.provider().scope == scope)
-                            }) =>
+                            && self
+                                .invocation_scope()
+                                .ok()
+                                .flatten()
+                                .is_none_or(|scope| {
+                                    transaction.state.runtime.as_ref().is_some_and(|runtime| {
+                                        runtime.invocation_output_free(&scope)
+                                    }) && !transaction
+                                        .state
+                                        .interaction
+                                        .turn
+                                        .iter()
+                                        .any(|turn| turn.provider().scope == scope)
+                                }) =>
                     {
                         DispatchStage::InFlight
                     }
