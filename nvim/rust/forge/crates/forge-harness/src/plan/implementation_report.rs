@@ -162,7 +162,12 @@ impl ImplementationReport {
             if forge_diff::syntax::ConfigurationFormat::for_path(&path).is_some() {
                 if expected.is_empty() {
                     file.contract
-                        .push("Configuration changed outside the original plan".into());
+                        .push(
+                            "Configuration changed during implementation but is not in the plan; \
+                             the change may come from this implementation, the user, another \
+                             session, or a saved approval"
+                                .into(),
+                        );
                     report.file.push(file);
                     continue;
                 }

@@ -171,6 +171,33 @@ impl CompletionFiles {
         }
         Ok(Self(files))
     }
+
+    /// Explain a refused completion by naming the files that changed since it was requested.
+    ///
+    /// The workspace is shared, so the change may come from the user, another session, or a
+    /// saved approval rather than the implementation.
+    fn changed_since(&self, current: &Self) -> String {
+        let changed = self
+            .0
+            .keys()
+            .chain(current.0.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|path| self.0.get(*path) != current.0.get(*path))
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let named = if changed.is_empty() {
+            String::new()
+        } else {
+            format!(" Changed: {}.", changed.join(", "))
+        };
+        format!(
+            "Workspace files changed while completion was being checked.{named} Another session, \
+             an editor, or a saved approval may have written them. Review the current source and \
+             request completion again."
+        )
+    }
 }
 
 /// Revalidate a pending completion under shared source access.
@@ -192,10 +219,9 @@ impl PlanCompletionWorkspace {
                     &self.workspace,
                     crate::checks::CheckPurpose::Verify,
                 )?;
-                if self.expected != CompletionFiles::read(self.initial.as_deref(), &self.workspace, &self.data_root)? {
-                    return Err(CompletionRefused(
-                        "Workspace changed after completion was requested. Compare the current source before requesting completion again.".into(),
-                    ).into());
+                let current = CompletionFiles::read(self.initial.as_deref(), &self.workspace, &self.data_root)?;
+                if self.expected != current {
+                    return Err(CompletionRefused(self.expected.changed_since(&current)).into());
                 }
                 Ok(reservation)
             })
@@ -1080,13 +1106,10 @@ impl HarnessBroker {
             workspace,
             crate::checks::CheckPurpose::Verify,
         )?;
-        if proposal.files
-            != CompletionFiles::read(proposal.baseline.as_deref(), workspace, &self.data_root)?
-        {
-            return Err(CompletionRefused(
-                "Workspace changed after completion was requested.".into(),
-            )
-            .into());
+        let current =
+            CompletionFiles::read(proposal.baseline.as_deref(), workspace, &self.data_root)?;
+        if proposal.files != current {
+            return Err(CompletionRefused(proposal.files.changed_since(&current)).into());
         }
         let (current, plan) =
             self.execution_control_authority(&proposal.execution_id, &proposal.permit)?;
@@ -1120,7 +1143,9 @@ impl HarnessBroker {
             );
             if actual != *expected {
                 return Err(CompletionRefused(format!(
-                    "Workspace changed after completion was requested: {path}."
+                    "{path} changed while completion was being checked. Another session, an \
+                     editor, or a saved approval may have written it. Review the current source \
+                     and request completion again."
                 ))
                 .into());
             }
@@ -1291,7 +1316,7 @@ impl HarnessBroker {
                     |text| crate::plan::digest(text.as_bytes()),
                 );
                 if actual != *expected {
-                    return Err(CompletionRefused(format!("Workspace changed after completion was requested: {path}. Compare the current source before requesting completion again.")).into());
+                    return Err(CompletionRefused(format!("{path} changed while completion was being checked. Another session, an editor, or a saved approval may have written it. Review the current source and request completion again.")).into());
                 }
             }
         }

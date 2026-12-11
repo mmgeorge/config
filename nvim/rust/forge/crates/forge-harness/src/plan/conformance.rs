@@ -22,7 +22,14 @@ pub(crate) fn compare(path: &str, expected: &str, source: &str) -> Result<Vec<St
         return Ok(if equal {
             Vec::new()
         } else {
-            vec!["configuration differs from the accepted values".into()]
+            vec![
+                "configuration differs from the accepted plan revision (the diff shows the \
+                 accepted values against the workspace). The change may come from this \
+                 implementation, the user, another session, or a saved approval. Restore the \
+                 accepted values, or capture the current file in an amendment if the change \
+                 should stay"
+                    .into(),
+            ]
         });
     }
     let overview =
