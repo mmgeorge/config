@@ -28,6 +28,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field transcript table
 ---@field details ForgeSavedTranscriptDetails
 ---@field destination? ForgeHarnessOpenDestination
+---@field on_acquired? fun() Runs when a retry takes live control.
 ---@field input? ForgeInputView
 ---@field commands? ForgeViewCommandSet
 ---@field group? integer

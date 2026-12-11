@@ -507,8 +507,10 @@ saved transcript. If it has released the session, the live transcript and
 composer open in the same tab. Use `:ForgeHarnessNew` to open a fresh session.
 Press `?` in the saved transcript for section navigation, recorded usage, and
 fork controls when the provider supports them.
-In the session list, Enter on an active session offers **Fork session** or
-**Retry session**. In Normal mode, `f` forks the highlighted session directly.
+In the session list, Enter and Shift-Enter try to open the session live even
+when its row shows active. If another editor still owns it, Forge opens the
+saved transcript in the requested tab, where `c-r` tries to take control again.
+In Normal mode, `f` forks the highlighted session directly.
 
 **Transcript guides** under `/config` → **System** → **Display** is on by default.
 Guides run beside continuation lines, wrapped tables, and visible section content. The last gutter
@@ -1059,11 +1061,12 @@ picker preserves that transcript's scroll position and expanded sections. A sess
 one whose editor was killed mid-turn, previews its unfinished exchange as **Interrupted**
 at its last recorded active time, as resuming it will show. A session open in another
 editor previews its stored state, with a timer that does not advance.
-In `/sessions`, `Enter` shows the chosen session in the current tab. The picker stays
-open until that session has rendered, then the session replaces it in one step.
-`Shift-Enter` opens the chosen session in a new tab and keeps the source tab open.
-If the chosen session already has a tab, `Shift-Enter` focuses it. Startup recovery
-and the provider switch's **Resume session…** share the session navigation shortcuts.
+In `/sessions`, both `Enter` and `Shift-Enter` focus the chosen session's tab if
+it is already open. If that tab shows a saved transcript, Forge tries live
+control again in the same tab. For a session without an open tab, `Enter`
+replaces the current tab after the destination renders. `Shift-Enter` opens
+the session in a new tab. Startup recovery and the provider switch's
+**Resume session…** share the session navigation shortcuts.
 On first launch, recovery opens the session in the new tab already waiting for it.
 Selecting a session opens it in Normal mode. Cancelling the picker restores the
 mode you were in when it opened. Opening a detached session shows its saved
@@ -1655,9 +1658,12 @@ choose **New chat** or **Resume session…** after selecting the provider. Finis
 cancel running or queued work and submit or clear any unsent draft in the current
 tab before switching. Other tabs
 can keep working. The current tab shows the destination once its provider opens, and
-Forge saves that provider as the default for later editor starts. If opening fails, Forge
-reports the reason and keeps your current chat and saved default. Forge also reports
-a failure to save the default if the chat opens successfully.
+Forge saves that provider as the default for later editor starts. If another
+editor still owns a session you choose to resume, Forge opens its saved
+transcript and saves the new default if Retry later gets live control. For
+other opening failures, Forge reports the reason and keeps your current chat
+and saved default. Forge also reports a failure to save the default if the chat
+opens successfully.
 
 Background's Provider cycles with Left/Right among providers that
 support Background sessions and leaves the chat unchanged. **Main model → Context window**

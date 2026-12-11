@@ -35,12 +35,13 @@ function M.open_tab(view, from_tab)
   attach_tab(view, vim.api.nvim_get_current_tabpage() == from_tab)
 end
 
+---Find the displayed saved transcript for a session.
 ---@param session_id string
 ---@return ForgeSavedTranscriptView?
-local function saved_view(session_id)
+function M.find(session_id)
   for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
     local view = saved_transcript.in_tab(tab)
-    if view and view.session.id == session_id then return view end
+    if view and view.session.id == session_id and saved_transcript.is_displayed(view) then return view end
   end
 end
 
@@ -175,7 +176,7 @@ function M.open_message(address, source_window)
       jump.link(window, origin)
       focus_row(window, row)
     end
-    local view = saved_view(address.session_id)
+    local view = M.find(address.session_id)
     if not view then
       saved_transcript.prepare(result, current, show)
     elseif view.transcript.sequence.node[block_id] then
@@ -213,7 +214,7 @@ function M.open_message(address, source_window)
     end)
     return
   end
-  local existing = saved_view(address.session_id)
+  local existing = M.find(address.session_id)
   session_open.open({
     destination = source,
     expected_id = address.session_id,
@@ -234,7 +235,7 @@ function M.open_message(address, source_window)
           if opened then jump.link(opened.window, origin) end
           show_live(state, block_id)
         end
-        local view = saved_view(address.session_id)
+        local view = M.find(address.session_id)
         if view then
           vim.api.nvim_set_current_win(assert(view.destination).window)
           activate_live(view, result, on_open)
@@ -248,15 +249,21 @@ function M.open_message(address, source_window)
 end
 
 ---@param view ForgeSavedTranscriptView
-function M.retry(view)
+---@param on_open? fun(state: ForgeHarnessPresentationState)
+---@param on_failed? fun(failure: string)
+function M.retry(view, on_open, on_failed)
   if not saved_transcript.is_displayed(view) then return end
   local function failed(failure)
-    notifications.error(failure, "Saved transcript")
+    if on_failed then on_failed(failure)
+    else notifications.error(failure, "Saved transcript") end
   end
   session_open.open({
     destination = assert(view.destination),
     expected_id = view.session.id,
-    live = function(result) activate_live(view, result) end,
+    live = function(result)
+      if view.on_acquired then view.on_acquired() end
+      activate_live(view, result, on_open)
+    end,
     saved = function(result, current, settle)
       saved_transcript.replace(view, result, current, function(failure)
         settle()

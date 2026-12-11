@@ -75,7 +75,7 @@ T["session_picker_orders_each_group_by_last_activity"] = function()
     { "active", "pinned", "recent", "new", "same", "fallback" })
 end
 
-T["active_session_offers_fork_or_retry_and_f_targets_the_highlighted_row"] = function()
+T["active_session_resumes_directly_and_f_targets_the_highlighted_row"] = function()
   local workspace = vim.fn.getcwd()
   local fixture = open_session_picker({ id = "current", provider = "mock", workspace = workspace }, {
     { id = "current", provider = "mock", workspace = workspace, active = true },
@@ -83,8 +83,17 @@ T["active_session_offers_fork_or_retry_and_f_targets_the_highlighted_row"] = fun
   })
   local list = fixture.spec()
   local saved = fixture.option("saved")
-  list.on_confirm({ option = fixture.option("current") })
-  eq(vim.tbl_map(function(choice) return choice.value end, fixture.spec().page_list[1].option_list), { "fork", "retry" })
+  local resumed = {}
+  stub(require("forge.views.harness.session_navigation"), "resume", function(id, activation)
+    resumed[#resumed + 1] = { id, activation.open_mode }
+  end)
+  local active = fixture.option("current")
+  list.on_confirm({ option = active })
+  local new_tab = assert(vim.iter(list.page_list[1].action_list):find(function(action)
+    return action.command == "select_tab"
+  end))
+  new_tab.callback({ option = active })
+  eq(resumed, { { "current", "current" }, { "current", "tab" } })
   local request
   stub(require("forge.client"), "request", function(spec) request = spec end)
   local shortcut = assert(vim.iter(list.page_list[1].action_list):find(function(action) return action.key == "f" end))

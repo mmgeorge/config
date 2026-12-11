@@ -783,12 +783,22 @@ function M.fail_pending(pending, message, title)
   notifications.error(message, title)
 end
 
+---@class ForgeHarnessSessionResume : ForgeHarnessSessionActivation
+---@field on_acquired? fun() Runs when live control is available, including a retry from saved history.
+---@field on_failed? fun(failure: string) Report an opening failure to the initiating view.
+---@field on_abandoned? fun() Release the initiating view when the opening is superseded.
+
+---Check whether the editor already displays this session.
 ---@param session_id string
----@param options? ForgeHarnessSessionActivation
+---@return boolean
+function M.is_open(session_id)
+  local state = state_by_session_id[session_id] or session.harness_by_id[session_id]
+  return valid_view(state) and true or saved_navigation.find(session_id) ~= nil
+end
+
+---@param session_id string
+---@param options? ForgeHarnessSessionResume
 function M.resume(session_id, options)
-  local source_state = session.harness
-  local source_window = vim.api.nvim_get_current_win()
-  local source_tab = vim.api.nvim_get_current_tabpage()
   local existing = state_by_session_id[session_id] or session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
@@ -799,18 +809,35 @@ function M.resume(session_id, options)
     settled = function() if not fired then fired = true notify_settled() end end
     options = vim.tbl_extend("force", {}, options, { on_settled = settled })
   end
-  if existing and not reopen and (existing == source_state or not options or options.open_mode ~= "current") then
+  if existing and valid_view(existing) then
     if settled then settled() end
-    if focus_state(existing, options and options.insert) then
+    focus_state(existing, options and options.insert)
+    if not reopen then
+      if options and options.on_acquired then options.on_acquired() end
       if options and options.on_open then options.on_open(existing) end
       return
     end
+    options = vim.tbl_extend("force", {}, options or {}, { open_mode = "current" })
+  else
+    local saved_view = saved_navigation.find(session_id)
+    if saved_view then
+      if settled then settled() end
+      vim.api.nvim_set_current_win(assert(saved_view.destination).window)
+      saved_view.on_acquired = options and options.on_acquired
+      saved_navigation.retry(saved_view, options and options.on_open, options and options.on_failed)
+      return
+    end
   end
+  local source_state = session.harness
+  local source_window = vim.api.nvim_get_current_win()
+  local source_tab = vim.api.nvim_get_current_tabpage()
   local function failed(failure)
     if settled then settled() end
-    notifications.error(failure, "Harness session")
+    if options and options.on_failed then options.on_failed(failure)
+    else notifications.error(failure, "Harness session") end
   end
   local function live(result)
+    if options and options.on_acquired then options.on_acquired() end
     -- The activation targets the tab where the user chose the session, and takes focus only
     -- when that tab is still the selected one.
     local activation = vim.tbl_extend("force", {}, options or {}, { source_state = source_state })
@@ -840,10 +867,12 @@ function M.resume(session_id, options)
     end,
     live = live,
     failed = failed,
+    abandoned = options and options.on_abandoned,
     saved = not (options and options.on_open) and function(result, current, settle)
       saved_transcript.prepare(result, current, function(view, failure)
         settle()
         if not view then failed(assert(failure)) return end
+        view.on_acquired = options and options.on_acquired
         if settled then settled() end
         if options and options.open_mode == "current" and source_state.timeline_tab == source_tab then
           local installed, install_failure = M.install_saved(source_state, view)

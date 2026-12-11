@@ -122,11 +122,12 @@ end
 local function resume_session(instance, entry, selection)
   local open_mode = selection.open_mode
   local current_session = session.harness.session or {}
-  if not session_navigation.same_workspace(entry.workspace, instance.workspace) then
+  local already_open = session_navigation.is_open(entry.id)
+  if not already_open and not session_navigation.same_workspace(entry.workspace, instance.workspace) then
     notifications.warn("Cross-worktree sessions are history-only. Open Harness from that worktree to resume.", "ForgeSessions")
     return
   end
-  if entry.provider ~= current_session.provider then
+  if not already_open and entry.provider ~= current_session.provider then
     -- Keep the picker open until the destination session has loaded.
     local started = require("forge.views.harness").switch_provider(entry.provider, {
       kind = "resume", session_id = entry.id, persist_default = false, open_mode = open_mode,
@@ -240,23 +241,7 @@ end
 ---@param open_mode "current"|"tab"
 local function select_session(instance, entry, open_mode)
   if not entry or stopping[entry.id] then return end
-  if not entry.active then
-    return dispatch_selection(instance, entry, "resume", open_mode)
-  end
-  picker.close(false)
-  local choices = {}
-  if fork_supported(entry) then choices[1] = { value = "fork", label = "Fork session" } end
-  choices[#choices + 1] = { value = "retry", label = "Retry session" }
-  picker.open({ owner = "active-session", host = instance.host,
-    page_list = { { id = "active", title = "Session in Use", subtitle = entry.name, option_list = choices } },
-    on_confirm = function(result)
-      dispatch_selection(instance, entry, result.option.value == "fork" and "fork" or "resume", open_mode)
-      return false
-    end,
-    on_close = function()
-      if active == instance then vim.schedule(function() if active == instance then load_session_list(instance) end end) end
-    end,
-  })
+  dispatch_selection(instance, entry, "resume", open_mode)
 end
 
 ---@param instance table

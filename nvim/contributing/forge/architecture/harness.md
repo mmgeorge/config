@@ -88,9 +88,14 @@ on that flag when switching between unarchived and archived sessions.
 `/sessions` and provider switching share the session picker. Its selection
 handler receives the selected row, action, and tab destination. The picker
 restores Normal mode when it closes for an accepted session selection. The
-provider switch filters rows by destination provider and worktree. When opening
-Harness encounters a lease held by another editor, the requested tab receives the saved
-transcript. `c-r` explicitly retries the same session. A successful resume owns
+provider switch filters rows by destination provider and worktree. Selection
+uses the live resume flow regardless of the row's last observed activity.
+Both selection keys focus an existing tab for the session. If that tab shows
+saved history or an unavailable owner, the resume runs in that tab. When
+the host reports a lease held by another editor, the destination tab receives the
+saved transcript. `c-r` explicitly retries the same session. An explicit
+provider switch saves its default when live control is available, including
+after a retry. A successful resume owns
 the controller at the host. If its tab closed while waiting, the session list
 still exposes the local owner and its unload action.
 

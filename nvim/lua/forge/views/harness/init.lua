@@ -303,59 +303,61 @@ function M.switch_provider(provider, destination)
   local function settle()
     state.switching_provider, state.switch_notice = false, nil
     if destination.on_settled then destination.on_settled() end
+    if open_mode == "tab" then controller.with_state(state, controller.render) end
+  end
+
+  local function failed(failure)
+    local message = ("Switching to %s failed: %s"):format(provider_label, failure)
+    diagnostic.set(state, "switch_failure", message,
+      { category = "provider", severity = "error", recovery = "switch", clear_when = "next provider switch" })
+    notifications.error(message, "Harness provider")
+    controller.with_state(state, controller.render)
+  end
+
+  local function save_default()
+    provider_preference.save(provider, function(saved, save_error)
+      if saved then
+        config.options.harness.provider = provider
+      else
+        notifications.error(save_error or "Failed to save provider preference", "Harness provider")
+      end
+    end)
+  end
+  local on_acquired = destination.persist_default ~= false and save_default or nil
+  if destination.kind == "resume" then
+    session_navigation.resume(destination.session_id, {
+      open_mode = open_mode, on_settled = settle, on_acquired = on_acquired, on_failed = failed,
+      on_abandoned = settle,
+    })
+    return true
   end
 
   local function complete(result, request_error)
     if request_error or not (result and result.session and result.session.id) then
       settle()
-      local message = ("Switching to %s failed: %s"):format(
-        provider_label, request_error or "Harness returned no destination session")
-      diagnostic.set(state, "switch_failure", message,
-        { category = "provider", severity = "error", recovery = "switch", clear_when = "next provider switch" })
-      notifications.error(message, "Harness provider")
-      controller.with_state(state, controller.render)
+      failed(request_error or "Harness returned no destination session")
       return
     end
-    if destination.persist_default ~= false then
-      provider_preference.save(provider, function(saved, save_error)
-        if saved then
-          config.options.harness.provider = provider
-        else
-          notifications.error(save_error or "Failed to save provider preference", "Harness provider")
-        end
-      end)
-    end
+    if on_acquired then on_acquired() end
     if not state.session or state.session.id ~= source_id or state.transcript_buf ~= transcript_buffer
       or not valid_window(state.composer_win) then
       settle()
       return
     end
     local focus = session.selected_harness() == state and state.timeline_tab == vim.api.nvim_get_current_tabpage()
-    local insert
-    if destination.kind == "new" then
-      insert = destination.insert
-      if insert == nil then
-        insert = focus and vim.api.nvim_get_current_win() == state.composer_win
-          and vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
-      end
+    local insert = destination.insert
+    if insert == nil then
+      insert = focus and vim.api.nvim_get_current_win() == state.composer_win
+        and vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
     end
-    if open_mode == "tab" then
-      settle()
-      controller.with_state(state, controller.render)
-    end
+    if open_mode == "tab" then settle() end
     session_navigation.activate(result, {
       source_state = state, open_mode = open_mode, focus = focus, insert = insert,
       on_settled = open_mode == "current" and settle or nil,
     })
   end
 
-  if destination.kind == "new" then
-    client.session_create({ source_session_id = source_id, provider = provider, name = "", wait_for_provider = true }, complete)
-  else
-    local session_id = destination.session_id
-    client.request({ session_id = session_id, method = "session.resume",
-      params = { session_id = session_id } }, complete)
-  end
+  client.session_create({ source_session_id = source_id, provider = provider, name = "", wait_for_provider = true }, complete)
   return true
 end
 

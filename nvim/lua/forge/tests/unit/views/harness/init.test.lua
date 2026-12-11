@@ -146,6 +146,7 @@ T["provider_switch_resumes_a_saved_root_without_changing_the_default_from_sessio
   local destination, activation
   stub(require("forge.views.harness.session_navigation"), "activate", function(result, options)
     destination, activation = result.session, options
+    options.on_settled()
   end)
   eq(harness.switch_provider("fixture_beta",
     { kind = "resume", session_id = "saved", persist_default = false, open_mode = "tab" }), true)
@@ -162,6 +163,77 @@ T["provider_switch_resumes_a_saved_root_without_changing_the_default_from_sessio
   eq(harness.switch_provider("fixture_beta", { kind = "resume", session_id = "saved" }), true)
   requests[2].callback({ session = { id = "saved", provider = "fixture_beta" } })
   eq(requests[3].spec, { method = "settings.provider.set", params = { provider = "fixture_beta" } })
+end
+
+T["cross_provider_resume_retries_from_saved_history_before_saving_the_default"] = function()
+  local mock = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
+  local session = require("forge.session")
+  local harness = require("forge.views.harness")
+  local navigation = require("forge.views.harness.session_navigation")
+  local saved = require("forge.views.harness.saved_transcript")
+  local controller = require("forge.views.harness.controller")
+  dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
+  local requests = mock.record()
+  stub(controller, "render", function() end)
+  local destination
+  stub(navigation, "activate", function(result) destination = result.session end)
+  local state = session.harness
+  state.session = { id = "source", provider = "fixture_alpha" }
+  state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab =
+    require("forge.views.harness.layout").open("source")
+  local source_tab = state.timeline_tab
+  local target = { id = "remote", name = "Remote", provider = "fixture_beta", workspace = vim.fn.getcwd() }
+  local conflict = { code = "session_lease_conflict", data = { session_id = target.id } }
+  local function reply_busy(index)
+    eq(requests[index].spec.method, "session.resume")
+    requests[index].callback(nil, "lease conflict", conflict)
+    eq(requests[index + 1].spec.method, "session.transcript.get")
+    requests[index + 1].callback({
+      session = target, target = {},
+      block = { { id = "saved-row", text = { "committed" }, metadata = { target = {}, decoration = {}, editable_region = {} } } },
+    })
+  end
+
+  eq(harness.switch_provider(target.provider, {
+    kind = "resume", session_id = target.id, open_mode = "tab", persist_default = false,
+  }), true)
+  reply_busy(1)
+  local tab_view
+  wait_until(function()
+    tab_view = saved.in_tab(vim.api.nvim_get_current_tabpage())
+    return tab_view ~= nil
+  end, "saved history did not open in a new tab")
+  MiniTest.finally(function() pcall(saved.release, tab_view) end)
+  eq(tab_view.destination.tab == source_tab, false)
+  eq(state.timeline_tab, source_tab)
+  eq(state.switching_provider, false)
+  eq(#requests, 2)
+  vim.api.nvim_set_current_tabpage(source_tab)
+  navigation.resume(target.id, { open_mode = "current" })
+  eq(vim.api.nvim_get_current_tabpage(), tab_view.destination.tab)
+  eq(saved.in_tab(tab_view.destination.tab), tab_view)
+  eq(requests[3].spec.method, "session.resume")
+  requests[3].callback({ session = target })
+  eq(destination, target)
+  eq(#requests, 3)
+
+  vim.api.nvim_set_current_tabpage(source_tab)
+  session.select_harness(state)
+  destination = nil
+  eq(harness.switch_provider(target.provider, { kind = "resume", session_id = target.id }), true)
+  reply_busy(4)
+  wait_until(function() return saved.in_tab(source_tab) end, "saved history did not replace the source tab")
+  local current_view = assert(saved.in_tab(source_tab))
+  MiniTest.finally(function() pcall(saved.release, current_view) end)
+  eq(state.switching_provider, false)
+  eq(#requests, 5)
+  require("forge.views.harness.saved_navigation").retry(current_view)
+  eq(requests[6].spec.method, "session.resume")
+  requests[6].callback({ session = target })
+  eq(destination, target)
+  eq(requests[7].spec, { method = "settings.provider.set", params = { provider = target.provider } })
 end
 
 T["reconnect_resumes_the_saved_provider_and_preserves_the_draft"] = function()

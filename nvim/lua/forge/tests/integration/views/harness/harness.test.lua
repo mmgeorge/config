@@ -4973,6 +4973,47 @@ T["provider_switch_skips_destination_for_empty_chat"] = function()
   eq(switched, { provider = option.value, kind = "new" })
 end
 
+-- requires-forge-host
+T["session_picker_opens_an_active_session_directly"] = function()
+  host.start({ config = true })
+  vim.fn.chdir(temp.directory("active-session-picker"))
+  require("forge").setup({ harness = { provider = "mock" } })
+  local harness = require("forge.views.harness")
+  local session = require("forge.session")
+  local picker = require("forge.views.picker")
+  local session_picker = require("forge.views.harness.session_picker")
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  harness.open()
+  local first = session.harness
+  wait_until(function() return first.session and first.presentation and first.presentation.ready end,
+    "The first session did not open", { errors = errors })
+  harness.new_session()
+  local second = session.harness
+  wait_until(function() return second.session and second.presentation and second.presentation.ready end,
+    "The second session did not open", { errors = errors })
+
+  local first_tab, second_tab = first.timeline_tab, second.timeline_tab
+  for _, key in ipairs({ "<CR>", "<S-CR>" }) do
+    vim.api.nvim_set_current_tabpage(second_tab)
+    session.select_harness(second)
+    session_picker.open({ transcript_win = second.transcript_win, control_win = second.composer_win,
+      window_list = { second.transcript_win, second.composer_win } })
+    wait_until(function() return picker.is_open("sessions") end, "The session picker did not open", { errors = errors })
+    local page = assert(picker._state_for_test()).spec.page_list[1]
+    local option = assert(vim.iter(page.option_list):find(function(row) return row.id == first.session.id end))
+    local navigation = assert(vim.iter(page.action_list):find(function(action) return action.command == "select_tab" end))
+    if key == "<CR>" then
+      assert(picker._state_for_test()).spec.on_confirm({ option = option })
+    else
+      navigation.callback({ option = option })
+    end
+    eq(picker.is_open(), false)
+    eq(vim.api.nvim_get_current_tabpage(), first_tab)
+    eq(session.selected_harness(), first)
+    eq(second.timeline_tab, second_tab)
+  end
+end
+
 T["provider_destination"] = function()
 local session = require('forge.session')
 local client = require('forge.client')

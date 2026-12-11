@@ -198,19 +198,11 @@ T["session_geometry"] = function()
   local host_runtime_epoch = fixture.runtime_epoch
 
   ---Transfer the current panes and verify both previous geometry owners were collected.
-  local function transfer(target, source, resume)
+  local function transfer(target, source)
     local previous_target, previous_source = target.presentation, source.presentation
     local window, tab = source.composer_win, source.timeline_tab
     fixture.generation(fixture.generation() + 1)
-    if resume then
-      session.select_harness(source)
-      vim.api.nvim_set_current_win(source.composer_win)
-      navigation.resume(target.session.id, { open_mode = "current" })
-      wait_until(function() return target.timeline_tab == tab end,
-        "resuming an already open session should use the requesting tab")
-    else
-      navigation.activate({ session = target.session }, { state = source, open_mode = "current" })
-    end
+    navigation.activate({ session = target.session }, { state = source, open_mode = "current" })
     settled(target)
     assert(session.harness == target and target.composer_win == window and target.timeline_tab == tab)
     assert(source.composer_win == nil and source.timeline_tab == nil)
@@ -247,7 +239,7 @@ T["session_geometry"] = function()
     "background presentation completion stole focus")
   require("forge.views.harness.workspace").release(pending.state)
   assert(pending.state.presentation.close())
-  transfer(first, second, true)
+  transfer(first, second)
   transfer(second, first)
   transfer(first, second)
   failures:assert_none()
@@ -392,7 +384,7 @@ T["session_switch_never_labels_a_tab_with_a_session_id"] = function()
   fixture.before_reply = function() label_list[#label_list + 1] = tabline.render() end
   session.select_harness(source)
   vim.api.nvim_set_current_win(source.composer_win)
-  navigation.resume("labelled-target", { open_mode = "current" })
+  navigation.activate({ session = target.session }, { source_state = source, open_mode = "current" })
   wait_until(function()
     return target.timeline_tab == source_tab and not vim.api.nvim_tabpage_is_valid(target_tab)
   end, "the target did not move into the requesting tab")
