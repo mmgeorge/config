@@ -141,6 +141,14 @@ impl TaskCommand {
                 | Self::CancelPlan(_)
                 | Self::EditPlan(_) => false,
             },
+            TaskCommandOutcome::Scheduled { .. } => matches!(
+                self,
+                Self::StartGoal(_)
+                    | Self::StartPlan(_)
+                    | Self::AttachPlan(_)
+                    | Self::ForkPlan(_)
+                    | Self::Replan(_)
+            ),
             TaskCommandOutcome::Started { .. } => match self {
                 Self::StartGoal(_)
                 | Self::StartPlan(_)
@@ -651,6 +659,12 @@ pub(crate) enum TaskCommandOutcome {
         scope: crate::provider::InvocationScope,
         binding: forge_provider_api::BindingId,
     },
+    /// The task committed while another turn ran. That turn kept running, and the task's entry
+    /// runs as the next turn once it ends.
+    Scheduled {
+        task: TaskSelection,
+        input: crate::task::TaskInputId,
+    },
     /// Active task work settled and the selected task is now paused.
     Paused { task: TaskSelection },
     /// Task authority was removed; historical records remain available.
@@ -729,6 +743,10 @@ pub(crate) enum TaskCommandFailure {
     /// Task storage could not certify its read or mutation.
     #[error("task state could not be read or committed")]
     StateUnavailable,
+    /// The plan stopped for acceptance questions, so resuming cannot proceed until the user
+    /// answers the named question set.
+    #[error("the plan is waiting for your answers to its acceptance questions")]
+    AwaitingAnswer { question_set: String },
     /// The task rejected this command in its current state; task storage remains healthy.
     #[error("the task command could not be applied to the current task")]
     Rejected,
@@ -772,6 +790,7 @@ impl TaskCommandCheckpoint {
                 | TaskCommandOutcome::ContinuationReserved { task }
                 | TaskCommandOutcome::ExecutionUpdated { task, .. }
                 | TaskCommandOutcome::Started { task, .. }
+                | TaskCommandOutcome::Scheduled { task, .. }
                 | TaskCommandOutcome::Attached { task, .. }
                 | TaskCommandOutcome::Paused { task }
                 | TaskCommandOutcome::Unchanged { task }
@@ -875,6 +894,7 @@ impl TaskCommandFailure {
             Self::InvalidPolicyTask => "task_policy_unavailable",
             Self::IdentityConflict => "command_identity_conflict",
             Self::StateUnavailable => "task_state_unavailable",
+            Self::AwaitingAnswer { .. } => "task_awaiting_answer",
             Self::Rejected | Self::RejectedBecause { .. } => "task_command_rejected",
         }
     }
@@ -893,6 +913,10 @@ pub(crate) enum TaskSynchronizationFailure {
     /// The provider worker ended before it confirmed the task input's dispatch, so the input is never resent.
     #[error("the provider did not confirm it received the task input")]
     DispatchLost,
+    /// The turn carrying the task input failed before its handoff began, so the provider never
+    /// received the input; `cause` is that turn's failure.
+    #[error("the task's turn failed before its input was sent: {cause}")]
+    DispatchRefused { cause: String },
     /// Host restart ended observation after the task checkpoint committed.
     #[error("synchronization was interrupted by a host restart")]
     Interrupted,

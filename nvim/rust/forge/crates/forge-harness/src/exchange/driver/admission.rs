@@ -97,6 +97,8 @@ pub(super) struct AdmissionFacts {
     pub(super) turn_queued: bool,
     /// A failed turn is still being collected.
     pub(super) failed_turn_collecting: bool,
+    /// A command's stop is still collecting the provider work it retired.
+    pub(super) stop_collecting: bool,
     /// An automatic check run is active.
     pub(super) automatic_checks_active: bool,
     /// A tool check run is active.
@@ -219,6 +221,13 @@ impl Admission {
             && !facts.input_delivery_active
             && !facts.steering_active
             && background_idle;
+        let foreground_free =
+            facts.turn.is_none() && !facts.failed_turn_collecting && !facts.storage_failed && ready;
+        // A task's input waits while a stop still settles the work it replaces: admitted then, it
+        // found the old exchange still owing collected results and failed at once. A queued
+        // prompt does not wait, because a prompt sent after Stop starts while the interrupt may
+        // still be outstanding.
+        let task_foreground_free = foreground_free && !facts.stop_collecting;
         let automatic_idle = !facts.owner_closed
             && !facts.command_active
             && !commands_waiting
@@ -231,11 +240,7 @@ impl Admission {
         Self {
             bypass_stop: None,
             start_command,
-            start_turn: facts.turn.is_none()
-                && facts.turn_queued
-                && !facts.failed_turn_collecting
-                && !facts.storage_failed
-                && ready,
+            start_turn: foreground_free && facts.turn_queued,
             run_turn_effects: !facts.owner_closed
                 && !facts.storage_failed
                 && ready
@@ -264,11 +269,10 @@ impl Admission {
                 && !commands_waiting,
             task_delivery: if facts.execution == ExecutionState::Failed {
                 TaskDeliveryGate::Unavailable
-            } else if ready
+            } else if task_foreground_free
                 && !facts.input_delivery_active
                 && !facts.steering_active
                 && !facts.turn_queued
-                && facts.turn.is_none()
             {
                 TaskDeliveryGate::Open
             } else {
@@ -350,6 +354,7 @@ impl ExchangeDriver {
             turn,
             turn_queued: !state.pending.is_empty(),
             failed_turn_collecting: !state.tasks.failed_turns.is_empty(),
+            stop_collecting: !state.tasks.stops.is_empty(),
             automatic_checks_active: state.automatic_checks.is_some(),
             check_runs_active: !state.check_runs.is_empty(),
             tasks_running: !state.tasks.is_idle(),
@@ -399,6 +404,7 @@ mod tests {
             turn: None,
             turn_queued: false,
             failed_turn_collecting: false,
+            stop_collecting: false,
             automatic_checks_active: false,
             check_runs_active: false,
             tasks_running: false,
@@ -701,6 +707,48 @@ mod tests {
             Admission::evaluate(&failed).task_delivery,
             TaskDeliveryGate::Unavailable
         );
+    }
+
+    /// Hold task input, without failing it, while earlier work still owns the foreground slot: a
+    /// stop collecting what it retired, or a failed turn being collected. A queued prompt starts
+    /// during a stop's collection, so Stop reads as instant.
+    #[test]
+    fn task_delivery_waits_for_collection_to_free_the_foreground() {
+        let queued = AdmissionFacts {
+            turn_queued: true,
+            ..idle()
+        };
+        assert!(Admission::evaluate(&queued).start_turn);
+        assert!(
+            Admission::evaluate(&AdmissionFacts {
+                stop_collecting: true,
+                ..queued
+            })
+            .start_turn
+        );
+        assert!(
+            !Admission::evaluate(&AdmissionFacts {
+                failed_turn_collecting: true,
+                ..queued
+            })
+            .start_turn
+        );
+        for facts in [
+            AdmissionFacts {
+                stop_collecting: true,
+                ..idle()
+            },
+            AdmissionFacts {
+                failed_turn_collecting: true,
+                ..idle()
+            },
+        ] {
+            assert_eq!(
+                Admission::evaluate(&facts).task_delivery,
+                TaskDeliveryGate::Waiting,
+                "{facts:?}"
+            );
+        }
     }
 
     /// Finish shutdown only after its collection completes and no owned work remains.

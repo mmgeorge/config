@@ -3514,6 +3514,60 @@ T["question_raised_while_busy_opens_when_the_session_settles"] = function()
   eq(presented, { "execution" })
 end
 
+-- A question that arrives while the session's view has no window, such as in another tab, stays
+-- unpresented; entering the view's window later opens it.
+T["question_deferred_for_lack_of_a_window_opens_when_the_view_regains_focus"] = function()
+  local client = require("forge.client")
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  mock_client.record()
+  local receive
+  client.session_events_subscribe = function(callback) receive = callback return function() end end
+  quiet_state_read(controller)
+  require("forge.views.harness.workspace").attach = function() end
+  require("forge.views.harness.prompt_history").attach = function() end
+  local presented = {}
+  stub(require("forge.views.harness.plan_question"), "open", function(elicitation)
+    presented[#presented + 1] = elicitation.question_set.id
+  end)
+  state.session = { id = "accepting", provider = "mock" }
+  state.runtime_epoch, state.status, state.approval = "current-epoch", { kind = "awaiting_input" }, {}
+  state.composer_buf, state.transcript_buf = buffer.scratch(), buffer.scratch()
+  state.transcript_win, state.composer_win = nil, nil
+  controller.attach()
+  receive("question", { owner = "plan_review", plan_id = "plan", elicitation = { revision = 1, current_index = 0,
+    answer = {}, question_set = { id = "execution", questions = { { id = "approval", question = "Approval?", options = {} } } } } },
+    "accepting")
+  vim.wait(20, function() return #presented > 0 end, 5)
+  eq(presented, {})
+  state.transcript_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(state.transcript_win, state.transcript_buf)
+  wait_until(function() return #presented == 1 end, "the deferred question did not open when its view regained focus")
+  eq(presented, { "execution" })
+end
+
+-- `/task resume` on a plan that waits for acceptance answers is not an error to report: it opens
+-- the pending question.
+T["resume_of_a_plan_awaiting_answers_opens_the_question"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local requests = mock_client.record()
+  local notices = notify.capture({ notifications = true })
+  state.session, state.status, state.approval = { id = "accepting" }, { kind = "awaiting_input" }, {}
+  state.composer_buf = buffer.scratch()
+  state.active_elicitation = { owner = "plan_review", plan_id = "plan",
+    elicitation = { question_set = { id = "execution", questions = { {} } } } }
+  local presented = 0
+  stub(controller, "present_plan_question", function() presented = presented + 1 end)
+  controller.task_transition({ action = "resume" })
+  requests[#requests].callback(nil, "the plan is waiting for your answers", { code = "task_awaiting_answer" })
+  eq(presented, 1)
+  eq(notices:messages(), { "the plan is waiting for your answers" })
+  eq(notices[1].level ~= vim.log.levels.ERROR, true)
+end
+
 T["document_change_awaiting_an_unheld_question_reads_state"] = function()
   local client = require("forge.client")
   local state = require("forge.session").harness

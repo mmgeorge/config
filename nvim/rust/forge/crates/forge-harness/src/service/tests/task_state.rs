@@ -1983,6 +1983,7 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
         let mut previous = None;
         let mut previous_plan: Option<String> = None;
         let mut first = None;
+        let mut running_hold: Option<String> = None;
         for index in 1..=2 {
             let held = script
                 .dispatch(
@@ -2020,14 +2021,24 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
                         controller.task_controller.current()
                     )
                 })?;
-            let CommandOutcome::Task(TaskCommandOutcome::Started { task, input, .. }) =
-                &completed.outcome
-            else {
-                anyhow::bail!("task startup did not confirm its initial input handoff")
+            // The first task starts its turn. The replacement commits beside that running turn
+            // without stopping it, and its entry runs once the running turn ends.
+            let (task, input) = match (&completed.outcome, running_hold.take()) {
+                (CommandOutcome::Task(TaskCommandOutcome::Started { task, input, .. }), None) => {
+                    (task, input)
+                }
+                (CommandOutcome::Task(TaskCommandOutcome::Scheduled { task, input }), Some(running)) => {
+                    script
+                        .dispatch(&session_id, MockResponseCommand::Release { id: running })
+                        .await?;
+                    (task, input)
+                }
+                (outcome, _) => anyhow::bail!("unexpected task creation outcome: {outcome:?}"),
             };
             script
-                .dispatch(&session_id, MockResponseCommand::Wait { id: hold })
+                .dispatch(&session_id, MockResponseCommand::Wait { id: hold.clone() })
                 .await?;
+            running_hold = Some(hold);
             let current = controller.task_controller.current()?.unwrap();
             assert_eq!(current.kind(), kind);
             if let Some(plan) = previous_plan.as_ref() {
@@ -2073,12 +2084,17 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
         let store = SqliteStore::read_only(&controller.data_root)?;
         let exchanges = store.list_exchange(&session_id)?;
         assert_eq!(exchanges.len(), 2);
-        assert!(matches!(
-            exchanges[0].turn[0].state(),
-            crate::turn::TurnState::Finished {
-                outcome: forge_provider_api::turn::TurnOutcome::Interrupted,
-            }
-        ));
+        // The replacement did not interrupt the first task's turn.
+        assert!(
+            matches!(
+                exchanges[0].turn[0].state(),
+                crate::turn::TurnState::Finished {
+                    outcome: forge_provider_api::turn::TurnOutcome::Completed { .. },
+                }
+            ),
+            "{:?}",
+            exchanges[0].turn[0].state()
+        );
         {
             let replaced = store
                 .list_session_event(&session_id)?

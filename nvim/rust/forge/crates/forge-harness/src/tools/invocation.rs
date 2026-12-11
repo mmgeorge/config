@@ -21,6 +21,43 @@ pub struct ControlToolInvocation {
     pub(crate) task_permit: Option<crate::task::TaskPermit>,
 }
 
+/// Refuse a task-scoped tool whose task the user replaced while its turn was running.
+///
+/// A new task commits beside the running turn rather than stopping it, so the turn can still call
+/// tools of the task it started with. The refusal is an ordinary tool answer that tells the model
+/// what changed; it does not fail the turn.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the task changed to {current} while this turn was running, so this call for the replaced task was not applied. Finish your current step and end the turn; the new task starts in the next turn"
+)]
+pub(crate) struct TaskReplaced {
+    current: String,
+}
+
+impl TaskReplaced {
+    /// Refuse when the session's current task is no longer the one `captured` names.
+    pub(crate) fn check(
+        controller: &crate::task::SessionTaskController,
+        captured: &crate::task::TaskPermit,
+    ) -> anyhow::Result<()> {
+        let Some(task) = controller.current()? else {
+            return Ok(());
+        };
+        if &task.id == captured.task_id() {
+            return Ok(());
+        }
+        let kind = match task.kind() {
+            crate::task::TaskKind::Goal => "the goal",
+            crate::task::TaskKind::Plan => "the plan",
+            crate::task::TaskKind::Implement => "the implementation of",
+        };
+        Err(Self {
+            current: format!("{kind} \"{}\"", task.title()),
+        }
+        .into())
+    }
+}
+
 impl ControlToolInvocation {
     pub(crate) fn admit_task_control(
         &mut self,
@@ -39,6 +76,7 @@ impl ControlToolInvocation {
         )?;
         let captured =
             anyhow::Context::context(turn_permit, "goal control has no admitted turn permit")?;
+        TaskReplaced::check(controller, captured)?;
         let current = controller.admit_dispatched_goal(captured, self.name == "goal_complete")?;
         if self
             .task_permit
@@ -78,6 +116,7 @@ impl ControlToolInvocation {
         };
         let captured =
             anyhow::Context::context(turn_permit, "task control has no admitted turn permit")?;
+        TaskReplaced::check(controller, captured)?;
         if kind == crate::task::TaskKind::Implement
             && self.name == "plan_complete"
             && controller.current()?.is_some_and(|task| {

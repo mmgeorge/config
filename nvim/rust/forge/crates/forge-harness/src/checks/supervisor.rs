@@ -719,6 +719,27 @@ impl CheckSupervisor {
         Ok(result)
     }
 
+    /// Get whether every check the exchange still owes was cancelled, so no result it could
+    /// still deliver is wanted.
+    ///
+    /// A task change collects the running turn and cancels its checks, then parks the exchange
+    /// for the next admission to close. The cancelled runs still name that exchange until their
+    /// results are delivered, which would make the admission wait on results nobody asked for.
+    /// A run that completed normally, or one still running uncancelled, keeps its claim.
+    pub(crate) fn exchange_owes_only_cancelled_checks(&self, exchange_id: &str) -> Result<bool> {
+        let owed = self.pending_exchange_check_ids(exchange_id)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        Ok(owed.iter().all(|id| match state.active.get(id) {
+            Some(active) => active.cancellation.requested.load(Ordering::Acquire),
+            None => state.records.get(id).is_some_and(|run| {
+                matches!(run.state, CheckState::Stopped | CheckState::Interrupted)
+            }),
+        }))
+    }
+
     /// Cancel all currently owned workers and capture the IDs to wait for during Stop.
     pub(crate) fn cancel_active_for_collection(&self) -> Result<Vec<String>> {
         let state = self

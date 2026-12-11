@@ -928,16 +928,29 @@ impl HarnessBroker {
             self.owner_finalizing_exchange()?.is_none(),
             "previous exchange finalization is still pending"
         );
+        let current = self.task_controller.current()?;
         let runtime = self
             .exchange_runtime
-            .as_ref()
+            .as_mut()
             .context("interaction runtime is missing")?;
         anyhow::ensure!(
             runtime.exchange_id == staged.exchange.id,
             "provider preparation crosses exchange ownership"
         );
-        if let Some(permit) = &runtime.task_permit {
-            permit.validate(self.task_controller.current()?.as_ref())?;
+        if let Some(permit) = &runtime.task_permit
+            && let Err(error) = permit.validate(current.as_ref())
+        {
+            // The user replaced the task while this exchange ran, and a later turn of the same
+            // exchange, such as a check result's, continues it. That turn carries no authority
+            // over the new task, whose own entry runs once the exchange closes.
+            if current
+                .as_ref()
+                .is_some_and(|task| &task.id != permit.task_id())
+            {
+                runtime.task_permit = None;
+            } else {
+                return Err(error);
+            }
         }
         let job = self.prepare_provider_turn_job();
         admission.phase = AdmissionPhase::ProviderPrepare;

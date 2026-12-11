@@ -20,6 +20,9 @@ pub(super) enum OperationFailure {
     Domain(#[source] anyhow::Error),
     #[error("the provider worker ended before it confirmed the dispatch")]
     DispatchLost,
+    /// The turn carrying the input failed before its handoff began, so the provider never saw it.
+    #[error("the turn failed before its input was sent: {0}")]
+    DispatchRefused(String),
     #[error("the replacement did not confirm steering acceptance")]
     SteeringAcceptanceUnconfirmed,
     #[error("replacement failed before dispatch")]
@@ -125,6 +128,7 @@ impl OperationFailure {
             Self::InputObservation(_)
             | Self::Compaction { .. }
             | Self::DispatchLost
+            | Self::DispatchRefused(_)
             | Self::SteeringAcceptanceUnconfirmed
             | Self::SteeringUnsent(_)
             | Self::JobObservationLost(_)
@@ -159,6 +163,7 @@ impl OperationFailure {
                 "operation_state_commit_failed"
             }
             Self::DispatchLost => "provider_dispatch_unconfirmed",
+            Self::DispatchRefused(_) => "provider_dispatch_refused",
             Self::SteeringAcceptanceUnconfirmed => "steering_acceptance_unconfirmed",
             Self::SteeringUnsent(_) => "steering_replacement_failed",
             Self::StorageUncommitted => "operation_state_uncommitted",
@@ -224,6 +229,7 @@ impl OperationFailure {
             )
             | Self::Domain(_)
             | Self::DispatchLost
+            | Self::DispatchRefused(_)
             | Self::SteeringAcceptanceUnconfirmed
             | Self::SteeringUnsent(_)
             | Self::StorageUncommitted

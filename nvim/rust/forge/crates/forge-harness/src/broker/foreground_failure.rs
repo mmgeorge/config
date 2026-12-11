@@ -668,6 +668,30 @@ impl HarnessBroker {
                         .push(format!("additional admission failure: {error:#}"));
                     return Ok(ForegroundAction::Wait);
                 }
+                // The editor receives this failure only as a provider event, so record it in the
+                // session log and put its cause text in the host log beside it, where a later
+                // diagnosis of a paused task can find it.
+                if !error.is::<TurnCancelled>() {
+                    let text = format!("{error:#}");
+                    self.trace.record_info(
+                        &self.session.id,
+                        "foreground.admission.failed",
+                        &json!({
+                            "error_code": if error.is::<crate::task::StaleTask>() {
+                                "task_authority_revoked"
+                            } else {
+                                "admission_failed"
+                            },
+                            "exchange_id": admission
+                                .staged_interaction
+                                .as_ref()
+                                .map(|staged| staged.exchange.id.clone()),
+                        }),
+                    );
+                    tracing::warn!(target: "forge::harness",
+                        event_name = "foreground.admission.failed", error = %text,
+                        "Foreground admission failed before the provider received input");
+                }
                 admission.failure = Some(ForegroundFailure {
                     original: error,
                     cleanup: None,

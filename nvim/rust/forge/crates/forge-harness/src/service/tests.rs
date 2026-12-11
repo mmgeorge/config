@@ -22,6 +22,7 @@ mod settings_defaults;
 mod stop_backstop;
 mod stop_exploration;
 mod task_state;
+mod task_steering;
 mod transcript;
 
 use super::*;

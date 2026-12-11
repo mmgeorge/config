@@ -111,6 +111,13 @@ function M.transition(state, action, refresh, settled, method)
       return
     end
     if not failure and not result then failure = "Task command returned no result" end
+    -- The task waits for the user rather than failing; the caller opens the pending question.
+    if detail and detail.code == "task_awaiting_answer" then
+      notifications.info(failure or "The plan is waiting for your answer", "Harness task")
+      settled(failure, nil, detail)
+      refresh()
+      return
+    end
     if failure then
       diagnostic.set(state, "execution_notice", failure, { owner = action.operation_id,
         category = detail and detail.code or "command", severity = "error" })

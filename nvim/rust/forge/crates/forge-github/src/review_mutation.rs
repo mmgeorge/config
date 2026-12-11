@@ -139,7 +139,10 @@ pub struct ReviewSubmissionComment {
     pub path: String,
     pub line: u32,
     pub side: DiffSide,
+    /// Omitted for a single-line comment; GitHub rejects an explicit null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_side: Option<DiffSide>,
 }
 

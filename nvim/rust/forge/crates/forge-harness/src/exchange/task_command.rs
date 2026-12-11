@@ -40,6 +40,11 @@ pub(super) struct TaskCommandRun {
     outcome_owner: Option<crate::timeline::TimelineOwner>,
     /// Questions collection retired, reported once the commit shows whether their task survives.
     lost_questions: Vec<crate::question::QuestionRecord>,
+    /// The failure of this command's own turn when it ended before its handoff began.
+    refusal: Option<String>,
+    /// A new task commits beside the running turn instead of collecting it; the kind of task it
+    /// replaced decides whether that turn hears of the change.
+    concurrent: Option<Option<crate::task::TaskKind>>,
 }
 
 impl TaskCommandRun {
@@ -54,6 +59,8 @@ impl TaskCommandRun {
             transition: None,
             outcome_owner: None,
             lost_questions: Vec::new(),
+            refusal: None,
+            concurrent: None,
             stage,
         }
     }
@@ -178,9 +185,10 @@ impl TaskCommandRun {
                 &self.command.record.request.command,
                 Command::Task(TaskCommand::SetAutoAccept(_) | TaskCommand::EditPlan(_))
             ),
+            // A task created beside a running turn leaves that turn's tools working.
+            TaskStage::PreparingCreation { .. } => self.concurrent.is_none(),
             TaskStage::Collecting(_)
             | TaskStage::SettlingFinalization { .. }
-            | TaskStage::PreparingCreation { .. }
             | TaskStage::PreparingExecution { .. } => true,
             TaskStage::PreparingOperation { .. } | TaskStage::Commit(_) => {
                 self.transition.is_some()
@@ -380,6 +388,18 @@ impl TaskCommandRun {
             && *expected == work
         {
             *deadline = tokio::time::Instant::now();
+        }
+    }
+
+    /// Wake the command with its turn's own cause when that turn failed before its handoff began.
+    ///
+    /// The provider never received the input, so reporting that it "did not confirm" the input
+    /// would misdescribe the failure and hide its cause.
+    pub(super) fn dispatch_refused(&mut self, work: uuid::Uuid, cause: String) {
+        if matches!(&self.stage, TaskStage::AwaitingDispatch { work: expected, .. } if *expected == work)
+        {
+            self.refusal = Some(cause);
+            self.dispatch_lost(work);
         }
     }
 
@@ -799,6 +819,7 @@ impl TaskCommandRun {
                             | TaskCommandOutcome::ExecutionUpdated { .. }
                             | TaskCommandOutcome::AwaitingInput { .. }
                             | TaskCommandOutcome::Started { .. }
+                            | TaskCommandOutcome::Scheduled { .. }
                             | TaskCommandOutcome::Attached { .. } => unreachable!(
                                 "local task controls cannot create an installation outcome"
                             ),
@@ -858,7 +879,7 @@ impl TaskCommandRun {
                 let committed = committed?;
                 // Collection parked any running exchange for a later admission to close. A finite
                 // control that removed the task schedules none, so close it while control is held.
-                let closed = match &committed {
+                let mut closed = match &committed {
                     TaskCommitResult::Complete(_)
                     | TaskCommitResult::ScheduleInput(TaskCommandCheckpoint::Control { .. }) => {
                         broker
@@ -870,8 +891,24 @@ impl TaskCommandRun {
                         | TaskCommandCheckpoint::WorkflowInputPending { .. },
                     ) => Vec::new(),
                 };
+                // Acceptance that stops for review questions raises them by event, so an editor
+                // that has not read a snapshot since learns of the wait.
+                let awaiting = match &committed {
+                    TaskCommitResult::Complete(outcome) => Some(outcome),
+                    TaskCommitResult::ScheduleInput(TaskCommandCheckpoint::Control { outcome }) => {
+                        Some(outcome.as_ref())
+                    }
+                    TaskCommitResult::ScheduleInput(_) => None,
+                };
+                if let Some(TaskCommandOutcome::AwaitingInput { source, .. }) = awaiting {
+                    closed.extend(
+                        broker
+                            .owner_plan_review_question_event(source.id().as_str())
+                            .map_err(OperationFailure::Domain)?,
+                    );
+                }
                 self.transition.take();
-                self.control.take();
+                let control = self.control.take();
                 services.input.changed.notify_one();
                 // Parked collection defers the final checkpoint to the next admission. A finite
                 // control that removed the task schedules none, so the collected exchange would
@@ -910,8 +947,40 @@ impl TaskCommandRun {
                             TaskCommandCheckpoint::Control { outcome } => {
                                 settle(self, *outcome, closed)
                             }
+                            // The turn this task was created beside is still running. The entry
+                            // stays pending, and the owner admits it as the next turn once that
+                            // turn's exchange closes, under the task's own turn envelope. A
+                            // notice tells the running turn of the change when it can act on it.
+                            TaskCommandCheckpoint::InputPending { task, input }
+                                if self.concurrent.is_some()
+                                    && matches!(foreground, TurnStatus::Running(_)) =>
+                            {
+                                let replaced = self.concurrent.flatten();
+                                let notice = services
+                                    .tasks
+                                    .current()
+                                    .map_err(OperationFailure::Domain)?
+                                    .filter(|current| task.validate(Some(current)).is_ok())
+                                    .and_then(|current| task_change_notice(&current, replaced));
+                                self.stage = TaskStage::Ready(Box::new(Ok(
+                                    TaskCommandOutcome::Scheduled { task, input },
+                                )));
+                                Ok(match (notice, control) {
+                                    (Some(message), Some(control)) => {
+                                        TaskCommandProgress::SteerInput(Box::new(TaskSteerStart {
+                                            message,
+                                            control,
+                                        }))
+                                    }
+                                    _ => TaskCommandProgress::Waiting {
+                                        events: closed,
+                                        input: None,
+                                    },
+                                })
+                            }
                             TaskCommandCheckpoint::InputPending { .. }
                             | TaskCommandCheckpoint::WorkflowInputPending { .. } => {
+                                drop(control);
                                 let services = services.clone();
                                 self.stage =
                                     TaskStage::AcquiringDelivery(tokio::spawn(async move {
@@ -961,7 +1030,10 @@ impl TaskCommandRun {
                 if matches!(self.stage, TaskStage::Ready(_)) {
                     return Ok(TaskCommandProgress::waiting());
                 }
-                Err(OperationFailure::DispatchLost)
+                Err(match self.refusal.take() {
+                    Some(cause) => OperationFailure::DispatchRefused(cause),
+                    None => OperationFailure::DispatchLost,
+                })
             }
             TaskCommandEvent::Ready => {
                 let TaskStage::Ready(outcome) =
@@ -1297,6 +1369,20 @@ impl TaskCommandRun {
             | TaskCommand::SetAutoAccept(_) => None,
         };
         if let Some(request) = creation {
+            // A running turn keeps running: the task commits now and its entry runs as the next
+            // turn, so the change neither cancels the turn nor parks its exchange.
+            if matches!(foreground, TurnStatus::Running(_)) {
+                self.concurrent = Some(current.as_ref().map(|task| task.kind()));
+                self.outcome_owner = broker
+                    .owner_task_outcome_notice()
+                    .map_err(OperationFailure::Domain)?;
+                self.prepare_creation(
+                    request,
+                    current.as_ref().map(|task| task.permit()),
+                    services,
+                )?;
+                return Ok(TaskCommandProgress::waiting());
+            }
             return self.begin_collection(
                 TaskCollection::Creation {
                     request: Box::new(request),
@@ -1838,6 +1924,8 @@ pub(super) enum TaskCommandProgress {
     },
     /// Install this exact claimed input in the existing owner delivery pipeline before publication.
     DeliverInput(Box<TaskInputStart>),
+    /// Steer this notice into the running turn, then let the command finish.
+    SteerInput(Box<TaskSteerStart>),
     /// Persist the finite control result; this never represents the eventual task answer.
     Finished {
         outcome: Result<TaskCommandOutcome, CommandFailure>,
@@ -1966,6 +2054,57 @@ pub(super) struct TaskDeliveryCapabilities {
 pub(super) struct TaskInputStart {
     pub(super) message: crate::input::InputMessage,
     pub(super) capabilities: TaskDeliveryCapabilities,
+}
+
+/// Carry the notice that tells a running turn the user changed its task.
+///
+/// The notice has its own input identity, so the provider's acceptance of it never acknowledges
+/// the task's entry: the entry stays pending and runs as the next turn whatever the steer's fate.
+pub(super) struct TaskSteerStart {
+    pub(super) message: crate::input::InputMessage,
+    pub(super) control: OwnedSemaphorePermit,
+}
+
+/// Build the notice steered into the turn that a new task will follow.
+///
+/// Only a goal that replaces chat or another goal is announced this way: it runs under the same
+/// prompt mode, approval mode, and tools as the turn it interrupts. A plan or an implementation
+/// needs a different turn envelope, so its entry waits for the next turn without a notice the
+/// running turn could not act on.
+fn task_change_notice(
+    task: &crate::task::Task,
+    replaced: Option<crate::task::TaskKind>,
+) -> Option<crate::input::InputMessage> {
+    let crate::task::WorkflowSnapshot::Goal { goal } = &task.workflow else {
+        return None;
+    };
+    if !matches!(replaced, None | Some(crate::task::TaskKind::Goal))
+        || task
+            .entry
+            .as_ref()
+            .is_none_or(|entry| entry.delivery != crate::task::TaskInputDelivery::Pending)
+    {
+        return None;
+    }
+    let id = crate::task::TaskInputId::fresh();
+    Some(crate::input::InputMessage::queued(crate::input::InputDraft {
+        id: id.as_str().into(),
+        text: format!(
+            "Harness: the user set a new goal while you were working.\n\nNew goal: {}\n\n\
+             Bring your current step to a safe stopping point and end this turn. The goal \
+             starts in the next turn, and work for the replaced task's completion tools no \
+             longer applies.",
+            goal.objective
+        ),
+        purpose: crate::input::InputPurpose::TaskEntry {
+            revision: task.revision.clone(),
+            id,
+            start: None,
+        },
+        attachments: Vec::new(),
+        config: None,
+        intent: crate::input::InputIntent::Auto,
+    }))
 }
 
 /// Identify whether a saved-plan mutation also owns the current task lifecycle.

@@ -245,6 +245,14 @@ async fn apply_owned_command(
                         error.to_string(),
                         json!({"paths":stale_paths}),
                     ),
+                    ExecuteCommandError::Failed(CommandFailure::Task(
+                        TaskCommandFailure::AwaitingAnswer { question_set },
+                    )) => Response::failure_with_data(
+                        request_id,
+                        error.code(),
+                        error.to_string(),
+                        json!({"question_set":question_set}),
+                    ),
                     _ => Response::failure(request_id, error.code(), error.to_string()),
                 };
                 sink.send_control_response(response).await?;

@@ -158,6 +158,15 @@ impl ActiveCommand {
         }
     }
 
+    /// Fail the dispatch wait with the turn's own cause when it ended before its handoff began.
+    pub(super) fn dispatch_refused(&mut self, work: uuid::Uuid, cause: String) {
+        match self {
+            Self::Task(run) => run.dispatch_refused(work, cause),
+            Self::NativeCommand(run) => run.dispatch_lost(work),
+            Self::Agent(_) | Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
+        }
+    }
+
     /// Await one fact without blocking the driver's provider event or command intake.
     pub(super) async fn next(
         &mut self,

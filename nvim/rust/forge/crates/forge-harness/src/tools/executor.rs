@@ -59,7 +59,9 @@ impl ControlToolExecutor {
     ) -> anyhow::Result<ControlToolOutcome<'_>> {
         let mut barrier = QuestionBarrier(barrier);
         if let Some(authority) = &self.authority {
-            authority.validate_scope()?;
+            authority
+                .validate_scope()
+                .map_err(|error| self.name_replacement(error))?;
         }
         let execution = {
             let mut admission = self
@@ -94,7 +96,9 @@ impl ControlToolExecutor {
             return Err(crate::broker::TurnCancelled.into());
         }
         if let Some(authority) = &self.authority {
-            authority.validate_scope()?;
+            authority
+                .validate_scope()
+                .map_err(|error| self.name_replacement(error))?;
         }
         if invocation.name == "question_ask"
             && super::question_ask_waits(&invocation.arguments, self.mode)
@@ -156,6 +160,23 @@ impl ControlToolExecutor {
             result,
             plan_document: runtime.plan_document().cloned(),
         })
+    }
+
+    /// Name the replacement task when a call loses its task authority because the user replaced
+    /// the task while this turn was running.
+    ///
+    /// A task change commits beside the running turn instead of stopping it, so the turn's later
+    /// control calls fail their scope check. A bare stale-task error tells the model nothing; the
+    /// refusal says what changed and to end the turn. Other authority failures, such as a
+    /// cleared task, keep their own error.
+    fn name_replacement(&self, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<crate::task::StaleTask>()
+            && let (Some(controller), Some(permit)) = (&self.task_controller, &self.task_permit)
+            && let Err(replaced) = super::invocation::TaskReplaced::check(controller, permit)
+        {
+            return replaced;
+        }
+        error
     }
 
     /// Revokes this generation without waiting for the runtime's execution lock.
@@ -302,18 +323,23 @@ mod test {
         checkpoint.complete(Ok(()));
         let running = running.await?.result.unwrap_err();
         let queued = queued.await.unwrap_err();
-        assert!(running.is::<crate::task::StaleTask>());
-        assert!(queued.is::<crate::task::StaleTask>());
+        // The running call loses its task authority when it commits. The queued call reaches its
+        // scope check after the replacement, so it is refused by the replacement's name.
+        assert!(running.is::<crate::task::StaleTask>(), "{running}");
+        assert!(
+            queued.is::<crate::tools::invocation::TaskReplaced>(),
+            "{queued}"
+        );
         assert_eq!(
             controller.current()?.unwrap().revision,
             replacement.revision
         );
+        // A call admitted after it is refused by name, as an ordinary tool answer the turn survives.
+        let refused = executor.execute(invocation()).await.unwrap_err();
         assert!(
-            executor
-                .execute(invocation())
-                .await
-                .unwrap_err()
-                .is::<crate::task::StaleTask>()
+            refused.is::<crate::tools::invocation::TaskReplaced>()
+                && refused.to_string().contains("the goal \"Replacement\""),
+            "{refused}"
         );
         let mut fresh = ControlTurnContext::inactive(PromptMode::Chat);
         fresh.bind_test_task_controller(controller.clone());

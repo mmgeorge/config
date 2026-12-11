@@ -2462,7 +2462,15 @@ impl HarnessBroker {
         progress: Option<execution_progress::PlanProgressResult>,
     ) -> Result<ForegroundAction> {
         use crate::provider::session_execution::HostEffectOutput;
-        permit.validate_observation(self.task_controller.current()?.as_ref())?;
+        // A task the user replaced while this turn ran no longer owns its evidence, and the turn
+        // settles normally without it.
+        if permit
+            .validate_observation(self.task_controller.current()?.as_ref())
+            .is_err()
+        {
+            guard.cancel_definite()?;
+            return self.finish_goal_effects(finalization);
+        }
         let has_progress = progress.is_some();
         guard.begin_mutation();
         let changed = match progress {
@@ -2502,6 +2510,7 @@ impl HarnessBroker {
         ) {
             if !has_progress && error.is::<crate::task::StaleTask>() {
                 guard.cancel_definite()?;
+                return self.finish_goal_effects(finalization);
             }
             return Err(error);
         }
@@ -2589,7 +2598,14 @@ impl HarnessBroker {
             permit,
             mut guard,
         } = result;
-        permit.validate_observation(self.task_controller.current()?.as_ref())?;
+        // The task changed while the workspace was captured; the turn settles without evidence.
+        if permit
+            .validate_observation(self.task_controller.current()?.as_ref())
+            .is_err()
+        {
+            guard.cancel_definite()?;
+            return self.finish_goal_effects(finalization);
+        }
         guard.begin_mutation();
         let staged = finalization
             .staged
@@ -2602,14 +2618,20 @@ impl HarnessBroker {
             turn_ordinal: interaction.turn.len(),
         };
         let mut events = Vec::new();
-        self.apply_goal_evidence_strict(
+        if let Err(error) = self.apply_goal_evidence_strict(
             evidence,
             evidence_permit,
             (turn, crate::timeline::TimelineOwner::exchange(interaction)),
             staged.output.goal_control.as_ref(),
             Some((&workspace, previous_id)),
             &mut events,
-        )?;
+        ) {
+            if error.is::<crate::task::StaleTask>() {
+                guard.cancel_definite()?;
+                return self.finish_goal_effects(finalization);
+            }
+            return Err(error);
+        }
         let id = interaction::goal_evidence_id(staged)?;
         guard.commit_output(HostEffectOutput {
             nodes: Vec::new(),

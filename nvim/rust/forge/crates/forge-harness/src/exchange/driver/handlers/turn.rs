@@ -181,9 +181,9 @@ impl ExchangeDriver {
                         let runtime = foreground
                             .take()
                             .expect("active runtime produced settlement");
-                        if let Some(command) = command.as_mut() {
-                            command.dispatch_lost(runtime.id);
-                        }
+                        // A turn that settles before its handoff began never reached the
+                        // provider; its failure is the cause the waiting command reports.
+                        let unsent = matches!(runtime.handoff, TurnDispatch::NotStarted);
                         let ActiveTurn {
                             transaction,
                             completion,
@@ -226,6 +226,19 @@ impl ExchangeDriver {
                             }
                         };
                         drop(execution);
+                        if let Some(command) = command.as_mut() {
+                            let refusal = match &outcome {
+                                _ if !unsent => None,
+                                Err(error) => Some(format!("{error:#}")),
+                                Ok(result) => {
+                                    result.response.error().map(|error| error.message.clone())
+                                }
+                            };
+                            match refusal {
+                                Some(cause) => command.dispatch_refused(id, cause),
+                                None => command.dispatch_lost(id),
+                            }
+                        }
                         notify(completion, id, outcome, trace, session_id, step);
                         // Readiness answers Waiting while foreground work is active, so input
                         // requeued during this turn needs a wake once the turn releases execution.
@@ -236,7 +249,11 @@ impl ExchangeDriver {
                             .take()
                             .expect("active runtime produced this failure");
                         if let Some(command) = command.as_mut() {
-                            command.dispatch_lost(runtime.id);
+                            if matches!(runtime.handoff, TurnDispatch::NotStarted) {
+                                command.dispatch_refused(runtime.id, format!("{error:#}"));
+                            } else {
+                                command.dispatch_lost(runtime.id);
+                            }
                         }
                         {
                             // Fence replacement immediately, but keep reading owner inputs while

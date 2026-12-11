@@ -279,7 +279,11 @@ attempt can contribute progress on normal completion, and the exchange spends
 its allowance once at close.
 
 `Admission::evaluate` reads an `AdmissionFacts` snapshot to decide which
-commands, turns, tools, deliveries, and transitions can start. Execution
+commands, turns, tools, deliveries, and transitions can start. A queued turn
+and a task's input delivery wait, rather than fail, while a stop still
+collects the work it retired (`stop_collecting`) or a failed turn is still
+being collected: admitted earlier, a task's input found the exchange it
+replaced still owing collected results and failed before it was sent. Execution
 commands wait while collection or provider restart owns the binding, or while
 native observation is unavailable. Model and effort changes wait until the
 provider starts the dispatched turn. The editor marks the waiting change with
@@ -1162,7 +1166,7 @@ Failure finalization settles every turn still `Running` as the exchange outcome 
 
 Typed provider cancellation enters the same collection path for root and managed-child requests. A native interruption remains `TurnOutcome::Interrupted` after a settings change; finishing host cleanup cannot turn it into normal completion. `Completed { stop_reason: Normal }` alone permits automatic continuation. Token limits, request limits, and refusals retain their exact stop reason and stop automatic retry or task/agent continuation until the user authorizes more work. It stops retries and cancels unsent child submissions while retaining evidence for uncertain or accepted sends. Provider error text does not determine cancellation, and a child cleanup failure remains a failure that requires collection.
 
-Changing workflow mode interrupts the provider and pauses the exchange, which keeps its request, plan, goal, and initial checkpoint. Task controls collect running work through the same parking. The next admission closes a parked exchange, so a control that leaves no current task, such as Clear, closes it before releasing control. Collection whose provider turn already completed instead leaves the exchange finalizing, with its final checkpoint deferred to that next admission. When the control leaves no current task, the task command therefore runs a follow-up cancellation settlement (`TaskStage::SettlingFinalization`) that closes the exchange before the control reports completion. A configuration change or task control that fails after its collection parked the exchange schedules no continuation. Its failure path records the command in `ExchangeDriver::failed_parking_command`, and once no turn, queued turn, command, or retained stop remains, `ExchangeDriver::failed_parking_release` has `HarnessBroker::owner_fail_parked_exchange` close the exchange as failed, stating that the change that stopped the turn failed. A closed exchange that never started a provider turn is cancelled rather than reported as completed work. A parked continuation in which the model produced nothing, such as one `/goal pause` stopped before its provider answered, is deleted rather than closed: `Exchange::is_output_free_continuation` admits only an `ExchangeOpening::TaskContinuation` with no nodes, tool calls, check runs, checklist, or host edits, and `HarnessBroker::close_parked_exchange` removes it, so the next prompt draws no continuation notice above an empty `Thought 0s` heading. An exchange that a user prompt or a task start (`/goal …`, `/plan …`) opened always stays, with its start row.
+Changing workflow mode interrupts the provider and pauses the exchange, which keeps its request, plan, goal, and initial checkpoint. Task controls that pause, clear, resume, or change a plan's review collect running work through the same parking; a new task does not (see [Task changes during a turn](#task-changes-during-a-turn)). The parked exchange's checks that collection cancelled can no longer report to it, so the admission that supersedes it retires their owed results as Stop does (`HarnessBroker::retire_superseded_cancelled_checks`) before the guard that keeps a new exchange from bypassing an undelivered check result; that guard once failed the next task's input within a millisecond, paused the task, and failed the parked exchange. Children, steers, and checks that finished or still run uncancelled keep their claim. The next admission closes a parked exchange, so a control that leaves no current task, such as Clear, closes it before releasing control. Collection whose provider turn already completed instead leaves the exchange finalizing, with its final checkpoint deferred to that next admission. When the control leaves no current task, the task command therefore runs a follow-up cancellation settlement (`TaskStage::SettlingFinalization`) that closes the exchange before the control reports completion. A configuration change or task control that fails after its collection parked the exchange schedules no continuation. Its failure path records the command in `ExchangeDriver::failed_parking_command`, and once no turn, queued turn, command, or retained stop remains, `ExchangeDriver::failed_parking_release` has `HarnessBroker::owner_fail_parked_exchange` close the exchange as failed, stating that the change that stopped the turn failed, with the cause of the task's own turn when it failed before its send. A task input whose turn fails before its handoff began (`TurnDispatch::NotStarted`) reaches the command as `OperationFailure::DispatchRefused` with that turn's error, and the command reports `TaskSynchronizationFailure::DispatchRefused` instead of saying the provider did not confirm the input; the task still pauses, because re-admitting the input would repeat a failure the host cannot explain. `fail_foreground_dispatch` records `foreground.admission.failed` in the session log and puts the error text in the host log beside it. A closed exchange that never started a provider turn is cancelled rather than reported as completed work. A parked continuation in which the model produced nothing, such as one `/goal pause` stopped before its provider answered, is deleted rather than closed: `Exchange::is_output_free_continuation` admits only an `ExchangeOpening::TaskContinuation` with no nodes, tool calls, check runs, checklist, or host edits, and `HarnessBroker::close_parked_exchange` removes it, so the next prompt draws no continuation notice above an empty `Thought 0s` heading. An exchange that a user prompt or a task start (`/goal …`, `/plan …`) opened always stays, with its start row.
 
 A closing checkpoint failure leaves no workspace comparison but does not
 block admission if the exchange itself can be saved. Unsettled native or child
@@ -1187,11 +1191,61 @@ Gate phases contain an `ExecutionContract` whose private construction requires a
 
 Goal completion and blocking tools acknowledge a pending request in the invocation's retained host-effect batch. They do not change the task during live publication. A normally finished request stays on the current task until exchange close. A stopped or failed exchange cannot complete or block the task from that request. The close transaction records the result once.
 
+### Task changes during a turn
+
+A task start, attachment, fork, or replan (`/goal …`, `/plan …`) that arrives
+while a root turn runs commits at once and leaves that turn running. The
+command skips collection: no interrupt, no parked exchange, and no tool
+admission closed for the running turn. `TaskCommandRun` commits the task with
+its entry `Pending` and answers `TaskCommandOutcome::Scheduled`. When the
+running exchange closes, the owner's task boundary admits the pending entry as
+the next turn (`task_input::pending`), so the new task starts under its own
+turn envelope: prompt mode, approval mode, tools, executor model, and
+compaction are fixed at turn start, and the entry admission applies the
+task's. No state records "envelope pending"; a pending entry is that record.
+If the running turn ends before the command commits, the ordinary delivery
+path runs instead.
+
+A goal that replaces chat or another goal shares the running turn's envelope,
+so the command also steers a Harness notice into that turn
+(`TaskCommandProgress::SteerInput`, installed by
+`ExchangeDriver::steer_task_notice` in the ordinary steering lane). The notice
+carries a fresh input identity: its acceptance acknowledges nothing, and a
+notice that is refused, abandoned, or never read pauses nothing, because the
+entry still runs as the next turn. The model can therefore read the goal twice,
+which costs less than a turn that never reads it. A plan or an implementation
+needs a different envelope, so it gets no notice.
+
+The running turn may still call tools of the task it started with. Task-scoped
+tools validate against the current task, and a call for a replaced task gets
+an ordinary tool refusal naming the new task (`tools::TaskReplaced`) instead
+of failing the turn. Turn finalization drops goal and execution evidence
+whose permit no longer names the current task, and a later turn of the same
+exchange, such as a check result's, runs without the replaced task's permit.
+Pause, clear, resume, plan review changes, rollback, Stop, and configuration
+changes keep collecting the running turn.
+
 Control mutations require the exact `TaskPermit` revision. Turn progress uses a separate observation fence that survives legal phase handoffs and changes on user control or explicit recovery. This lets turns contribute to the exchange across phase changes while preventing late callbacks from affecting a resumed task. `TaskTurnId` deduplicates observations, and terminal outcomes retain the stable task identity.
 
 `TaskNextAction` derives provider work, local checks, or a wait from the current lifecycle and phase. Durable continuations use a `TaskWork` enum: Provider carries an instruction, and Checks carries no synthetic prompt. A continuation identifies its exact completed source exchange, so a newer chat exchange cannot strand it. Resuming Check reserves local work instead of starting a provider turn.
 
 Workflow changes never enable writing or widen filesystem scope. When an access change restarts and resumes work, Harness tells the model the previous and current approval modes and asks it to inspect interrupted operations before retrying.
+
+Plan acceptance without an approval mode stops for review questions: the host
+stores the frozen execution request on the plan review, leaves the plan
+`AwaitingReview`, and publishes a `question` event with owner `plan_review`
+from the commit that stored them, so an editor that holds no snapshot learns of
+the wait at once. While those questions have pending decisions the status
+projects `AwaitingInput` with the plan as owner. `/task resume` in that state
+fails with `task_awaiting_answer` and the waiting question set id in
+`error.data.question_set`; the failure leaves `TaskChange::Resume` unchanged
+for paused, blocked, and failed tasks. The editor opens the pending question
+for that code instead of reporting an error. The editor decides question
+presentation in one idempotent `reconcile_question_presentation`, called from
+each question, status, and activity change and from `WinEnter`, `BufEnter`,
+and `TabEnter` of the transcript and composer windows. Only a successful open
+marks the question presented, so a deferral for a missing window, typing, or a
+busy session retries at the next call.
 
 Restart recovery keeps committed phases and completion evidence. Explicit
 resume reactivates the retained task and uses its saved typed entry or

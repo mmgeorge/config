@@ -472,7 +472,21 @@ impl ReviewService {
         owner: &Arc<DocumentOwner>,
         resource: forge_github::recovery::RecoveryResource,
     ) -> Result<()> {
-        let Some(record) = self.github.recovery_inspect(resource.clone()).await? else {
+        let record = self.github.recovery_inspect(resource.clone()).await?;
+        let (retained, running) = {
+            let document = owner.document.lock().expect("review document poisoned");
+            (document.batched_operation.clone(), document.submission_running)
+        };
+        if running {
+            return Ok(());
+        }
+        if let Some(retained) = retained.clone()
+            && record.as_ref().map(|record| record.capture.operation_id.as_str())
+                != Some(retained.as_str())
+        {
+            return self.clear_orphaned_submission(owner, resource, retained).await;
+        }
+        let Some(record) = record else {
             return Ok(());
         };
         if record.capture.operation != forge_github::recovery::RecoveryOperation::ReviewSubmit
@@ -484,13 +498,6 @@ impl ReviewService {
                 != Some("review:submission")
             || !journal_is_terminal(&record)
         {
-            return Ok(());
-        }
-        let (retained, running) = {
-            let document = owner.document.lock().expect("review document poisoned");
-            (document.batched_operation.clone(), document.submission_running)
-        };
-        if running {
             return Ok(());
         }
         let operation_id = record.capture.operation_id.clone();
@@ -510,6 +517,33 @@ impl ReviewService {
                 })
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Clear a stored submission capture that no journal record backs. The journal is created
+    /// before dispatch and acknowledged only after the draft drops the capture, so a missing or
+    /// different record means the operation was never dispatched or was already settled; without
+    /// this, nothing could ever unfreeze the draft. Draft comments and the summary are kept.
+    async fn clear_orphaned_submission(
+        &self,
+        owner: &Arc<DocumentOwner>,
+        resource: forge_github::recovery::RecoveryResource,
+        operation_id: String,
+    ) -> Result<()> {
+        let _publication = owner.publication.lock().await;
+        let revision = self
+            .github
+            .review_draft_update(resource, move |fields| {
+                if stored_submission_operation(fields) == Some(operation_id.as_str()) {
+                    fields.insert("batched_operation".into(), serde_json::Value::Null);
+                    fields.insert("batched_capture".into(), serde_json::Value::Null);
+                }
+                draft_revision(fields)
+            })
+            .await?;
+        let mut document = owner.document.lock().expect("review document poisoned");
+        document.settle_batched_submission(false, true)?;
+        document.authored_revision = Some(revision);
         Ok(())
     }
 

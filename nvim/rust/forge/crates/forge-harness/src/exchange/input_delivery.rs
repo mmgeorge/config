@@ -199,6 +199,10 @@ impl InputDeliveryRun {
         &self,
         services: &OwnerServices,
     ) -> Result<(), super::input_receipts::InputReceiptError> {
+        // A steered task input is a task-change notice; the task's entry is still pending.
+        if self.direct_task() && matches!(self.destination, InputDestination::Steering { .. }) {
+            return Ok(());
+        }
         if self.direct_source() {
             super::input_receipts::fail_direct_source(
                 services,

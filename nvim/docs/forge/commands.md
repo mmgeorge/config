@@ -1287,6 +1287,14 @@ provider. Checks can still be closing. A paused task stops automatic continuatio
 Prompts you send can still request work with the session's current permissions.
 Use `/task resume`, `/plan resume`, or `/goal resume` to resume the current
 task. Use `/goal resume <message>` to pass a message when resuming.
+
+Starting a goal or a plan while a turn runs does not stop that turn. The new
+task is current at once, and `/task` shows it. The running turn finishes on its
+own, and the new task starts as the next turn. A new goal is also announced to
+the running turn so the model can wrap up; a tool call that turn makes for the
+replaced task is refused with the name of the new task.
+When a plan acceptance waits for your answers to its execution questions,
+`/task resume` opens those questions instead of resuming.
 **Paused** appears while the session has no foreground work.
 
 Use `/plan` to browse plans with a saved draft or submitted revision. **Resume task**

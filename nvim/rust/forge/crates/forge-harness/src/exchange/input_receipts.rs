@@ -923,7 +923,14 @@ impl TrackedInput {
     }
 
     /// Pause only the still-current task whose input could not be delivered.
+    ///
+    /// A task input steered into a running turn is the notice of a task change, never the
+    /// task's own entry, which stays pending and runs as the next turn. Losing the notice leaves
+    /// nothing undelivered, so it pauses nothing.
     fn pause_task(&self, services: &OwnerServices) -> Result<(), InputReceiptError> {
+        if self.route == InputRoute::Steering {
+            return Ok(());
+        }
         Self::pause_task_input(services, &self.purpose)
     }
 

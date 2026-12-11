@@ -2124,13 +2124,27 @@ impl SessionTaskController {
             }
             TaskChange::Resume => {
                 let task = active.as_mut().context("session has no active task")?;
-                ensure!(
-                    matches!(
-                        task.status(),
-                        TaskStatus::Paused | TaskStatus::Blocked | TaskStatus::Failed
-                    ),
-                    "the task is not paused, blocked, or failed, so there is nothing to resume"
-                );
+                if !matches!(
+                    task.status(),
+                    TaskStatus::Paused | TaskStatus::Blocked | TaskStatus::Failed
+                ) {
+                    // A plan that stopped for acceptance questions waits on the user's answer,
+                    // which resuming cannot supply; name the question set so the editor opens it.
+                    if let WorkflowSnapshot::Plan { plan } = &task.workflow
+                        && let Some(questions) = plan
+                            .artifact
+                            .review_questions()
+                            .filter(|questions| questions.has_pending_decisions())
+                    {
+                        return Err(crate::exchange::command::TaskCommandFailure::AwaitingAnswer {
+                            question_set: questions.question_set.id.clone(),
+                        }
+                        .into());
+                    }
+                    anyhow::bail!(
+                        "the task is not paused, blocked, or failed, so there is nothing to resume"
+                    );
+                }
                 // A stop can leave the entry's earlier send in any state: unsent, sending, or
                 // accepted with an acknowledgement the pause fenced out. The resume sends the
                 // entry again under a fresh identity instead of deciding which it was, because

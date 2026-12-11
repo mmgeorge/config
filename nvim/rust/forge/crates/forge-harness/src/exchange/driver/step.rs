@@ -272,15 +272,16 @@ impl ExchangeDriver {
             .failed_parking_command
             .take()
             .expect("failed parking command selected above");
-        let reason = self.failed_parking_reason.take().unwrap_or(
-            "The turn was stopped to apply a change that then failed, so it did not run again.",
-        );
+        let reason = self.failed_parking_reason.take().unwrap_or_else(|| {
+            "The turn was stopped to apply a change that then failed, so it did not run again."
+                .into()
+        });
         let target = self.failed_steering_exchange.take();
         let released = env
             .broker
             .lock()
             .await
-            .owner_fail_parked_exchange(reason, target.as_ref());
+            .owner_fail_parked_exchange(&reason, target.as_ref());
         match released {
             Ok(events) => publish_control(events, None, env.context(step), &command),
             Err(error) => env.trace.record(

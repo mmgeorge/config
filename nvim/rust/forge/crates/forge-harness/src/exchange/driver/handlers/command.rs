@@ -3,6 +3,66 @@
 use super::super::*;
 
 impl ExchangeDriver {
+    /// Steer a task-change notice into the running root turn through the ordinary steering lane.
+    ///
+    /// Returns whether the steer was installed. A turn that cannot take one, because it is
+    /// finishing, the provider has no native steering, or the lane is full, gets no notice; the
+    /// new task's entry still runs as the next turn, so the change is never lost.
+    pub(in crate::exchange::driver) async fn steer_task_notice(
+        &mut self,
+        env: &DriverEnv,
+        start: crate::exchange::task_command::TaskSteerStart,
+        output: Option<MessageSender>,
+    ) -> bool {
+        let Some(output) = output else {
+            return false;
+        };
+        let Ok(input) = crate::exchange::command::InputId::new(start.message.id.clone()) else {
+            return false;
+        };
+        if !matches!(self.execution_state, ExecutionState::Ready)
+            || self.steering.len() >= crate::provider::SteeringLane::CAPACITY
+            || self.steering.contains_key(&input)
+            || !env
+                .services
+                .observer
+                .native_steer_supported()
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        let Ok(order) = self.steering_order.clone().try_acquire_owned() else {
+            return false;
+        };
+        let target = {
+            let mut broker = env.broker.lock().await;
+            let Some(parent) = broker
+                .parent_input
+                .capture()
+                .filter(crate::provider::SteeringTarget::is_open)
+            else {
+                return false;
+            };
+            SteeringDispatchTarget::parent(
+                parent,
+                broker.execution_registry(),
+                crate::provider::ThreadOwner::root(&env.session_id),
+            )
+        };
+        self.steering.insert(
+            input,
+            InputDeliveryRun::start_steering(
+                start.message,
+                start.control,
+                order,
+                target,
+                output,
+                &env.services,
+            ),
+        );
+        true
+    }
+
     /// Apply one active-command fact.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::exchange::driver) async fn command_wake(
@@ -374,6 +434,18 @@ impl ExchangeDriver {
                             }));
                         *command = Some(ActiveCommand::Task(run));
                     }
+                    Ok(TaskCommandProgress::SteerInput(start)) => {
+                        let input = start.message.id.clone();
+                        let steered = self
+                            .steer_task_notice(env, *start, command_messages.clone())
+                            .await;
+                        trace.record(session_id, "exchange.command.effect_requested", serde_json::json!({
+                                "command_id":id.as_str(),"effect":"task_change_steer","input_id":input,
+                                "succeeded":steered,"update_step":step,
+                            }));
+                        publish_task_state(env, &id, step).await;
+                        *command = Some(ActiveCommand::Task(run));
+                    }
                     Ok(TaskCommandProgress::Waiting { events, input }) => {
                         publish_control(events, input.as_ref(), env.context(step), &id);
                         *command = Some(ActiveCommand::Task(run));
@@ -482,8 +554,20 @@ impl ExchangeDriver {
                         let preparation_overdue =
                             run.preparing() && matches!(&error, OperationFailure::JobDeadline);
                         // A dispatch lost after the task change committed leaves the same working
-                        // task with no turn that an unscheduled input does.
-                        if matches!(&error, OperationFailure::DispatchLost) {
+                        // task with no turn that an unscheduled input does. A turn that failed
+                        // before its send leaves it the same way: re-admitting the input would
+                        // repeat a failure the host cannot yet explain, so the task pauses with
+                        // that turn's cause for the user to resume.
+                        let undispatched = matches!(
+                            &error,
+                            OperationFailure::DispatchLost | OperationFailure::DispatchRefused(_)
+                        );
+                        if let OperationFailure::DispatchRefused(cause) = &error {
+                            self.failed_parking_reason = Some(format!(
+                                "The turn was stopped to apply a task change, and the task's own turn failed before it started: {cause}"
+                            ));
+                        }
+                        if undispatched {
                             match run.pause_undispatched_task(services) {
                                 Ok(paused) => trace.record(
                                     session_id,
@@ -509,11 +593,17 @@ impl ExchangeDriver {
                                     session_id,
                                     step,
                                 );
-                        } else if let Some(committed) =
-                            checkpoint.filter(|_| matches!(&error, OperationFailure::DispatchLost))
-                        {
+                        } else if let Some(committed) = checkpoint.filter(|_| undispatched) {
+                            let failure = match &error {
+                                OperationFailure::DispatchRefused(cause) => {
+                                    crate::exchange::command::TaskSynchronizationFailure::DispatchRefused {
+                                        cause: cause.clone(),
+                                    }
+                                }
+                                _ => crate::exchange::command::TaskSynchronizationFailure::DispatchLost,
+                            };
                             self.commands.finish(queued, Err(CommandFailure::TaskSynchronization {
-                                    committed, failure: crate::exchange::command::TaskSynchronizationFailure::DispatchLost,
+                                    committed, failure,
                                 }), trace, session_id, step);
                         } else {
                             self.stopped_command_finish(env, step, queued, error);
@@ -657,7 +747,7 @@ impl ExchangeDriver {
                         if outcome.configuration_resume_failed() {
                             self.failed_parking_command = Some(id.clone());
                             self.failed_parking_reason =
-                                Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE);
+                                Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE.into());
                         }
                         let run = *run;
                         self.commands
@@ -829,7 +919,8 @@ impl ExchangeDriver {
                                     session_id,
                                     step,
                                 ),
-                                OperationFailure::DispatchLost => self.commands.finish(
+                                OperationFailure::DispatchLost
+                                | OperationFailure::DispatchRefused(_) => self.commands.finish(
                                     queued,
                                     Err(CommandFailure::DispatchLost),
                                     trace,
@@ -843,7 +934,7 @@ impl ExchangeDriver {
                                     self.failed_steering_exchange = queued.stop_target.as_ref()
                                         .and_then(|target| target.invocation.as_ref())
                                         .map(|scope| scope.exchange_id.clone());
-                                    self.failed_parking_reason = Some("The original turn settled, but the steer was not sent.");
+                                    self.failed_parking_reason = Some("The original turn settled, but the steer was not sent.".into());
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::SteeringReplacementFailed(format!("{error:#}"))),

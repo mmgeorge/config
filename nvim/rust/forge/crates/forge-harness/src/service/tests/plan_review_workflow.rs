@@ -1586,6 +1586,73 @@ async fn resume_of_a_running_task_says_why_it_was_refused() -> Result<()> {
     fixture.finish().await
 }
 
+/// Acceptance without an approval mode stops for review questions. The host publishes them as a
+/// `question` event, so an editor that holds no snapshot of them learns of the wait, and
+/// `/task resume` names the waiting question set instead of reporting nothing to resume.
+#[tokio::test]
+async fn acceptance_questions_are_published_and_resume_reports_the_wait() -> Result<()> {
+    let fixture = ReviewFixture::open(true).await?;
+    let plan = fixture.plan_in_review().await?;
+    fixture
+        .dispatch(
+            20,
+            "session.active.plan.accept",
+            json!({"plan_id":plan.id,"digest":plan.review_digest}),
+        )
+        .await?;
+    let response = fixture.response(20).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    fixture
+        .settled("acceptance questions", |fixture| {
+            Ok(fixture
+                .plan()?
+                .is_some_and(|plan| plan.review_questions().is_some()))
+        })
+        .await?;
+    let question_set = fixture
+        .plan()?
+        .and_then(|plan| plan.review_questions().map(|q| q.question_set.id.clone()))
+        .context("acceptance questions are missing")?;
+    let published = fixture
+        .frame_list
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["event"] == "question")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(published.len(), 1, "{published:?}");
+    let payload = &published[0]["payload"];
+    assert_eq!(payload["owner"], "plan_review", "{payload}");
+    assert_eq!(payload["plan_id"], plan.id, "{payload}");
+    assert_eq!(
+        payload["elicitation"]["question_set"]["id"], question_set,
+        "{payload}"
+    );
+
+    fixture
+        .dispatch(
+            21,
+            "session.active.goal.resume",
+            json!({"operation_id":"resume-21"}),
+        )
+        .await?;
+    let response = fixture.response(21).await?;
+    assert_eq!(
+        response.pointer("/error/code").and_then(Value::as_str),
+        Some("task_awaiting_answer"),
+        "{response}"
+    );
+    assert_eq!(
+        response
+            .pointer("/error/data/question_set")
+            .and_then(Value::as_str),
+        Some(question_set.as_str()),
+        "{response}"
+    );
+    fixture.finish().await
+}
+
 /// Execution refuses an acceptance whose proposed file appeared in the workspace after review.
 /// The editor's reply names that reason, and the refused decision is withdrawn: no acceptance
 /// question stays pending and no recorded acceptance replays it later.

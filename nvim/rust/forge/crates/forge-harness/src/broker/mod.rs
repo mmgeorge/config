@@ -12064,6 +12064,34 @@ impl HarnessBroker {
         Ok(ParkedDisposition::Closed)
     }
 
+    /// Retire the cancelled checks a parked exchange still owes when a new admission supersedes it.
+    ///
+    /// A task change or other collection cancels the running turn's checks and parks its
+    /// exchange for the next admission to close. Their results can no longer reach that exchange,
+    /// so they are dropped as a Stop drops them. Children, steers, and checks that finished or
+    /// still run uncancelled keep their claim, and the admission guard still waits for them.
+    fn retire_superseded_cancelled_checks(&mut self, parked: &Exchange) -> Result<()> {
+        let waiting = self.exchange_waiting_for_deliverables()?;
+        if waiting.as_ref().map(|id| id.as_str()) != Some(parked.id.as_str())
+            || self.agent_coordinator.has_active_task(&parked.id)
+            || !self
+                .check_runner
+                .exchange_owes_only_cancelled_checks(&parked.id)?
+        {
+            return Ok(());
+        }
+        let inbox = self.pending.clone();
+        let runner = self.check_runner.clone();
+        runner.commit_exchange_stop(&parked.id, &inbox, || {
+            self.store
+                .remove_collected_check_results(&parked.session_id, &parked.id)
+        })?;
+        tracing::info!(target: "forge::harness", event_name = "exchange.parked.checks_retired",
+            exchange_id = %parked.id,
+            "Retired the cancelled checks of a parked exchange before superseding it");
+        Ok(())
+    }
+
     fn stage_interaction_for_turn(
         &mut self,
         text: &str,
@@ -12078,6 +12106,14 @@ impl HarnessBroker {
                 .filter(|exchange| selected.is_none_or(|selected| selected.as_str() == exchange.id))
                 .context("continuation has no resident exchange")?;
             return Ok((interaction, false, Vec::new(), Vec::new()));
+        }
+        // The parked exchange this admission supersedes may still name checks its collection
+        // cancelled; drop those before the guard, which protects results someone still wants.
+        if let Some(parked) = resident
+            .as_ref()
+            .filter(|exchange| exchange.state() == ExchangeState::Running)
+        {
+            self.retire_superseded_cancelled_checks(parked)?;
         }
         anyhow::ensure!(
             !self.exchange_waits_for_deliverables()?,

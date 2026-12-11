@@ -50,6 +50,27 @@ impl SqliteStore {
         self.publish_checkpoint_exchange(exchange)
     }
 
+    /// Remove the check results a collected exchange still owes before a new admission
+    /// supersedes it, as a Stop removes them with its close.
+    pub(crate) fn remove_collected_check_results(
+        &mut self,
+        session_id: &str,
+        exchange_id: &str,
+    ) -> Result<()> {
+        let writer = self.connection.writer(&self.data_root)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(session_id.to_owned()),
+            |transaction| {
+                if let Some(inbox) = writer.pending(session_id) {
+                    for (row, _) in inbox.pending_check_results(exchange_id) {
+                        transaction.remove_pending(session_id, &row.id)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// Freeze the stopped foreground before its owner collects the native interrupt.
     pub(crate) fn save_event_stopped_exchange(
         &mut self,

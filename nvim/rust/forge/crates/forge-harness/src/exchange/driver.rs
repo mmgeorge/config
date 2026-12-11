@@ -89,7 +89,8 @@ pub(crate) struct ExchangeDriver {
     /// A command that may have parked an exchange for its turn to run again failed; the owner
     /// settles that exchange once no work remains to own it.
     failed_parking_command: Option<CommandId>,
-    failed_parking_reason: Option<&'static str>,
+    /// Why the failed command's parked exchange did not run again, when the failure names it.
+    failed_parking_reason: Option<String>,
     failed_steering_exchange: Option<crate::provider::ExchangeId>,
     input_receipts: InputReceipts,
     input_delivery: Option<InputDeliveryRun>,

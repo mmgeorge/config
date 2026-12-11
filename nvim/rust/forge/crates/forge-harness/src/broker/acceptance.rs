@@ -1341,6 +1341,37 @@ pub(super) struct RecordedPlanApproval {
 }
 
 impl HarnessBroker {
+    /// Build the `question` event for the review questions a plan's acceptance is waiting on.
+    ///
+    /// Returns no event when the plan has no pending review questions, such as after a refused
+    /// acceptance withdrew them.
+    pub(crate) fn owner_plan_review_question_event(
+        &self,
+        plan_id: &str,
+    ) -> Result<Vec<SessionEvent>> {
+        // Read committed history: the observer recorded the questions outside this broker's
+        // store, which may still hold the plan as it was before acceptance.
+        let Some(plan) = crate::storage::HistoryReader::current(&self.data_root)?.load_plan(plan_id)?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(elicitation) = plan
+            .review_questions()
+            .filter(|questions| questions.has_pending_decisions())
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![self.event(
+            "question",
+            serde_json::to_value(ActiveElicitation {
+                owner: ElicitationOwner::PlanReview,
+                plan_id: Some(plan.id.clone()),
+                exchange_id: None,
+                elicitation: elicitation.clone(),
+            })?,
+        )?])
+    }
+
     /// Prepare and record a review decision without changing the active task.
     pub(crate) fn review_approval_record(
         &mut self,

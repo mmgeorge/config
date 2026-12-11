@@ -865,13 +865,11 @@ local function synchronize_state(callback, target_state)
         state.plan_question_open = false
       end
     end
-    if elicitation and question_presentation.should_present(state) then
-      if state.plan_question_open then
-        require("forge.views.harness.plan_question").close()
-        state.plan_question_open = false
-      end
-      vim.schedule(function() M.present_plan_question(false) end)
+    if elicitation and state.plan_question_open and question_presentation.should_present(state) then
+      require("forge.views.harness.plan_question").close()
+      state.plan_question_open = false
     end
+    if elicitation then vim.schedule(function() M.reconcile_question_presentation(state) end) end
     if #state.approval > 0 then vim.schedule(function() M.present_approval(false, state) end) end
     M.render()
     if result.owner_publication then
@@ -922,8 +920,8 @@ local function on_event(event, payload)
       schedule_render()
       -- A question raised while the session read busy, such as the execution settings an
       -- automatic plan acceptance asks for while its command applies, could not open then.
-      if was_busy and not activity.busy(state) and question_presentation.should_present(state) then
-        vim.schedule(function() M.with_state(state, function() M.present_plan_question(false) end) end)
+      if was_busy and not activity.busy(state) then
+        vim.schedule(function() M.reconcile_question_presentation(state) end)
       end
     end
     return
@@ -983,6 +981,7 @@ local function on_event(event, payload)
     -- settings, arrives only in the snapshot, so a status that awaits an answer the editor does
     -- not hold reads it.
     if state.status.kind == "awaiting_input" and not M.holds_question(state) then M.synchronize_state() end
+    if state.active_elicitation then vim.schedule(function() M.reconcile_question_presentation(state) end) end
     schedule_render()
   elseif event == "provider_event" then
     if require("forge.event_contract").route("provider", payload.kind) == "ignore" then return end
@@ -1068,21 +1067,19 @@ local function on_event(event, payload)
     synchronize_state()
   elseif event == "question" then
     if not question_presentation.receive(state, payload, true) then return end
-    if question_presentation.should_present(state) then
-      if state.plan_question_open then
-        require("forge.views.harness.plan_question").close()
-        state.plan_question_open = false
-      end
-      vim.schedule(function() M.present_plan_question(false) end)
+    if state.plan_question_open and question_presentation.should_present(state) then
+      require("forge.views.harness.plan_question").close()
+      state.plan_question_open = false
     end
+    vim.schedule(function() M.reconcile_question_presentation(state) end)
     schedule_render()
   elseif event == "question_updated" then
     if not question_presentation.receive(state, payload, false) then return end
     if question_presentation.should_present(state) then
       require("forge.views.harness.plan_question").close()
       state.plan_question_open = false
-      vim.schedule(function() M.present_plan_question(false) end)
     end
+    vim.schedule(function() M.reconcile_question_presentation(state) end)
     schedule_render()
   elseif event == "question_answered" then
     if state.plan_question_open then
@@ -1342,7 +1339,7 @@ function M.present_plan_question(force)
   -- question stays unpresented until the view reopens.
   if #host.window_list == 0 then return end
   if not force and M.hold_while_typing(state, "plan_question", function()
-    M.with_state(state, function() M.present_plan_question(false) end)
+    M.reconcile_question_presentation(state)
   end) then return end
   ---Send one answer or skip, and adopt the question set that remains open after it.
   local function settle_question(method, params, callback)
@@ -1409,7 +1406,7 @@ function M.present_plan_question(force)
         synchronize_state(function(_, sync_failure)
           if state.question_clarification ~= pending_draft then return end
           state.question_clarification = nil
-          if not sync_failure then M.with_state(state, function() M.present_plan_question(false) end) end
+          if not sync_failure then M.reconcile_question_presentation(state) end
         end, state)
       end, nil, vim.tbl_extend("force", question_target, { question_id = params.question_id }))
     end,
@@ -1434,6 +1431,33 @@ function M.present_plan_question(force)
     end,
   })
 end
+
+---Open the pending question when current state allows it, and do nothing otherwise.
+---
+---Idempotent: it decides from the held question, whether this view already presented it, the
+---session's activity, an available Harness window, and typing mode alone, so every state change
+---and focus change that can lift a blocker calls it. Only a successful open marks the question
+---presented, so a deferral leaves it for the next call.
+---@param state table
+function M.reconcile_question_presentation(state)
+  if not state.session or state.plan_question_open or state.question_clarification then return end
+  if not question_presentation.should_present(state) then return end
+  M.with_state(state, function() M.present_plan_question(false) end)
+end
+
+vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter", "TabEnter" }, {
+  group = vim.api.nvim_create_augroup("ForgeHarnessQuestionPresentation", { clear = true }),
+  callback = function()
+    local state = harness_state()
+    local buf = vim.api.nvim_get_current_buf()
+    -- Entering the view is the only event that follows a question deferred for lack of a window.
+    if state and state.session and (buf == state.transcript_buf or buf == state.composer_buf)
+      and not state.plan_question_open and question_presentation.should_present(state) then
+      vim.schedule(function() M.reconcile_question_presentation(state) end)
+    end
+  end,
+  desc = "Open a deferred Harness question when its view regains focus",
+})
 
 ---Report whether the editor holds an approval or question it can present.
 ---@param state table
@@ -3521,6 +3545,10 @@ function M.task_transition(action, submitted_text, completed, method)
     -- reports the failure, and offering the text again would invite a second, duplicate change.
     local committed = detail and detail.code == "task_change_committed_dispatch_failed"
     if failure and restore_draft and not committed then restore_draft() end
+    -- A resume that finds the plan waiting on its acceptance questions opens them.
+    if detail and detail.code == "task_awaiting_answer" and harness_state() == state then
+      M.reopen_question(false)
+    end
     if completed then completed(not failure, failure) end
     if harness_state() == state then M.render() end
   end, method)
@@ -3712,7 +3740,7 @@ function M.present_held_prompts()
   local state = harness_state()
   if state.active_elicitation and state.active_elicitation.elicitation then
     state.presented_question_key = nil
-    vim.schedule(M.present_plan_question)
+    vim.schedule(function() M.reconcile_question_presentation(state) end)
   end
   if #(state.approval or {}) > 0 then vim.schedule(function() M.present_approval(false, state) end) end
 end
