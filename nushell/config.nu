@@ -894,6 +894,20 @@ $env.config.keybindings ++= [
     mode: [emacs, vi_normal, vi_insert]
     event: { edit: MoveToLineEnd }
   }
+  {
+    name: home_to_line_start
+    modifier: none
+    keycode: home
+    mode: [emacs, vi_normal, vi_insert]
+    event: { edit: MoveToLineStart }
+  }
+  {
+    name: end_to_line_end
+    modifier: none
+    keycode: end
+    mode: [emacs, vi_normal, vi_insert]
+    event: { edit: MoveToLineEnd }
+  }
   # Search file
   {
     name: fzf_file_search

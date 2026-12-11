@@ -546,10 +546,8 @@ function M.activate(state)
     end
     if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then report(state, delivery.diagnostic) return end
     if not current(state) or state.view[window] ~= view then return end
-    if delivery.effect and delivery.effect ~= vim.NIL then
-      local outcome, effect_failure = effects.apply(state.replica, view, delivery.effect)
-      if outcome == "Failed" then report(state, effect_failure) end
-    end
+    local outcome, effect_failure = effects.apply(state.replica, view, delivery)
+    if outcome == "Failed" then report(state, effect_failure) end
   end)
   return true
 end

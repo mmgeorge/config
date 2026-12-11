@@ -161,7 +161,7 @@ T["issue_document"] = function()
       browse_input = params.input
       local effect = vim.deepcopy(params.input)
       effect.id, effect.kind, effect.url = "issue-browse-test", "browser", "https://enterprise.example/owner/other/issues/7"
-      callback({ effect = effect })
+      callback(effect)
     elseif params.operation == "save" then
       saves = saves + 1
       pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, callback = callback }
@@ -313,7 +313,7 @@ T["issue_rebind"] = function()
       browse_input = params.input
       local effect = vim.deepcopy(params.input)
       effect.id, effect.kind, effect.url = "issue-browse-test", "browser", "https://enterprise.example/owner/other/issues/7"
-      callback({ effect = effect })
+      callback(effect)
     elseif params.operation == "save" then
       saves = saves + 1
       pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, callback = callback }
