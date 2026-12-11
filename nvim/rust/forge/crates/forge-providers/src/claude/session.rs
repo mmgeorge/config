@@ -430,22 +430,28 @@ impl ClaudeSessionState {
         uuid: &str,
         joins_active_turn: bool,
     ) -> Result<tokio::sync::watch::Receiver<CommandState>, ProviderError> {
-        let mut active = self.active.write().await;
-        if joins_active_turn {
-            let ending = self
-                .turn_end
-                .lock_unpoisoned()
-                .is_none();
-            let active = active
-                .as_mut()
-                .filter(|active| !ending && !active.interrupting)
-                .ok_or_else(|| provider_failure(ProviderFailureKind::WrongInvocation))?;
-            active.commands.push(uuid.to_owned());
-        }
         let (sender, receiver) = tokio::sync::watch::channel(CommandState::Other);
-        self.commands
-            .lock_unpoisoned()
-            .insert(uuid.to_owned(), sender);
+        {
+            let mut active = self.active.write().await;
+            if joins_active_turn {
+                let ending = self
+                    .turn_end
+                    .lock_unpoisoned()
+                    .is_none();
+                let active = active
+                    .as_mut()
+                    .filter(|active| !ending && !active.interrupting)
+                    .ok_or_else(|| provider_failure(ProviderFailureKind::WrongInvocation))?;
+                active.commands.push(uuid.to_owned());
+            }
+            self.commands
+                .lock_unpoisoned()
+                .insert(uuid.to_owned(), sender);
+        }
+        if joins_active_turn {
+            // Prose already streaming when the steer joins cannot be the final answer.
+            self.demote_pending_prose().await?;
+        }
         Ok(receiver)
     }
 
@@ -823,6 +829,34 @@ impl ClaudeSessionState {
         Ok(())
     }
 
+    /// Report whether the active turn holds a steer the CLI has not started yet.
+    ///
+    /// The CLI reads such a steer only at its next model step, or starts another turn for it,
+    /// so no prose streamed before then can be the turn's final answer.
+    async fn steering_waits(&self) -> bool {
+        self.active
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|active| !active.interrupting && self.awaits_native_start(active))
+    }
+
+    /// Mark the turn's unclassified prose as commentary once a steer joins it.
+    async fn demote_pending_prose(&self) -> Result<(), ProviderError> {
+        let Some(address) = self.active_address().await else {
+            return Ok(());
+        };
+        let events = classify_pending(
+            &mut *self.decoder.lock().await,
+            &address,
+            Some(AgentMessageRole::Commentary),
+        );
+        for event in events {
+            self.emit(event).await?;
+        }
+        Ok(())
+    }
+
     /// Report whether the CLI still holds an input of this turn that it has not started.
     fn awaits_native_start(&self, active: &ActiveTurn) -> bool {
         let commands = self
@@ -1069,6 +1103,9 @@ impl ClaudeSessionState {
         let Some(address) = self.active_address().await else {
             return Ok(());
         };
+        // Prose streamed while a steer waits for the CLI is never the final answer: the steer
+        // joins the next model step or starts another CLI turn within this Forge turn.
+        let steering = self.steering_waits().await;
         let events = {
             let mut decoder = self.decoder.lock().await;
             match event {
@@ -1099,7 +1136,16 @@ impl ClaudeSessionState {
                     };
                     match delta {
                         StreamDelta::Text(text) => {
-                            append_text(&mut decoder, &address, &message, index, false, text)?
+                            let mut events =
+                                append_text(&mut decoder, &address, &message, index, false, text)?;
+                            if steering {
+                                events.extend(classify_pending(
+                                    &mut decoder,
+                                    &address,
+                                    Some(AgentMessageRole::Commentary),
+                                ));
+                            }
+                            events
                         }
                         StreamDelta::Thinking(text) => {
                             append_text(&mut decoder, &address, &message, index, true, text)?
@@ -1136,9 +1182,15 @@ impl ClaudeSessionState {
                     // Text in an API message that stopped to call a tool precedes that call. A
                     // message that ended the model's turn is its reply, known here rather than
                     // at the result the CLI sends after its post-turn work; other stop reasons
-                    // leave the role to the turn's end.
+                    // leave the role to the turn's end. A waiting steer starts another CLI
+                    // turn after this one, so the message that ended this one is commentary.
                     match stop_reason.as_deref() {
                         Some("tool_use") => classify_pending(
+                            &mut decoder,
+                            &address,
+                            Some(AgentMessageRole::Commentary),
+                        ),
+                        Some("end_turn") if steering => classify_pending(
                             &mut decoder,
                             &address,
                             Some(AgentMessageRole::Commentary),

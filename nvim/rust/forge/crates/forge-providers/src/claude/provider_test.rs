@@ -799,6 +799,74 @@ async fn late_steer_extends_the_turn_through_the_follow_up_result() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+/// A reply still streaming when a steer joins is commentary, so it never holds the final-answer
+/// slot; the answer to the steer is the turn's response.
+#[tokio::test]
+async fn reply_streaming_when_a_steer_joins_is_commentary() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut prompt: Option<Value> = None;
+        Box::new(move |frame| {
+            let uuid = user_uuid(frame)?;
+            let first = text_message("msg-1", &["first"]);
+            match prompt.take() {
+                None => {
+                    prompt = Some(uuid.clone());
+                    // Stream the reply's text without ending its message.
+                    let mut frames = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
+                    frames.extend(first[..3].iter().cloned());
+                    Some(frames)
+                }
+                Some(original) => {
+                    // The reply ends its turn with the steer still queued.
+                    let mut frames = vec![lifecycle(&uuid, "queued")];
+                    frames.extend(first[3..].iter().cloned());
+                    frames.push(lifecycle(&original, "completed"));
+                    frames.push(result_success());
+                    frames.push(lifecycle(&uuid, "started"));
+                    frames.extend(text_message("msg-2", &["second"]));
+                    frames.push(lifecycle(&uuid, "completed"));
+                    frames.push(result_success());
+                    Some(frames)
+                }
+            }
+        })
+    });
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    let binding = opened.binding.id.clone();
+    let request = prompt_request(
+        &binding,
+        "turn-1",
+        receipt("first"),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    let scope = request.scope.clone();
+    provider
+        .turn_start(operation_context(), &binding, request)
+        .await
+        .unwrap();
+    until_message(&mut opened.events).await;
+    provider
+        .turn_steer(
+            operation_context(),
+            &binding,
+            steering_request(scope, "more"),
+        )
+        .await
+        .unwrap();
+    let (events, completed) = until_completed(&mut opened.events).await;
+
+    assert_eq!(
+        classifications(&events),
+        ["Known(Commentary)", "Known(Response)"]
+    );
+    assert!(matches!(
+        completed.result().outcome(),
+        forge_provider_api::turn::TurnOutcome::Completed { .. }
+    ));
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// Interruption sends `interrupt` with queued steers cancelled, and the aborted result ends the
 /// turn as interrupted.
 #[tokio::test]
