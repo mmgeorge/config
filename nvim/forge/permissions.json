@@ -466,10 +466,12 @@
       "*": "ask",
       "ast-grep/*": "allow",
       "chrome-devtools/*": "allow",
+      "dev-launcher/*": "allow",
       "docs/*": "allow",
       "github/*": "allow",
       "microsoft-learn/*": "allow",
       "play-mcp/*": "allow",
+      "playwright/*": "allow",
       "sem/*": "allow",
       "terminal-mcp/*": "allow"
     },

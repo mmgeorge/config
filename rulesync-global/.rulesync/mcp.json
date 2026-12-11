@@ -31,6 +31,17 @@
       ],
       "default_tools_approval_mode": "approve"
     },
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest",
+        "--headless",
+        "--isolated",
+        "--caps",
+        "devtools"
+      ]
+    },
     "github-enterprise": {
       "targets": ["copilotcli"],
       "command": "github-mcp-server",

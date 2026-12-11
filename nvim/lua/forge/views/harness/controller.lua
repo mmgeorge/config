@@ -3052,6 +3052,26 @@ end
 
 function M.submit() submit_composer("submit") end
 
+---Send an opening message to the new session without interpreting composer commands.
+---@param state ForgeHarnessPresentationState
+---@param text string
+function M.submit_initial_prompt(state, text)
+  local composer = state.composer_buf
+  if not (composer and vim.api.nvim_buf_is_valid(composer)) then return end
+  local draft = attachment.capture(composer)
+  if vim.trim(draft.text) ~= "" or #draft.attachments > 0 then
+    notifications.warn("The initial prompt was not sent because the new composer already has a draft.", "ForgeHarness")
+    return
+  end
+  set_composer_text(composer, text, {})
+  M.with_state(state, function()
+    if not admit_composer_input(state) or not admit_execution(state) then return end
+    leave_composer_insert(state)
+    prompt_history.record(text)
+    begin_request(text, true)
+  end)
+end
+
 ---Send the composer into the active provider turn without creating a new interaction.
 function M.steer_submit() submit_composer("steer") end
 

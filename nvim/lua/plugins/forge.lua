@@ -85,9 +85,28 @@ return {
       vim.api.nvim_create_user_command("ForgeHarness", function()
         forge.open_harness()
       end, { desc = "Open the Forge AI Harness" })
-      vim.api.nvim_create_user_command("ForgeHarnessNew", function()
-        forge.new_harness_session()
-      end, { desc = "Create a fresh Harness session" })
+      vim.api.nvim_create_user_command("ForgeHarnessNew", function(command)
+        local prompt_file, context = command.fargs[1], command.fargs[2]
+        if #command.fargs > 2 then
+          vim.notify("Usage: ForgeHarnessNew [prompt-file] [context]", vim.log.levels.ERROR, { title = "ForgeHarness" })
+          return
+        end
+        if not prompt_file then forge.new_harness_session() return end
+        local path = vim.fs.abspath(prompt_file)
+        local readable, lines = pcall(vim.fn.readfile, path)
+        if not readable then
+          vim.notify("Could not read the initial Harness prompt: " .. tostring(lines), vim.log.levels.ERROR,
+            { title = "ForgeHarness" })
+          return
+        end
+        local prompt = vim.trim(table.concat(lines, "\n"))
+        if prompt == "" then
+          vim.notify("The initial Harness prompt is empty: " .. path, vim.log.levels.ERROR, { title = "ForgeHarness" })
+          return
+        end
+        if context then prompt = prompt .. "\n\n" .. context end
+        forge.new_harness_session(prompt)
+      end, { nargs = "*", desc = "Create a fresh Harness session, optionally sending a prompt file" })
       vim.api.nvim_create_user_command("ForgeInline", function(command)
         require("forge.views.harness.editor_prompt").open("edit", command)
       end, { nargs = "?", range = true, desc = "Send a code edit request to Harness" })

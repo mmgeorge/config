@@ -1016,10 +1016,15 @@ turn, so its question runs at once even while the origin is running.
 | Command | Arguments | Behavior |
 | --- | --- | --- |
 | `:ForgeHarness` | None | Focus the open Harness, or open it in a new tab |
-| `:ForgeHarnessNew` | None | Create a fresh Harness session in a new tab |
+| `:ForgeHarnessNew` | Optional prompt file and optional context | Create a fresh Harness session in a new tab and send the file as its first message |
 | `:ForgeConfig` | None | Edit the current session from its panes, or global defaults elsewhere without opening a session |
 | `:ForgeHarnessLog` | Optional logging level, `open`, or `clear` | Open the active session's log, select its recording threshold, or clear its files |
 | `:ForgePermissions` | None | Edit the Harness permissions document |
+
+`:ForgeHarnessNew prompts/triage.md https://example.com/issues/123` appends the
+context argument as a separate paragraph. Escape spaces in the file path or
+context with `\`. An unreadable or empty file stops the command before it opens
+a session. With no arguments, the new composer starts empty.
 
 Saved rules apply to the next turn and to new provider approval requests in the current turn.
 A saved denial rejects a pending approval only when it denies that approval's own request; other rule changes leave pending approvals and running tools alone.

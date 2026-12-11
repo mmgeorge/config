@@ -61,6 +61,13 @@ Uncommitted receipts recovered after an owner restart cannot stand in for collec
 
 ## Process and session ownership
 
+When `:ForgeHarnessNew` receives a prompt file, Neovim reads it before asking the
+host for a session. The first message waits for that session's transcript and
+composer to finish opening, then uses ordinary input admission for that session
+even if the user has selected another tab. Closing the new tab before it is ready
+cancels the automatic send. Typing a draft in its composer prevents the file
+from replacing it.
+
 The `session.list` response includes artifact counts for both loaded and saved
 sessions. The history store groups plan records by session in one SQLite query
 and excludes cancelled, rejected, and unpublished plans, as the artifact list

@@ -384,7 +384,7 @@ function M.switch_provider(provider, destination)
 end
 
 ---@param name? string
----@param options? {open_mode?: "current"|"tab"}
+---@param options? {open_mode?: "current"|"tab", initial_prompt?: string}
 function M.new_session(name, options)
   local source_state = session.harness
   local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd(), operation = "new" })
@@ -427,6 +427,19 @@ function M.new_session(name, options)
     end
     startup.mark("snapshot.apply.end")
     startup.watch(target_state.transcript_buf)
+    local initial_prompt = options and options.initial_prompt
+    local opened_id = result and result.session and result.session.id
+    local presentation = target_state.presentation
+    if initial_prompt and opened_id and presentation
+      and target_state.session and target_state.session.id == opened_id then
+      presentation.when_rendered(function(rendered)
+        if rendered and target_state.presentation == presentation
+          and target_state.session and target_state.session.id == opened_id
+          and target_state.timeline_tab and vim.api.nvim_tabpage_is_valid(target_state.timeline_tab) then
+          controller.submit_initial_prompt(target_state, initial_prompt)
+        end
+      end)
+    end
   end)
 end
 
