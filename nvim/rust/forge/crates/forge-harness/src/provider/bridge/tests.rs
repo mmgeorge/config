@@ -1300,6 +1300,96 @@ async fn shutdown_revokes_pending_open_before_waiting_for_admission() -> anyhow:
     Ok(())
 }
 
+/// Build a fixture request owned by its own root session.
+fn session_request(root: &std::path::Path, session: &str) -> ProviderRequest {
+    let mut request = provider_request(root);
+    request.harness_session_id = session.into();
+    request
+}
+
+/// A long native wait in one session never stalls configuration or turns in other sessions.
+///
+/// Before admission became per-owner, a configure queued for the bridge-wide exclusive lock
+/// behind that wait, and the fair lock then queued every later operation of every session.
+#[tokio::test(start_paused = true)]
+async fn one_session_long_native_wait_does_not_stall_other_sessions() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let native = BridgeFixtureProvider::new(false);
+    native.open_blocked.store(true, Ordering::Release);
+    let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
+    let holding = bridge.clone();
+    let held_request = session_request(root.path(), "holding-session");
+    let held = tokio::spawn(async move { holding.thread_open(held_request).await });
+    native.open_started.notified().await;
+
+    let configured = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bridge.thread_configure(
+            session_request(root.path(), "configuring-session"),
+            &crate::settings::PortableSettings::default(),
+            None,
+        ),
+    )
+    .await
+    .expect("a configure in another session must not wait for the held open")?;
+    assert!(matches!(configured, ConfigureReceipt::Deferred));
+    let owner = session_request(root.path(), "turn-session").owner()?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), bridge.session_events(owner))
+        .await
+        .expect("another session's operation must not queue behind a configure")?;
+
+    assert!(!held.is_finished());
+    bridge.shutdown().await?;
+    let _ = held.await?;
+    Ok(())
+}
+
+/// A configure that cannot get its owner's admission gives up at its deadline and leaves the queue.
+#[tokio::test(start_paused = true)]
+async fn configure_admission_wait_ends_at_its_deadline() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let native = BridgeFixtureProvider::new(false);
+    native.open_blocked.store(true, Ordering::Release);
+    let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
+    let holding = bridge.clone();
+    let held = tokio::spawn(async move {
+        holding
+            .thread_open(session_request(&root_path_owned(&holding), "busy-session"))
+            .await
+    });
+    native.open_started.notified().await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    let error = bridge
+        .thread_configure(
+            session_request(root.path(), "busy-session"),
+            &crate::settings::PortableSettings::default(),
+            Some(deadline),
+        )
+        .await
+        .expect_err("the open holds the owner's admission past the deadline");
+    assert!(
+        matches!(&error, ProviderError::Failure(failure)
+            if failure.operation() == ProviderOperation::ThreadConfigure
+                && failure.phase() == forge_provider_api::ProviderPhase::Admission),
+        "{error:?}"
+    );
+    assert!(tokio::time::Instant::now() >= deadline);
+    let owner = session_request(root.path(), "other-session").owner()?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), bridge.session_events(owner))
+        .await
+        .expect("an expired configure must not keep another session waiting")?;
+
+    bridge.shutdown().await?;
+    let _ = held.await?;
+    Ok(())
+}
+
+/// Get the bridge's workspace root for requests built inside spawned tasks.
+fn root_path_owned(bridge: &ProviderBridge) -> std::path::PathBuf {
+    bridge.root.clone()
+}
+
 /// Shutdown reports no cleanup failure for an interrupted open that native shutdown collects.
 ///
 /// An adapter's retained operation store answers an interrupted open with a provisional

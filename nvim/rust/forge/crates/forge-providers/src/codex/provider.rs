@@ -1,3 +1,4 @@
+use crate::error::{LockUnpoisoned, now_ms};
 use super::{
     normalization::CodexNormalization,
     resources::CodexResources,
@@ -694,8 +695,7 @@ impl CodexProvider {
                 // replaced as unused even if the turn never starts.
                 session
                     .history
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_unpoisoned()
                     .establish();
             }),
         )
@@ -736,8 +736,7 @@ impl CodexProvider {
         }
         session
             .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .establish();
         admitting.native_may_exist.store(true, Ordering::Release);
         let pending_request = match session
@@ -924,8 +923,7 @@ impl CodexProvider {
         }
         let history = session
             .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .clone();
         let mut next_profile = crate::profile::ResourceProfile::create(&self.runtime_root, "codex")
             .map_err(|error| error.into_provider_error(ProviderOperation::ThreadConfigure))?;
@@ -1102,8 +1100,7 @@ impl CodexProvider {
         if matches!(&history, NativeHistory::Virgin(_)) {
             *session
                 .history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                .lock_unpoisoned() =
                 NativeHistory::Virgin(next_history.clone());
         }
         if let Some(old_profile) = session.profile.lock().await.replace(next_profile) {
@@ -4301,8 +4298,7 @@ impl CodexBinding {
     /// Read current native history independently of the stable public binding generation.
     fn history_id(&self) -> forge_provider_api::ProviderSessionId {
         self.history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .id()
             .clone()
     }
@@ -6585,14 +6581,6 @@ fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderE
     ProviderFailure::new(operation, kind)
         .at_phase(phase, disposition)
         .into()
-}
-
-/// Get a wall-clock timestamp for provider collection and retained-worker fixtures.
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
 }
 
 /// Apply documented controls for a temporary text conversation.

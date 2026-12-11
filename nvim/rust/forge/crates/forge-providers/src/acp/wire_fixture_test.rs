@@ -142,7 +142,15 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
         if method == "fixture/release"
             && let Some(prompt_id) = held_prompt.take()
         {
-            outgoing.push(json!({"id":prompt_id,"result":{"stopReason":"end_turn"}}));
+            // Antigravity reports the whole turn's token counts on the reply that ends it.
+            let result = if mode == "steering_split" {
+                json!({"stopReason":"end_turn","usage":{
+                    "inputTokens":16290,"outputTokens":3756,"cachedReadTokens":12485,
+                    "cachedWriteTokens":0,"thoughtTokens":2467,"totalTokens":32531}})
+            } else {
+                json!({"stopReason":"end_turn"})
+            };
+            outgoing.push(json!({"id":prompt_id,"result":result}));
         }
         if method == "initialize" {
             let mut capabilities = json!({"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}},"mcpCapabilities":{"http":true}});
@@ -496,6 +504,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
                 None,
                 None,
                 None,
+                None,
             )
             .await;
         assert!(result.is_ok());
@@ -544,6 +553,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
         None,
         None,
         None,
+        None,
     );
     tokio::pin!(original);
     assert!(futures_util::poll!(&mut original).is_pending());
@@ -553,6 +563,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
         json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
         Some(steer_receipt.clone()),
         Some(&dispatch),
+        None,
         None,
         None,
     );
@@ -588,6 +599,7 @@ async fn later_root_reply_owns_the_exchange_outcome() {
         None,
         None,
         None,
+        None,
     );
     tokio::pin!(root);
     assert!(futures_util::poll!(&mut root).is_pending());
@@ -598,6 +610,7 @@ async fn later_root_reply_owns_the_exchange_outcome() {
             AcpSubmission::Steer,
             json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
             Some(FixtureReceipt::named("steer")),
+            None,
             None,
             None,
             None,
@@ -630,11 +643,13 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
         None,
         None,
         None,
+        None,
     );
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
         json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
         Some(FixtureReceipt::named("steer")),
+        None,
         None,
         None,
         None,
@@ -657,6 +672,124 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
     fixture.connection.shutdown().await.unwrap();
 }
 
+/// Antigravity answers the request a steer interrupts at once and keeps the turn running under
+/// the steer, so the steer is accepted at that handoff while its own reply still ends the turn.
+#[tokio::test]
+async fn steer_is_accepted_when_the_interrupted_request_replies() {
+    let fixture = WireFixture::start("steering_split").await.unwrap();
+    fixture.ready().await.unwrap();
+    let cancellation = super::connection::PromptCancellation::default();
+    let steer_receipt = FixtureReceipt::named("steer");
+    let root = fixture.connection.submit(
+        AcpSubmission::Prompt,
+        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"root"}]}),
+        Some(FixtureReceipt::named("root")),
+        None,
+        Some(&cancellation),
+        None,
+        None,
+    );
+    tokio::pin!(root);
+    assert!(futures_util::poll!(&mut root).is_pending());
+    let (signal, mut accepted) = tokio::sync::oneshot::channel();
+    let steer = fixture.connection.submit(
+        AcpSubmission::Steer,
+        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
+        Some(steer_receipt.clone()),
+        None,
+        Some(&cancellation),
+        None,
+        Some(signal),
+    );
+    tokio::pin!(steer);
+    assert!(futures_util::poll!(&mut steer).is_pending());
+
+    // The handoff reply ends only the root request.
+    root.await.unwrap();
+    tokio::select! {
+        biased;
+        acceptance = &mut accepted => acceptance.unwrap().unwrap(),
+        _ = &mut steer => panic!("the steer's own reply has not arrived"),
+    }
+    assert!(steer_receipt.state.lock().unwrap().accepted);
+    assert!(futures_util::poll!(&mut steer).is_pending());
+
+    fixture
+        .connection
+        .request("fixture/release", json!({}))
+        .await
+        .unwrap();
+    let end = steer.await.unwrap();
+    assert_eq!(
+        end.usage().map(super::response::NativePromptUsage::tokens),
+        Some(forge_provider_api::usage::TokenUsage {
+            input: Some(16290),
+            cached_input: Some(12485),
+            reasoning: Some(2467),
+            output: Some(3756),
+        }),
+    );
+    fixture.connection.shutdown().await.unwrap();
+}
+
+/// Each steer is accepted when the request it interrupted replies, and the last one ends the turn.
+#[tokio::test]
+async fn chained_steers_are_each_accepted_by_the_previous_reply() {
+    let fixture = WireFixture::start("steering_split").await.unwrap();
+    fixture.ready().await.unwrap();
+    let cancellation = super::connection::PromptCancellation::default();
+    let submit = |kind, text, signal| {
+        fixture.connection.submit(
+            kind,
+            json!({"sessionId":"fixture","prompt":[{"type":"text","text":text}]}),
+            Some(FixtureReceipt::named(text)),
+            None,
+            Some(&cancellation),
+            None,
+            signal,
+        )
+    };
+    let (first_signal, mut first_accepted) = tokio::sync::oneshot::channel();
+    let (second_signal, mut second_accepted) = tokio::sync::oneshot::channel();
+    let root = submit(AcpSubmission::Prompt, "root", None);
+    tokio::pin!(root);
+    assert!(futures_util::poll!(&mut root).is_pending());
+    let first = submit(AcpSubmission::Steer, "first", Some(first_signal));
+    tokio::pin!(first);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    root.await.unwrap();
+    // Drive the first steer until the handoff reply accepts it.
+    loop {
+        tokio::select! {
+            biased;
+            accepted = &mut first_accepted => { accepted.unwrap().unwrap(); break; }
+            _ = &mut first => panic!("the first steer's own reply has not arrived"),
+        }
+    }
+    assert!(second_accepted.try_recv().is_err());
+    let second = submit(AcpSubmission::Steer, "second", Some(second_signal));
+    tokio::pin!(second);
+    assert!(futures_util::poll!(&mut second).is_pending());
+    let first_end = first.await.unwrap();
+    assert!(first_end.usage().is_none());
+    loop {
+        tokio::select! {
+            biased;
+            accepted = &mut second_accepted => { accepted.unwrap().unwrap(); break; }
+            _ = &mut second => panic!("the second steer's own reply has not arrived"),
+        }
+    }
+    fixture
+        .connection
+        .request("fixture/release", json!({}))
+        .await
+        .unwrap();
+    let second_end = second.await.unwrap();
+    assert!(second_end.usage().is_some());
+    assert_eq!(first_end.latest(second_end).usage(), second_end.usage());
+    fixture.connection.shutdown().await.unwrap();
+}
+
 /// Keep steering open after the primary reply while an admitted native steer is outstanding.
 #[tokio::test]
 async fn last_native_reply_fences_late_steers_and_stop() {
@@ -670,6 +803,7 @@ async fn last_native_reply_fences_late_steers_and_stop() {
             Some(FixtureReceipt::named(text)),
             None,
             Some(&cancellation),
+            None,
             None,
         )
     };
@@ -738,6 +872,7 @@ async fn cancelled_invocation_does_not_publish_another_prompt() {
             None,
             Some(&cancellation),
             None,
+            None,
         )
         .await;
     assert!(matches!(result, Err(ProviderError::NotConsumed)));
@@ -772,6 +907,7 @@ async fn prevented_root_prompt_reports_clean_cancellation() {
             None,
             Some(&cancellation),
             None,
+            None,
         )
         .await;
     assert!(result.unwrap_err().is_clean_cancellation());
@@ -801,6 +937,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         None,
         Some(&cancellation),
         None,
+        None,
     );
     tokio::pin!(original);
     assert!(futures_util::poll!(&mut original).is_pending());
@@ -811,6 +948,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         Some(steer_receipt.clone()),
         None,
         Some(&cancellation),
+        None,
         None,
     );
     tokio::pin!(steer);
@@ -827,6 +965,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
             Some(late_receipt.clone()),
             None,
             Some(&cancellation),
+            None,
             None,
         )
         .await;

@@ -6,6 +6,7 @@
 //! requests carry adapter-chosen ids and resolve when the matching `control_response` arrives or
 //! the transport closes.
 
+use crate::error::LockUnpoisoned;
 use super::wire::control::{
     ControlResponse, InboundControlRequest, OutboundControl, request_frame, response_frame,
 };
@@ -159,8 +160,7 @@ impl ClaudeTransport {
         let (sender, receiver) = oneshot::channel();
         self.shared
             .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(request_id.clone(), sender);
         if let Err(error) = self
             .shared
@@ -169,8 +169,7 @@ impl ClaudeTransport {
         {
             self.shared
                 .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .remove(&request_id);
             return Err(error);
         }
@@ -236,8 +235,7 @@ async fn read_frames(
             StdoutFrame::ControlResponse(response) => {
                 let waiter = shared
                     .pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_unpoisoned()
                     .remove(&response.request_id);
                 if let Some(waiter) = waiter {
                     let _ = waiter.send(response);
@@ -247,8 +245,7 @@ async fn read_frames(
                 let cancelled = CancellationToken::new();
                 shared
                     .inbound
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_unpoisoned()
                     .insert(request.request_id.clone(), cancelled.clone());
                 let shared = shared.clone();
                 let handler = handler.clone();
@@ -257,8 +254,7 @@ async fn read_frames(
                     let outcome = handler.control(request, cancelled.clone()).await;
                     let withdrawn = shared
                         .inbound
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .lock_unpoisoned()
                         .remove(&request_id)
                         .is_none_or(|token| token.is_cancelled());
                     if !withdrawn {
@@ -269,8 +265,7 @@ async fn read_frames(
             StdoutFrame::ControlCancelRequest { request_id } => {
                 if let Some(token) = shared
                     .inbound
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_unpoisoned()
                     .get(&request_id)
                 {
                     token.cancel();
@@ -282,13 +277,11 @@ async fn read_frames(
     shared.closed.cancel();
     shared
         .pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .clear();
     for (_, token) in shared
         .inbound
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .drain()
     {
         token.cancel();

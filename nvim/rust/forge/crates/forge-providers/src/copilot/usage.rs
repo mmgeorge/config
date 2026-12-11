@@ -1,3 +1,4 @@
+use crate::error::now_ms;
 use super::request::SdkRequest;
 use forge_provider_api::ProviderError;
 use forge_provider_api::usage::{
@@ -336,7 +337,7 @@ fn decode_copilot_usage(
         plan_name(&quota.plan_tier).map(str::to_owned)
     });
     let mut source = UsageSource::Queried;
-    let mut observed_at = Some(super::decode::timestamp_ms() / 1000);
+    let mut observed_at = Some(now_ms() / 1000);
     if windows.is_empty()
         && let Some(fallback) = fallback.filter(|fallback| !fallback.quota_snapshots.is_empty())
     {
@@ -439,7 +440,7 @@ fn attach_session_usage(
             amount: decimal(amount)?,
             unit,
             estimated: false,
-            observed_at: Some(super::decode::timestamp_ms() / 1000),
+            observed_at: Some(now_ms() / 1000),
         })
     });
     let Some(amount) = amount else {

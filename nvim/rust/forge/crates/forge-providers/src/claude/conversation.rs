@@ -9,6 +9,7 @@
 //! records the fork targets that have run no turn, whose copied history ends in the note that
 //! materialized them, and `launch_conversation` resumes such a target before that note.
 
+use crate::error::{LockUnpoisoned, failure};
 use super::process::{ClaudeLauncher, LaunchSpec, McpConfig, SessionStart};
 use super::session::ClaudeSessionState;
 use super::transport::{ClaudeTransport, FrameHandler, TransportFailure};
@@ -72,32 +73,28 @@ impl UnstartedSessions {
     /// Record a session id minted for a conversation the CLI has not run.
     pub(crate) fn mint(&self, session_id: &str) {
         self.session_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(session_id.to_owned());
     }
 
     /// Report whether the CLI has run no turn under a session id this provider minted.
     fn holds(&self, session_id: &str) -> bool {
         self.session_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .contains(session_id)
     }
 
     /// Record a fork target whose copied history ends at `fork_point`, before its note.
     pub(crate) fn fork(&self, session_id: &str, fork_point: &str) {
         self.fork_points
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(session_id.to_owned(), fork_point.to_owned());
     }
 
     /// Name the entry a fork target that has run no turn resumes at.
     fn fork_point(&self, session_id: &str) -> Option<String> {
         self.fork_points
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(session_id)
             .cloned()
     }
@@ -105,12 +102,10 @@ impl UnstartedSessions {
     /// Forget a session id whose conversation the CLI has run a turn under.
     fn started(&self, session_id: &str) {
         self.session_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(session_id);
         self.fork_points
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(session_id);
     }
 }
@@ -139,8 +134,7 @@ impl ProcessFrames {
     fn startup_refusal(&self) -> Option<String> {
         let errors = self
             .startup_errors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         (!errors.is_empty()).then(|| errors.join("; "))
     }
 }
@@ -151,22 +145,19 @@ impl FrameHandler for ProcessFrames {
         match &frame {
             StdoutFrame::RateLimit(event) => {
                 self.usage
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_unpoisoned()
                     .observe_limits(&event["rate_limit_info"], unix_now());
                 return;
             }
             StdoutFrame::Result(result) if !self.serving.load(Ordering::Acquire) => {
                 self.startup_errors
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_unpoisoned()
                     .extend(result.errors.iter().cloned());
             }
             StdoutFrame::Result(result) => {
                 if let Some(session_id) = &self.session_id {
                     self.usage
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .lock_unpoisoned()
                         .observe_cost(session_id, result, unix_now());
                 }
             }
@@ -476,8 +467,7 @@ impl ClaudeConversation {
                 .map(str::to_owned)
         });
         live.usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .snapshot(plan, selected_model.as_deref(), unix_now())
     }
 
@@ -1485,10 +1475,6 @@ mod startup_diagnostic_tests {
             );
         }
     }
-}
-
-pub(crate) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
 }
 
 /// Encode Harness input text and image attachments as user content blocks.

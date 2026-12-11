@@ -1,5 +1,6 @@
 //! Provider-neutral scripted backend for Harness lifecycle and contract tests.
 
+use crate::error::{LockUnpoisoned, failure, now_ms, reject_before_dispatch};
 use async_trait::async_trait;
 use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Store};
 use forge_provider_api::{
@@ -61,8 +62,7 @@ impl MockOperation {
     fn admit(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         let stage = self
             .stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         match *stage {
             OperationStage::Preparing => self.context.check_admission(operation),
             OperationStage::InterruptedBefore(reason) => Err(reason.failure(
@@ -83,8 +83,7 @@ impl MockOperation {
     fn dispatch(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         let mut stage = self
             .stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         match *stage {
             OperationStage::Preparing => {
                 self.context.check_admission(operation)?;
@@ -109,8 +108,7 @@ impl MockOperation {
     fn finish(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         let mut stage = self
             .stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         match *stage {
             OperationStage::InterruptedBefore(reason) => Err(reason.failure(
                 operation,
@@ -133,8 +131,7 @@ impl MockOperation {
     fn complete(&self) {
         *self
             .stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = OperationStage::Completed;
+            .lock_unpoisoned() = OperationStage::Completed;
     }
 
     /// Classify interruption from actual native phase without manufacturing negative delivery proof.
@@ -145,8 +142,7 @@ impl MockOperation {
     ) -> (ProviderError, NativeDispatch) {
         let mut stage = self
             .stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         let (phase, disposition, dispatched) = match *stage {
             OperationStage::Preparing | OperationStage::InterruptedBefore(_) => {
                 *stage = OperationStage::InterruptedBefore(reason);
@@ -465,8 +461,7 @@ impl MockProvider {
             if result.is_err() {
                 *for_collection
                     .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    .lock_unpoisoned() =
                     MockBindingState::Invalidated;
             }
             for_collection
@@ -1445,8 +1440,7 @@ impl MockProvider {
         let declined = self
             .control
             .declined_compaction
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(&session.owner);
         let (state, result) = match declined {
             // A declined request reports a failed attempt in the native side's own words and
@@ -1579,8 +1573,7 @@ impl MockProvider {
         if self
             .control
             .failing_close
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .contains(&session.owner)
         {
             return Err(ProviderError::Failure(
@@ -1593,8 +1586,7 @@ impl MockProvider {
         }
         *session
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = MockBindingState::Closing;
+            .lock_unpoisoned() = MockBindingState::Closing;
         self.pending_inputs.cancel_binding(binding).await;
         let admission = session.admission.lock().await;
         let active = {
@@ -1654,8 +1646,7 @@ impl MockProvider {
         if !self
             .control
             .held_interrupt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .contains(&owner)
         {
             return Ok(());
@@ -1683,8 +1674,7 @@ impl MockProvider {
         };
         *session
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = MockBindingState::Closing;
+            .lock_unpoisoned() = MockBindingState::Closing;
         drop(self.pending_inputs.cancel_binding(binding));
         if let Some(invocation) = session.active.lock().await.as_ref() {
             invocation.cancelled.send_replace(true);
@@ -1692,18 +1682,15 @@ impl MockProvider {
         self.control.cancel_thread(Some(&session.owner));
         self.control
             .failing_close
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(&session.owner);
         self.control
             .held_interrupt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(&session.owner);
         self.control
             .held_steer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(&session.owner);
         self.closed_bindings
             .lock()
@@ -1806,8 +1793,7 @@ impl MockProvider {
         if self
             .control
             .held_steer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .contains(&session.owner)
         {
             let mut interrupted = session
@@ -2831,8 +2817,7 @@ struct PromptProgress {
 fn ensure_open(session: &MockSession, operation: ProviderOperation) -> Result<(), ProviderError> {
     let state = *session
         .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .lock_unpoisoned();
     match state {
         MockBindingState::Open => Ok(()),
         MockBindingState::Closing => Err(ProviderFailure::new(
@@ -2894,20 +2879,6 @@ fn validate_model_selection(model: &session::ModelSelection) -> Result<(), Provi
         .into());
     }
     Ok(())
-}
-
-/// Record a definite no-send result while preserving an independent receipt failure.
-async fn reject_before_dispatch(
-    receipt: &Arc<dyn submission::InputReceipt>,
-    cause: ProviderError,
-) -> ProviderError {
-    match receipt.clone().record_rejected(cause.clone()).await {
-        Ok(()) => ProviderError::PreparationFailed(Box::new(cause)),
-        Err(cleanup) => ProviderError::PreparationCleanup {
-            cause: Box::new(cause),
-            cleanup: Box::new(cleanup),
-        },
-    }
 }
 
 async fn run_prompt(
@@ -3113,28 +3084,15 @@ async fn run_prompt_inner(
         };
         let item_id =
             ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated item ID is nonempty");
-        sink.send_wait(AdapterActivity::Item {
-            thread_id: turn.thread_id.clone(),
-            turn_id: turn.turn_id.clone(),
-            item_id: item_id.clone(),
-            event: ItemEvent::Started(ItemStart::UserMessage(
-                forge_provider_api::UserMessageStart {
-                    text: input.text.clone(),
-                    submission_id: Some(submission),
-                },
-            )),
-        })
-        .await?;
-        sink.send_wait(AdapterActivity::Item {
-            thread_id: turn.thread_id.clone(),
-            turn_id: turn.turn_id.clone(),
-            item_id,
-            event: ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
-                text: input.text.clone().into(),
-                outcome: MessageOutcome::Completed,
-            })),
-        })
-        .await?;
+        for activity in AdapterActivity::input_consumed(
+            &turn.thread_id,
+            &turn.turn_id,
+            &item_id,
+            submission,
+            input.text.clone(),
+        ) {
+            sink.send_wait(activity).await?;
+        }
     }
 
     let unscripted = script.is_none();
@@ -3512,17 +3470,7 @@ async fn run_prompt_inner(
             stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
         },
         TestPromptTerminal::Cancelled => TurnOutcome::Interrupted,
-        TestPromptTerminal::Failed(_) => TurnOutcome::Failed {
-            error: forge_provider_api::ProviderFailure::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Unknown,
-            )
-            .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
-                forge_provider_api::FailureDisposition::Uncertain,
-            ),
-            retry: forge_provider_api::turn::RetryDecision::NotAllowed,
-        },
+        TestPromptTerminal::Failed(_) => TurnOutcome::uncertain_failure(),
         TestPromptTerminal::ObservationLost(_) => TurnOutcome::Interrupted,
         TestPromptTerminal::RejectedBeforeDispatch(_)
         | TestPromptTerminal::AcknowledgementDisconnected => {
@@ -3861,28 +3809,21 @@ async fn run_native_subagent(
     let item_id =
         ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated item ID is nonempty");
     let text = Arc::new(text);
-    writer
-        .send_wait(AdapterActivity::Item {
-            thread_id: child.thread_id.clone(),
-            turn_id: child.turn_id.clone(),
-            item_id: item_id.clone(),
-            event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: Arc::clone(&text),
-                classification: MessageClassification::Known(AgentMessageRole::Response),
-            })),
-        })
-        .await?;
-    writer
-        .send_wait(AdapterActivity::Item {
-            thread_id: child.thread_id.clone(),
-            turn_id: child.turn_id.clone(),
-            item_id,
-            event: ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                text,
-                outcome: MessageOutcome::Completed,
-            })),
-        })
-        .await?;
+    for activity in AdapterActivity::complete_agent_message(
+        &child.thread_id,
+        &child.turn_id,
+        &item_id,
+        AgentMessageStart {
+            text: Arc::clone(&text),
+            classification: MessageClassification::Known(AgentMessageRole::Response),
+        },
+        MessageCompletion {
+            text,
+            outcome: MessageOutcome::Completed,
+        },
+    ) {
+        writer.send_wait(activity).await?;
+    }
     writer
         .send_wait(AdapterActivity::Agent {
             agent_id,
@@ -4311,19 +4252,6 @@ fn render_turn(input: &forge_provider_api::forge::TurnInput) -> String {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
-}
-
-/// Classify a mock operation rejection before native effects.
-fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
-}
 /// Reject a scripted message step that names no started message, restarts one, or classifies
 /// prose as reasoning.
 fn scripted_message_failure() -> ProviderError {

@@ -1,3 +1,4 @@
+use crate::error::{LockUnpoisoned, failure};
 use super::error::native_failure;
 use super::handle::{CopilotSession, ForkCut};
 use super::request::SdkRequest;
@@ -243,8 +244,7 @@ impl RetainedProfile {
     /// Get the live private layout without exposing a lock guard to native callers.
     fn path(&self) -> PathBuf {
         self.slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .profile
             .as_ref()
             .expect("native profile remains live until explicit collection")
@@ -271,8 +271,7 @@ fn close_profile_slot(
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
     let mut retained = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .lock_unpoisoned();
     if let Some(profile) = retained.profile.as_mut() {
         profile
             .close()
@@ -4839,11 +4838,9 @@ fn prepare_profile(
     }));
     {
         let mut profiles = profiles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         profiles.retain(|slot| {
-            slot.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            slot.lock_unpoisoned()
                 .profile
                 .is_some()
         });
@@ -4853,8 +4850,7 @@ fn prepare_profile(
     let prepared = {
         let mut retained = owner
             .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         prepare(
             retained
                 .profile
@@ -4881,13 +4877,11 @@ fn collect_profiles(
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
     let mut retained = profiles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .lock_unpoisoned();
     let mut failures = Vec::new();
     retained.retain(|slot| {
         if slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .profile
             .is_none()
         {
@@ -5021,11 +5015,6 @@ fn mcp_config(launch: &forge_provider_api::session::McpLaunch) -> (String, Map<S
         launch.name.clone(),
         payload.as_object().cloned().unwrap_or_default(),
     )
-}
-
-/// Create a normalized failure for an operation inside the Copilot adapter.
-pub(super) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
 }
 
 #[cfg(test)]

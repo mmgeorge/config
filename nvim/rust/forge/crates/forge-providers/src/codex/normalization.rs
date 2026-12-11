@@ -1,3 +1,4 @@
+use crate::error::now_ms;
 use super::decode::*;
 use anyhow::Result;
 use forge_provider_api::compaction::CompactionResult;
@@ -725,7 +726,7 @@ impl CodexNormalization {
         {
             let model = ResolvedModel {
                 model_id: ModelId::new(model).map_err(|_| protocol_error())?,
-                observed_at_ms: timestamp(),
+                observed_at_ms: now_ms(),
             };
             if let Some(event) = self.resolve_model(&address, model) {
                 events.push(event);
@@ -791,7 +792,7 @@ impl CodexNormalization {
                             thread_id = params["threadId"].as_str(), native_turn_id = params["turn"]["id"].as_str(),
                             kind = ?error.kind(), code, error = native["message"].as_str());
                     }
-                    entry.insert((outcome, timestamp()));
+                    entry.insert((outcome, now_ms()));
                 }
                 Entry::Occupied(entry) if entry.get().0 != outcome => {
                     return Err(protocol_error().into());
@@ -881,7 +882,7 @@ impl CodexNormalization {
                 let report = TurnUsageReport::tokens(
                     UsageReportId::new(report_key).map_err(|_| protocol_error())?,
                     None,
-                    timestamp(),
+                    now_ms(),
                     Some(usage),
                     Some(cumulative),
                     cumulative_total,
@@ -1581,14 +1582,6 @@ fn finish_tool(
         }
     };
     item_event(address, &item.id, ItemEvent::Completed(completion))
-}
-
-/// Capture the native observation time before cleanup or delayed publication.
-fn timestamp() -> i64 {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

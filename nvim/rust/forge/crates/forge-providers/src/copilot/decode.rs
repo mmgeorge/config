@@ -1,3 +1,4 @@
+use crate::error::now_ms;
 use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 use forge_provider_api::checklist::{
     ChecklistStatus, ProviderChecklistEntry, ProviderChecklistUpdate,
@@ -73,7 +74,7 @@ pub fn decode_compaction(
         result.context_tokens_before = context.current_tokens;
         result.before_context = Some(context);
     }
-    let now = timestamp_ms();
+    let now = now_ms();
     let update = Compaction {
         id: previous
             .filter(|_| complete)
@@ -99,13 +100,6 @@ pub fn decode_compaction(
     } else {
         Ok(update)
     }
-}
-
-pub fn timestamp_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock precedes Unix epoch")
-        .as_millis() as i64
 }
 
 pub fn provider_change_set(data: &Value) -> ProviderChangeSet {

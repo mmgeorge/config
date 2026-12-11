@@ -6,6 +6,7 @@
 //! collected, and a lease is released only after its profiles closed, because a still-running
 //! process can read the profile or call back through the lease.
 
+use crate::error::LockUnpoisoned;
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
 use std::path::Path;
@@ -105,8 +106,7 @@ impl ResourceCleanup {
     /// Get whether every resource registered to this operation completed collection.
     pub(crate) fn is_collected(&self) -> bool {
         self.resources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .iter()
             .all(RetainedResource::is_collected)
     }
@@ -139,13 +139,11 @@ impl ResourceCleanup {
     fn retain(&self, resource: RetainedResource) {
         if let Some(parent) = &self.parent {
             parent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .push(resource.clone());
         }
         self.resources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .push(resource);
     }
 
@@ -183,8 +181,7 @@ impl ResourceCleanup {
     /// Snapshot the retained resources so collection never holds the registration lock.
     fn retained(&self) -> Vec<RetainedResource> {
         self.resources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .clone()
     }
 }

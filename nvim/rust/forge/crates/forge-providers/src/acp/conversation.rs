@@ -211,7 +211,10 @@ impl AcpConversation {
     /// Commit native prompt or steering evidence through the host's receipt.
     ///
     /// A root prompt is accepted at the session's first activity for its turn. A steer joins a
-    /// turn that is already reporting activity, so only its own reply accepts it.
+    /// turn that is already reporting activity, so that activity cannot be attributed to it.
+    /// It is accepted when the agent replies to the request it interrupted, which is how
+    /// Antigravity hands the running turn to the steer, or else by its own reply.
+    /// `acceptance` fires at that point.
     pub(super) async fn submit(
         &self,
         method: super::submission::AcpSubmission,
@@ -219,6 +222,7 @@ impl AcpConversation {
         receipt: Option<Arc<dyn forge_provider_api::submission::InputReceipt>>,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&super::connection::PromptCancellation>,
+        acceptance: Option<super::submission::AcceptanceSignal>,
     ) -> Result<super::response::NativePromptEnd, ProviderError> {
         let observation: Option<&dyn super::submission::PromptObservation> = match method {
             super::submission::AcpSubmission::Prompt => Some(self.state.as_ref()),
@@ -232,6 +236,7 @@ impl AcpConversation {
                 dispatch,
                 cancellation,
                 observation,
+                acceptance,
             )
             .await
     }

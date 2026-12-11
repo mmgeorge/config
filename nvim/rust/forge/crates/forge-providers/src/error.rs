@@ -19,6 +19,141 @@ impl std::fmt::Display for Diagnostic<'_> {
     }
 }
 
+/// Build a typed failure for `operation` without a phase or disposition.
+pub(crate) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
+    ProviderError::failure(operation, kind)
+}
+
+/// Build a typed failure attributed to starting a turn, the operation most adapter faults belong to.
+pub(crate) fn provider_failure(kind: ProviderFailureKind) -> ProviderError {
+    failure(ProviderOperation::TurnStart, kind)
+}
+
+/// Read the wall clock in Unix milliseconds without a narrowing integer cast.
+pub(crate) fn now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+/// Attach independent cleanup failures to the requested operation's failure.
+///
+/// Aggregates flatten into one ordered list so each typed leaf cause survives, and a single
+/// failure is returned unchanged.
+pub(crate) fn with_cleanup(primary: ProviderError, cleanup: Vec<ProviderError>) -> ProviderError {
+    let mut failures = Vec::new();
+    flatten_failures(primary, &mut failures);
+    for failure in cleanup {
+        flatten_failures(failure, &mut failures);
+    }
+    let primary = failures.remove(0);
+    if failures.is_empty() {
+        primary
+    } else {
+        ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: failures,
+        }
+    }
+}
+
+/// Preserve the first failure when several independent lifecycle phases failed.
+///
+/// `failures` must not be empty.
+pub(crate) fn combine_errors(mut failures: Vec<ProviderError>) -> ProviderError {
+    let primary = failures.remove(0);
+    with_cleanup(primary, failures)
+}
+
+/// Flatten only aggregate reports while retaining each typed leaf cause and its order.
+fn flatten_failures(error: ProviderError, failures: &mut Vec<ProviderError>) {
+    match error {
+        ProviderError::Combined { primary, secondary } => {
+            flatten_failures(*primary, failures);
+            for failure in secondary {
+                flatten_failures(failure, failures);
+            }
+        }
+        error => failures.push(error),
+    }
+}
+
+/// Preserve a typed native cause while classifying the requested operation and authority effect.
+///
+/// An explanation is the provider's own statement of a refusal and is what the user acts on,
+/// so it survives the reclassification.
+pub(crate) fn operation_failure(
+    operation: ProviderOperation,
+    error: &ProviderError,
+    phase: forge_provider_api::ProviderPhase,
+    disposition: forge_provider_api::FailureDisposition,
+) -> ProviderError {
+    let kind = match error {
+        ProviderError::Failure(failure) => failure.kind(),
+        ProviderError::Cancelled => ProviderFailureKind::Cancelled,
+        ProviderError::Explained { cause, explanation } => {
+            return ProviderError::Explained {
+                cause: Box::new(operation_failure(operation, cause, phase, disposition)),
+                explanation: explanation.clone(),
+            };
+        }
+        _ => ProviderFailureKind::Unknown,
+    };
+    ProviderError::Failure(
+        forge_provider_api::ProviderFailure::new(operation, kind).at_phase(phase, disposition),
+    )
+}
+
+/// Reclassify a normalized typed cause at the public operation that requested it.
+///
+/// The cause keeps its phase and disposition, and an explanation stays attached.
+pub(crate) fn with_operation(operation: ProviderOperation, error: ProviderError) -> ProviderError {
+    match error {
+        ProviderError::Failure(failure) => ProviderError::Failure(
+            forge_provider_api::ProviderFailure::new(operation, failure.kind())
+                .at_phase(failure.phase(), failure.disposition()),
+        ),
+        ProviderError::Explained { cause, explanation } => ProviderError::Explained {
+            cause: Box::new(with_operation(operation, *cause)),
+            explanation,
+        },
+        error => error,
+    }
+}
+
+/// Record positive local no-send evidence while retaining an independent journal failure.
+pub(crate) async fn reject_before_dispatch(
+    receipt: &std::sync::Arc<dyn forge_provider_api::submission::InputReceipt>,
+    cause: ProviderError,
+) -> ProviderError {
+    match receipt.clone().record_rejected(cause.clone()).await {
+        Ok(()) => ProviderError::PreparationFailed(Box::new(cause)),
+        Err(cleanup) => ProviderError::PreparationCleanup {
+            cause: Box::new(cause),
+            cleanup: Box::new(cleanup),
+        },
+    }
+}
+
+/// Lock a standard mutex, recovering the data after a panicking holder.
+///
+/// Adapter state stays usable after one task panics, so a poisoned lock never propagates a second
+/// panic. Use it for `std::sync::Mutex` only; async mutexes do not poison.
+pub(crate) trait LockUnpoisoned<T: ?Sized> {
+    /// Acquire the lock exclusively, ignoring poisoning.
+    fn lock_unpoisoned(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> LockUnpoisoned<T> for std::sync::Mutex<T> {
+    fn lock_unpoisoned(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Normalize a Codex transport failure at its requested operation boundary.
 ///
 /// A connection this side released is the expected end of every binding's reader, so it is

@@ -19,7 +19,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
 use super::handle::CopilotClient;
-use super::provider::{NativeCallbackRouter, failure};
+use super::provider::NativeCallbackRouter;
+use crate::error::failure;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 

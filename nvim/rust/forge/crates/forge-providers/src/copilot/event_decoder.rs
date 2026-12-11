@@ -1,3 +1,4 @@
+use crate::error::LockUnpoisoned;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -77,8 +78,7 @@ impl ReportedEventTypes {
     /// Record a notification type and report whether the binding had not recorded it before.
     fn insert(&self, event_type: &str) -> bool {
         self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(event_type.to_owned())
     }
 }
@@ -262,31 +262,16 @@ impl CopilotEventDecoder {
             .get("content")
             .and_then(Value::as_str)
             .ok_or_else(|| Self::protocol("Copilot user message omitted content"))?;
-        let address = ItemAddress {
-            turn: self.address(&thread)?,
-            item_id: allocated_item_id(),
-            reasoning: false,
-        };
-        sink.send_wait(
-            address
-                .clone()
-                .activity(ItemEvent::Started(ItemStart::UserMessage(
-                    forge_provider_api::UserMessageStart {
-                        text: text.to_owned(),
-                        submission_id: Some(submission_id),
-                    },
-                ))),
-        )
-        .await?;
-        sink.send_wait(
-            address.activity(ItemEvent::Completed(ItemCompletion::UserMessage(
-                MessageCompletion {
-                    text: Arc::new(text.to_owned()),
-                    outcome: MessageOutcome::Completed,
-                },
-            ))),
-        )
-        .await?;
+        let turn = self.address(&thread)?;
+        for activity in AdapterActivity::input_consumed(
+            &turn.thread_id,
+            &turn.turn_id,
+            &allocated_item_id(),
+            submission_id,
+            text.to_owned(),
+        ) {
+            sink.send_wait(activity).await?;
+        }
         Ok(())
     }
 
@@ -343,7 +328,7 @@ impl CopilotEventDecoder {
         output: &mut impl TurnProgress,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        self.decode_at(event, super::decode::timestamp_ms(), output, sink)
+        self.decode_at(event, crate::error::now_ms(), output, sink)
             .await
     }
 
@@ -409,8 +394,7 @@ impl CopilotEventDecoder {
                     {
                         let mut tracker = self
                             .instructions
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            .lock_unpoisoned();
                         for message in event
                             .data
                             .pointer("/toolResult/newMessages")
@@ -476,8 +460,7 @@ impl CopilotEventDecoder {
                     let address = self.address(&thread)?;
                     let reads = self
                         .instructions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .lock_unpoisoned()
                         .initial(&address, &self.workspace);
                     for read in reads {
                         sink.send_wait(read).await?;
@@ -1210,8 +1193,7 @@ impl CopilotEventDecoder {
             let reads = {
                 let mut tracker = self
                     .instructions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .lock_unpoisoned();
                 tracker.observe(
                     &tool
                         .address

@@ -50,9 +50,39 @@ pub struct ProviderBridge {
         HashMap<BindingId, Arc<std::sync::Mutex<super::ownership::OwnershipRegistry>>>,
     >,
     binding_collection: Arc<BindingCollection>,
+    /// Provider-wide gate. Every operation holds it shared while it prepares host state, and only
+    /// `shutdown` takes it exclusively. Nothing holds it across a native wait that shutdown does
+    /// not interrupt first, so one session's slow provider call never queues another session.
     admission: tokio::sync::RwLock<()>,
+    /// Per-owner admission, always taken after `admission`. Configuration, close, and opening
+    /// collection hold it exclusively; operations on the owner's binding hold it shared.
+    owner_admission: std::sync::Mutex<HashMap<ThreadOwner, Arc<tokio::sync::RwLock<()>>>>,
     resource_admission: tokio::sync::RwLock<()>,
     closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Report an admission wait in the session log once it lasts this long.
+const ADMISSION_WAIT_REPORT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Name the admission lock an operation waited on.
+#[derive(Clone, Copy)]
+enum AdmissionLock {
+    ProviderShared,
+    ProviderExclusive,
+    OwnerShared,
+    OwnerExclusive,
+}
+
+impl AdmissionLock {
+    /// Get the lock's scope and mode for the wait report.
+    fn describe(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ProviderShared => ("provider", "shared"),
+            Self::ProviderExclusive => ("provider", "exclusive"),
+            Self::OwnerShared => ("owner", "shared"),
+            Self::OwnerExclusive => ("owner", "exclusive"),
+        }
+    }
 }
 
 /// Retain ambiguous native generations until provider-wide collection proves all resources closed.
@@ -519,9 +549,149 @@ impl ProviderBridge {
             ownership: Default::default(),
             retired_bindings: Default::default(),
             admission: tokio::sync::RwLock::new(()),
+            owner_admission: Default::default(),
             resource_admission: tokio::sync::RwLock::new(()),
             closed,
         }
+    }
+
+    /// Get the owner's admission lock, forgetting locks that nobody holds or awaits.
+    fn owner_lock(&self, owner: &ThreadOwner) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self
+            .owner_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only the map retains an idle lock, so a later operation can safely start a fresh one.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(owner.clone()).or_default().clone()
+    }
+
+    /// Enter the provider gate shared, which only shutdown excludes.
+    async fn provider_shared(
+        &self,
+        operation: ProviderOperation,
+        owner: Option<&ThreadOwner>,
+    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        let started = tokio::time::Instant::now();
+        let guard = self.admission.read().await;
+        self.report_admission_wait(
+            operation,
+            owner,
+            AdmissionLock::ProviderShared,
+            started,
+            true,
+        );
+        guard
+    }
+
+    /// Enter the provider gate shared unless `deadline` passes first.
+    ///
+    /// Expiry drops the queued request, so a caller that has already timed out never keeps
+    /// waiting in the lock's queue.
+    async fn provider_shared_before(
+        &self,
+        operation: ProviderOperation,
+        owner: &ThreadOwner,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ProviderError> {
+        self.admit_before(
+            operation,
+            owner,
+            AdmissionLock::ProviderShared,
+            deadline,
+            self.admission.read(),
+        )
+        .await
+    }
+
+    /// Enter the owner's admission shared, after the caller entered the provider gate.
+    async fn owner_shared(
+        &self,
+        operation: ProviderOperation,
+        owner: &ThreadOwner,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        let started = tokio::time::Instant::now();
+        let guard = self.owner_lock(owner).read_owned().await;
+        self.report_admission_wait(
+            operation,
+            Some(owner),
+            AdmissionLock::OwnerShared,
+            started,
+            true,
+        );
+        guard
+    }
+
+    /// Enter the owner's admission exclusively unless `deadline` passes first.
+    ///
+    /// The caller must already hold the provider gate shared. Expiry drops the queued request.
+    async fn owner_exclusive(
+        &self,
+        operation: ProviderOperation,
+        owner: &ThreadOwner,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, ProviderError> {
+        self.admit_before(
+            operation,
+            owner,
+            AdmissionLock::OwnerExclusive,
+            deadline,
+            self.owner_lock(owner).write_owned(),
+        )
+        .await
+    }
+
+    /// Await one admission lock, bounded by `deadline`, and report a long or expired wait.
+    async fn admit_before<G>(
+        &self,
+        operation: ProviderOperation,
+        owner: &ThreadOwner,
+        lock: AdmissionLock,
+        deadline: Option<tokio::time::Instant>,
+        acquire: impl std::future::Future<Output = G>,
+    ) -> Result<G, ProviderError> {
+        let started = tokio::time::Instant::now();
+        let acquired = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, acquire).await.ok(),
+            None => Some(acquire.await),
+        };
+        self.report_admission_wait(operation, Some(owner), lock, started, acquired.is_some());
+        acquired.ok_or_else(|| {
+            forge_provider_api::OperationInterruption::DeadlineElapsed.failure(
+                operation,
+                forge_provider_api::ProviderPhase::Admission,
+                forge_provider_api::FailureDisposition::Unchanged,
+            )
+        })
+    }
+
+    /// Record an admission wait that lasted long enough to explain a stall, or that expired.
+    fn report_admission_wait(
+        &self,
+        operation: ProviderOperation,
+        owner: Option<&ThreadOwner>,
+        lock: AdmissionLock,
+        started: tokio::time::Instant,
+        acquired: bool,
+    ) {
+        let waited = started.elapsed();
+        if acquired && waited < ADMISSION_WAIT_REPORT {
+            return;
+        }
+        let (kind, phase) = lock.describe();
+        let session_id = owner.map_or("", |owner| owner.session_id().as_str());
+        self.trace.record_info(
+            session_id,
+            "provider.admission.wait",
+            &serde_json::json!({
+                "operation": operation,
+                "agent_id": owner.map(|owner| owner.agent_id().as_str()),
+                "kind": kind,
+                "phase": phase,
+                "elapsed_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                "succeeded": acquired,
+            }),
+        );
     }
 
     /// Take the one host consumer before native setup or input dispatch begins.
@@ -529,7 +699,10 @@ impl ProviderBridge {
         &self,
         owner: ThreadOwner,
     ) -> Result<HostEventStream, ProviderError> {
-        let _admission = self.admission.read().await;
+        let _admission = self
+            .provider_shared(ProviderOperation::ThreadOpen, Some(&owner))
+            .await;
+        let _owner = self.owner_shared(ProviderOperation::ThreadOpen, &owner).await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadClose,
@@ -551,11 +724,20 @@ impl ProviderBridge {
         &self,
         request: &ProviderRequest,
     ) -> Result<SessionBinding, ProviderError> {
-        let _admission = self.admission.read().await;
+        let owner = request.owner().map_err(|_| {
+            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected)
+        })?;
+        // An open holds the provider gate through native initialization; shutdown cancels the
+        // pending open before it waits for the gate.
+        let _admission = self
+            .provider_shared(ProviderOperation::ThreadOpen, Some(&owner))
+            .await;
+        let _owner = self.owner_shared(ProviderOperation::ThreadOpen, &owner).await;
         self.binding_under_admission(request).await
     }
 
-    /// Initialize while the caller retains admission against closure and shutdown.
+    /// Initialize while the caller retains the provider gate and the owner's shared admission
+    /// against closure and shutdown.
     async fn binding_under_admission(
         &self,
         request: &ProviderRequest,
@@ -836,19 +1018,22 @@ impl ProviderBridge {
         scope: forge_provider_api::InvocationScope,
     ) -> Result<(), ProviderError> {
         let _dispatch_observation = request.dispatch.observe_worker();
-        let _admission = self.admission.read().await;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ProviderError::PreparationFailed(Box::new(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Rejected,
-            ))));
-        }
         let owner = request.owner().map_err(|_| {
             ProviderError::PreparationFailed(Box::new(failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
             )))
         })?;
+        let _admission = self
+            .provider_shared(ProviderOperation::TurnStart, Some(&owner))
+            .await;
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ProviderError::PreparationFailed(Box::new(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Rejected,
+            ))));
+        }
+        let _owner = self.owner_shared(ProviderOperation::TurnStart, &owner).await;
         let host = self.session(owner).await;
         let _preparation = host.preparation.lock().await;
         let submission = request.submission.clone();
@@ -871,6 +1056,9 @@ impl ProviderBridge {
         let expected = request.submission_id.clone();
         let delivered_context = request.context.clone();
         drop(_preparation);
+        // The journal flight and the invocation's cancellation now guard the native send, so
+        // configuration, close, and shutdown need not wait for the provider's reply.
+        drop(_owner);
         drop(_admission);
         let native_scope = request.scope.clone();
         let result = super::operation::observe(
@@ -1255,7 +1443,10 @@ impl ProviderBridge {
         input: super::SteeringInput,
         publication: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<(), ProviderError> {
-        let _admission = self.admission.read().await;
+        let admission = self
+            .provider_shared(ProviderOperation::TurnSteer, Some(owner))
+            .await;
+        let owner_admission = self.owner_shared(ProviderOperation::TurnSteer, owner).await;
         let (binding, mut request) =
             self.prepare_steering(owner, scope, input)
                 .await
@@ -1281,6 +1472,12 @@ impl ProviderBridge {
         let expected = request.delivery.submission_id().cloned();
         let operation = OperationControl::fresh(ProviderOperation::TurnSteer)?;
         let context = operation.context();
+        // Release admission before the native steer, as `turn_start` does. Some providers answer
+        // a steer only when the whole turn ends, and holding admission that long would queue
+        // configuration and close behind it. The steered invocation stays registered, so close and
+        // shutdown still cancel it and native close ends the outstanding steer.
+        drop(owner_admission);
+        drop(admission);
         let work = super::operation::observe(
             self.trace.clone(),
             &self.core_events,
@@ -1677,19 +1874,26 @@ impl ProviderBridge {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ConfigureReceipt, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadConfigure)?;
-        let _admission = self.admission.write().await;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Rejected,
-            ));
-        }
         let owner = desired.owner().map_err(|_| {
             failure(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::Rejected,
             )
         })?;
+        // Configuration excludes only this owner's operations, and it waits for them no longer
+        // than its own deadline: a configure the user already gave up on must not stay queued.
+        let _admission = self
+            .provider_shared_before(ProviderOperation::ThreadConfigure, &owner, deadline)
+            .await?;
+        let _owner = self
+            .owner_exclusive(ProviderOperation::ThreadConfigure, &owner, deadline)
+            .await?;
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(failure(
+                ProviderOperation::ThreadConfigure,
+                ProviderFailureKind::Rejected,
+            ));
+        }
         let host = self.sessions.lock().await.get(&owner).cloned();
         let Some(host) = host else {
             return Ok(ConfigureReceipt::Deferred);
@@ -2234,7 +2438,10 @@ impl ProviderBridge {
         request: super::ProviderForkRequest,
         cancellation: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<super::ProviderForkResult, ProviderError> {
-        let _admission = self.admission.read().await;
+        let source = request.source.owner().ok();
+        let _admission = self
+            .provider_shared(ProviderOperation::ThreadFork, source.as_ref())
+            .await;
         self.ensure_admission(ProviderOperation::ThreadFork)?;
         let id = forge_provider_api::OperationId::new(format!(
             "fork/{}/{}",
@@ -2427,7 +2634,6 @@ impl ProviderBridge {
         request: ProviderRequest,
         after: Option<String>,
     ) -> Result<(), ProviderError> {
-        let _admission = self.admission.read().await;
         self.ensure_admission(ProviderOperation::ThreadRewind)?;
         let rejected = || {
             failure(
@@ -2440,6 +2646,12 @@ impl ProviderBridge {
             .transpose()
             .map_err(|_| rejected())?;
         let owner = request.owner().map_err(|_| rejected())?;
+        let _admission = self
+            .provider_shared(ProviderOperation::ThreadRewind, Some(&owner))
+            .await;
+        let _owner = self
+            .owner_shared(ProviderOperation::ThreadRewind, &owner)
+            .await;
         let binding = self.binding_under_admission(&request).await?;
         self.rewind_at_binding(owner, binding.id, after).await
     }
@@ -2479,7 +2691,18 @@ impl ProviderBridge {
         &self,
         request: super::ProviderCompactionRequest,
     ) -> Result<forge_provider_api::Compaction, ProviderError> {
-        let _admission = self.admission.read().await;
+        let owner = request.request.owner().map_err(|_| {
+            failure(
+                ProviderOperation::ThreadCompact,
+                ProviderFailureKind::Rejected,
+            )
+        })?;
+        let _admission = self
+            .provider_shared(ProviderOperation::ThreadCompact, Some(&owner))
+            .await;
+        let _owner = self
+            .owner_shared(ProviderOperation::ThreadCompact, &owner)
+            .await;
         self.ensure_admission(ProviderOperation::ThreadCompact)?;
         let id = forge_provider_api::OperationId::new(request.id)?;
         self.history_operations
@@ -2776,7 +2999,13 @@ impl ProviderBridge {
                 invocation.cancel();
             }
         }
-        let _admission = self.admission.write().await;
+        // Close excludes only this owner's operations; other sessions keep running.
+        let _admission = self
+            .provider_shared(ProviderOperation::ThreadClose, Some(owner))
+            .await;
+        let _owner = self
+            .owner_exclusive(ProviderOperation::ThreadClose, owner, None)
+            .await?;
         self.retire_owner(owner).await
     }
 
@@ -2785,7 +3014,12 @@ impl ProviderBridge {
         &self,
         owner: &ThreadOwner,
     ) -> Result<bool, ProviderError> {
-        let _admission = self.admission.write().await;
+        let _admission = self
+            .provider_shared(ProviderOperation::ThreadClose, Some(owner))
+            .await;
+        let _owner = self
+            .owner_exclusive(ProviderOperation::ThreadClose, owner, None)
+            .await?;
         let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
             return Ok(false);
         };
@@ -2974,7 +3208,15 @@ impl ProviderBridge {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
         }
+        let started = tokio::time::Instant::now();
         let _admission = self.admission.write().await;
+        self.report_admission_wait(
+            ProviderOperation::Shutdown,
+            None,
+            AdmissionLock::ProviderExclusive,
+            started,
+            true,
+        );
         let owners = self
             .sessions
             .lock()

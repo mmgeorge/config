@@ -48,6 +48,23 @@ pub enum RetryDecision {
 }
 
 impl TurnOutcome {
+    /// Report a failed turn whose native effects cannot be established, so it is never retried.
+    ///
+    /// Adapters use it when delivery or observation ended without proof of what the provider did.
+    pub fn uncertain_failure() -> Self {
+        Self::Failed {
+            error: crate::ProviderFailure::new(
+                crate::ProviderOperation::TurnStart,
+                crate::ProviderFailureKind::Unknown,
+            )
+            .at_phase(
+                crate::ProviderPhase::Observation,
+                crate::FailureDisposition::Uncertain,
+            ),
+            retry: RetryDecision::NotAllowed,
+        }
+    }
+
     /// Permit automatic continuation only after a normal native completion.
     pub fn permits_automatic_continuation(self) -> bool {
         match self {

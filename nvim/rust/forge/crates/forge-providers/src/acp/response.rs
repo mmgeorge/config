@@ -9,16 +9,55 @@ pub(crate) enum PromptOutcome {
     Cancelled,
 }
 
+/// Token counts Antigravity reports on the reply that ends a turn.
+///
+/// A steer hands the turn from the request it interrupts to the steer's own request, so the
+/// reply that closes the whole turn carries the counts for all of it. The reply that hands the
+/// turn over reports none.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct NativePromptUsage {
+    input: Option<u64>,
+    cached_input: Option<u64>,
+    output: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+impl NativePromptUsage {
+    /// Read the reply's `usage` object, or nothing when it reports no count.
+    fn parse(value: &Value) -> Option<Self> {
+        let usage = value.get("usage")?;
+        let count = |field: &str| usage.get(field).and_then(Value::as_u64);
+        let parsed = Self {
+            input: count("inputTokens"),
+            cached_input: count("cachedReadTokens"),
+            output: count("outputTokens"),
+            reasoning: count("thoughtTokens"),
+        };
+        (parsed != Self::default()).then_some(parsed)
+    }
+
+    /// Convert to the normalized counts, keeping unreported counts unavailable.
+    pub(super) fn tokens(self) -> forge_provider_api::usage::TokenUsage {
+        forge_provider_api::usage::TokenUsage {
+            input: self.input,
+            cached_input: self.cached_input,
+            reasoning: self.reasoning,
+            output: self.output,
+        }
+    }
+}
+
 /// Retain a parsed native terminal fact before host receipt persistence or collection waits.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct NativePromptEnd {
     outcome: PromptOutcome,
     completed_at_ms: i64,
     observed_order: u64,
+    usage: Option<NativePromptUsage>,
 }
 
 impl NativePromptEnd {
-    /// Decode exactly one native stop reason at its response boundary.
+    /// Decode exactly one native stop reason and its token counts at the response boundary.
     pub(super) fn parse(
         value: &Value,
         completed_at_ms: i64,
@@ -28,7 +67,13 @@ impl NativePromptEnd {
             outcome: prompt_outcome(value)?,
             completed_at_ms,
             observed_order,
+            usage: NativePromptUsage::parse(value),
         })
+    }
+
+    /// Get the token counts this reply reported, if any.
+    pub(super) fn usage(self) -> Option<NativePromptUsage> {
+        self.usage
     }
 
     /// Select the later observed response on the same connection.
@@ -73,5 +118,46 @@ pub(crate) fn prompt_outcome(value: &Value) -> Result<PromptOutcome, serde_json:
         _ => Err(serde_json::Error::custom(
             "unsupported ACP prompt stop reason",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Map Antigravity's turn-ending counts and treat a handoff reply as reporting none.
+    #[test]
+    fn prompt_reply_usage_maps_antigravity_counts() {
+        let reply = json!({"stopReason":"end_turn","usage":{
+            "inputTokens":16290,"outputTokens":3756,"cachedReadTokens":12485,
+            "cachedWriteTokens":0,"thoughtTokens":2467,"totalTokens":32531}});
+        let end = NativePromptEnd::parse(&reply, 1, 0).unwrap();
+        assert_eq!(
+            end.usage().map(NativePromptUsage::tokens),
+            Some(forge_provider_api::usage::TokenUsage {
+                input: Some(16290),
+                cached_input: Some(12485),
+                reasoning: Some(2467),
+                output: Some(3756),
+            })
+        );
+        let partial = json!({"stopReason":"end_turn","usage":{"outputTokens":7}});
+        assert_eq!(
+            NativePromptEnd::parse(&partial, 1, 0)
+                .unwrap()
+                .usage()
+                .map(NativePromptUsage::tokens),
+            Some(forge_provider_api::usage::TokenUsage {
+                output: Some(7),
+                ..Default::default()
+            })
+        );
+        for handoff in [
+            json!({"stopReason":"end_turn"}),
+            json!({"stopReason":"end_turn","usage":{}}),
+        ] {
+            assert!(NativePromptEnd::parse(&handoff, 1, 0).unwrap().usage().is_none());
+        }
     }
 }

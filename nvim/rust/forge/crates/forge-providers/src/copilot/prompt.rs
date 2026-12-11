@@ -1,3 +1,4 @@
+use crate::error::{LockUnpoisoned, now_ms};
 use super::event_decoder::CopilotEventDecoder;
 use super::request::SdkRequest;
 use super::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
@@ -179,8 +180,7 @@ pub async fn run(
     let session = &session.inner;
     if !owned_session
         .instructions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .initialized()
     {
         let sources = session
@@ -213,8 +213,7 @@ pub async fn run(
         }
         owned_session
             .instructions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .initialize(included, available, &options.workspace);
     }
     let output = ProviderCompletion {
@@ -495,7 +494,7 @@ pub async fn run(
     let native = if turn_event.withdrawal().is_some() {
         forge_provider_api::TurnResult::new(
             forge_provider_api::turn::TurnOutcome::Interrupted,
-            super::decode::timestamp_ms(),
+            now_ms(),
             None,
             Vec::new(),
             Vec::new(),

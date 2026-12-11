@@ -1,5 +1,6 @@
 //! Retain native result, provider collection, and sole lifecycle publication together.
 
+use crate::error::now_ms;
 use async_trait::async_trait;
 use forge_provider_api::{
     CompletedTurn, FailureDisposition, NativeTurnStart, ProviderError, ProviderEventSink,
@@ -107,7 +108,7 @@ impl RetainedTurn {
             };
 
             // Publish only the retained native result after foreground ownership is collected.
-            let collected_at_ms = timestamp_ms();
+            let collected_at_ms = now_ms();
             publisher.completed(result, collected_at_ms).await
         };
         let worker = RetainedTask::new(
@@ -244,14 +245,6 @@ fn runtime_failure(phase: ProviderPhase) -> ProviderError {
     ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
         .at_phase(phase, FailureDisposition::Invalidated)
         .into()
-}
-
-/// Capture host collection time independently of the immutable native completion timestamp.
-fn timestamp_ms() -> i64 {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

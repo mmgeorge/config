@@ -1,4 +1,5 @@
 use super::AcpConnection;
+use crate::error::{failure, reject_before_dispatch};
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
@@ -43,17 +44,28 @@ pub(super) trait PromptObservation: Send + Sync {
     async fn observed(&self);
 }
 
+/// Report the moment a submission is accepted, before its own reply ends the turn.
+///
+/// A steer's caller returns on this signal while the steer's reply still owns the rest of the
+/// turn. It always fires once: with `Ok` at acceptance, or with the submission's failure.
+pub(super) type AcceptanceSignal = tokio::sync::oneshot::Sender<Result<(), ProviderError>>;
+
 impl AcpConnection {
     /// Commit ACP's provider-owned delivery evidence around one native send.
     ///
-    /// The reply accepts the receipt. With `observation`, the receipt becomes `Accepted`
-    /// earlier, when the agent first reports activity for the published prompt while the
-    /// request is still running. A stop that kills the agent after that point finds an
-    /// accepted prompt instead of an uncertain send, so the host does not queue a copy the
-    /// agent would answer a second time. Without `observation`, or without such activity, the
-    /// receipt stays `Sending` until the reply. Steering passes no observation: the wire does
-    /// not attribute activity that follows a steer to that steer or to the prompt already
-    /// running.
+    /// The reply accepts the receipt. The receipt becomes `Accepted` earlier on either signal
+    /// that the agent took the request while it is still running:
+    ///
+    /// - With `observation` (a root prompt), the agent's first activity for the prompt's turn.
+    ///   A stop that kills the agent after that point finds an accepted prompt instead of an
+    ///   uncertain send, so the host does not queue a copy the agent would answer twice.
+    /// - For a steer published behind a still-open request, that request's reply. Antigravity
+    ///   answers the interrupted request as soon as it takes the steer and keeps working in the
+    ///   same turn, so the steer's own reply arrives only when the whole turn ends.
+    ///
+    /// Without either signal the receipt stays `Sending` until the reply. `acceptance` fires once
+    /// at whichever point accepts the receipt, or with the failure.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn submit(
         &self,
         kind: AcpSubmission,
@@ -62,6 +74,36 @@ impl AcpConnection {
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&super::connection::PromptCancellation>,
         observation: Option<&dyn PromptObservation>,
+        acceptance: Option<AcceptanceSignal>,
+    ) -> Result<super::response::NativePromptEnd, ProviderError> {
+        let mut acceptance = acceptance;
+        let result = self
+            .submit_and_accept(
+                kind,
+                parameter,
+                receipt,
+                dispatch,
+                cancellation,
+                observation,
+                &mut acceptance,
+            )
+            .await;
+        if let Some(signal) = acceptance.take() {
+            let _ = signal.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_and_accept(
+        &self,
+        kind: AcpSubmission,
+        parameter: Value,
+        receipt: Option<Arc<dyn InputReceipt>>,
+        dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
+        cancellation: Option<&super::connection::PromptCancellation>,
+        observation: Option<&dyn PromptObservation>,
+        acceptance: &mut Option<AcceptanceSignal>,
     ) -> Result<super::response::NativePromptEnd, ProviderError> {
         let method = kind.method();
         let operation = kind.operation();
@@ -84,35 +126,46 @@ impl AcpConnection {
                 .await
                 .map_err(|error| error.for_operation(operation))?;
         }
-        let request = self.request_prompt(
-            method,
-            parameter,
-            &session_id,
-            dispatch,
-            cancellation,
-            observation,
-        );
         let mut accepted_early = false;
-        let response = match (observation, &receipt) {
-            (Some(observation), Some(receipt)) => {
-                tokio::pin!(request);
-                tokio::select! {
-                    biased;
-                    response = &mut request => response,
-                    () = observation.observed() => {
-                        // A commit that fails here is retried when the reply arrives, which
-                        // reports a failure that persists. A stop that already discarded the
-                        // receipt refuses the commit, and the receipt keeps the stop's decision.
-                        accepted_early = receipt
-                            .clone()
-                            .record_accepted(accepted_checkpoint.clone())
-                            .await
-                            .is_ok();
-                        request.await
+        let response = match self.publish_prompt(method, parameter, dispatch, cancellation, observation) {
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+            Ok(Some(mut published)) => {
+                let handoff = published.take_handoff();
+                let reply = self.await_prompt_reply(published, &session_id, cancellation);
+                tokio::pin!(reply);
+                let taken = async {
+                    match (handoff, observation) {
+                        // The connection owns the sender, so the wait ends at that reply.
+                        (Some(mut handoff), _) => {
+                            let _ = handoff.wait_for(|replied| *replied).await;
+                        }
+                        (None, Some(observation)) => observation.observed().await,
+                        (None, None) => std::future::pending().await,
                     }
+                };
+                match &receipt {
+                    Some(receipt) => tokio::select! {
+                        biased;
+                        response = &mut reply => response.map(Some),
+                        () = taken => {
+                            // A commit that fails here is retried when the reply arrives, which
+                            // reports a failure that persists. A stop that already discarded the
+                            // receipt refuses the commit, and the receipt keeps the stop's decision.
+                            accepted_early = receipt
+                                .clone()
+                                .record_accepted(accepted_checkpoint.clone())
+                                .await
+                                .is_ok();
+                            if accepted_early && let Some(signal) = acceptance.take() {
+                                let _ = signal.send(Ok(()));
+                            }
+                            reply.await.map(Some)
+                        }
+                    },
+                    None => reply.await.map(Some),
                 }
             }
-            _ => request.await,
         };
         let response = match response {
             Ok(Some(native_end)) => Ok(native_end),
@@ -184,24 +237,6 @@ impl AcpConnection {
         }
         result
     }
-}
-
-/// Record positive local no-send evidence while retaining an independent journal failure.
-pub(super) async fn reject_before_dispatch(
-    receipt: &Arc<dyn InputReceipt>,
-    cause: ProviderError,
-) -> ProviderError {
-    match receipt.clone().record_rejected(cause.clone()).await {
-        Ok(()) => ProviderError::PreparationFailed(Box::new(cause)),
-        Err(cleanup) => ProviderError::PreparationCleanup {
-            cause: Box::new(cause),
-            cleanup: Box::new(cleanup),
-        },
-    }
-}
-
-fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
 }
 
 /// Scope opaque evidence to the exact logical input and immutable delivery attempt.

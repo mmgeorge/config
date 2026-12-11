@@ -1,3 +1,4 @@
+use crate::error::LockUnpoisoned;
 use anyhow::Result;
 use forge_provider_api::{ObservationFailure, ProviderError, ProviderEventSink};
 use github_copilot_sdk::SessionEvent;
@@ -180,7 +181,7 @@ impl CopilotTurnEvent {
     /// Snapshot a fixture's native idle at its immediate observation boundary.
     #[cfg(test)]
     pub(crate) fn observe_idle_at(&self, event: &SessionEvent, outcome: IdleOutcome) -> Result<()> {
-        self.observe_idle_timestamp(event, outcome, super::decode::timestamp_ms())
+        self.observe_idle_timestamp(event, outcome, crate::error::now_ms())
     }
 
     /// Freeze terminal idle and its first SDK receipt time before any acknowledgement wait.
@@ -919,8 +920,7 @@ impl CopilotTurnEvent {
     /// Publish native withdrawal proof and wake the invocation awaiting a terminal event.
     pub(super) fn confirm_withdrawal(&self, input: forge_provider_api::CoveredInput) {
         self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .withdrawal = Some(input);
         self.sends_changed.notify_waiters();
     }
@@ -928,8 +928,7 @@ impl CopilotTurnEvent {
     /// Get exact withdrawal proof retained through native collection.
     pub(super) fn withdrawal(&self) -> Option<forge_provider_api::CoveredInput> {
         self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .withdrawal
             .clone()
     }
@@ -1266,8 +1265,7 @@ impl PendingSend<'_> {
         let mut state = self
             .owner
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         state.pending_sends -= 1;
         state.send_failure.get_or_insert(failure);
         self.completed = true;

@@ -1,6 +1,7 @@
 use super::AcpKind as ProviderKind;
 use super::tool_semantics::{ToolKind, normalize_descriptor};
 use super::{AcpConnectionError, AcpHandler};
+use crate::error::{LockUnpoisoned, now_ms, provider_failure};
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
@@ -61,6 +62,30 @@ pub struct AcpSessionState {
     reported_notices: Mutex<HashSet<String>>,
     /// Whether the agent has reported root-turn activity since the current prompt was published.
     prompt_delivery: tokio::sync::watch::Sender<PromptDelivery>,
+    /// Accepted steers whose user message has yet to be placed in the transcript.
+    steer_consumption: std::sync::Mutex<SteerConsumption>,
+}
+
+/// Place accepted steers where Antigravity starts answering them.
+///
+/// Antigravity sends no user message for a steer. It reads a steer at its next model reply:
+/// a reply already streaming finishes first, ending with `usage_update`, and the steer is answered
+/// by the reply after it. Each pending steer is therefore reported as consumed just before the
+/// first output that follows the reply in progress when it was accepted.
+#[derive(Default)]
+struct SteerConsumption {
+    /// Whether output arrived since the last `usage_update`, so a reply is still streaming.
+    reply_open: bool,
+    pending: Vec<PendingSteer>,
+}
+
+/// An accepted steer that the agent has not visibly started answering.
+struct PendingSteer {
+    scope: InvocationScope,
+    submission_id: SubmissionId,
+    text: String,
+    /// The reply streaming at acceptance must end before the agent reads the steer.
+    awaits_reply_end: bool,
 }
 
 /// Order a root prompt's publication against the agent's first activity for its turn.
@@ -197,6 +222,7 @@ impl AcpSessionState {
             unsupported_updates: Mutex::new(HashSet::new()),
             reported_notices: Mutex::new(HashSet::new()),
             prompt_delivery: tokio::sync::watch::Sender::new(PromptDelivery::Unpublished),
+            steer_consumption: std::sync::Mutex::default(),
         }
     }
 
@@ -364,7 +390,7 @@ impl AcpSessionState {
             | AdapterActivity::Warning(_) => false,
         };
         if starts_root {
-            self.observe_native_start(super::timestamp()).await?;
+            self.observe_native_start(now_ms()).await?;
         }
         let sink = self
             .publication_sink()
@@ -591,38 +617,98 @@ impl AcpSessionState {
             .map(|root| root.address.clone())
     }
 
-    /// Publish a correlated steering input on the root turn that accepted it.
-    pub(super) async fn echo_steering(
+    /// Wait to place an accepted steer until the agent starts answering it.
+    ///
+    /// A reply streaming now finishes before the agent reads the steer, so the steer is placed
+    /// before the first output after that reply ends; otherwise before the next output.
+    pub(super) async fn queue_steer_consumption(
         &self,
         scope: &InvocationScope,
         submission_id: SubmissionId,
         text: String,
+    ) {
+        let mut consumption = self.steer_consumption.lock_unpoisoned();
+        let awaits_reply_end = consumption.reply_open;
+        consumption.pending.push(PendingSteer {
+            scope: scope.clone(),
+            submission_id,
+            text,
+            awaits_reply_end,
+        });
+    }
+
+    /// Forget a steer the agent never answered, so it is shown as unconfirmed.
+    pub(super) async fn discard_steer_consumption(&self, submission_id: &SubmissionId) {
+        self.steer_consumption
+            .lock_unpoisoned()
+            .pending
+            .retain(|steer| &steer.submission_id != submission_id);
+    }
+
+    /// Place a steer that no reply boundary placed yet, when its own reply ends the turn.
+    pub(super) async fn consume_steer(
+        &self,
+        submission_id: &SubmissionId,
     ) -> Result<(), ProviderError> {
+        let steer = {
+            let mut consumption = self.steer_consumption.lock_unpoisoned();
+            let position = consumption
+                .pending
+                .iter()
+                .position(|steer| &steer.submission_id == submission_id);
+            position.map(|position| consumption.pending.remove(position))
+        };
+        match steer {
+            Some(steer) => self.report_consumed(steer).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Note that the reply in progress ended, so a steer accepted during it is read next.
+    fn observe_reply_end(&self) {
+        let mut consumption = self.steer_consumption.lock_unpoisoned();
+        consumption.reply_open = false;
+        for steer in &mut consumption.pending {
+            steer.awaits_reply_end = false;
+        }
+    }
+
+    /// Place every steer the agent reads before this output, then mark a reply as streaming.
+    async fn release_steers_before_output(&self) -> Result<(), ProviderError> {
+        let ready = {
+            let mut consumption = self.steer_consumption.lock_unpoisoned();
+            consumption.reply_open = true;
+            let (ready, waiting) = std::mem::take(&mut consumption.pending)
+                .into_iter()
+                .partition(|steer| !steer.awaits_reply_end);
+            consumption.pending = waiting;
+            ready
+        };
+        for steer in ready {
+            self.report_consumed(steer).await?;
+        }
+        Ok(())
+    }
+
+    /// Report a steer's consumption on the root turn that accepted it.
+    async fn report_consumed(&self, steer: PendingSteer) -> Result<(), ProviderError> {
         let address = self
             .root_address()
             .await
-            .filter(|address| &address.scope == scope)
+            .filter(|address| address.scope == steer.scope)
             .ok_or_else(|| provider_failure(ProviderFailureKind::WrongInvocation))?;
-        let item_id = ItemId::new(format!("steering:{}", submission_id.as_str()))
+        let item_id = ItemId::new(format!("steering:{}", steer.submission_id.as_str()))
             .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
-        self.emit(item_activity(
-            &address,
+        for activity in AdapterActivity::input_consumed(
+            &address.thread_id,
+            &address.turn_id,
             &item_id,
-            ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
-                text: text.clone(),
-                submission_id: Some(submission_id),
-            })),
-        ))
-        .await?;
-        self.emit(item_activity(
-            &address,
-            &item_id,
-            ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
-                text: text.into(),
-                outcome: MessageOutcome::Completed,
-            })),
-        ))
-        .await
+            steer.submission_id,
+            steer.text,
+        ) {
+            self.emit(activity).await?;
+        }
+        Ok(())
     }
 
     /// Append text to the identified native stream without inventing empty items.
@@ -840,29 +926,23 @@ impl AcpSessionState {
             let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
             let text = Arc::new(text);
-            self.emit(item_activity(
-                address,
-                &item_id,
-                ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: Arc::clone(&text),
-                    classification: MessageClassification::Known(AgentMessageRole::Response),
-                })),
-            ))
-            .await?;
             let outcome = if index + 1 == following_count && !split.last_completed {
                 MessageOutcome::Interrupted
             } else {
                 MessageOutcome::Completed
             };
-            self.emit(item_activity(
-                address,
+            for activity in AdapterActivity::complete_agent_message(
+                &address.thread_id,
+                &address.turn_id,
                 &item_id,
-                ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                    text,
-                    outcome,
-                })),
-            ))
-            .await?;
+                AgentMessageStart {
+                    text: Arc::clone(&text),
+                    classification: MessageClassification::Known(AgentMessageRole::Response),
+                },
+                MessageCompletion { text, outcome },
+            ) {
+                self.emit(activity).await?;
+            }
         }
         Ok(())
     }
@@ -980,7 +1060,7 @@ impl AcpSessionState {
                     .await
                     .context("ACP permission request has no active session owner")?,
             };
-            self.observe_native_start(super::timestamp()).await?;
+            self.observe_native_start(now_ms()).await?;
             ensure!(
                 parent_scope == address.scope,
                 "ACP permission request changed its original root owner"
@@ -1106,6 +1186,14 @@ impl AcpSessionState {
                 forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
             )
             .into());
+        }
+        // Each model reply ends with `usage_update`; a steer is read by the reply after it.
+        match kind {
+            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" => {
+                self.release_steers_before_output().await?;
+            }
+            "usage_update" => self.observe_reply_end(),
+            _ => {}
         }
         match kind {
             "available_commands_update" => {
@@ -1259,9 +1347,9 @@ impl AcpSessionState {
                     .await?;
                 }
             }
-            // Mode and session-title metadata have no normalized event. Outside history replay,
-            // Harness already retains the accepted user input, so an echoed user chunk must not
-            // create a second native user item.
+            // Mode and session-title metadata have no normalized event. A live user chunk does not
+            // say which submission it repeats, so it cannot report consumption; the adapter places
+            // steers itself (see `SteerConsumption`), and Harness already holds the accepted text.
             "current_mode_update" | "session_info_update" | "user_message_chunk" => {}
             // Advertising `session.notices` makes agents send status such as MCP startup
             // failures as notices instead of bold text inside the assistant's answer.
@@ -1553,13 +1641,6 @@ impl AcpSessionState {
     }
 }
 
-fn provider_failure(kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::ProviderFailure::new(
-        forge_provider_api::ProviderOperation::TurnStart,
-        kind,
-    ))
-}
-
 fn tool_output(update: &Value) -> Result<Option<String>> {
     let text = update["content"]
         .as_array()
@@ -1661,7 +1742,7 @@ fn normalize_compaction(update: &Value, thread_id: &str) -> Option<Compaction> {
         )
         .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
     });
-    let now = super::timestamp();
+    let now = now_ms();
     Some(Compaction {
         id: id.into(),
         thread_id: thread_id.into(),

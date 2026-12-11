@@ -154,17 +154,19 @@ impl TurnTransaction {
                 }
             }
             Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
-                let latest_turn = transaction.state.interaction.turn.last();
+                // Describe the turn this foreground is running. An earlier completed turn of the
+                // same exchange says nothing about whether the pending one has finished.
+                let pending = &transaction.state.scope.turn_id;
                 TurnWaitDetails {
                     exchange_id: Some(transaction.state.interaction.id.clone()),
-                    turn_id: Some(latest_turn.map_or_else(
-                        || transaction.state.scope.turn_id.clone(),
-                        |turn| turn.provider().scope.turn_id.clone(),
-                    )),
+                    turn_id: Some(pending.clone()),
                     finalization_phase: transaction.finalization.as_ref().map(|work| work.phase()),
                     native_open: transaction.native_open,
-                    native_completion_observed: latest_turn
-                        .is_some_and(|turn| turn.completed().is_some()),
+                    native_completion_observed: transaction.state.interaction.turn.iter().any(
+                        |turn| {
+                            turn.provider().scope.turn_id == *pending && turn.completed().is_some()
+                        },
+                    ),
                     native_result_parked: transaction.native_ready_parked
                         || transaction.native_ready_awaits_children,
                     collection_requested: transaction.collection.is_some(),

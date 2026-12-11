@@ -6,6 +6,7 @@
 //! operating-system process is replaced: the connection receives duplex streams plus an inert
 //! child handle whose collection always succeeds.
 
+use crate::error::LockUnpoisoned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -55,8 +56,7 @@ impl InMemoryPeer {
             handler_factory,
         });
         REGISTRY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(registry_key.clone(), definition.clone());
         Self {
             program: program.to_string_lossy().into_owned(),
@@ -74,8 +74,7 @@ impl InMemoryPeer {
     pub(super) fn requests(&self) -> Vec<Value> {
         self.definition
             .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .clone()
     }
 
@@ -86,8 +85,7 @@ impl InMemoryPeer {
             if self
                 .definition
                 .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .iter()
                 .any(|request| request["method"] == method)
             {
@@ -101,8 +99,7 @@ impl InMemoryPeer {
 impl Drop for InMemoryPeer {
     fn drop(&mut self) {
         REGISTRY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(&self.registry_key);
     }
 }
@@ -110,8 +107,7 @@ impl Drop for InMemoryPeer {
 fn lookup(program: &str) -> Option<Arc<PeerDefinition>> {
     let name = Path::new(program).file_name()?.to_str()?;
     REGISTRY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .get(name)
         .cloned()
 }
@@ -140,8 +136,7 @@ pub(super) fn attach(program: &str) -> Option<AttachedPeer> {
             let request: Value = serde_json::from_str(&line).expect("client sends JSON lines");
             definition
                 .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .push(request.clone());
             definition.request_received.notify_waiters();
             for mut message in handler(&request) {

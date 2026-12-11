@@ -1,3 +1,4 @@
+use crate::error::LockUnpoisoned;
 use crate::request_trace::RequestTrace;
 use agent_client_protocol::{ByteStreams, ConnectionTo, UntypedMessage, UntypedRole};
 use async_trait::async_trait;
@@ -18,11 +19,39 @@ pub(super) struct PromptCancellation {
     state: Arc<std::sync::Mutex<PromptPublication>>,
 }
 
+/// Set once one published prompt request's reply has arrived.
+pub(super) type ReplyFlag = Arc<watch::Sender<bool>>;
+
 #[derive(Default)]
 struct PromptPublication {
     pending_count: usize,
     sealed: bool,
     notified: bool,
+    /// The newest published request, whose reply is the handoff signal for a steer behind it.
+    newest: Option<ReplyFlag>,
+}
+
+/// A prompt request handed to the native driver whose reply is still outstanding.
+///
+/// Antigravity hands a running turn to a steer by replying to the request the steer interrupts.
+/// The handoff signal reports that reply, and the published request's own reply still reports the
+/// turn's end.
+pub(super) struct PublishedPrompt {
+    receiver: oneshot::Receiver<Result<super::response::NativePromptEnd, AcpConnectionError>>,
+    trace: RequestTrace,
+    method: String,
+    replied: ReplyFlag,
+    handoff: Option<watch::Receiver<bool>>,
+}
+
+impl PublishedPrompt {
+    /// Take the signal that the request this one interrupted has replied.
+    ///
+    /// It is absent when no earlier request of the invocation was still open, which means the
+    /// agent saw its turn end before it read this request.
+    pub(super) fn take_handoff(&mut self) -> Option<watch::Receiver<bool>> {
+        self.handoff.take()
+    }
 }
 
 impl PromptCancellation {
@@ -30,8 +59,7 @@ impl PromptCancellation {
     pub(super) fn seal(&self) {
         let mut state = self
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         state.sealed = true;
         if state.pending_count == 0 {
             self.replies_drained.cancel();
@@ -42,8 +70,7 @@ impl PromptCancellation {
     pub(super) fn stop(&self) {
         let mut state = self
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         state.sealed = true;
         self.token.cancel();
         if state.pending_count == 0 {
@@ -64,8 +91,7 @@ impl PromptCancellation {
     ) -> Result<(), AcpConnectionError> {
         let mut state = self
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         state.sealed = true;
         self.token.cancel();
         if state.pending_count == 0 {
@@ -81,39 +107,49 @@ impl PromptCancellation {
     }
 
     /// Publish while the invocation still owns native work, or when publishing its first prompt.
+    ///
+    /// Also reports the reply signal of the newest request still awaiting its reply, which is
+    /// the one the agent answers when it hands its turn to this request.
+    #[allow(clippy::type_complexity)]
     fn publish<Sent>(
         &self,
+        replied: &ReplyFlag,
         send: impl FnOnce() -> Result<Sent, agent_client_protocol::Error>,
-    ) -> Result<Option<Sent>, agent_client_protocol::Error> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ) -> Result<Option<(Sent, Option<watch::Receiver<bool>>)>, agent_client_protocol::Error> {
+        let mut state = self.state.lock_unpoisoned();
         if state.sealed {
             return Ok(None);
         }
+        let handoff = state
+            .newest
+            .as_ref()
+            .filter(|newest| !*newest.borrow())
+            .map(|newest| newest.subscribe());
         // Hold the gate through SDK publication so the ordered callback and cancel
         // cannot observe a request that was enqueued but has yet to be counted.
         let sent = send()?;
         state.pending_count += 1;
-        Ok(Some(sent))
+        state.newest = Some(replied.clone());
+        Ok(Some((sent, handoff)))
     }
 
     /// Enqueue a native setter only while the invocation remains open to publication.
     fn publish_configuration<Sent>(&self, send: impl FnOnce() -> Sent) -> Option<Sent> {
         let state = self
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         (!state.sealed).then(send)
     }
 
     /// Retire one published request as its ordered reply arrives or its response channel closes.
-    fn reply_finished(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ///
+    /// The request's reply flag is set under the publication gate, so a steer either sees the
+    /// request as open when it publishes or sees that it already replied.
+    fn reply_finished(&self, replied: Option<&ReplyFlag>) {
+        let mut state = self.state.lock_unpoisoned();
+        if let Some(replied) = replied {
+            replied.send_replace(true);
+        }
         state.pending_count = state
             .pending_count
             .checked_sub(1)
@@ -754,8 +790,7 @@ impl AcpConnection {
     ) -> Result<(), forge_provider_api::ProviderError> {
         let mut ends = self
             .prompt_ends
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         match ends.entry((input.submission_id().clone(), input.attempt_id().clone())) {
             std::collections::hash_map::Entry::Occupied(entry)
                 if entry.get().outcome() != end.outcome() =>
@@ -780,8 +815,7 @@ impl AcpConnection {
         input: &forge_provider_api::CoveredInput,
     ) -> Option<super::response::NativePromptEnd> {
         self.prompt_ends
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(&(input.submission_id().clone(), input.attempt_id().clone()))
             .copied()
     }
@@ -853,23 +887,27 @@ impl AcpConnection {
     }
 
     /// Hand a prompt to the native driver and stamp its reply before later replies can pass it.
-    /// A missing response means prompt admission closed before the request published.
+    ///
+    /// A missing result means prompt admission closed before the request published.
     /// `observation` learns of the publication before any reply or later activity is awaited.
-    pub(super) async fn request_prompt(
+    /// Publishing is synchronous, so a caller can act on the request's order among published
+    /// requests before awaiting its reply with [`Self::await_prompt_reply`].
+    pub(super) fn publish_prompt(
         &self,
         method: &str,
         parameter: Value,
-        session_id: &str,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&PromptCancellation>,
         observation: Option<&dyn super::submission::PromptObservation>,
-    ) -> Result<Option<super::response::NativePromptEnd>, AcpConnectionError> {
+    ) -> Result<Option<PublishedPrompt>, AcpConnectionError> {
         let message = request_message(method, parameter);
         let prepared = self.connection.prepare_request(message);
         let response_method = method.to_owned();
         let order = self.prompt_end_count.clone();
         let publication = cancellation.cloned();
-        let (sender, mut receiver) = oneshot::channel();
+        let replied: ReplyFlag = Arc::new(watch::Sender::new(false));
+        let reply_flag = replied.clone();
+        let (sender, receiver) = oneshot::channel();
         // The SDK acknowledges an ordered callback before dispatching the next message.
         // Keep journal work outside the callback so it cannot delay other inbound traffic.
         let send = || {
@@ -878,7 +916,7 @@ impl AcpConnection {
                 let result = response_value(&response_method, response).and_then(|response| {
                     super::response::NativePromptEnd::parse(
                         &response,
-                        super::timestamp(),
+                        crate::error::now_ms(),
                         order.fetch_add(1, Ordering::Relaxed),
                     )
                     .map_err(|source| AcpConnectionError::Protocol {
@@ -887,7 +925,7 @@ impl AcpConnection {
                     })
                 });
                 if let Some(publication) = publication {
-                    publication.reply_finished();
+                    publication.reply_finished(Some(&reply_flag));
                 }
                 let _ = sender.send(result);
                 Ok(())
@@ -900,17 +938,17 @@ impl AcpConnection {
                 }
             }
         };
-        let trace = if let Some(cancellation) = cancellation {
-            cancellation.publish(send)
+        let published = if let Some(cancellation) = cancellation {
+            cancellation.publish(&replied, send)
         } else {
-            send().map(Some)
+            send().map(|trace| Some((trace, None)))
         }
         .map_err(|source| AcpConnectionError::Remote {
             method: method.into(),
             failure: remote_failure(&source),
             source: Box::new(source),
         })?;
-        let Some(trace) = trace else {
+        let Some((trace, handoff)) = published else {
             return Ok(None);
         };
         if let Some(observation) = observation {
@@ -919,6 +957,31 @@ impl AcpConnection {
         if let Some(dispatch) = dispatch {
             dispatch.confirm();
         }
+        Ok(Some(PublishedPrompt {
+            receiver,
+            trace,
+            method: method.to_owned(),
+            replied,
+            handoff,
+        }))
+    }
+
+    /// Await the reply of a published prompt, interrupting the session if the invocation stops.
+    ///
+    /// The result is the stamped native terminal fact for exactly that request.
+    pub(super) async fn await_prompt_reply(
+        &self,
+        published: PublishedPrompt,
+        session_id: &str,
+        cancellation: Option<&PromptCancellation>,
+    ) -> Result<super::response::NativePromptEnd, AcpConnectionError> {
+        let PublishedPrompt {
+            mut receiver,
+            trace,
+            method,
+            replied,
+            handoff: _,
+        } = published;
         let mut cancel_error = None;
         let result = if let Some(cancellation) = cancellation {
             tokio::select! {
@@ -933,13 +996,13 @@ impl AcpConnection {
             receiver.await
         };
         let result = match result {
-            Ok(result) => result.map(Some),
+            Ok(result) => result,
             Err(source) => {
                 if let Some(cancellation) = cancellation {
-                    cancellation.reply_finished();
+                    cancellation.reply_finished(Some(&replied));
                 }
-                Err(cancel_error.unwrap_or_else(|| AcpConnectionError::Remote {
-                    method: method.into(),
+                Err(cancel_error.unwrap_or(AcpConnectionError::Remote {
+                    method,
                     failure: None,
                     source: Box::new(source),
                 }))

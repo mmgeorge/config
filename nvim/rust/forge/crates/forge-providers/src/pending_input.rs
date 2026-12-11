@@ -1,5 +1,6 @@
 //! Adapter-private cancellation ownership before a retained input installs its native collector.
 
+use crate::error::LockUnpoisoned;
 use forge_provider_api::{
     BindingId, FailureDisposition, InvocationScope, OperationId, ProviderError, ProviderFailure,
     ProviderFailureKind, ProviderOperation, ProviderPhase,
@@ -33,8 +34,7 @@ impl PendingInputs {
     ) -> PendingInput {
         let mut registry = self
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         let prevention = if registry.closed.contains(binding) {
             Prevention::BindingClosed
         } else if registry
@@ -64,8 +64,7 @@ impl PendingInputs {
         let candidates = {
             let mut registry = self
                 .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .lock_unpoisoned();
             registry.cancelled.insert((binding.clone(), scope.clone()));
             registry.candidates.values_mut().for_each(|candidates| {
                 candidates.retain(|candidate| candidate.strong_count() != 0)
@@ -105,8 +104,7 @@ impl PendingInputs {
         let candidates = {
             let mut registry = self
                 .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .lock_unpoisoned();
             registry.closed.insert(binding.clone());
             registry.candidates.values_mut().for_each(|candidates| {
                 candidates.retain(|candidate| candidate.strong_count() != 0)

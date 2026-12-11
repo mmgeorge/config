@@ -3,7 +3,10 @@ use super::{
     conversation::{AcpConversation, ConversationOptions},
     runtime::AcpRuntime,
     session::AcpSessionState,
-    submission::reject_before_dispatch,
+};
+use crate::error::{
+    LockUnpoisoned, combine_errors, failure, operation_failure, reject_before_dispatch,
+    with_cleanup, with_operation,
 };
 use crate::pending_input::{PendingInput, PendingInputs};
 use async_trait::async_trait;
@@ -65,11 +68,55 @@ struct AcpBinding {
 }
 
 impl AcpBinding {
+    /// Run `access` on the active invocation when it is exactly `scope`.
+    fn with_active<T>(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+        access: impl FnOnce(&mut ActiveExecution) -> T,
+    ) -> Option<T> {
+        self.active
+            .lock_unpoisoned()
+            .as_mut()
+            .filter(|active| &active.scope == scope)
+            .map(access)
+    }
+
+    /// Get the publication gate of the active invocation when it is exactly `scope`.
+    fn active_cancellation(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+    ) -> Option<Arc<super::connection::PromptCancellation>> {
+        self.with_active(scope, |active| active.cancellation.clone())
+    }
+
+    /// Take the steers of the active invocation `scope` whose own reply is still outstanding.
+    fn take_steer_completions(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        self.with_active(scope, |active| std::mem::take(&mut active.steer_completions))
+            .unwrap_or_default()
+    }
+
+    /// Record an input that never reached the agent so a stop can return it to the user.
+    async fn note_unsent(&self, request: &PromptRequest) {
+        self.rejected_inputs.lock().await.push((
+            request.scope.clone(),
+            request.submission_id.clone(),
+            request.attempt_id.clone(),
+        ));
+    }
+
+    /// Record an unsent input so a stop can return it, and reject its receipt.
+    async fn reject_unsent(&self, request: &PromptRequest, error: ProviderError) -> ProviderError {
+        self.note_unsent(request).await;
+        reject_before_dispatch(&request.receipt, error).await
+    }
+
     /// Check whether native input preparation or a prompt worker is still running.
     fn has_active_prompt(&self) -> bool {
         self.active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .is_some()
     }
 
@@ -77,8 +124,7 @@ impl AcpBinding {
     fn close_prompt_admission(&self) {
         let active = self
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         if let Some(active) = active.as_ref() {
             active.cancellation.stop();
         }
@@ -146,8 +192,7 @@ impl AcpBinding {
         scope: &forge_provider_api::InvocationScope,
     ) -> Result<Arc<OperationRecord<forge_provider_api::CompletedTurn>>, ProviderError> {
         self.settlements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(scope)
             .cloned()
             .ok_or_else(|| {
@@ -365,8 +410,7 @@ impl crate::turn_runner::NativeTurnDriver for AcpTurnDriver {
         let active = self
             .session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         if let Some(active) = active.as_ref().filter(|active| active.scope == self.scope) {
             active.cancellation.stop();
         }
@@ -400,6 +444,26 @@ struct ActiveExecution {
     steering_end: Option<super::response::NativePromptEnd>,
     cancellation: Arc<super::connection::PromptCancellation>,
     task: Option<Arc<crate::turn_runner::RetainedTurn>>,
+    /// Accepted steers whose own reply, which may end the turn, is still outstanding.
+    ///
+    /// The turn joins them before it reads `steering_end`, so their replies are never lost.
+    steer_completions: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ActiveExecution {
+    /// Start tracking a fresh invocation with no steers.
+    fn new(
+        scope: forge_provider_api::InvocationScope,
+        cancellation: Arc<super::connection::PromptCancellation>,
+    ) -> Self {
+        Self {
+            scope,
+            steering_end: None,
+            cancellation,
+            task: None,
+            steer_completions: Vec::new(),
+        }
+    }
 }
 
 /// Own ACP processes, retained conversations, native event decoding, and completion.
@@ -608,8 +672,7 @@ impl AcpProvider {
         operation: ProviderOperation,
     ) -> Result<Arc<AcpBinding>, ProviderError> {
         self.bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(id)
             .cloned()
             .ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
@@ -665,8 +728,7 @@ impl AcpProvider {
         let (acceptance, scope, task, started) = {
             let mut active = session
                 .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .lock_unpoisoned();
             pending.check_admission(ProviderOperation::TurnStart)?;
             context.check_admission(ProviderOperation::TurnStart)?;
             session
@@ -681,8 +743,7 @@ impl AcpProvider {
             {
                 let mut settlements = session
                     .settlements
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .lock_unpoisoned();
                 if settlements.contains_key(&request.scope) {
                     return Err(failure(
                         ProviderOperation::TurnStart,
@@ -693,15 +754,9 @@ impl AcpProvider {
             }
             session
                 .covered_inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .insert(request.scope.clone(), request.input_coverage());
-            *active = Some(ActiveExecution {
-                scope: request.scope.clone(),
-                steering_end: None,
-                cancellation: Arc::default(),
-                task: None,
-            });
+            *active = Some(ActiveExecution::new(request.scope.clone(), Arc::default()));
             let (started, start) = tokio::sync::oneshot::channel();
             let (accepted, acceptance) = tokio::sync::oneshot::channel();
             let scope = request.scope.clone();
@@ -799,8 +854,7 @@ impl AcpProvider {
             }
             let bindings = self
                 .bindings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .lock_unpoisoned();
             if bindings.values().any(|binding| {
                 binding.owner != request.thread_id
                     && binding.binding.provider_session_id.as_ref() == Some(resume)
@@ -981,8 +1035,7 @@ impl AcpProvider {
             rejected_inputs: Mutex::new(Vec::new()),
         });
         self.bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(binding_id.clone(), retained.clone());
         self.owners
             .lock()
@@ -1185,12 +1238,7 @@ impl AcpProvider {
             return Err(ProviderError::NotConsumed);
         }
         let cancellation = session
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|active| active.scope == request.scope)
-            .map(|active| active.cancellation.clone())
+            .active_cancellation(&request.scope)
             .ok_or(ProviderError::NotConsumed)?;
         let text = user_text(&request.input);
         let mut rendered = forge_provider_api::forge::input_block(&request.input);
@@ -1234,69 +1282,47 @@ impl AcpProvider {
                 ProviderFailureKind::WrongInvocation,
             ));
         }
-        let response = session
-            .conversation
-            .submit(
-                super::submission::AcpSubmission::Steer,
-                super::attachments::prompt_parameters(session.conversation.id(), prompt),
+        // The steer's own reply can end the whole turn long after the agent accepts it, so a task
+        // the turn joins owns the send. The task starts only once the turn holds its handle.
+        let (admit, admitted) = tokio::sync::oneshot::channel();
+        let (signal, acceptance) = tokio::sync::oneshot::channel();
+        let completion = tokio::spawn(finish_steer(
+            SteerCompletion {
+                session: session.clone(),
+                scope: request.scope.clone(),
+                parameters: super::attachments::prompt_parameters(session.conversation.id(), prompt),
                 receipt,
-                request.dispatch.as_ref(),
-                Some(&cancellation),
-            )
-            .await;
-        let native_end = match response {
-            Ok(native_end) => native_end,
-            Err(error) => {
-                if !matches!(error, ProviderError::NotConsumed) {
-                    cancellation.seal();
-                    session.state.retain_failure(error.clone()).await;
-                }
-                return Err(error);
-            }
-        };
-        {
-            let mut active = session
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let active = active
-                .as_mut()
-                .filter(|active| active.scope == request.scope)
-                .ok_or_else(|| {
-                    failure(
-                        ProviderOperation::TurnSteer,
-                        ProviderFailureKind::WrongInvocation,
-                    )
-                })?;
-            active.steering_end = Some(
-                active
-                    .steering_end
-                    .map_or(native_end, |end| end.latest(native_end)),
-            );
+                dispatch: request.dispatch.clone(),
+                cancellation,
+                covered: covered.clone(),
+                text,
+            },
+            admitted,
+            signal,
+        ));
+        let registered = session.with_active(&request.scope, |active| {
+            active.steer_completions.push(completion);
+        });
+        if registered.is_none() {
+            return Err(ProviderError::NotConsumed);
         }
-        if let Some(covered) = covered {
-            let submission_id = covered.submission_id().clone();
-            session
-                .covered_inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(&request.scope)
-                .ok_or_else(|| {
-                    failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)
-                })?
-                .push(covered);
-            if let super::response::PromptOutcome::Completed(_) = native_end.outcome() {
-                // ACP v1 correlates the terminal reply to this steer. Live user chunks carry no
-                // steering identity, and prose after the reply can still answer the root prompt.
-                session
-                    .state
-                    .echo_steering(&request.scope, submission_id.clone(), text)
-                    .await?;
+        let _ = admit.send(());
+        match acceptance.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(failure(
+                    ProviderOperation::TurnSteer,
+                    ProviderFailureKind::Transport,
+                ));
             }
-            Ok(forge_provider_api::SteeringAcceptance::Tracked { submission_id })
-        } else {
-            Ok(forge_provider_api::SteeringAcceptance::Context)
         }
+        Ok(match covered {
+            Some(covered) => forge_provider_api::SteeringAcceptance::Tracked {
+                submission_id: covered.submission_id().clone(),
+            },
+            None => forge_provider_api::SteeringAcceptance::Context,
+        })
     }
 
     /// Close every producer before joining retained native operations and pending opens.
@@ -1306,8 +1332,7 @@ impl AcpProvider {
         let mut errors = Vec::new();
         let bindings = self
             .bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .keys()
             .cloned()
             .collect::<Vec<_>>();
@@ -1324,8 +1349,7 @@ impl AcpProvider {
         }
         let bindings = self
             .bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .keys()
             .cloned()
             .collect::<Vec<_>>();
@@ -1389,8 +1413,7 @@ impl AcpProvider {
         let session = self.binding(binding, ProviderOperation::TurnInterrupt)?;
         let record = session
             .settlements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(&request.scope)
             .cloned()
             .ok_or_else(|| {
@@ -1404,8 +1427,7 @@ impl AcpProvider {
         }
         let task = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .as_ref()
             .filter(|active| active.scope == request.scope)
             .and_then(|active| active.task.clone());
@@ -1442,8 +1464,7 @@ impl AcpProvider {
         }
         let record = session
             .settlements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(&request.scope)
             .cloned()
             .ok_or_else(|| {
@@ -1920,8 +1941,7 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                         })?,
                         watermark: session
                             .collection_watermarks
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lock_unpoisoned()
                             .get(&request.scope)
                             .copied()
                             .ok_or_else(|| {
@@ -2286,8 +2306,7 @@ fn covered_inputs(
 ) -> Result<Vec<forge_provider_api::CoveredInput>, ProviderError> {
     session
         .covered_inputs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .get(scope)
         .cloned()
         .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
@@ -2300,23 +2319,20 @@ async fn collect_invocation(
     task: Arc<crate::turn_runner::RetainedTurn>,
 ) {
     let result = task.join().await;
+    // A turn that ended early still owns its steers until their replies finish recording.
+    join_steer_completions(&session, &scope).await;
     let record = session
         .settlements
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .get(&scope)
         .cloned()
         .expect("admitted turn retains its collection result");
     session
         .collection_watermarks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .insert(scope.clone(), session.sink.watermark());
     {
-        let mut active = session
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active = session.active.lock_unpoisoned();
         if active.as_ref().is_some_and(|active| active.scope == scope) {
             active.take();
         }
@@ -2331,8 +2347,7 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     let scope = {
         let active = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         active
             .as_ref()
             .map(|active| (active.scope.clone(), active.cancellation.clone()))
@@ -2417,6 +2432,25 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     Err(error)
 }
 
+/// Report a lookup of an invocation that is no longer the binding's active one.
+fn wrong_invocation() -> ProviderError {
+    failure(
+        ProviderOperation::TurnStart,
+        ProviderFailureKind::WrongInvocation,
+    )
+}
+
+/// The prompt content and transcript position a prepared root prompt is dispatched with.
+struct PreparedPrompt {
+    cancellation: Arc<super::connection::PromptCancellation>,
+    prompt: Vec<serde_json::Value>,
+    transcript: Option<super::transcript::TranscriptCursor>,
+}
+
+/// Run one admitted root prompt: prepare it, dispatch it, then settle the turn it starts.
+///
+/// The prompt's reply ends the turn unless a steer took it over. Antigravity then answers the
+/// prompt at once and the last steer's reply ends the turn, so settlement waits for every reply.
 async fn run_prompt(
     session: Arc<AcpBinding>,
     request: PromptRequest,
@@ -2425,205 +2459,431 @@ async fn run_prompt(
 ) -> Result<forge_provider_api::TurnResult, ProviderError> {
     let mut accepted = Some(accepted);
     let result = async {
-        let cancellation = session.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|active| active.scope == request.scope).map(|active| active.cancellation.clone()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::WrongInvocation))?;
-        let preparation = tokio::select! {
-            biased;
-            _ = cancellation.token.cancelled() => Err(ProviderError::Cancelled),
-            result = request.turn_control.before_send(&request.scope) => result,
-        };
-        if let Err(error) = preparation {
-            session.rejected_inputs.lock().await.push((request.scope.clone(), request.submission_id.clone(), request.attempt_id.clone()));
-            return Err(reject_before_dispatch(&request.receipt, error).await);
-        }
-        if !session.state.is_admitting() || cancellation.token.is_cancelled() {
-            session.rejected_inputs.lock().await.push((request.scope.clone(), request.submission_id.clone(), request.attempt_id.clone()));
-            return Err(reject_before_dispatch(&request.receipt, ProviderError::Cancelled).await);
-        }
+        let cancellation = session
+            .active_cancellation(&request.scope)
+            .ok_or_else(wrong_invocation)?;
+        admit_prompt(&session, &request, &cancellation).await?;
+        // Configuration and close wait for this whole turn, including its steers' replies.
         let _operation = session.operation.lock().await;
-        session.sink.check()?;
-        let event_sink = session.sink.invocation_sink(&request.scope)?;
-        if let Err(error) = session
-            .state
-            .begin_native(
-                session.conversation.id(),
-                event_sink.clone(),
-                request.permissions.clone(),
-            )
-            .await
-        {
-            let error = if cancellation.token.is_cancelled() { ProviderError::Cancelled } else { error };
-            if error.is_clean_cancellation() { session.rejected_inputs.lock().await.push((request.scope.clone(), request.submission_id.clone(), request.attempt_id.clone())); }
-            return Err(reject_before_dispatch(&request.receipt, error).await);
-        }
-        session.state.install_native_start(start).await;
-        let _address = session
-            .state
-            .address(session.conversation.id())
-            .await
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-        let current_model = session.native_model.lock().await.clone();
-        let prelude = session.conversation.prompt_instructions();
-        let prompt = match prompt_content(&request, session.conversation.supports_images(), prelude) {
-            Ok(prompt) => prompt,
-            Err(error) => return Err(reject_before_dispatch(&request.receipt, error).await),
-        };
-        if let Err(error) = configure_model(
-            &session,
-            &request.configuration.model,
-            &current_model,
-            request.execution,
-            Some(&cancellation),
-        )
-        .await
-        {
-            let error = with_operation(ProviderOperation::TurnStart, error);
-            if error.is_clean_cancellation() {
-                session.rejected_inputs.lock().await.push((request.scope.clone(), request.submission_id.clone(), request.attempt_id.clone()));
-            }
-            if matches!(&error, ProviderError::Failure(failure) if failure.disposition() == forge_provider_api::FailureDisposition::Invalidated) { session.invalidate(error.clone()).await; }
-            return Err(reject_before_dispatch(&request.receipt, error).await);
-        }
-        *session.native_model.lock().await = request.configuration.model.clone();
-        let transcript = session.conversation.transcript_cursor().await;
-        let cancellation = session.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|active| active.scope == request.scope).map(|active| active.cancellation.clone()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::WrongInvocation))?;
-        if cancellation.token.is_cancelled() || !session.state.is_admitting() {
-            session.rejected_inputs.lock().await.push((request.scope.clone(), request.submission_id.clone(), request.attempt_id.clone()));
-            return Err(reject_before_dispatch(&request.receipt, ProviderError::Cancelled).await);
-        }
-        session.sink.check()?;
-        let response = session
-            .conversation
-            .submit(
-                super::submission::AcpSubmission::Prompt,
-                super::attachments::prompt_parameters(session.conversation.id(), prompt),
-                Some(request.receipt.clone()),
-                Some(&request.dispatch),
-                Some(&cancellation),
-            )
-            .await;
-        let _response = match response {
-            Ok(response) => response,
-            Err(error) if error.is_clean_cancellation()
-                || matches!(&error, ProviderError::PreparationCleanup { cause, .. } if cause.is_clean_cancellation()) =>
-            {
-                session.rejected_inputs.lock().await.push((request.scope.clone(), request.submission_id.clone(), request.attempt_id.clone()));
-                return Err(error);
-            }
-            Err(error) => {
-                cancellation.seal();
-                cancellation.wait_for_replies().await;
-                let _steering = session.steering.write().await;
-                let started = session.state.execution_started().await;
-                let proven_unconsumed = match &error {
-                    ProviderError::NotConsumed => true,
-                    ProviderError::Failure(native) => {
-                        native.kind() == ProviderFailureKind::Rejected && native.disposition() == forge_provider_api::FailureDisposition::Unchanged
-                    }
-                    _ => false,
-                };
-                let uncertain_delivery = !proven_unconsumed;
-                if uncertain_delivery { session.invalidate(error.clone()).await; }
-                let mut cleanup = Vec::new();
-                if started || uncertain_delivery {
-                    if let Err(cleanup_error) = session
-                        .state
-                        .finish(forge_provider_api::turn::TurnOutcome::Failed { error: forge_provider_api::ProviderFailure::new(forge_provider_api::ProviderOperation::TurnStart, forge_provider_api::ProviderFailureKind::Unknown).at_phase(forge_provider_api::ProviderPhase::Observation, forge_provider_api::FailureDisposition::Uncertain), retry: forge_provider_api::turn::RetryDecision::NotAllowed })
-                        .await
-                    {
-                        cleanup.push(cleanup_error);
-                    }
-                } else {
-                    session.state.revoke_callbacks().await;
-                    if let Err(cleanup_error) = session
-                        .state
-                        .finish(forge_provider_api::turn::TurnOutcome::Failed { error: forge_provider_api::ProviderFailure::new(forge_provider_api::ProviderOperation::TurnStart, forge_provider_api::ProviderFailureKind::Unknown).at_phase(forge_provider_api::ProviderPhase::Observation, forge_provider_api::FailureDisposition::Uncertain), retry: forge_provider_api::turn::RetryDecision::NotAllowed })
-                        .await
-                    {
-                        cleanup.push(cleanup_error);
-                    }
-                }
-                return Err(with_cleanup(error, cleanup));
-            }
-        };
-        let native_end = session.conversation.prompt_end(&forge_provider_api::CoveredInput::new(
-            request.submission_id.clone(), request.attempt_id.clone()))
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        let prepared = prepare_prompt(&session, &request, start).await?;
+        let native_end = dispatch_prompt(&session, &request, &prepared).await?;
         if let Some(sender) = accepted.take() {
             let _ = sender.send(Ok(InputAcceptance {
                 submission_id: request.submission_id.clone(),
             }));
         }
-        cancellation.wait_for_replies().await;
-        let _steering_boundary = session.steering.write().await;
-        if let Some(error) = session.state.binding_failure().await {
-            session.invalidate(error.clone()).await;
-            return Err(error);
-        }
-        let steering_end = session.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref().filter(|active| active.scope == request.scope)
-            .map(|active| active.steering_end)
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::WrongInvocation))?;
-        let native_end = steering_end.map_or(native_end, |end| native_end.latest(end));
-        let completed_at_ms = native_end.completed_at_ms();
-        let native_outcome = match native_end.outcome() {
-            super::PromptOutcome::Completed(reason) => forge_provider_api::turn::TurnOutcome::Completed { stop_reason: reason },
-            super::PromptOutcome::Cancelled => forge_provider_api::turn::TurnOutcome::Interrupted,
-        };
-        if native_outcome == forge_provider_api::turn::TurnOutcome::Interrupted
-            && !session.state.execution_started().await {
-            session.state.finish(native_outcome).await?;
-            return Err(ProviderError::Cancelled);
-        }
-        session.state.observe_native_start(completed_at_ms).await?;
-        let outcome = native_outcome;
-        let transcript = transcript.filter(|_| steering_end.is_some());
-        let mut terminal_errors = Vec::new();
-        if let Err(error) = session.state.finish_with_transcript(outcome, transcript).await {
-            terminal_errors.push(error);
-        }
-        let completion = session.state.take_completion().await;
-        let checkpoint = completion.provider_checkpoint_id.clone().map(forge_provider_api::CheckpointId::new)
-            .transpose().map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-        if !terminal_errors.is_empty() {
-            return Err(combine_errors(terminal_errors));
-        }
-        forge_provider_api::TurnResult::new(outcome, completed_at_ms, None,
-            covered_inputs(&session, &request.scope)?, Vec::new(), checkpoint)
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
-
+        settle_prompt(&session, &request, prepared, native_end).await
     }
     .await;
     match result {
         Ok(result) => Ok(result),
+        Err(error) => Err(fail_prompt(&session, error, accepted.take()).await),
+    }
+}
+
+/// Wait for the host's admission checks, rejecting a prompt that a stop prevented.
+async fn admit_prompt(
+    session: &AcpBinding,
+    request: &PromptRequest,
+    cancellation: &super::connection::PromptCancellation,
+) -> Result<(), ProviderError> {
+    let preparation = tokio::select! {
+        biased;
+        _ = cancellation.token.cancelled() => Err(ProviderError::Cancelled),
+        result = request.turn_control.before_send(&request.scope) => result,
+    };
+    if let Err(error) = preparation {
+        return Err(session.reject_unsent(request, error).await);
+    }
+    if !session.state.is_admitting() || cancellation.token.is_cancelled() {
+        return Err(session.reject_unsent(request, ProviderError::Cancelled).await);
+    }
+    Ok(())
+}
+
+/// Start native observation, encode the prompt, and apply its model before anything is sent.
+///
+/// The caller holds the binding's operation lock.
+async fn prepare_prompt(
+    session: &AcpBinding,
+    request: &PromptRequest,
+    start: forge_provider_api::NativeTurnStart,
+) -> Result<PreparedPrompt, ProviderError> {
+    let cancellation = session
+        .active_cancellation(&request.scope)
+        .ok_or_else(wrong_invocation)?;
+    // A stop prevents the send; any other failure is the prompt's own.
+    let reject = |error: ProviderError| async move {
+        if error.is_clean_cancellation() {
+            session.reject_unsent(request, error).await
+        } else {
+            reject_before_dispatch(&request.receipt, error).await
+        }
+    };
+    session.sink.check()?;
+    let event_sink = session.sink.invocation_sink(&request.scope)?;
+    if let Err(error) = session
+        .state
+        .begin_native(
+            session.conversation.id(),
+            event_sink,
+            request.permissions.clone(),
+        )
+        .await
+    {
+        let error = if cancellation.token.is_cancelled() {
+            ProviderError::Cancelled
+        } else {
+            error
+        };
+        return Err(reject(error).await);
+    }
+    session.state.install_native_start(start).await;
+    session
+        .state
+        .address(session.conversation.id())
+        .await
+        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    let current_model = session.native_model.lock().await.clone();
+    let prelude = session.conversation.prompt_instructions();
+    let prompt = match prompt_content(request, session.conversation.supports_images(), prelude) {
+        Ok(prompt) => prompt,
+        Err(error) => return Err(reject_before_dispatch(&request.receipt, error).await),
+    };
+    if let Err(error) = configure_model(
+        session,
+        &request.configuration.model,
+        &current_model,
+        request.execution,
+        Some(&cancellation),
+    )
+    .await
+    {
+        let error = with_operation(ProviderOperation::TurnStart, error);
+        if matches!(&error, ProviderError::Failure(failure)
+            if failure.disposition() == FailureDisposition::Invalidated)
+        {
+            session.invalidate(error.clone()).await;
+        }
+        return Err(reject(error).await);
+    }
+    *session.native_model.lock().await = request.configuration.model.clone();
+    let transcript = session.conversation.transcript_cursor().await;
+    let cancellation = session
+        .active_cancellation(&request.scope)
+        .ok_or_else(wrong_invocation)?;
+    if cancellation.token.is_cancelled() || !session.state.is_admitting() {
+        return Err(session.reject_unsent(request, ProviderError::Cancelled).await);
+    }
+    session.sink.check()?;
+    Ok(PreparedPrompt {
+        cancellation,
+        prompt,
+        transcript,
+    })
+}
+
+/// Send the prompt and wait for its own reply.
+///
+/// With no steer that reply ends the turn. A steer makes Antigravity answer it at once, and the
+/// turn then continues under the steer's request.
+async fn dispatch_prompt(
+    session: &AcpBinding,
+    request: &PromptRequest,
+    prepared: &PreparedPrompt,
+) -> Result<super::response::NativePromptEnd, ProviderError> {
+    let cancellation = &prepared.cancellation;
+    let response = session
+        .conversation
+        .submit(
+            super::submission::AcpSubmission::Prompt,
+            super::attachments::prompt_parameters(
+                session.conversation.id(),
+                prepared.prompt.clone(),
+            ),
+            Some(request.receipt.clone()),
+            Some(&request.dispatch),
+            Some(cancellation),
+            None,
+        )
+        .await;
+    match response {
+        Ok(_) => {}
+        Err(error)
+            if error.is_clean_cancellation()
+                || matches!(&error, ProviderError::PreparationCleanup { cause, .. }
+                    if cause.is_clean_cancellation()) =>
+        {
+            // The submission already settled the receipt; keep the input for the stop to return.
+            session.note_unsent(request).await;
+            return Err(error);
+        }
         Err(error) => {
-            let mut error = error;
-            if session.state.has_active_work().await {
-                session.state.revoke_callbacks().await;
-                if let Err(cleanup) = session
-                    .state
-                    .finish(forge_provider_api::turn::TurnOutcome::Failed {
-                        error: forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Unknown,
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::Observation,
-                            forge_provider_api::FailureDisposition::Uncertain,
-                        ),
-                        retry: forge_provider_api::turn::RetryDecision::NotAllowed,
-                    })
-                    .await
-                {
-                    error = with_cleanup(error, vec![cleanup]);
+            cancellation.seal();
+            cancellation.wait_for_replies().await;
+            let _steering = session.steering.write().await;
+            let started = session.state.execution_started().await;
+            let proven_unconsumed = match &error {
+                ProviderError::NotConsumed => true,
+                ProviderError::Failure(native) => {
+                    native.kind() == ProviderFailureKind::Rejected
+                        && native.disposition() == FailureDisposition::Unchanged
                 }
+                _ => false,
+            };
+            let uncertain_delivery = !proven_unconsumed;
+            if uncertain_delivery {
+                session.invalidate(error.clone()).await;
+            } else if !started {
+                session.state.revoke_callbacks().await;
             }
-            if let Some(sender) = accepted.take() {
-                let _ = sender.send(Err(error.clone()));
-                return Err(error);
-            }
-            Err(error)
+            let cleanup = session
+                .state
+                .finish(forge_provider_api::turn::TurnOutcome::uncertain_failure())
+                .await
+                .err();
+            return Err(with_cleanup(error, cleanup.into_iter().collect()));
         }
     }
+    session
+        .conversation
+        .prompt_end(&forge_provider_api::CoveredInput::new(
+            request.submission_id.clone(),
+            request.attempt_id.clone(),
+        ))
+        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+}
+
+/// Wait for every steer's reply, then finish the turn with the last reply's outcome and usage.
+async fn settle_prompt(
+    session: &AcpBinding,
+    request: &PromptRequest,
+    prepared: PreparedPrompt,
+    native_end: super::response::NativePromptEnd,
+) -> Result<forge_provider_api::TurnResult, ProviderError> {
+    prepared.cancellation.wait_for_replies().await;
+    join_steer_completions(session, &request.scope).await;
+    let _steering_boundary = session.steering.write().await;
+    join_steer_completions(session, &request.scope).await;
+    if let Some(error) = session.state.binding_failure().await {
+        session.invalidate(error.clone()).await;
+        return Err(error);
+    }
+    let steering_end = session
+        .with_active(&request.scope, |active| active.steering_end)
+        .ok_or_else(wrong_invocation)?;
+    // Handoff replies end only the request a steer interrupted; the latest reply ends the turn.
+    let native_end = steering_end.map_or(native_end, |end| native_end.latest(end));
+    let completed_at_ms = native_end.completed_at_ms();
+    let outcome = match native_end.outcome() {
+        super::PromptOutcome::Completed(reason) => {
+            forge_provider_api::turn::TurnOutcome::Completed {
+                stop_reason: reason,
+            }
+        }
+        super::PromptOutcome::Cancelled => forge_provider_api::turn::TurnOutcome::Interrupted,
+    };
+    if outcome == forge_provider_api::turn::TurnOutcome::Interrupted
+        && !session.state.execution_started().await
+    {
+        session.state.finish(outcome).await?;
+        return Err(ProviderError::Cancelled);
+    }
+    session.state.observe_native_start(completed_at_ms).await?;
+    let transcript = prepared.transcript.filter(|_| steering_end.is_some());
+    let finished = session.state.finish_with_transcript(outcome, transcript).await;
+    let completion = session.state.take_completion().await;
+    let checkpoint = completion
+        .provider_checkpoint_id
+        .clone()
+        .map(forge_provider_api::CheckpointId::new)
+        .transpose()
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    finished?;
+    let usage = turn_usage(request, &native_end, completed_at_ms)?;
+    forge_provider_api::TurnResult::new(
+        outcome,
+        completed_at_ms,
+        None,
+        covered_inputs(session, &request.scope)?,
+        usage.into_iter().collect(),
+        checkpoint,
+    )
+    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+}
+
+/// Report the token counts of the reply that ended the turn.
+///
+/// The reply that ends a steered turn covers all of it, and handoff replies report none, so one
+/// report per turn never double-counts.
+fn turn_usage(
+    request: &PromptRequest,
+    native_end: &super::response::NativePromptEnd,
+    completed_at_ms: i64,
+) -> Result<Option<forge_provider_api::TurnUsageReport>, ProviderError> {
+    let protocol = || failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
+    native_end
+        .usage()
+        .map(|usage| {
+            let report_id = forge_provider_api::identity::UsageReportId::new(format!(
+                "acp:turn:{}",
+                request.turn_id
+            ))
+            .map_err(|_| protocol())?;
+            forge_provider_api::TurnUsageReport::accounting(
+                report_id,
+                completed_at_ms,
+                Some(usage.tokens()),
+                None,
+            )
+            .map_err(|_| protocol())
+        })
+        .transpose()
+}
+
+/// A steer handed to the agent while a turn runs, and what its reply must record.
+struct SteerCompletion {
+    session: Arc<AcpBinding>,
+    scope: forge_provider_api::InvocationScope,
+    parameters: serde_json::Value,
+    receipt: Option<Arc<dyn forge_provider_api::submission::InputReceipt>>,
+    dispatch: Option<forge_provider_api::submission::DispatchReporter>,
+    cancellation: Arc<super::connection::PromptCancellation>,
+    covered: Option<forge_provider_api::CoveredInput>,
+    text: String,
+}
+
+/// Publish a steer, report its acceptance, then record its reply as a possible end of the turn.
+///
+/// Acceptance comes when the agent replies to the request the steer interrupted, which is how
+/// Antigravity hands it the running turn. From then on the steer is queued for consumption: its
+/// user message is placed where the agent starts answering it. Its own reply arrives when the
+/// turn ends, and the turn joins this task before reading that reply.
+async fn finish_steer(
+    steer: SteerCompletion,
+    admitted: tokio::sync::oneshot::Receiver<()>,
+    acceptance: super::submission::AcceptanceSignal,
+) {
+    if admitted.await.is_err() {
+        return;
+    }
+    let SteerCompletion {
+        session,
+        scope,
+        parameters,
+        receipt,
+        dispatch,
+        cancellation,
+        covered,
+        text,
+    } = steer;
+    let (signal, accepted) = tokio::sync::oneshot::channel();
+    let submitted = session.conversation.submit(
+        super::submission::AcpSubmission::Steer,
+        parameters,
+        receipt,
+        dispatch.as_ref(),
+        Some(&cancellation),
+        Some(signal),
+    );
+    let forward = async {
+        let result = accepted.await.unwrap_or_else(|_| {
+            Err(failure(
+                ProviderOperation::TurnSteer,
+                ProviderFailureKind::Transport,
+            ))
+        });
+        if result.is_ok()
+            && let Some(covered) = &covered
+        {
+            session
+                .state
+                .queue_steer_consumption(&scope, covered.submission_id().clone(), text.clone())
+                .await;
+        }
+        let _ = acceptance.send(result);
+    };
+    let (response, ()) = tokio::join!(submitted, forward);
+    let native_end = match response {
+        Ok(native_end) => native_end,
+        Err(error) => {
+            if let Some(covered) = &covered {
+                session
+                    .state
+                    .discard_steer_consumption(covered.submission_id())
+                    .await;
+            }
+            if !matches!(error, ProviderError::NotConsumed) {
+                cancellation.seal();
+                session.state.retain_failure(error).await;
+            }
+            return;
+        }
+    };
+    session.with_active(&scope, |active| {
+        active.steering_end = Some(
+            active
+                .steering_end
+                .map_or(native_end, |end| end.latest(native_end)),
+        );
+    });
+    let Some(covered) = covered else {
+        return;
+    };
+    let submission_id = covered.submission_id().clone();
+    let recorded = session
+        .covered_inputs
+        .lock_unpoisoned()
+        .get_mut(&scope)
+        .map(|inputs| inputs.push(covered))
+        .is_some();
+    let consumed = if !recorded {
+        Err(failure(
+            ProviderOperation::TurnSteer,
+            ProviderFailureKind::Protocol,
+        ))
+    } else if matches!(
+        native_end.outcome(),
+        super::response::PromptOutcome::Completed(_)
+    ) {
+        // No reply boundary placed the steer yet, so its reply is the last point to place it.
+        session.state.consume_steer(&submission_id).await
+    } else {
+        session.state.discard_steer_consumption(&submission_id).await;
+        Ok(())
+    };
+    if let Err(error) = consumed {
+        session.state.retain_failure(error).await;
+    }
+}
+
+/// Join accepted steers whose replies are in, so their reply and coverage are recorded.
+async fn join_steer_completions(session: &AcpBinding, scope: &forge_provider_api::InvocationScope) {
+    for completion in session.take_steer_completions(scope) {
+        let _ = completion.await;
+    }
+}
+
+/// End a prompt that failed after admission, closing any native work it started.
+async fn fail_prompt(
+    session: &AcpBinding,
+    mut error: ProviderError,
+    accepted: Option<tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>>,
+) -> ProviderError {
+    if session.state.has_active_work().await {
+        session.state.revoke_callbacks().await;
+        if let Err(cleanup) = session
+            .state
+            .finish(forge_provider_api::turn::TurnOutcome::uncertain_failure())
+            .await
+        {
+            error = with_cleanup(error, vec![cleanup]);
+        }
+    }
+    if let Some(sender) = accepted {
+        let _ = sender.send(Err(error.clone()));
+    }
+    error
 }
 
 /// Resolve provider-default resets from the native snapshot captured before task overrides.
@@ -2792,43 +3052,6 @@ async fn configure_model(
             session.native_model.lock().await.model = requested.model.clone();
             Err(ProviderError::Cancelled)
         }
-    }
-}
-
-/// Preserve independent cleanup failures without recursively nesting combined reports.
-fn with_cleanup(primary: ProviderError, cleanup: Vec<ProviderError>) -> ProviderError {
-    let mut failures = Vec::new();
-    flatten_failures(primary, &mut failures);
-    for failure in cleanup {
-        flatten_failures(failure, &mut failures);
-    }
-    let primary = failures.remove(0);
-    if failures.is_empty() {
-        primary
-    } else {
-        ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: failures,
-        }
-    }
-}
-
-/// Preserve the first failure when several independent lifecycle phases failed.
-fn combine_errors(mut failures: Vec<ProviderError>) -> ProviderError {
-    let primary = failures.remove(0);
-    with_cleanup(primary, failures)
-}
-
-/// Flatten only aggregate reports while retaining each typed leaf cause and its order.
-fn flatten_failures(error: ProviderError, failures: &mut Vec<ProviderError>) {
-    match error {
-        ProviderError::Combined { primary, secondary } => {
-            flatten_failures(*primary, failures);
-            for failure in secondary {
-                flatten_failures(failure, failures);
-            }
-        }
-        error => failures.push(error),
     }
 }
 
@@ -3040,10 +3263,6 @@ fn antigravity_reset_time(value: &str) -> Option<i64> {
     (time > 0).then_some(time)
 }
 
-fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
-}
-
 fn prompt_input(input: &forge_provider_api::PromptInput) -> String {
     match input {
         forge_provider_api::PromptInput::Text(text) => text.clone(),
@@ -3200,32 +3419,6 @@ fn same_resources(
             })
 }
 
-/// Preserve a typed native cause while classifying the requested operation and authority effect.
-fn operation_failure(
-    operation: ProviderOperation,
-    error: &ProviderError,
-    phase: forge_provider_api::ProviderPhase,
-    disposition: forge_provider_api::FailureDisposition,
-) -> ProviderError {
-    let kind = match error {
-        ProviderError::Failure(failure) => failure.kind(),
-        ProviderError::Cancelled => ProviderFailureKind::Cancelled,
-        _ => ProviderFailureKind::Unknown,
-    };
-    ProviderError::Failure(ProviderFailure::new(operation, kind).at_phase(phase, disposition))
-}
-
-/// Reclassify a normalized typed cause at the public operation that requested it.
-fn with_operation(operation: ProviderOperation, error: ProviderError) -> ProviderError {
-    match error {
-        ProviderError::Failure(failure) => ProviderError::Failure(
-            ProviderFailure::new(operation, failure.kind())
-                .at_phase(failure.phase(), failure.disposition()),
-        ),
-        error => error,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// Preserve reported quota while omitting placeholders and ambiguous membership.
@@ -3374,12 +3567,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(scope.clone(), settlement.clone());
-        *binding.active.lock().unwrap() = Some(ActiveExecution {
-            scope: scope.clone(),
-            steering_end: None,
-            cancellation: cancellation.clone(),
-            task: None,
-        });
+        *binding.active.lock().unwrap() = Some(ActiveExecution::new(scope.clone(), cancellation.clone()));
         let queued_scope =
             forge_provider_api::InvocationScope::new(binding.owner.clone(), "queued");
         let pending =

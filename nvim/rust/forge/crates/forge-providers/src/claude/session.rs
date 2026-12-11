@@ -6,6 +6,7 @@
 //! queued: steering that the CLI queues behind a finishing CLI turn starts the next CLI turn, and
 //! the decoder absorbs that turn into the same Forge turn so steering is never lost or orphaned.
 
+use crate::error::{LockUnpoisoned, now_ms, provider_failure};
 use super::tool_targets::{self, HOST_TOOL_SERVER, ToolKind};
 use super::transport::{FrameHandler, TransportFailure};
 use super::wire::content::{ContentBlock, ToolResultBlock, ToolUseBlock, Usage, UserContent};
@@ -403,8 +404,7 @@ impl ClaudeSessionState {
         let (ended, receiver) = oneshot::channel();
         *self
             .turn_end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ended);
+            .lock_unpoisoned() = Some(ended);
         *active = Some(ActiveTurn {
             generation: Arc::new(()),
             revocation: CancellationToken::new(),
@@ -434,8 +434,7 @@ impl ClaudeSessionState {
         if joins_active_turn {
             let ending = self
                 .turn_end
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .is_none();
             let active = active
                 .as_mut()
@@ -445,8 +444,7 @@ impl ClaudeSessionState {
         }
         let (sender, receiver) = tokio::sync::watch::channel(CommandState::Other);
         self.commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(uuid.to_owned(), sender);
         Ok(receiver)
     }
@@ -454,8 +452,7 @@ impl ClaudeSessionState {
     /// Forget a command the CLI never received.
     pub(crate) async fn forget_command(&self, uuid: &str) {
         self.commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .remove(uuid);
         self.recorded_steering().remove(uuid);
         if let Some(active) = self.active.write().await.as_mut() {
@@ -484,14 +481,12 @@ impl ClaudeSessionState {
 
     fn recorded_steering(&self) -> std::sync::MutexGuard<'_, HashMap<String, RecordedSteering>> {
         self.steering
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
     }
 
     fn started_steering(&self) -> std::sync::MutexGuard<'_, Vec<RecordedSteering>> {
         self.started_steering
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
     }
 
     /// Publish the consumption of every started steer once the model's output follows it.
@@ -524,24 +519,16 @@ impl ClaudeSessionState {
         };
         let item_id = ItemId::new(format!("steering:{}", steering.submission_id.as_str()))
             .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
-        self.emit(item(
-            &address,
+        for activity in AdapterActivity::input_consumed(
+            &address.thread_id,
+            &address.turn_id,
             &item_id,
-            ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
-                text: steering.text.clone(),
-                submission_id: Some(steering.submission_id),
-            })),
-        ))
-        .await?;
-        self.emit(item(
-            &address,
-            &item_id,
-            ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
-                text: steering.text.into(),
-                outcome: MessageOutcome::Completed,
-            })),
-        ))
-        .await
+            steering.submission_id,
+            steering.text,
+        ) {
+            self.emit(activity).await?;
+        }
+        Ok(())
     }
 
     /// Mark the active turn as interrupted so its next result ends it even with queued input.
@@ -769,8 +756,7 @@ impl ClaudeSessionState {
         {
             let mut commands = self
                 .commands
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .lock_unpoisoned();
             if let Some(record) = commands.get(&lifecycle.command_uuid) {
                 record.send_replace(lifecycle.state);
             }
@@ -828,7 +814,7 @@ impl ClaudeSessionState {
         }
         self.end_turn(Ok(TurnEnd {
             outcome: turn::TurnOutcome::Interrupted,
-            completed_at_ms: timestamp(),
+            completed_at_ms: now_ms(),
             duration_ms,
             checkpoint,
             commands: active.commands.clone(),
@@ -841,8 +827,7 @@ impl ClaudeSessionState {
     fn awaits_native_start(&self, active: &ActiveTurn) -> bool {
         let commands = self
             .commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         active.commands.iter().any(|command| {
             commands.get(command).is_some_and(|record| {
                 matches!(*record.borrow(), CommandState::Queued | CommandState::Other)
@@ -854,8 +839,7 @@ impl ClaudeSessionState {
     fn end_turn(&self, end: Result<TurnEnd, ProviderError>) {
         if let Some(ended) = self
             .turn_end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .take()
         {
             let _ = ended.send(end);
@@ -889,7 +873,7 @@ impl ClaudeSessionState {
                 thread_id: thread_id.as_str().into(),
                 state: CompactionState::Running,
                 manual: true,
-                started_at_ms: Some(timestamp()),
+                started_at_ms: Some(now_ms()),
                 completed_at_ms: None,
                 result: compaction::CompactionResult::default(),
             },
@@ -936,8 +920,7 @@ impl ClaudeSessionState {
     pub(crate) fn replace_host_tools(&self, tools: Vec<control::ControlToolDefinition>) -> bool {
         let mut current = self
             .host_tools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         if *current == tools {
             return false;
         }
@@ -975,7 +958,7 @@ impl ClaudeSessionState {
                     ..
                 }
         ) {
-            self.observe_native_start(timestamp()).await?;
+            self.observe_native_start(now_ms()).await?;
         }
         self.publish(event).await
     }
@@ -1353,12 +1336,12 @@ impl ClaudeSessionState {
                     (Some("compacting"), _) => true,
                     (_, Some("success")) => {
                         operation.compaction.state = CompactionState::Completed;
-                        operation.compaction.completed_at_ms = Some(timestamp());
+                        operation.compaction.completed_at_ms = Some(now_ms());
                         true
                     }
                     (_, Some(_)) => {
                         operation.compaction.state = CompactionState::Failed;
-                        operation.compaction.completed_at_ms = Some(timestamp());
+                        operation.compaction.completed_at_ms = Some(now_ms());
                         operation.compaction.result.error = Some(
                             ProviderFailure::new(
                                 ProviderOperation::ThreadCompact,
@@ -1446,7 +1429,7 @@ impl ClaudeSessionState {
                 } else {
                     CompactionState::Completed
                 };
-                operation.compaction.completed_at_ms = Some(timestamp());
+                operation.compaction.completed_at_ms = Some(now_ms());
             }
             // The command's output is the CLI's answer to the user, such as "Not enough
             // messages to compact.", and explains a failure whose status carried no words.
@@ -1547,7 +1530,7 @@ impl ClaudeSessionState {
             let report = TurnUsageReport::accounting(
                 identity::UsageReportId::new(result.uuid.clone())
                     .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?,
-                timestamp(),
+                now_ms(),
                 Some(usage::TokenUsage {
                     input: usage.total_input(),
                     cached_input: usage.cache_read_input_tokens,
@@ -1593,7 +1576,7 @@ impl ClaudeSessionState {
         };
         self.end_turn(Ok(TurnEnd {
             outcome,
-            completed_at_ms: timestamp(),
+            completed_at_ms: now_ms(),
             duration_ms,
             checkpoint,
             commands: active.commands.clone(),
@@ -1648,7 +1631,7 @@ impl ClaudeSessionState {
                         })
                         .map(|active| (active.address.clone(), active.sink.activity_writer()));
                     if let Some((address, writer)) = authority {
-                        self.observe_native_start(timestamp())
+                        self.observe_native_start(now_ms())
                             .await
                             .map_err(|error| error.to_string())?;
                         let workspace = self.instruction_workspace.read().await.clone();
@@ -1700,7 +1683,7 @@ impl ClaudeSessionState {
         };
         let _callback = self.callback_work.read().await;
         let authorizing = async {
-            self.observe_native_start(timestamp()).await.ok()?;
+            self.observe_native_start(now_ms()).await.ok()?;
             permissions.before_tool(&address.scope).await.ok()?;
             // The decoder admits each `tool_use` block before Claude asks to run it.
             let subject = self
@@ -1797,8 +1780,7 @@ impl ClaudeSessionState {
     async fn host_tool(&self, message: Value) -> Value {
         let tools = self
             .host_tools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .clone();
         match super::host_tools::handle(&message, &tools) {
             super::host_tools::HostToolMessage::Immediate(response) => response,
@@ -1911,8 +1893,7 @@ impl FrameHandler for ClaudeSessionState {
 
     async fn closed(&self, failure: Option<TransportFailure>) {
         self.commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .clear();
         let kind = match failure {
             Some(TransportFailure::Decode(_)) => ProviderFailureKind::Protocol,
@@ -2375,21 +2356,6 @@ fn item(address: &TurnAddress, item_id: &ItemId, event: ItemEvent) -> AdapterAct
         item_id: item_id.clone(),
         event,
     }
-}
-
-pub(crate) fn provider_failure(kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(ProviderOperation::TurnStart, kind))
-}
-
-/// Read the observation clock without a narrowing integer cast.
-pub(crate) fn timestamp() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

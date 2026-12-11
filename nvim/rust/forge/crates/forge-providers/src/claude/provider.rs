@@ -1,9 +1,13 @@
 //! The Claude Code `Provider`: retained operations, bindings, and turn execution.
 
-use super::conversation::{ClaudeConversation, ConversationOptions, failure, wait_command};
+use crate::error::{
+    LockUnpoisoned, combine_errors, failure, now_ms, operation_failure, reject_before_dispatch,
+    with_cleanup, with_operation,
+};
+use super::conversation::{ClaudeConversation, ConversationOptions, wait_command};
 use super::process::{ClaudeLauncher, ProcessLauncher, SessionStart};
 use super::recovery::{RepairIntent, RepairJournal, RepairStatus};
-use super::session::{ClaudeSessionState, timestamp};
+use super::session::ClaudeSessionState;
 use super::wire::control::{OutboundControl, RewindRefusal, RewindResponse};
 use super::wire::stdin::UserInput;
 use super::wire::stdout::CommandState;
@@ -137,8 +141,7 @@ impl ClaudeBinding {
     ) -> Result<(), ProviderError> {
         let mut inputs = self
             .covered_inputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         let covered = inputs
             .get_mut(scope)
             .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol))?;
@@ -161,8 +164,7 @@ impl ClaudeBinding {
     /// Check whether native input preparation or a prompt worker is still running.
     fn has_active_prompt(&self) -> bool {
         self.active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .is_some()
     }
 
@@ -217,8 +219,7 @@ impl ClaudeBinding {
     ) -> Result<forge_provider_api::CompletedTurn, ProviderError> {
         let record = self
             .settlements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(scope)
             .cloned()
             .ok_or_else(|| {
@@ -258,8 +259,7 @@ impl ClaudeBinding {
         self.require_idle(operation).await?;
         let live_checkpoint = self
             .fork_point
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .clone();
         let checkpoint = checkpoint.clone();
         let found = tokio::task::spawn_blocking(move || {
@@ -445,8 +445,7 @@ impl crate::turn_runner::NativeTurnDriver for ClaudeTurnDriver {
         let mut active = self
             .session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         if let Some(active) = active.as_mut().filter(|active| active.scope == self.scope) {
             active.cancelled = true;
             active.cancellation.cancel();
@@ -656,8 +655,7 @@ impl ClaudeProvider {
         const OPERATION: ProviderOperation = ProviderOperation::ThreadFork;
         let live = self
             .bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .values()
             .find(|binding| binding.conversation.id() == source)
             .cloned();
@@ -707,8 +705,7 @@ impl ClaudeProvider {
         operation: ProviderOperation,
     ) -> Result<Arc<ClaudeBinding>, ProviderError> {
         self.bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(id)
             .cloned()
             .ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
@@ -782,8 +779,7 @@ impl ClaudeProvider {
         let (acceptance, scope, task, started) = {
             let mut active = session
                 .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .lock_unpoisoned();
             pending.check_admission(ProviderOperation::TurnStart)?;
             context.check_admission(ProviderOperation::TurnStart)?;
             if active.is_some() {
@@ -795,8 +791,7 @@ impl ClaudeProvider {
             {
                 let mut settlements = session
                     .settlements
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .lock_unpoisoned();
                 if settlements.contains_key(&request.scope) {
                     return Err(failure(
                         ProviderOperation::TurnStart,
@@ -807,8 +802,7 @@ impl ClaudeProvider {
             }
             session
                 .covered_inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .insert(request.scope.clone(), request.input_coverage());
             *active = Some(ActiveExecution {
                 scope: request.scope.clone(),
@@ -925,8 +919,7 @@ impl ClaudeProvider {
             }
             let bindings = self
                 .bindings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .lock_unpoisoned();
             if bindings.values().any(|binding| {
                 binding.owner != request.thread_id
                     && binding.binding.provider_session_id.as_ref() == Some(resume)
@@ -1080,8 +1073,7 @@ impl ClaudeProvider {
             });
         }
         self.bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .insert(binding_id.clone(), retained.clone());
         self.owners
             .lock()
@@ -1302,8 +1294,7 @@ impl ClaudeProvider {
                 withdraw_unanswered_request(&session, ProviderOperation::ThreadFork).await?;
                 let fork_point = session
                     .fork_point
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_unpoisoned()
                     .clone();
                 session
                     .conversation
@@ -1427,8 +1418,7 @@ impl ClaudeProvider {
         // The compaction appended entries after the last known one, which a fork must copy.
         session
             .fork_point
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .take();
         let compaction = ended
             .and_then(|ended| ended.compaction)
@@ -1528,8 +1518,7 @@ impl ClaudeProvider {
         }
         *session
             .fork_point
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(after.as_str().to_owned());
+            .lock_unpoisoned() = Some(after.as_str().to_owned());
         Ok(())
     }
 
@@ -1549,8 +1538,7 @@ impl ClaudeProvider {
         // The steered turn's interrupt bounds the steer's delivery as it bounds the prompt's.
         let cancellation = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .as_ref()
             .filter(|active| {
                 request.scope.thread_id == session.owner && active.scope == request.scope
@@ -1664,8 +1652,7 @@ impl ClaudeProvider {
         for _ in 0..2 {
             let bindings = self
                 .bindings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_unpoisoned()
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>();
@@ -1732,8 +1719,7 @@ impl ClaudeProvider {
         let session = self.binding(binding, ProviderOperation::TurnInterrupt)?;
         let record = session
             .settlements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(&request.scope)
             .cloned()
             .ok_or_else(|| {
@@ -1747,8 +1733,7 @@ impl ClaudeProvider {
         }
         let task = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .as_ref()
             .filter(|active| active.scope == request.scope)
             .and_then(|active| active.task.clone());
@@ -1799,8 +1784,7 @@ impl ClaudeProvider {
         }
         let record = session
             .settlements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .get(&request.scope)
             .cloned()
             .ok_or_else(|| {
@@ -2260,8 +2244,7 @@ async fn append_note(
 async fn history_tip(session: &ClaudeBinding) -> Option<String> {
     if session
         .fork_point
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .is_none()
     {
         return None;
@@ -2347,8 +2330,7 @@ async fn withdraw_unanswered_request(
                 ledger[kept].checkpoint.clone_into(
                     &mut session
                         .fork_point
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        .lock_unpoisoned(),
                 );
                 return Ok(());
             }
@@ -2634,8 +2616,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         drop(self.pending_inputs.fence_binding(binding));
         if let Some(active) = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .as_mut()
         {
             active.cancelled = true;
@@ -2718,8 +2699,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                         })?,
                         watermark: session
                             .collection_watermarks
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lock_unpoisoned()
                             .get(&request.scope)
                             .copied()
                             .ok_or_else(|| {
@@ -2923,8 +2903,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                 async move {
                     let session = provider
                         .bindings
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .lock_unpoisoned()
                         .get(&binding)
                         .cloned();
                     match session {
@@ -3106,8 +3085,7 @@ fn covered_inputs(
 ) -> Result<Vec<forge_provider_api::CoveredInput>, ProviderError> {
     session
         .covered_inputs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .get(scope)
         .cloned()
         .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
@@ -3122,21 +3100,18 @@ async fn collect_invocation(
     let result = task.join().await;
     let record = session
         .settlements
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .get(&scope)
         .cloned()
         .expect("admitted turn retains its collection result");
     session
         .collection_watermarks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .insert(scope.clone(), session.sink.watermark());
     {
         let mut active = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         if active.as_ref().is_some_and(|active| active.scope == scope) {
             active.take();
         }
@@ -3151,8 +3126,7 @@ async fn close_binding(session: Arc<ClaudeBinding>) -> Result<(), ProviderError>
     let scope = {
         let mut active = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .lock_unpoisoned();
         active.as_mut().map(|active| {
             active.cancelled = true;
             active.cancellation.cancel();
@@ -3311,8 +3285,7 @@ async fn run_prompt(
     let result = async {
         let cancellation = session
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .as_ref()
             .filter(|active| active.scope == request.scope)
             .map(|active| active.cancellation.clone())
@@ -3619,8 +3592,7 @@ async fn record_ledger_turn(
     end.checkpoint.clone_into(
         &mut session
             .fork_point
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
+            .lock_unpoisoned(),
     );
 }
 
@@ -3707,55 +3679,6 @@ async fn configure_model(
             mode == forge_provider_api::ExecutionMode::Planning,
         )
         .await
-}
-
-/// Preserve independent cleanup failures without recursively nesting combined reports.
-fn with_cleanup(primary: ProviderError, cleanup: Vec<ProviderError>) -> ProviderError {
-    let mut failures = Vec::new();
-    flatten_failures(primary, &mut failures);
-    for failure in cleanup {
-        flatten_failures(failure, &mut failures);
-    }
-    let primary = failures.remove(0);
-    if failures.is_empty() {
-        primary
-    } else {
-        ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: failures,
-        }
-    }
-}
-
-fn combine_errors(mut failures: Vec<ProviderError>) -> ProviderError {
-    let primary = failures.remove(0);
-    with_cleanup(primary, failures)
-}
-
-fn flatten_failures(error: ProviderError, failures: &mut Vec<ProviderError>) {
-    match error {
-        ProviderError::Combined { primary, secondary } => {
-            flatten_failures(*primary, failures);
-            for failure in secondary {
-                flatten_failures(failure, failures);
-            }
-        }
-        error => failures.push(error),
-    }
-}
-
-/// Record positive local no-send evidence while retaining an independent journal failure.
-async fn reject_before_dispatch(
-    receipt: &Arc<dyn forge_provider_api::submission::InputReceipt>,
-    cause: ProviderError,
-) -> ProviderError {
-    match receipt.clone().record_rejected(cause.clone()).await {
-        Ok(()) => ProviderError::PreparationFailed(Box::new(cause)),
-        Err(cleanup) => ProviderError::PreparationCleanup {
-            cause: Box::new(cause),
-            cleanup: Box::new(cleanup),
-        },
-    }
 }
 
 /// Encode recovery evidence naming the input's session, uuid, and journal attempt.
@@ -3905,49 +3828,11 @@ fn same_resources(
     current.skills == desired.skills && current.mcp == desired.mcp
 }
 
-/// Preserve a typed native cause while classifying the requested operation and authority effect.
-fn operation_failure(
-    operation: ProviderOperation,
-    error: &ProviderError,
-    phase: ProviderPhase,
-    disposition: FailureDisposition,
-) -> ProviderError {
-    let kind = match error {
-        ProviderError::Failure(failure) => failure.kind(),
-        ProviderError::Cancelled => ProviderFailureKind::Cancelled,
-        // The CLI's own statement of a refusal is what the user acts on, so it survives the
-        // reclassification.
-        ProviderError::Explained { cause, explanation } => {
-            return ProviderError::Explained {
-                cause: Box::new(operation_failure(operation, cause, phase, disposition)),
-                explanation: explanation.clone(),
-            };
-        }
-        _ => ProviderFailureKind::Unknown,
-    };
-    ProviderError::Failure(ProviderFailure::new(operation, kind).at_phase(phase, disposition))
-}
-
-/// Reclassify a normalized typed cause at the public operation that requested it.
-fn with_operation(operation: ProviderOperation, error: ProviderError) -> ProviderError {
-    match error {
-        ProviderError::Failure(failure) => ProviderError::Failure(
-            ProviderFailure::new(operation, failure.kind())
-                .at_phase(failure.phase(), failure.disposition()),
-        ),
-        ProviderError::Explained { cause, explanation } => ProviderError::Explained {
-            cause: Box::new(with_operation(operation, *cause)),
-            explanation,
-        },
-        error => error,
-    }
-}
-
 fn claude_id() -> forge_provider_api::ProviderId {
     forge_provider_api::ProviderId::new("claude").expect("claude is a valid provider id")
 }
 
 #[allow(dead_code)]
 fn now() -> i64 {
-    timestamp()
+    now_ms()
 }

@@ -486,6 +486,11 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// Build a typed failure for `operation` without a phase or disposition.
+    pub fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> Self {
+        Self::Failure(ProviderFailure::new(operation, kind))
+    }
+
     /// Attribute the primary normalized cause to the operation actually requested.
     /// Preserve independent cleanup causes and all non-normalized typed evidence unchanged.
     pub fn for_operation(self, operation: ProviderOperation) -> Self {

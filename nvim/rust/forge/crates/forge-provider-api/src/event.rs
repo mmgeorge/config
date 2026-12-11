@@ -103,6 +103,77 @@ pub enum AdapterActivity {
     Warning(ProviderWarning),
 }
 
+impl AdapterActivity {
+    /// Report where the model reads an input that Forge already submitted: its consumption.
+    ///
+    /// Consumption is separate from acceptance. Acceptance (`InputReceipt::record_accepted`, and
+    /// the value `Provider::turn_steer` returns) proves the provider took the input and moves it
+    /// into its turn's history. Consumption places the input's user message in the transcript at
+    /// this point of the stream. Send it on the invocation that carried the input, before the
+    /// output that answers it; it may arrive before acceptance. Until it arrives, a steer stays in
+    /// the status view, and a turn that settles without it shows the steer as unconfirmed.
+    ///
+    /// `text` is Forge's own copy of the input, not a provider echo, and `item_id` is the
+    /// adapter's stable identity for the message. The result is the message's start and its
+    /// completed snapshot, in order. See "Acceptance and consumption" in
+    /// `nvim/contributing/forge/provider-submissions.md`.
+    pub fn input_consumed(
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &ItemId,
+        submission_id: SubmissionId,
+        text: String,
+    ) -> [Self; 2] {
+        let item = |event| Self::Item {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            event,
+        };
+        [
+            item(crate::message::ItemEvent::Started(
+                crate::message::ItemStart::UserMessage(crate::message::UserMessageStart {
+                    text: text.clone(),
+                    submission_id: Some(submission_id),
+                }),
+            )),
+            item(crate::message::ItemEvent::Completed(
+                crate::message::ItemCompletion::UserMessage(crate::message::MessageCompletion {
+                    text: std::sync::Arc::new(text),
+                    outcome: crate::message::MessageOutcome::Completed,
+                }),
+            )),
+        ]
+    }
+
+    /// Report an assistant message whose final text is known when it is first observed.
+    ///
+    /// The result is the message's start and its completed snapshot, in order. A message that
+    /// streams deltas starts and completes separately instead.
+    pub fn complete_agent_message(
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &ItemId,
+        start: crate::message::AgentMessageStart,
+        completion: crate::message::MessageCompletion,
+    ) -> [Self; 2] {
+        let item = |event| Self::Item {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            event,
+        };
+        [
+            item(crate::message::ItemEvent::Started(
+                crate::message::ItemStart::AgentMessage(start),
+            )),
+            item(crate::message::ItemEvent::Completed(
+                crate::message::ItemCompletion::AgentMessage(completion),
+            )),
+        ]
+    }
+}
+
 /// Permit turn metadata while reserving start and completion for the retained runner.
 #[derive(Clone, Debug)]
 pub enum TurnMetadataEvent {

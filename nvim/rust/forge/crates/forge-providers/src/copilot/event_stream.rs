@@ -1,3 +1,4 @@
+use crate::error::now_ms;
 use anyhow::{Context, Result};
 use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_api::trace::ProviderTrace;
@@ -35,7 +36,7 @@ impl ObservationTimes {
             .lock()
             .expect("native observation clock is not poisoned")
             .entry(event.id.clone())
-            .or_insert_with(|| (super::decode::timestamp_ms(), Instant::now()));
+            .or_insert_with(|| (now_ms(), Instant::now()));
     }
     /// Get the original native receipt time without charging later queue or decoder waits.
     pub(crate) fn observed_at(&self, event: &SessionEvent) -> i64 {

@@ -1,6 +1,7 @@
 use super::rpc::NativeRpc;
+use crate::error::failure;
 use forge_provider_api::{
-    ProviderError, ProviderFailure,
+    ProviderError,
     catalog::{McpDefinition, McpStatus, McpTransportKind, ResourceScope},
     error::{ProviderFailureKind, ProviderOperation},
     session::{McpLaunch, McpTransport, ResourceSelection},
@@ -329,6 +330,3 @@ fn disabled(resource: &McpLaunch) -> McpDefinition {
     }
 }
 
-fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
-}

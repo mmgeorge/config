@@ -24,12 +24,20 @@ Before dispatch, the steering claim saves the prepared input and its exchange ad
 - **Codex** acknowledges input through the native `turn/start` or `turn/steer` response. The adapter sends an attempt-specific `clientUserMessageId` and reports consumption from the matching native `userMessage.clientId`.
 - **Copilot** acknowledges input when `session.send` returns its native message ID. It reports consumption from the root `user.message` with that ID.
 - **Claude Code** acknowledges input when the CLI's `command_lifecycle` reports the frame UUID as queued or later. The `started` observation identifies a steer that joins the next model request. The adapter publishes it before the output on that invocation, including when a queued steer starts a second CLI turn.
-- **Antigravity** acknowledges a root prompt at its first correlated root-turn activity or successful terminal reply. It reports steer consumption from that steer request's own non-cancelled reply.
+- **Antigravity** acknowledges a root prompt at its first correlated root-turn activity or successful terminal reply. It acknowledges a steer when the agent replies to the request the steer interrupted, and reports the steer's consumption before the first output that follows the reply in progress at that point. See [ACP](#acp).
 - **Mock** acknowledges at its local acceptance boundary and emits a user item for each consumed steer before its held response begins.
 
 ### ACP
 
-Antigravity's ACP v1 `session/prompt` call responds at turn completion. Root-turn activity identifies early acceptance after the root prompt reaches the native transport. Unsolicited notice, usage, mode, and configuration updates supply no acceptance evidence. A steer is another `session/prompt` call on that session. The original prompt can keep streaming after the steer reply, so the adapter keeps native message boundaries and uses exact transcript evidence when it can split an anonymous reply.
+Antigravity's ACP v1 `session/prompt` call responds at turn completion. Root-turn activity identifies early acceptance after the root prompt reaches the native transport. Unsolicited notice, usage, mode, and configuration updates supply no acceptance evidence.
+
+A steer is another `session/prompt` call on that session; ACP v1 has no steer method. Antigravity 1.5 and later hands the running turn to the steer: it answers the request the steer interrupted at once, with `end_turn` and no usage, and keeps working in the same turn under the steer's request. The last open request's reply ends the turn and carries usage for all of it. The adapter therefore:
+
+- accepts a steer when the request it interrupted replies, so `turn_steer` returns at the handoff instead of at turn end. A steer published after every open request already replied has no handoff, and its own reply accepts it;
+- reports the steer's consumption before the first output after the reply that was streaming at the handoff ends with `usage_update`, because Antigravity reads a steer at its next model reply and sends no user message for it. If no such output arrives, the steer's own reply places it;
+- ends the turn with the latest reply's stop reason and records that reply's usage on the turn.
+
+The adapter keeps native message boundaries and uses exact transcript evidence when it can split an anonymous reply.
 
 ## Recovery and replacement
 
