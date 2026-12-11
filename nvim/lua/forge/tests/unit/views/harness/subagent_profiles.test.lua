@@ -3,6 +3,16 @@ local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+local function focused_text(buffer)
+  local namespace = vim.api.nvim_get_namespaces().ForgePicker
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, { details = true })) do
+    local details = mark[4]
+    if details.hl_group == "ForgePickerSelected" and details.end_row == mark[2] then
+      return vim.api.nvim_buf_get_text(buffer, mark[2], mark[3], mark[2], details.end_col, {})[1]
+    end
+  end
+end
+
 T["shows scoped Markdown sources and toggles through settings"] = function()
   local mock_client = require("forge.tests.support.mock_client")
   local session = require("forge.session")
@@ -75,15 +85,8 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   local function spec()
     return assert(picker._state_for_test()).spec
   end
-  local function focused_text()
-    local buffer = assert(picker._state_for_test()).buf
-    local namespace = vim.api.nvim_get_namespaces().ForgePicker
-    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, { details = true })) do
-      local details = mark[4]
-      if details.hl_group == "ForgePickerSelected" and details.end_row == mark[2] then
-        return vim.api.nvim_buf_get_text(buffer, mark[2], mark[3], mark[2], details.end_col, {})[1]
-      end
-    end
+  local function selected_field()
+    return focused_text(assert(picker._state_for_test()).buf)
   end
   local state = session.new_harness_state()
   state.session = { id = "agent-model-fixture", provider = "copilot" }
@@ -94,14 +97,14 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   local row = spec().page_list[1].option_list[2]
   eq(row.section, "Workspace")
   eq(row.columns, { "● example", "Inherit", "Inherit" })
-  eq(focused_text(), "Inherit")
+  eq(selected_field(), "Inherit")
   keymap.invoke("<CR>")
   eq(spec().page_list[1].title, "Provider · example")
   eq(saved, nil)
   keymap.invoke("<Down>")
   keymap.invoke("<CR>")
   eq(saved, { id = "source-id", mode = "global", provider = "codex" })
-  eq(focused_text(), "codex")
+  eq(selected_field(), "codex")
   keymap.invoke("<CR>")
   eq(spec().page_list[1].selected_index, 2)
   keymap.invoke("<Up>")
@@ -122,11 +125,11 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   eq(saved, { id = "source-id", mode = "global", model_provider = "copilot", model_override = {
     model = "fixture-model", effort = "high", context_window = "long_context", service_tier = "fast",
   } })
-  eq(focused_text(), "fixture-model · high · long_context · fast")
+  eq(selected_field(), "fixture-model · high · long_context · fast")
   keymap.invoke("<Tab>")
-  eq(focused_text(), "Inherit")
+  eq(selected_field(), "Inherit")
   keymap.invoke("<Tab>")
-  eq(focused_text(), "fixture-model · high · long_context · fast")
+  eq(selected_field(), "fixture-model · high · long_context · fast")
   keymap.invoke("<CR>")
   keymap.invoke("<CR>")
   eq(saved.model_override, {
@@ -202,6 +205,7 @@ T["switches profile scope and saves edits in the displayed scope"] = function()
   local mock_client = require("forge.tests.support.mock_client")
   local keymap = require("forge.tests.support.keymap")
   local picker = require("forge.views.picker")
+  local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
   MiniTest.finally(function() pcall(picker.close) end)
   local source = { id = "worker", name = "worker", scope = "builtin", provider = "inherit", enabled = true }
   local snapshot = { mode = "global", sources = { source } }
@@ -228,9 +232,14 @@ T["switches profile scope and saves edits in the displayed scope"] = function()
   end
   eq(rows()[1].columns[2], "Global")
   keymap.invoke("<Up>")
+  local function selected_field()
+    return focused_text(assert(picker._state_for_test()).buf)
+  end
+  wait_until(function() return selected_field() == "Global" end, "Profile scope value was not highlighted")
   keymap.invoke("<CR>")
   eq(saved, { set_mode = "provider" })
   eq(rows()[1].columns[2], "Provider · fixture-main")
+  eq(selected_field(), "Provider · fixture-main")
   eq(rows()[2].columns[2], "copilot")
   keymap.invoke("<Down>")
   keymap.invoke("<Space>")

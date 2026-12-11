@@ -164,8 +164,12 @@ function Profiles.open(state, host, selected_name)
   show = function(reset_selection)
     local mode_label = mode == "provider"
       and ("Provider · " .. model_options.provider_label(state.session.provider)) or "Global"
+    local mode_selected = selected_id == mode_option_id or #sources == 0
     local options, selected_index = {
-      { id = mode_option_id, label = "Profile scope", columns = { "Profile scope", mode_label, "" } },
+      {
+        id = mode_option_id, label = "Profile scope", columns = { "Profile scope", mode_label, "" },
+        column_segments = mode_selected and { [2] = { { mode_label, "ForgePickerSelected" } } } or nil,
+      },
     }, 1
     for _, section in ipairs(sections) do
       for _, source in ipairs(sources) do
