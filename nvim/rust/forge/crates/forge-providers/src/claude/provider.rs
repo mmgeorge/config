@@ -1060,7 +1060,7 @@ impl ClaudeProvider {
             fork_point: std::sync::Mutex::new(None),
         });
         if let Some(journal) = retained.repair.as_ref()
-            && let Err(error) = reconcile_stopped_input(
+            && let Err(error) = reconcile_or_release_stopped_input(
                 &retained.conversation,
                 journal,
                 ProviderOperation::ThreadOpen,
@@ -1974,6 +1974,43 @@ impl ClaudeProvider {
     }
 }
 
+/// Recover a stopped input, keeping the history uncut when its repair cannot be proven.
+///
+/// A failed proof once failed the interrupt and then every open of the session, because the
+/// journal persisted and each open re-ran the same check. A live binding cannot do better than
+/// the history Claude kept, so an unproven repair is released with a warning: at worst the
+/// conversation keeps an input the model never answered. Transport and other failures still fail.
+async fn reconcile_or_release_stopped_input(
+    conversation: &ClaudeConversation,
+    journal: &RepairJournal,
+    operation: ProviderOperation,
+) -> Result<(), ProviderError> {
+    match reconcile_stopped_input(conversation, journal, operation).await {
+        Err(error) if repair_unproven(&error) => {
+            tracing::warn!(
+                target: "forge::provider",
+                event_name = "provider.claude.repair_released",
+                operation = ?operation,
+                error = %error,
+                "Claude kept a stopped input that its repair could not prove; history is left uncut"
+            );
+            journal
+                .clear()
+                .map_err(|cause| super::recovery::failure(operation, cause))
+        }
+        result => result,
+    }
+}
+
+/// Identify a stopped-input repair that failed its proof rather than its transport.
+fn repair_unproven(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Failure(failure) => failure.kind() == ProviderFailureKind::HistoryConflict,
+        ProviderError::Explained { cause, .. } => repair_unproven(cause),
+        _ => false,
+    }
+}
+
 /// Recover a stopped input and require its saved active branch to prove the cut.
 async fn reconcile_stopped_input(
     conversation: &ClaudeConversation,
@@ -2287,7 +2324,7 @@ async fn withdraw_unanswered_request(
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
     if let Some(journal) = session.repair.as_ref() {
-        reconcile_stopped_input(&session.conversation, journal, operation).await?;
+        reconcile_or_release_stopped_input(&session.conversation, journal, operation).await?;
     }
     let mut ledger = session.ledger.lock().await;
     let Some(unanswered) = ledger.last().filter(|turn| turn.unanswered) else {
@@ -3482,7 +3519,7 @@ async fn run_prompt(
                     intent.retained = uuid::Uuid::parse_str(checkpoint).ok();
                 }
                 journal.save(&intent).map_err(|error| super::recovery::failure(ProviderOperation::TurnInterrupt, error))?;
-                if let Err(error) = reconcile_stopped_input(
+                if let Err(error) = reconcile_or_release_stopped_input(
                     &session.conversation, journal, ProviderOperation::TurnInterrupt,
                 ).await {
                     session.invalidate(error.clone()).await;

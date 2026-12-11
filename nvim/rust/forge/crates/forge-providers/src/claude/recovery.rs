@@ -44,6 +44,23 @@ struct Entry {
     #[serde(default)]
     is_sidechain: bool,
     message: Option<serde_json::Value>,
+    attachment: Option<serde_json::Value>,
+}
+
+impl Entry {
+    /// Get the command a mid-turn `queued_command` attachment absorbed into the running step.
+    ///
+    /// The CLI records a steer it reads between model steps this way, not as its own user entry.
+    fn absorbed_command(&self) -> Option<Uuid> {
+        let attachment = self.attachment.as_ref()?;
+        if attachment.get("type").and_then(serde_json::Value::as_str) != Some("queued_command") {
+            return None;
+        }
+        attachment
+            .get("source_uuid")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+    }
 }
 
 struct TranscriptBranch {
@@ -226,6 +243,8 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<Re
     let mut candidate = None;
     let mut last_input = None;
     let mut retained_precedes_cut = intent.retained.is_none();
+    // A stopped steer the CLI absorbed into the running step after the last model reply.
+    let mut absorbed_unanswered = false;
     for id in chain.into_iter().rev() {
         let entry = &entries[&id];
         if intent.retained == Some(id) {
@@ -234,6 +253,12 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<Re
         if entry.kind == "assistant" {
             candidate = None;
             last_input = None;
+            absorbed_unanswered = false;
+        } else if entry
+            .absorbed_command()
+            .is_some_and(|command| intent.inputs.contains(&command))
+        {
+            absorbed_unanswered = true;
         } else if entry.kind == "user" && intent.inputs.contains(&id) {
             candidate.get_or_insert((id, retained_precedes_cut && intent.retained != Some(id)));
             last_input = Some(id);
@@ -252,8 +277,10 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<Re
             last_input: last_input.expect("a target establishes the last input"),
         });
     }
+    // An absorbed steer belongs to the interrupted step, which the CLI already closed with its
+    // interrupt marker; it never became a turn of its own, so there is nothing to cut.
     anyhow::ensure!(
-        !intent.unanswered || confirmed_cut,
+        !intent.unanswered || confirmed_cut || absorbed_unanswered,
         "unanswered Claude input lacks a verified cut"
     );
     anyhow::ensure!(
@@ -352,6 +379,56 @@ mod tests {
         assert!(matches!(journal.status(&reopened)?, RepairStatus::Clean));
         journal.clear()?;
         assert!(journal.load()?.is_none());
+        Ok(())
+    }
+
+    /// A steer the CLI absorbed into a step that an interrupt then ended needs no cut.
+    ///
+    /// The model was blocked in a question tool, so the CLI queued the steer and absorbed it as a
+    /// `queued_command` attachment only once the interrupt ended the tool. No user entry carries
+    /// the steer, so requiring a cut failed the interrupt and every later open of the session.
+    #[test]
+    fn a_steer_absorbed_into_an_interrupted_step_needs_no_cut() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let projects = fixture.path().join("projects");
+        let project = projects.join("workspace");
+        std::fs::create_dir_all(&project)?;
+        let session = Uuid::new_v4();
+        let prompt = Uuid::new_v4();
+        let reply = Uuid::new_v4();
+        let tool_result = Uuid::new_v4();
+        let steer = Uuid::new_v4();
+        let absorbed = Uuid::new_v4();
+        let marker = Uuid::new_v4();
+        let journal = RepairJournal::new(fixture.path(), projects, &session.to_string()).unwrap();
+        let intent = RepairIntent {
+            scope: InvocationScope::new(
+                forge_provider_api::testing::root_thread("absorbed"),
+                "exchange",
+            ),
+            retained: Some(tool_result),
+            inputs: vec![prompt, steer],
+            unanswered: true,
+        };
+        let entries = [
+            json!({"type":"user","uuid":prompt,"parentUuid":null}),
+            json!({"type":"assistant","uuid":reply,"parentUuid":prompt}),
+            json!({"type":"user","uuid":tool_result,"parentUuid":reply,
+                "message":{"content":[{"type":"tool_result","tool_use_id":"question"}]}}),
+            json!({"type":"attachment","uuid":absorbed,"parentUuid":tool_result,
+                "attachment":{"type":"queued_command","commandMode":"prompt",
+                    "source_uuid":steer}}),
+            json!({"type":"user","uuid":marker,"parentUuid":absorbed,
+                "message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+            json!({"type":"last-prompt","leafUuid":marker}),
+        ];
+        let transcript = entries
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(project.join(format!("{session}.jsonl")), transcript)?;
+        assert!(matches!(journal.status(&intent)?, RepairStatus::Clean));
         Ok(())
     }
 }

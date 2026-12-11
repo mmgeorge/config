@@ -2958,6 +2958,14 @@ local function submit_composer(intent)
   local editor = composer and shared_prompt.get(composer)
   if intent == "submit" and editor and editor.target.child_id and shared_prompt.dispatch_command(editor, parsed) then return end
   if not command then
+    -- Only a turn that is waiting on its questions takes the message as their answer; an optional
+    -- question left over from finished work keeps its picker, and the message starts new work.
+    if intent ~= "queue" and not state.selected_agent_run_id
+      and state.status and state.status.kind == "awaiting_input"
+      and require("forge.views.harness.questions").count(state) > 0 then
+      M.answer_questions_from_composer(state, draft, text)
+      return
+    end
     if not admit_execution(state) then return end
     if intent == "queue" then submit_to_queue(state, draft, text) return end
     if intent == "submit" then leave_composer_insert(state) end
@@ -2994,6 +3002,28 @@ local function submit_composer(intent)
   leave_composer_insert(state)
   if queued then submit_to_queue(state, draft, text, nil, nil, true)
   else dispatch_slash_command(state, parsed) end
+end
+
+---Send a composer message as the answer to the questions the running turn waits on.
+---
+---The model waits inside its question tool, so a steer or prompt would stay unread until the
+---question is answered; the message answers it instead, and the model reads it at once. The
+---composer empties at once and gets the draft back if the host refuses the answer.
+---@param state ForgeHarnessPresentationState
+---@param draft table captured composer draft
+---@param text string trimmed message text
+function M.answer_questions_from_composer(state, draft, text)
+  local composer = state.composer_buf
+  local restore = require("forge.views.harness.composer_draft").take(composer,
+    vim.split(draft.text, "\n", { plain = true }), draft.attachments, function()
+      return harness_state() == state and state.composer_buf == composer
+    end, draft.placement)
+  leave_composer_insert(state)
+  prompt_history.record(text)
+  require("forge.views.harness.questions").answer_pending_from_composer(state, text, draft.attachments or {}, function(failure)
+    if failure then restore() end
+    if harness_state() == state then M.render() end
+  end)
 end
 
 function M.submit() submit_composer("submit") end

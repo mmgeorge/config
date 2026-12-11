@@ -83,6 +83,42 @@ local function submit(state, question, action, attachments)
   } }, receive)
 end
 
+---Answer every pending question with a composer message, as an **Other…** answer.
+---
+---A model that asked a question waits inside its question tool, and a steer cannot reach it
+---until that tool returns. A prompt sent from the composer while the question waited therefore
+---sat unread, so the composer's message answers the pending questions and returns the tool.
+---@param state ForgeHarnessPresentationState
+---@param text string
+---@param attachments ForgeAttachmentSelection[]
+---@param completed fun(failure?: string)
+function M.answer_pending_from_composer(state, text, attachments, completed)
+  local answers = {}
+  for _, question in ipairs((state.questions or {}).questions or {}) do
+    if question.resolution.kind == "pending" then
+      answers[#answers + 1] = { question_id = question.id, revision = question.content.revision,
+        action = { kind = "answer", answer = { kind = "other", text = text } },
+        -- Attachments travel once, with the first answer.
+        attachments = #answers == 0 and #attachments > 0 and attachments or nil }
+    end
+  end
+  if #answers == 0 then return completed("No question is waiting for an answer") end
+  -- The composer's message replaces any answers still drafted in the picker.
+  state.question_answer_state = { answers = {} }
+  local session_id = state.session.id
+  if picker.is_open("questions") and active_state == state then picker.close(true, "user") end
+  client.request({ session_id = session_id, method = "session.active.question.answer_batch",
+    params = { operation_id = require("forge.command").identity(), answers = answers } }, function(result, failure)
+    if not state.session or state.session.id ~= session_id then return completed(failure) end
+    if failure then
+      require("forge.infra.notifications").error(failure, "Harness questions")
+    else
+      apply_answer_reply(state, result)
+    end
+    completed(failure)
+  end)
+end
+
 ---@class ForgeQuestionAnswerState
 ---@field answers table<string, {revision: integer, action: table, attachments?: string[]}>
 ---@field request? table

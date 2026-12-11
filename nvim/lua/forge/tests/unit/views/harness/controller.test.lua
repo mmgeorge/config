@@ -1230,6 +1230,65 @@ T["committed_task_change_keeps_the_composer_empty_after_dispatch_failure"] = fun
     "the task changed but its work could not be dispatched")
 end
 
+---Place the root view on a turn waiting for one pending question.
+local function awaiting_question_scene(session_id)
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  require("forge.views.harness.prompt_history").record = function() end
+  controller.render, controller.refresh_winbar = function() end, function() end
+  state.session = { id = session_id, model = "test" }
+  state.host_error, state.execution_notice, state.selected_agent_run_id = nil, nil, nil
+  state.queue, state.pending_steer, state.capability = {}, {}, {}
+  state.status = { kind = "awaiting_input" }
+  state.questions = { revision = 1, questions = { {
+    id = "layout", requirement = "required", resolution = { kind = "pending" }, discussion = {},
+    content = { revision = 3, header = "Layout", question = "Which layout?", options = {} },
+  } } }
+  state.composer_buf = buffer.scratch()
+  return state, controller
+end
+
+-- The model waits inside its question tool, so a message sent from the composer as a steer sat
+-- unread until the question was answered, and Ctrl-I then stopped the turn mid-repair. The
+-- composer's message now answers the pending question, which returns the tool at once.
+T["composer_message_answers_the_question_a_turn_waits_on"] = function()
+  local state, controller = awaiting_question_scene("composer-answer")
+  local requests = mock_client.record()
+  buffer.set(state.composer_buf, { "Use the split layout" })
+  controller.submit()
+  eq(#requests, 1)
+  eq(requests[1].spec.method, "session.active.question.answer_batch")
+  local answers = requests[1].spec.params.answers
+  eq(#answers, 1)
+  eq({ answers[1].question_id, answers[1].revision, answers[1].action },
+    { "layout", 3, { kind = "answer", answer = { kind = "other", text = "Use the split layout" } } })
+  eq(buffer.text(state.composer_buf), "")
+end
+
+T["refused_composer_answer_returns_the_draft"] = function()
+  local state, controller = awaiting_question_scene("composer-answer-refused")
+  local requests = mock_client.record()
+  notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  buffer.set(state.composer_buf, { "Use the split layout" })
+  controller.submit()
+  requests[1].callback(nil, "the question changed")
+  eq(buffer.text(state.composer_buf), "Use the split layout")
+end
+
+-- An optional question left over from finished work is answered in its picker; a prompt starts
+-- new work rather than answering it.
+T["composer_prompt_without_a_waiting_turn_does_not_answer_questions"] = function()
+  local state, controller = awaiting_question_scene("composer-answer-idle")
+  state.status = { kind = "idle" }
+  local requests = mock_client.record()
+  buffer.set(state.composer_buf, { "Start something new" })
+  controller.submit()
+  for _, request in ipairs(requests) do
+    assert(request.spec.method ~= "session.active.question.answer_batch",
+      "an idle prompt answered a leftover question")
+  end
+end
+
 -- Enter submits the composer rather than accepting a completion, so every submission closes the
 -- menu; a rejected bare `/read` kept its text and left the menu open with `/read full` ghost text.
 T["rejected_command_closes_the_completion_menu"] = function()

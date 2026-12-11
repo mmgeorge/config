@@ -1364,6 +1364,11 @@ Assistant commentary marked with an open circle is separate from the reasoning-s
 the status split. Press `q` there to return. Configure or disable that binding through
 `keymaps.harness.status_details`.
 
+While the turn waits for your answer to its questions, `Ctrl-S` and explicit
+steering answer every pending question with the composer text, as **Other…**
+does. The model waits inside its question tool and could not read a steer until
+the question was answered. An optional question left over from finished work is
+answered in its picker, and a prompt starts new work instead.
 Explicit steering sends the current composer text to the active response while
 preserving queued follow-ups. If the active turn ends before dispatch, the message
 keeps its priority for the next eligible interaction. Harness never automatically
