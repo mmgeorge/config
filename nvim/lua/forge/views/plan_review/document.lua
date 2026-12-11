@@ -21,7 +21,7 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@class ForgePlanReviewUpdate
 ---@field snapshot? {document: string, revision: integer, block: table[]}
 ---@field patch? table
----@field source_edit {upsert: {id: string, source_line: integer, test_change?: string, test_file?: string, test_summary?: table<string, integer>, walkthrough_file?: string, walkthrough_note?: {heading: string, body: string}}[], remove: string[]}
+---@field source_edit {upsert: {id: string, source_line: integer, test_change?: string, test_file?: string, test_summary?: table<string, integer>, file_path?: string, walkthrough_file?: string, walkthrough_note?: {heading: string, body: string}}[], remove: string[]}
 ---@field annotation {id: string, source: {start_line: integer, end_line: integer, body: string, diff?: ForgeDiffExcerpt}, kind?: string, parent_id?: string}[]
 ---@field public_only boolean
 ---@field show_tests boolean
@@ -860,7 +860,7 @@ function M.attach(options, callback)
   function owner.action(action, receive, window, settled)
     if not owner.attached() then return false end
     if action == "comment" or action == "question" then
-      local captured, thread_context
+      local captured, thread_context, diff_anchor, diff_range
       local target = comments.input_target(options.buffer, function(annotation)
         annotation.diff = captured
         annotation.thread_context = thread_context
@@ -875,11 +875,13 @@ function M.attach(options, callback)
           captured.quote = discussion and table.concat(discussion, "\n") or nil
         end
       elseif first and last then
-        captured = diff_selection.capture(first, last, fragments, function(index)
+        local _
+        captured, _, diff_anchor, diff_range = diff_selection.capture(first, last, fragments, function(index)
           local row = owner.projection.line_meta_list[index + 1]
           if not row or not row.metadata or type(row.metadata.source_anchor) ~= "table" then return end
           local before, after = diff_selection.coordinates(row.metadata, row.position.row)
           local path = row.metadata.source_anchor.owner
+          local scope = row.metadata.change_scope
           local marker
           -- A removed pseudocode statement can live on the new side. Use the displayed sign.
           for _, gutter in ipairs(row.metadata.gutter or {}) do
@@ -890,15 +892,19 @@ function M.attach(options, callback)
               end
             end
           end
-          return { file = path, path = path, comparison = "plan revision " .. owner.version, text = row.text,
+          return { file = type(scope) == "table" and scope.file or path, path = path,
+            comparison = "plan revision " .. owner.version, text = row.text,
             before = before, after = after, marker = marker }
         end)
       end
       local card = cards.find(target.parent)
-      local source_lines, note, step = {}, nil, nil
+      local source_lines, note, step, source_row, diff_path = {}, nil, nil, nil, nil
       for index, row in ipairs(owner.source or {}) do
+        if diff_anchor and row.block == diff_anchor.file then diff_path = row.file_path end
         if row.source_line >= target.first and row.source_line <= target.last and row.annotation_anchor then
+          source_row = source_row or row
           if row.walkthrough_note then
+            source_row = row
             note = row.walkthrough_note
             step = tonumber(row.block:match("^plan:walkthrough:(%d+)$"))
             local declaration = owner.source[index - 1]
@@ -915,11 +921,19 @@ function M.attach(options, callback)
           local digest = owner.saved_source_digest
           local context = captured and table.concat(captured.excerpt, "\n") or table.concat(source_lines, "\n")
           if note then context = note.body .. "\n\n" .. context end
+          local block = source_row and source_row.block or ""
+          local path = diff_path or (diff_anchor and diff_anchor.path) or (source_row and source_row.file_path)
+          local section = block:match("^plan:metadata:([^:]+)") or block:match("^plan:section:([^:]+)")
+          if section == "overview_markdown" then section = "overview" end
+          if section == "flows" then section = "flow" end
+          local session_name = path and ("plan-diff@" .. diff_selection.label(path, diff_range))
+            or ("plan" .. (section and "@" .. section or "") .. diff_selection.line_suffix({ target.first, target.last }))
           discussion_thread = discussions.capture({
             scope = { kind = "plan_review", plan = options.plan.id, revision = digest },
             anchor = { kind = "plan_review", source_line = target.first, line_range = { target.first, target.last },
               walkthrough = step and { version = digest, step = step } or nil },
             label = captured and captured.caption or note and note.heading or "Plan " .. options.plan.id,
+            session_name = session_name,
             context = context,
           }, options.session_id)
         end

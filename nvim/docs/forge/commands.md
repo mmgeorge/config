@@ -105,6 +105,12 @@ in `state/v113/`, which editors still running the v113 host can continue to use.
 `:ForgeHistoryClear` is optional and deletes history in unlocked versions.
 Persistent preferences and permissions stay outside the versioned store.
 
+On the first writable open, the current host upgrades history in `state/v114/`
+from schema revision 114 to 115 without clearing it. Close any Forge host that
+still uses that history before retrying an upgrade blocked by a live owner.
+Older builds cannot reopen the upgraded database. If the upgrade fails, Forge
+reports the cause and leaves the original history in place.
+
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 
 Remove any `harness.providers.antigravity.command` override that launches `agy_acp_server` to use the bundled default. If Neovim cannot find `agy` on its search path, set that override to the absolute path to `agy` followed by `acp` and `--process-per-session`, as separate command entries.
@@ -175,6 +181,10 @@ When invoked from a saved file on a changed line, it opens the matching diff row
 and keeps it as close as possible to the original row on the screen. Unstaged
 changes take priority over staged changes. If no exact row is available, Status
 opens normally or keeps its previous position.
+When you return to an existing Status tab after the diff changes, Status keeps
+your file expanded and returns to the same diff row where possible. If that row
+is gone, it uses the nearest row in the same file. If the file no longer appears
+in Status, it uses the nearest remaining file heading.
 Press `?` to see commands sorted by key sequence.
 
 Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to
@@ -229,17 +239,23 @@ keeps the stash available.
 ### Diff questions
 
 Press `A` on a changed line, a diff selection, or a loaded file heading to open
-a read-only discussion. The first `Ctrl-S` sends the question and its captured
-diff excerpt to a fork of the session that was active when the composer opened.
+a discussion. The first `Ctrl-S` sends the question and its captured
+diff excerpt to a discussion linked to the chat that was active when the
+composer opened. The discussion forks that chat's latest usable checkpoint
+or starts with fresh context on the same provider if there is none. Without an
+active chat, it starts a standalone discussion on the configured provider.
 `Ctrl-S` closes the composer after Harness accepts the prompt. If sending fails,
-the draft stays open. Press `A` again to continue the fork or `Esc` to dismiss a
-draft. Press `C` on a diff
-selection to queue a request for changes under the active session's permissions.
+the draft stays open. Press `A` again to continue the discussion or `Esc` to
+dismiss a draft. Press `C` on a diff
+selection to queue a request for changes under the `/active` session's permissions.
+On a discussion card, `C` uses the `/active` session if one is selected. Otherwise,
+sending enables workspace writes in the discussion's own session and queues the
+request there without changing its approval mode.
 
 Restored discussions start collapsed. Press `Tab` on a card to load its
 questions and answers, or `A` to continue the discussion. Select text in a card
 and press `A` to prefill the draft with an editable quote. Expanded cards show
-the fork's live Harness status while it is working. An interrupted exchange
+the discussion's live Harness status while it is working. An interrupted exchange
 without an answer keeps its prompt and shows **Interrupted**. Staging or unstaging
 an intact hunk preserves its card. A changed base or rewritten hunk leaves the
 discussion accessible in the Harness session picker.
@@ -248,7 +264,9 @@ Press `Enter` or `.` on a question or answer to jump to it in the discussion's
 timeline. Forge reuses an open tab and resumes the discussion if it needs to
 open the session. If another editor holds the lease, Forge shows the saved
 transcript. Jump again after the lease is released to resume in the same tab.
-The discussion's composer can send prompts with read-only workspace access.
+Use the timeline's jump-back command (`,` by default) to return to the source message.
+Discussions start read-only. Their workspace access can be changed through the
+normal session permission controls.
 
 Diff card headers show the filename and original line or range, such as
 `Diff • worker.rs:42-47`.
@@ -296,8 +314,9 @@ including editable fields, to switch the same buffer to Review and resume any ex
 
 Press `A` in the editable PR description to open a line below and start typing.
 
-Inline threads keep their boxed width as the cursor moves over them, as in
-ForgeStatus. Press `Tab` to expand or collapse a thread. Press `Enter` on an
+Inline thread boxes use 90% of the narrowest split's text width, as in
+ForgeStatus. Their width does not change as the cursor moves over them.
+Press `Tab` to expand or collapse a thread. Press `Enter` on an
 editable GitHub comment to open its inline editor. In a started review, press
 `C` on a pending comment to reopen its composer.
 
@@ -336,6 +355,9 @@ Forge stores the walkthrough with the pull request's local review draft, so it r
 when the pull request is reopened. It describes one head commit. After the pull request
 receives new commits, the title bar shows `Walkthrough outdated` and the cards stay
 hidden until you generate it again.
+
+Press `A` on a diff line or walkthrough card to ask a read-only question.
+Without an active chat, Forge opens a standalone discussion on the configured provider.
 
 A card follows the row that ends its declaration's signature. When the diff does not
 show that row, the card follows the declaration's heading in **Semantic** presentation
@@ -940,10 +962,11 @@ you moved elsewhere. Messages sent to a preparing child wait until it is ready.
 If native fork preparation fails, the child keeps its tab. Sending or retrying
 a message there attempts preparation again.
 
-`/fork-at` lists settled turns by exchange and starts on the newest usable
-checkpoint. Moving the selection scrolls to and highlights the owning exchange.
-Press Enter to open a child whose provider conversation continues from the end
-of the selected turn. A turn without a usable checkpoint shows why it is unavailable. Codex, GitHub
+`/fork-at` lists finished exchanges and starts on the newest one that can be forked.
+Moving the selection scrolls to and highlights that exchange. Press Enter to open
+a child whose provider conversation continues from the exchange's final turn.
+If that turn has no usable checkpoint, Forge explains why instead of falling back
+to an earlier turn. Codex, GitHub
 Copilot, and Claude Code support this command. Claude cannot fork through a
 checkpoint made unreachable by compaction. Antigravity does not support native forks.
 
@@ -1645,12 +1668,22 @@ compaction. Main and Background include their own Compact toggle and threshold:
 64k, 128k, 256k, or 512k. Once the provider
 reports the main model's context window, the Main threshold offers only values below it.
 A Background settings failure disables only the Background rows.
-Inline discussions created with `A` show **Read-only** and the discussion's
-selected model and thinking level. Use the model and thinking shortcuts in
+Inline discussion composers opened with `A` show **Read-only** on the left
+when writes are off and the selected model and thinking level on the right.
+The thread header identifies the source. Use the model and thinking shortcuts in
 the composer, or type `/model` on its own line. `/fast` and `/ultrafast` toggle
-supported speeds for the discussion. The first send forks the originating
-conversation at its latest usable committed boundary. Sent discussions also
-appear in `/sessions` under their source labels.
+supported speeds for the discussion. The first send copies the originating
+conversation through its latest usable committed checkpoint, or starts fresh on
+the same provider if there is no usable checkpoint. Without an originating
+chat, the first send opens a fresh conversation on the configured provider.
+Sent discussions appear in `/sessions` under names based on where they started,
+whether or not Forge copied a conversation. Status uses `diff@parquet.ts:2-3`.
+Plan Review uses names such as `plan@overview:4-6`, `plan@flow:12-15`, and
+`plan-diff@parquet.ts:2-3`. Plan prose uses saved source lines, not screen rows.
+File headings omit the range. PR Review includes the PR number, as in
+`pr#412@parquet.ts:2-3`, `pr#412@parquet.ts:base:8-12` for removed lines,
+or `pr#412@parquet.ts:step-3` for a walkthrough step. Existing sessions keep
+their names.
 
 **Permissions** groups read/write scopes and extra directories under **Access**.
 Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,

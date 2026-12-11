@@ -51,8 +51,7 @@ pub(super) async fn dispatch(
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
     if method == RuntimeMethod::ThreadOpen {
-        let origin = session_id.context("opening a discussion requires an originating session")?;
-        return Box::pin(open_thread(registry, origin, request, message_sink)).await;
+        return Box::pin(open_thread(registry, session_id, request, message_sink)).await;
     }
     if method == RuntimeMethod::ThreadStatusGet {
         #[derive(serde::Deserialize)]
@@ -247,9 +246,10 @@ pub(super) async fn dispatch(
     }
 }
 
+/// Reserve a discussion or reopen the owner of the matching persisted reservation.
 async fn open_thread(
     registry: Arc<SessionControllerRegistry>,
-    origin_session_id: String,
+    origin_session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
@@ -266,13 +266,18 @@ async fn open_thread(
     let fork_session_id = opening.fork_session_id.to_string();
     let root = PathBuf::from(&registry.initialize.data_root);
     let range = opening.reservation.anchor.range();
+    let admission = registry.thread_open.lock().await;
     let existing = {
         let store = crate::storage::HistoryReader::current(&root)?;
         let existing = store.load_session(&fork_session_id)?;
         if let Some(child) = &existing {
             ensure!(
                 child.purpose == crate::session::SessionPurpose::InlineDiscussion
-                    && store.thread_matches_reservation(&fork_session_id, &origin_session_id, &opening.reservation)?,
+                    && store.thread_matches_reservation(
+                        &fork_session_id,
+                        origin_session_id.as_deref(),
+                        &opening.reservation
+                    )?,
                 "discussion opening conflicts with the existing fork reservation"
             );
         }
@@ -280,11 +285,12 @@ async fn open_thread(
     };
 
     if existing {
+        drop(admission);
         let child = registry.resolve_reopening(&fork_session_id).await?;
         registry.await_provider_fork(&fork_session_id, &child, message_sink).await?;
-    } else {
+    } else if let Some(origin_session_id) = origin_session_id {
         let (_, gate) = super::start_session_fork(
-            registry,
+            Arc::clone(&registry),
             origin_session_id,
             json!({"name": opening.source_label}),
             None,
@@ -294,7 +300,37 @@ async fn open_thread(
             },
             message_sink,
         ).await?;
+        drop(admission);
         gate.wait().await?;
+    } else {
+        let initialize = registry.initialize.clone();
+        let runtime = Arc::clone(&registry.runtime);
+        let broker = tokio::task::spawn_blocking(move || {
+            HarnessBroker::initialize_inline_discussion(
+                initialize,
+                runtime,
+                opening.fork_session_id,
+                opening.source_label,
+                &opening.reservation,
+            )
+        })
+        .await
+        .context("standalone discussion initialization worker failed")??;
+        let child = SessionController::new(broker).await?;
+        registry
+            .controller_by_id
+            .write()
+            .await
+            .insert(fork_session_id.clone(), Arc::clone(&child));
+        drop(admission);
+        message_sink
+            .send_event(SessionEvent {
+                session_id: fork_session_id.clone(),
+                event: "session_created".into(),
+                payload: serde_json::to_value(child.observer.snapshot()?.session)?,
+            })
+            .await?;
+        child.start_provider(message_sink).await;
     }
     if let Some(range) = range {
         let id = fork_session_id.clone();

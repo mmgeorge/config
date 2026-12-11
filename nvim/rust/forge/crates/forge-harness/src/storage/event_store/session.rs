@@ -21,7 +21,7 @@ const COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
     task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms";
 
 use record::ForkRecord;
-pub(super) use record::SessionParent;
+pub(in crate::storage) use record::SessionParent;
 
 /// Project a pending turn selection or its native preparation for operational callers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -193,8 +193,12 @@ impl SessionRow {
         let parent = if let Some(fork) = &fork {
             match session.purpose {
                 SessionPurpose::Conversation => SessionParent::Fork(fork.parent_id.clone()),
-                SessionPurpose::InlineDiscussion => SessionParent::InlineDiscussion(fork.parent_id.clone()),
+                SessionPurpose::InlineDiscussion => {
+                    SessionParent::InlineDiscussion(Some(fork.parent_id.clone()))
+                }
             }
+        } else if session.purpose == SessionPurpose::InlineDiscussion {
+            SessionParent::InlineDiscussion(None)
         } else if session.background {
             SessionParent::Background
         } else {
@@ -652,7 +656,7 @@ pub(super) fn fail_pending_fork(
 
 /// Commit a matching native result, keeping a failed preparation available for retry.
 ///
-/// Success publishes the native identity and clears the preparation in the same update.
+/// Success publishes the native identity and clears preparation without releasing the source turn.
 /// A result for another point, a deleted child, or an already completed fork is rejected.
 pub(super) fn settle_native_fork(
     transaction: &Connection,
@@ -684,7 +688,10 @@ pub(super) fn settle_native_fork(
                 !provider_thread_id.trim().is_empty(),
                 "native conversation identity is empty"
             );
-            (Some(provider_thread_id), ForkRecord::ReadyCopied)
+            (
+                Some(provider_thread_id),
+                ForkRecord::ReadyCopied { source_turn_id },
+            )
         }
         NativeForkOutcome::Failed { message } => (
             None,
@@ -719,7 +726,7 @@ fn waiting_fork(transaction: &Connection, id: &str, source_turn_id: i64) -> Resu
         ForkRecord::WaitingForTurn { source_turn_id }
         | ForkRecord::TurnUnavailable { source_turn_id, .. } => Some(source_turn_id),
         ForkRecord::Ready
-        | ForkRecord::ReadyCopied
+        | ForkRecord::ReadyCopied { .. }
         | ForkRecord::Preparing { .. }
         | ForkRecord::Failed { .. } => None,
     };
@@ -784,9 +791,9 @@ fn with_fork(connection: &Connection, mut session: SessionRow) -> Result<Session
     let fork =
         record::fork(connection, &session.id)?.context("session has no required fork record")?;
     let source_turn_id = fork.source_turn();
-    let copied_native_history = fork == ForkRecord::ReadyCopied;
+    let copied_native_history = matches!(fork, ForkRecord::ReadyCopied { .. });
     let state = match fork {
-        ForkRecord::Ready | ForkRecord::ReadyCopied => None,
+        ForkRecord::Ready | ForkRecord::ReadyCopied { .. } => None,
         ForkRecord::WaitingForTurn { source_turn_id } => Some(ForkState::WaitingForTurn {
             turn_id: source_turn_id.to_string(),
         }),

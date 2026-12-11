@@ -143,8 +143,10 @@ impl HarnessBroker {
         let source = store
             .load_session(source_id)?
             .context("source session not found")?;
+        let native_fork =
+            source.native_fork || (source.id == default_source && capability.native_fork);
         anyhow::ensure!(
-            source.native_fork || (source.id == default_source && capability.native_fork),
+            native_fork || matches!(&target, ForkTarget::InlineDiscussion { .. }),
             "native fork is unavailable for this provider session"
         );
         anyhow::ensure!(
@@ -166,6 +168,7 @@ impl HarnessBroker {
                 SessionPurpose::InlineDiscussion, id,
                 ForkCreation::InlineDiscussion {
                     reservation,
+                    native_fork,
                     stops_at_compaction: capability.conversation_rewind_stops_at_compaction,
                 },
             ),

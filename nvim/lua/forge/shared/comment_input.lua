@@ -10,7 +10,7 @@ local prompt = require("forge.shared.prompt")
 ---@field session_model? boolean Use the main session settings and submit on Enter.
 ---@field is_current? fun(): boolean
 ---@field replica? ForgeStatusReplica Include diff gutters in quotes selected with the gutter command.
----@field source_caption? string Captured selection shown in the title instead of quoted into the draft.
+---@field source_caption? string Captured selection not quoted into the draft. Shown in the title for non-discussion inputs.
 ---@field discussion? ForgeInlineThread
 ---@field discussion_quote? string[] Selected discussion text to prefill as a Markdown quote.
 ---@field discussion_sent? fun(sent?: ForgePromptDraft)
@@ -58,9 +58,15 @@ function M.open(target, question, save, harness, options)
     width = width, height = height, filetype = options.filetype or "ForgePlanCommentInput", wrap = true, linebreak = true,
     title = options.plain and title or nil })
   local discussion = options.discussion
+  if discussion then
+    local state = require("forge.session").harness_by_id[discussion.link.fork_session_id]
+    local access = state and state.session and state.session.access
+    local read_only = access and access.write_access == "off" or not access and discussion.link.read_only ~= false
+    title = read_only and "Read-only" or "Discussion"
+  end
   local reposition
   local model = not options.plain and require("forge.shared.comment_model").attach({
-    buffer = buf, window = win, parent = parent, title = discussion and ("Read-only · " .. title) or title, harness = harness,
+    buffer = buf, window = win, parent = parent, title = title, harness = harness,
     kind = question and not options.session_model and "ask" or "main",
     discussion = discussion,
     is_current = function()

@@ -22,7 +22,8 @@ local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
 ---@field location? string Captured provider-facing source label.
 ---@field source {workspace: string, base: string, path: string, fingerprint: string, discussion_session_id: string?}
 
-local function submit_change(destination, attempt, draft, context, done)
+---@param write_link? ForgeInlineThreadLink
+local function submit_change(destination, write_link, attempt, draft, context, done)
   local function apply(params)
     client.request({ session_id = destination, method = "session.active.input.apply", params = params },
       function(result, failure, detail)
@@ -38,7 +39,7 @@ local function submit_change(destination, attempt, draft, context, done)
         if failure and reopen and type(detail) == "table" and detail.code == "session_not_active" then
           client.request({ session_id = destination, method = "session.resume", params = { session_id = destination } },
             function(resumed, resume_failure)
-              if resume_failure or not resumed then done(resume_failure or "Could not open the originating session")
+              if resume_failure or not resumed then done(resume_failure or "Could not open the destination session")
               else read_queue(false) end
             end)
           return
@@ -48,6 +49,27 @@ local function submit_change(destination, attempt, draft, context, done)
           return
         end
         if attempt.pending then apply(attempt.pending) return end
+        local link = write_link
+        if link then
+          attempt.permission_id = attempt.permission_id or command.identity()
+          client.request({ session_id = destination, method = "session.active.permission.set", params = {
+            operation_id = attempt.permission_id, change = { kind = "enable_workspace_writes" },
+          } }, function(result, permission_failure, permission_detail)
+            if not (result and result.state == "outcome_unknown")
+              and not (type(permission_detail) == "table" and permission_detail.code == "outcome_unknown") then
+              attempt.permission_id = nil
+            end
+            local rejected = result and type(result.error) == "string" and result.error or nil
+            if permission_failure or rejected or not result or result.state ~= "completed" then
+              done(permission_failure or rejected or "Harness did not enable workspace writes")
+              return
+            end
+            link.read_only = false
+            write_link = nil
+            read_queue(false)
+          end)
+          return
+        end
         apply({ id = command.identity(), control_revision = queue.control_revision,
           target = { owner = "status_diff", action = "request_changes", context = context },
           action = { kind = "submit", message = { id = attempt.input_id, intent = "queue",
@@ -92,7 +114,6 @@ end
 ---@field matched? boolean
 ---@field display_line? integer Zero-based fallback from the resolved anchor.
 ---@field close? fun()
----@field session_id? string
 ---@field change? ForgeStatusChangeLink
 ---@field handoffs? ForgeStatusChangeLink[]
 ---@field discussion? ForgeInlineThread
@@ -269,12 +290,22 @@ function M.attach(replica)
   end
 
   local function present_discussion(card)
-    discussions.present(card.annotation, card.exchanges or {}, card.discussion.link.fork_session_id)
-    for _, change in ipairs(card.handoffs or {}) do
-      card.annotation.replies[#card.annotation.replies + 1] = {
-        heading = change.exchange_id and "Change request" or "Change request · Queued",
-        body_lines = vim.split(change.prompt, "\n", { plain = true }), message = change_address(change),
-      }
+    local discussion_id = card.discussion.link.fork_session_id
+    local exchanges = card.exchanges or {}
+    discussions.present(card.annotation, exchanges, discussion_id)
+    local handoffs = card.handoffs
+    if not handoffs or #handoffs == 0 then return end
+    local displayed = {}
+    for _, exchange in ipairs(exchanges) do
+      if exchange.input_id then displayed[exchange.input_id] = true end
+    end
+    for _, change in ipairs(handoffs) do
+      if change.session_id ~= discussion_id or not displayed[change.input_id] then
+        card.annotation.replies[#card.annotation.replies + 1] = {
+          heading = change.exchange_id and "Change request" or "Change request · Queued",
+          body_lines = vim.split(change.prompt, "\n", { plain = true }), message = change_address(change),
+        }
+      end
     end
   end
 
@@ -355,8 +386,7 @@ function M.attach(replica)
     if cards[id] then return cards[id] end
     local annotation = { id = id, transient = true, readonly = true, body = opening or "",
       source_line = #source + 1, heading = "Diff" }
-    local card = { anchor = anchor, annotation = annotation, discussion = discussion,
-      session_id = discussion.link.origin_session_id, context = "",
+    local card = { anchor = anchor, annotation = annotation, discussion = discussion, context = "",
       excerpt = {}, caption = anchor.path }
     cards[id] = card
     state.folded_thread[id] = collapsed
@@ -368,8 +398,7 @@ function M.attach(replica)
     pending_change[change.input_id] = not change.exchange_id and change or nil
     local parent_id = change.source.discussion_session_id
     local parent = parent_id and cards[parent_id]
-    if parent and parent.discussion.link.origin_session_id == change.session_id
-      and parent.anchor.path == change.source.path and parent.anchor.fingerprint == change.source.fingerprint then
+    if parent and parent.anchor.path == change.source.path and parent.anchor.fingerprint == change.source.fingerprint then
       local pending = parent.handoffs or {}
       local index
       for candidate, item in ipairs(pending) do
@@ -389,7 +418,7 @@ function M.attach(replica)
       end
       local annotation = { id = change.input_id, transient = true, readonly = true,
         source_line = #source + 1, body = change.prompt }
-      card = { annotation = annotation, session_id = change.session_id, caption = change.source.path,
+      card = { annotation = annotation, caption = change.source.path,
         anchor = { path = change.source.path, fingerprint = change.source.fingerprint,
           line_range = first and { tonumber(first), tonumber(last or first) } or nil, scope = scope },
         context = "", excerpt = {} }
@@ -542,10 +571,6 @@ function M.attach(replica)
     if action == "ask" then
       local discussion = parent and parent.discussion
       if not discussion then
-        if not active_id or not harness then
-          notifications.warn("Activate a Harness session before opening a discussion", "Forge discussion")
-          return
-        end
         local scope = anchor and anchor.scope
         if not anchor or not scope or not anchor.fingerprint or not context or not excerpt then
           notifications.warn("Select a changed line or a loaded file heading", "Forge discussion")
@@ -554,11 +579,13 @@ function M.attach(replica)
         discussion = discussions.capture({
           scope = { kind = "status", workspace = scope.workspace, base = scope.base },
           anchor = { kind = "status", path = anchor.path, fingerprint = anchor.fingerprint, line_range = anchor.line_range },
-          label = caption or anchor.path, context = context .. "\n" .. table.concat(excerpt, "\n"),
+          label = caption or anchor.path, session_name = "diff@" .. diff_selection.label(anchor.path, anchor.line_range),
+          context = context .. "\n" .. table.concat(excerpt, "\n"),
         }, active_id)
       else
+        local origin = discussion.link.origin_session_id
         harness = session.harness_by_id[discussion.link.fork_session_id]
-          or session.harness_by_id[discussion.link.origin_session_id]
+          or (origin and session.harness_by_id[origin])
       end
       require("forge.shared.comment_input").open(target, true, function() end, harness, {
         discussion = discussion, filetype = "ForgeDiffQuestionInput",
@@ -577,9 +604,10 @@ function M.attach(replica)
       return
     end
     local discussion_selection
+    local discussion = parent and parent.discussion
+    local destination = active_id or (discussion and discussion.link.fork_session_id)
     if parent then
-      active_id = parent.session_id
-      harness = active_id and session.harness_by_id[active_id]
+      harness = destination and session.harness_by_id[destination]
       caption = parent.caption or anchor.path
       if visual_lines then discussion_selection = table.concat(visual_lines, "\n") end
     elseif anchor then
@@ -590,7 +618,7 @@ function M.attach(replica)
         if row and width then return require("forge.buffer").physical_row(replica, row), indent, width end
       end
     end
-    if not active_id then
+    if not destination then
       notifications.warn("Activate a Harness session before requesting changes.", "Request changes")
       return
     end
@@ -599,9 +627,8 @@ function M.attach(replica)
       notifications.warn("Select a changed line or a loaded file heading.", "Request changes")
       return
     end
-    local discussion = parent and parent.discussion
     local name = harness and harness.session and harness.session.name
-      or discussion and discussion.link.origin_name or active_id
+      or (not active_id and discussion and discussion.source.label) or destination
     local change_source = { workspace = scope.workspace, base = scope.base, path = anchor.path,
       fingerprint = anchor.fingerprint,
       discussion_session_id = discussion and discussion.link.fork_session_id }
@@ -628,10 +655,11 @@ function M.attach(replica)
             and vim.split(captured_context, "\n", { plain = true }) or excerpt or {}
           local location = type(captured_context) == "string" and anchor.path or context
           if anchor.line_range then location = location .. "\nAnchor: " .. diff_selection.label(anchor.path, anchor.line_range) end
-          submit_change(active_id, attempt, draft, { location = location, excerpt = captured_excerpt,
+          submit_change(destination, not active_id and discussion and discussion.link or nil, attempt, draft, {
+            location = location, excerpt = captured_excerpt,
             quote = discussion_selection, thread = thread, source = change_source }, function(send_failure, sent)
             if not send_failure and not closed then
-              attach_change({ session_id = active_id, input_id = attempt.input_id, prompt = sent.text,
+              attach_change({ session_id = destination, input_id = attempt.input_id, prompt = sent.text,
                 source = change_source, location = location }, scope, false)
               comments.redraw(state)
               read_changes(scope, host_generation, window)

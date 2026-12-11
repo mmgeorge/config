@@ -2062,7 +2062,7 @@ function M.open_fork_at_picker(restore_draft)
     notifications.warn("The current provider does not support session fork", "ForgeHarness")
     return
   end
-  session_fork.pick_turn({
+  session_fork.pick_exchange({
     id = session_id,
     host = function() return picker_host(state) end,
     current = function()
@@ -3769,12 +3769,14 @@ function M.command_set()
   command_set.register(set, "background", M.open_background_picker)
   command_set.register(set, "open_timeline", M.open_timeline_entry)
   command_set.register(set, "timeline_back", function()
+    local jump = require("forge.infra.jump")
+    if jump.back(vim.api.nvim_get_current_win()) then return end
     local state = harness_state()
     local target = state.presentation and state.presentation.timeline_back_target()
     if target then
       M.select_agent(target, "back")
     else
-      vim.cmd.normal({ args = { vim.v.count1 .. vim.keycode("<C-o>") }, bang = true })
+      jump.native_back()
     end
   end)
   for _, action in ipairs({ "toggle_visibility", "toggle_presentation" }) do

@@ -911,6 +911,35 @@ T["card navigation and native visual selection exclude the frame"] = function()
   assert(vim.startswith(narrow.line, "╭─ Ask ") and vim.endswith(narrow.line, "… ─╮"), narrow.line)
 end
 
+T["plan discussions use source sections and file coordinates in session names"] = function()
+  local file = "plan:design:file:fixture"
+  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Overview detail", "Another detail", "Flow detail", "Modified file", "First change", "Second change" },
+    block_id = { "plan:metadata:overview_markdown:0", "plan:metadata:overview_markdown:1",
+      "plan:metadata:flows:0", file, file .. ":hunk:0:row:0", file .. ":hunk:0:row:1" },
+    file_path = { [4] = "src/parquet.ts" },
+    metadata = {
+      [5] = { source_anchor = { owner = "src/parquet.ts", after = { start = 1, ["end"] = 2 } } },
+      [6] = { source_anchor = { owner = "src/parquet.ts", after = { start = 2, ["end"] = 3 } } },
+    },
+  })
+  local review = host.open()
+  for _, case in ipairs({
+    { source = "Overview detail", visual = true, name = "plan@overview:1-2" },
+    { source = "Flow detail", name = "plan@flow:3" },
+    { source = "Modified file", name = "plan-diff@parquet.ts" },
+    { source = "First change", visual = true, name = "plan-diff@parquet.ts:2-3" },
+  }) do
+    host.discussion_submission = nil
+    vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, case.source)), 0 })
+    if case.visual then vim.cmd("normal! Vj") end
+    keymap.invoke("A", { buffer = review.buf, mode = case.visual and "x" or "n" })
+    finish_input({ "Why this change?" }, "<C-s>")
+    wait_until(function() return host.discussion_submission end, "Plan discussion did not submit")
+    MiniTest.expect.equality(host.discussion_opening.params.source_label, case.name)
+  end
+end
+
 T["a plan diff comment captures the visible sides outside its body"] = function()
   local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
     lines = { "files: File[]", "count: number" },

@@ -123,24 +123,28 @@ impl SavedReads<'_> {
         let provider = self.rewind_provider(&capability)?;
         let mut choices = Vec::new();
         for exchange in &exchanges {
-            if exchange.disposition() != crate::exchange::HistoryDisposition::Current {
+            if exchange.disposition() != crate::exchange::HistoryDisposition::Current
+                || !exchange.is_finished()
+            {
                 continue;
             }
-            for (index, turn) in exchange.turn.iter().enumerate() {
-                if turn.completed_at_ms().is_none() {
-                    continue;
-                }
-                choices.push(ForkTurnReview {
-                    id: &exchange.id,
-                    ordinal: exchange.ordinal,
-                    turn_id: turn.provider().scope.turn_id.as_str(),
-                    turn_ordinal: index + 1,
-                    opening: &exchange.opening,
-                    prompt: &exchange.prompt,
-                    elapsed_ms: turn.duration_ms(),
-                    fork_unavailable: provider.fork_turn_unavailable(&exchanges, exchange, turn),
-                });
-            }
+            let Some(turn) = exchange
+                .turn
+                .last()
+                .filter(|turn| turn.completed_at_ms().is_some())
+            else {
+                continue;
+            };
+            choices.push(ForkTurnReview {
+                id: &exchange.id,
+                ordinal: exchange.ordinal,
+                turn_id: turn.provider().scope.turn_id.as_str(),
+                turn_ordinal: exchange.turn.len(),
+                opening: &exchange.opening,
+                prompt: &exchange.prompt,
+                elapsed_ms: Some(exchange.duration_ms()),
+                fork_unavailable: provider.fork_turn_unavailable(&exchanges, exchange, turn),
+            });
         }
         Ok(serde_json::to_value(choices)?)
     }

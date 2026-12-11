@@ -733,11 +733,14 @@ local function bulk_snapshot(session, snapshot, started, checkpoint)
   return prepared, initial, formatted, buffer_started
 end
 
+---@alias ForgeStatusSnapshotCommit fun(): table
+
 ---@param session ForgeStatusReplica
 ---@param snapshot table
 ---@param callback? fun(result: table)
+---@param publish? fun(commit: ForgeStatusSnapshotCommit, file: table): table Wrap the synchronous publication of a refresh.
 ---@return table?
-function M.apply_snapshot(session, snapshot, callback)
+function M.apply_snapshot(session, snapshot, callback, publish)
   local started = vim.uv.hrtime()
   if callback and not session.inventory and not session.projection and session.revision == nil then
     local tick = vim.api.nvim_buf_get_changedtick(session.buffer)
@@ -780,7 +783,8 @@ function M.apply_snapshot(session, snapshot, callback)
       prepared, initial = bulk_snapshot(session, snapshot, started, checkpoint)
     else prepared = prepare(session, snapshot, checkpoint) end
     local formatting_us = elapsed(started) - prepared.index_us
-    local result = adopt(session, prepared, initial)
+    local function commit() return adopt(session, prepared, initial) end
+    local result = publish and publish(commit, prepared.file) or commit()
     if result.kind == "Applied" then
       timing.rows, timing.formatting_us = session.row_count, formatting_us
       timing.index_us, timing.buffer_us = prepared.index_us, result.buffer_us

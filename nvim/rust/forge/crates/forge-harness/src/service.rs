@@ -1355,16 +1355,6 @@ impl HarnessService {
                 "Harness is already initialized"
             );
         }
-        let bootstrap_trace =
-            crate::trace::TraceStore::open(PathBuf::from(&initialize.data_root).as_path())?;
-        if let Some(root) = &initialize.config_dir {
-            crate::settings::SettingsStore::open(PathBuf::from(&initialize.data_root).as_path())?
-                .configure_catalog(PathBuf::from(root).as_path())?;
-        }
-        startup_timing.insert(
-            "settings_catalog_ms".into(),
-            json!(startup_started.elapsed().as_secs_f64() * 1000.0),
-        );
         let repository = self
             .repositories
             .open(PathBuf::from(&initialize.workspace))
@@ -1383,22 +1373,28 @@ impl HarnessService {
         let runtime = if let Some(registry) = harness.as_ref() {
             registry.runtime.clone()
         } else {
-            BrokerRuntime::initialize(
-                &initialize,
-                workspace_kind,
-                Arc::clone(&self.repositories),
-                Arc::clone(&self.diff),
-            )?
+            let request = initialize.clone();
+            let repositories = Arc::clone(&self.repositories);
+            let diff = Arc::clone(&self.diff);
+            tokio::task::spawn_blocking(move || {
+                BrokerRuntime::initialize(&request, workspace_kind, repositories, diff)
+            })
+            .await
+            .context("Harness runtime initialization worker failed")??
         };
-        drop(bootstrap_trace);
         startup_timing.insert(
             "runtime_ready_ms".into(),
             json!(startup_started.elapsed().as_secs_f64() * 1000.0),
         );
+        if let Some(root) = &initialize.config_dir {
+            crate::settings::SettingsStore::open(PathBuf::from(&initialize.data_root).as_path())?
+                .configure_catalog(PathBuf::from(root).as_path())?;
+        }
+        startup_timing.insert(
+            "settings_catalog_ms".into(),
+            json!(startup_started.elapsed().as_secs_f64() * 1000.0),
+        );
         if mode == InitializationMode::Services {
-            crate::storage::writer::HistoryWriter::lease_for(
-                PathBuf::from(&initialize.data_root).as_path(),
-            )?;
             *harness = Some(SessionControllerRegistry::new(None, runtime, initialize));
             return Ok(json!({"initialized":true,"startup_timing":{"phases":startup_timing}}));
         }
@@ -2113,6 +2109,8 @@ struct SessionControllerRegistry {
     stopped_epoch_by_id: std::sync::Mutex<HashMap<String, String>>,
     /// Serialize replacing failed owners, so concurrent resumes stop one controller once.
     reopen: Mutex<()>,
+    /// Serialize lookup and creation of a discussion reservation.
+    thread_open: Mutex<()>,
     provider_fork_by_id: RwLock<HashMap<String, Arc<ProviderForkGate>>>,
     fork_task: Mutex<JoinSet<()>>,
     /// Release source-turn waits before shutdown waits for request activity.
@@ -2193,6 +2191,7 @@ impl SessionControllerRegistry {
             controller_by_id: RwLock::new(initial.into_iter().collect()),
             stopped_epoch_by_id: std::sync::Mutex::default(),
             reopen: Mutex::new(()),
+            thread_open: Mutex::new(()),
             provider_fork_by_id: RwLock::new(HashMap::new()),
             fork_task: Mutex::new(JoinSet::new()),
             fork_wait_shutdown: tokio::sync::watch::channel(false).0,

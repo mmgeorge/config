@@ -25,6 +25,13 @@ to the captured screen row. A missing match leaves the cursor and folds alone.
 If the receiving view changes during the lookup, Lua can still install a
 valid body delivery but does not apply the navigation.
 
+On refresh, Status captures the displayed file and source row immediately before
+publishing an inventory that replaces them. If the file survives, Status lands
+on its heading while the replacement diff loads, then restores the matching or
+nearest displayed source row if the cursor is still on that heading. If the file
+disappears, Status uses the nearest surviving file heading instead. The reload
+carries only a logical target, not a cursor or viewport snapshot.
+
 For the first inventory, Lua writes every file heading as actual buffer text.
 It prepares context, history and section endpoints with the ordinary fold
 renderer. The remaining collapsed files each contribute one row, without a
@@ -72,13 +79,16 @@ Status routes the shared Harness effort commands to the session activated for
 editor actions, not the last timeline viewed. The active-session statusline
 shows the preview while Harness debounces and applies the selection.
 
-Status captures the active Harness session and the selected anchor when `A`
-opens the read-only discussion composer. The first send reserves a fork from that
-session and delivers the original diff excerpt once. Follow-ups go to the same
-fork regardless of the currently active session. On a bare diff, `C` queues a
-request for changes in the captured active session. On a discussion card, it
-includes the discussion through the selected message and queues in the session
-that owns the fork. Both use the destination session's ordinary permissions.
+Status captures the selected anchor and any active Harness chat when `A`
+opens the discussion composer. The first send reserves a read-only discussion
+session and delivers the original diff excerpt once. Without a chat, the
+discussion starts fresh on the configured provider. Follow-ups go to the same
+discussion regardless of the currently active session. `C` captures the editor's
+in-memory active session when opening the change-request composer. From a
+discussion card, it includes the discussion through the selected message. When
+there is no active session, it targets the discussion itself and uses the
+ordinary permission command to enable workspace writes on send. The command keeps
+approval mode unchanged. The originating chat is not a fallback.
 When reopened, the card reads the original selected diff excerpt from the
 fork's opening input at confirmation.
 
@@ -86,7 +96,7 @@ The input journal keeps confirmed change requests in `pending_messages` while
 they wait for their own exchange. Admission moves the link into the exchange's
 opening metadata in the same transaction. Status finds queued and admitted
 requests by worktree and base and attaches them to the matching anchor. Enter
-on an admitted request opens that exchange in the originating session.
+on an admitted request opens that exchange in the receiving session.
 
 Status queries discussion links by worktree and base when either changes. The
 shared comment projection starts restored cards collapsed and loads saved

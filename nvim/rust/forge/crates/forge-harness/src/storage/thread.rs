@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::exchange::ExchangeState;
 
 use super::SqliteStore;
+use super::event_store::session::SessionParent;
 use super::event_store::state_code::StateCode;
 
 /// Durable source and opening input supplied when starting a discussion.
@@ -202,7 +203,7 @@ fn validate_walkthrough(anchor: Option<&WalkthroughAnchor>) -> Result<()> {
     Ok(())
 }
 
-/// Saves the source and opening input with the fork's admission transaction.
+/// Save the source and opening input in the discussion session's admission transaction.
 pub(in crate::storage) fn reserve(
     transaction: &Transaction<'_>,
     fork_session_id: &str,
@@ -217,13 +218,14 @@ pub(in crate::storage) fn reserve(
     );
     let scope_key = scope.storage_key()?;
     let anchor_json = anchor.storage_json()?;
+    let (discussion_type, _) = SessionParent::InlineDiscussion(None).columns();
     let inserted = transaction.execute(
         "INSERT INTO thread (fork_session_id, source_kind, source_scope, source_anchor, opening_input_id)
-         SELECT session.id, ?2, ?3, ?4, ?5 FROM session JOIN fork ON fork.session_id = session.id
-         WHERE session.id = ?1 AND session.parent_id IS NOT NULL AND session.deleted = 0",
-        params![fork_session_id, scope.kind(), scope_key, anchor_json, opening_input_id],
+         SELECT id, ?2, ?3, ?4, ?5 FROM session
+         WHERE id = ?1 AND session_type = ?6 AND deleted = 0",
+        params![fork_session_id, scope.kind(), scope_key, anchor_json, opening_input_id, discussion_type],
     )?;
-    ensure!(inserted == 1, "discussion fork does not exist");
+    ensure!(inserted == 1, "discussion session does not exist");
     Ok(())
 }
 
@@ -231,12 +233,15 @@ pub(in crate::storage) fn reserve(
 #[derive(Serialize)]
 pub(crate) struct ThreadLink {
     fork_session_id: String,
-    origin_session_id: String,
-    origin_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_name: Option<String>,
     opening_input_id: String,
     source_anchor: SourceAnchor,
     provider: String,
     workspace: String,
+    read_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -395,7 +400,7 @@ impl SqliteStore {
     pub(crate) fn thread_matches_reservation(
         &self,
         fork_session_id: &str,
-        origin_session_id: &str,
+        origin_session_id: Option<&str>,
         reservation: &Reservation,
     ) -> Result<bool> {
         reservation.anchor.validate(&reservation.scope)?;
@@ -404,7 +409,7 @@ impl SqliteStore {
         Ok(self.connection.query_row(
             "SELECT EXISTS (
                 SELECT 1 FROM thread JOIN session ON session.id = thread.fork_session_id
-                WHERE thread.fork_session_id = ?1 AND session.parent_id = ?2 AND session.deleted = 0
+                WHERE thread.fork_session_id = ?1 AND session.parent_id IS ?2 AND session.deleted = 0
                   AND thread.source_kind = ?3 AND thread.source_scope = ?4
                   AND thread.source_anchor = ?5 AND thread.opening_input_id = ?6
             )",
@@ -427,7 +432,8 @@ impl SqliteStore {
                     coalesce(parent.name, child.parent_id), child.provider, child.workspace_path,
                     json_extract(child.settings, '$.applied.model'),
                     json_extract(child.settings, '$.applied.effort'),
-                    json_extract(child.settings, '$.applied.service_tier')
+                    json_extract(child.settings, '$.applied.service_tier'),
+                    json_extract(child.settings, '$.applied.access.write_access') = 'off'
              FROM thread JOIN session AS child ON child.id = thread.fork_session_id
              LEFT JOIN session AS parent ON parent.id = child.parent_id
              WHERE thread.source_kind = ?1 AND thread.source_scope = ?2 AND child.deleted = 0
@@ -463,6 +469,7 @@ impl SqliteStore {
                 model: row.get(7)?,
                 effort: row.get(8)?,
                 service_tier: row.get(9)?,
+                read_only: row.get(10)?,
             });
         }
         Ok(links)
@@ -607,8 +614,10 @@ mod tests {
             "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
                  settings, deleted, created_at_ms, updated_at_ms)
              VALUES ('origin', 'repo', 'Origin', 0, NULL, 'mock', '{}', 0, 1, 1),
-                    ('first', 'repo', 'First', 6, 'origin', 'mock', '{}', 0, 2, 2),
-                    ('pending', 'repo', 'Pending', 6, 'origin', 'mock', '{}', 0, 3, 3);
+                    ('first', 'repo', 'First', 6, 'origin', 'mock',
+                     json_object('applied', json_object('access', json_object('write_access', 'off'))), 0, 2, 2),
+                    ('pending', 'repo', 'Pending', 6, 'origin', 'mock',
+                     json_object('applied', json_object('access', json_object('write_access', 'off'))), 0, 3, 3);
              INSERT INTO fork (session_id, state) VALUES ('first', 0), ('pending', 0);
              INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
                  opening_input_id, opening_stream_id, opening_text)
@@ -667,7 +676,7 @@ mod tests {
         let links = store.thread_list(scope)?;
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].fork_session_id, "first");
-        assert_eq!(links[0].origin_session_id, "origin");
+        assert_eq!(links[0].origin_session_id.as_deref(), Some("origin"));
         let exchanges = store.thread_exchange_list("first", None, false)?;
         assert_eq!(exchanges.len(), 3);
         assert_eq!(exchanges[0].prompt.as_deref(), Some("Question"));

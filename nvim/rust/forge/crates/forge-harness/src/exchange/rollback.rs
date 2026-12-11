@@ -195,7 +195,7 @@ fn compacted_after_time(
             .is_some_and(|started_at_ms| started_at_ms >= checkpoint_recorded_at_ms)
 }
 
-/// Present one historical fork boundary and the exchange it belongs to.
+/// Present a finished exchange and the boundary of its final turn.
 #[derive(Serialize)]
 pub(crate) struct ForkTurnReview<'exchange> {
     /// Stable ID for the sidebar preview.
@@ -210,7 +210,7 @@ pub(crate) struct ForkTurnReview<'exchange> {
     pub(crate) opening: &'exchange crate::exchange::ExchangeOpening,
     /// Exchange opening text for the row.
     pub(crate) prompt: &'exchange str,
-    /// Measured duration of the selected turn.
+    /// Measured duration of the selected exchange.
     pub(crate) elapsed_ms: Option<u64>,
     /// Provider refusal when the saved turn has no usable checkpoint.
     #[serde(skip_serializing_if = "Option::is_none")]

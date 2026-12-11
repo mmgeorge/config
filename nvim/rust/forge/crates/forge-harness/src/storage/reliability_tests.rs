@@ -54,7 +54,10 @@ fn matching_version_rejects_changed_structure() -> Result<()> {
 /// Both readers reject an older or newer version without modifying its records.
 #[test]
 fn mismatched_versions_reject_both_open_modes() -> Result<()> {
-    for version in [super::state::VERSION - 1, super::state::VERSION + 1] {
+    for version in [
+        super::event_store::REVISION - 2,
+        super::event_store::REVISION + 1,
+    ] {
         let root = tempfile::tempdir()?;
         let connection = super::database::HistoryConnection::open(root.path())?;
         connection.pragma_update(None, "user_version", version)?;
@@ -95,7 +98,7 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
         let connection = super::test::raw_connection(root.path())?;
         assert_eq!(
             connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-            super::state::VERSION,
+            super::event_store::REVISION,
         );
         let table_exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'artifact_reference')",
@@ -116,7 +119,7 @@ fn newer_databases_are_preserved_and_obsolete_history_is_deleted() -> Result<()>
     let mut store = SqliteStore::open(root.path())?;
     store.save_session(&session("session", "workspace"))?;
     {
-        let version = super::state::VERSION + 1;
+        let version = super::event_store::REVISION + 1;
         store
             .connection
             .pragma_update(None, "user_version", version)?;

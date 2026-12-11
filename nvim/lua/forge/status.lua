@@ -2,6 +2,7 @@ local M = {}
 local buffer = require("forge.status_render")
 local input = require("forge.input")
 local history = require("forge.status_history")
+local refresh_position = require("forge.views.status.refresh_position")
 local stashes = require("forge.views.status.stashes")
 local perf = require("forge.infra.perf")
 local next_document = 0
@@ -48,7 +49,8 @@ local host_unavailable_message = "Forge host stopped or restarted; refresh or re
 ---@field view table<integer, ForgeStatusView>
 ---@field active boolean
 ---@field pending boolean
----@field pending_expansion? table<string, integer>
+---@field pending_expansion? table<integer|string, integer>
+---@field refresh_position? table<integer, ForgeStatusRefreshPosition>
 ---@field scheduled boolean
 ---@field done table<integer|string, boolean>
 ---@field recovering? boolean
@@ -556,6 +558,7 @@ function M.demand(state)
       local owner = history.owner(state.replica, result.document)
       result = history.delivery(state.replica, result)
       local opening = state.pending_expansion and state.pending_expansion[result.file] == result.generation
+      refresh_position.prune(state.replica, state.refresh_position)
       local applied = buffer.apply_body(state.replica, result, opening or nil)
       if applied.kind == "Desynchronized" or applied.kind == "Recovering" then return end
       if applied.kind == "Discarded" then
@@ -576,6 +579,9 @@ function M.demand(state)
         model.recovering = true
         state.replica.recover_body(result.file, result.generation)
       end
+      if model and model.body or result.state and result.state.state == "failed" then
+        refresh_position.deliver(state.replica, state.refresh_position, result.file, result.generation)
+      end
       local started = state.body_started and state.body_started[result.file]
       if started and applied.kind == "Applied" then
         state.body_started[result.file] = nil
@@ -587,6 +593,33 @@ function M.demand(state)
       M.demand(state)
     end)
   end)
+end
+
+local function publish_refresh(state, positions, commit)
+  refresh_position.prune(state.replica, state.refresh_position)
+  for window, position in pairs(positions) do
+    local previous = state.refresh_position and state.refresh_position[window]
+    if previous and position.generation and not (position.before or position.after) then
+      positions[window] = vim.tbl_extend("force", previous, { file = position.file, generation = position.generation })
+    end
+  end
+  local applied = commit()
+  if applied.kind ~= "Applied" then return applied end
+  refresh_position.land(state.replica, positions)
+  state.refresh_position = state.refresh_position or {}
+  refresh_position.prune(state.replica, state.refresh_position)
+  for window, position in pairs(positions) do
+    local model = state.replica.file[position.file]
+    state.refresh_position[window] = position
+    if model.body then
+      require("forge.buffer").set_expansion(state.replica, "file:" .. tostring(position.file), true)
+      refresh_position.deliver(state.replica, state.refresh_position, position.file, position.generation)
+    else
+      state.pending_expansion = state.pending_expansion or {}
+      state.pending_expansion[position.file] = position.generation
+    end
+  end
+  return applied
 end
 
 ---@param state ForgeNativeStatus
@@ -665,6 +698,8 @@ function M.refresh(state, callback)
           if applied.kind == "Applied" then retain_demand(state, generations) end
           if epoch ~= state.refresh_epoch then record("superseded") run() return end
           complete()
+        end, function(commit, file)
+          return publish_refresh(state, refresh_position.capture_snapshot(state.replica, file, result.file), commit)
         end)
         return
       end
@@ -678,7 +713,8 @@ function M.refresh(state, callback)
           return
         end
         local generations = demand_generations(state, { { document = state.document, delta = result } })
-        local applied = buffer.apply_patch(state.replica, result)
+        local applied = publish_refresh(state, refresh_position.capture_delta(state.replica, result),
+          function() return buffer.apply_patch(state.replica, result) end)
         record("patch.applied", { ms = perf.elapsed_ms(apply_started), status = applied.kind })
         if applied.kind ~= "Applied" then complete("Status refresh could not be applied") return end
         retain_demand(state, generations)
@@ -1177,6 +1213,7 @@ function M.open(options)
         notice(failure or "Missing status body snapshot")
         return
       end
+      refresh_position.prune(state.replica, state.refresh_position)
       local applied = buffer.apply_body(state.replica, result)
       if applied.kind ~= "Applied" then return end
       local model = state.replica.file[file]
@@ -1187,6 +1224,7 @@ function M.open(options)
           require("forge.buffer").set_expansion(state.replica, "file:" .. tostring(file), true)
         end
       end
+      refresh_position.deliver(state.replica, state.refresh_position, file, generation)
       state.done[file] = result.more ~= true
       M.demand(state)
     end)
@@ -1230,8 +1268,12 @@ function M.open(options)
   end })
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled", "BufWinEnter" }, {
     group = state.group, buffer = state.replica.buffer, callback = function(event)
+      local window = vim.api.nvim_get_current_win()
+      local position = state.refresh_position and state.refresh_position[window]
+      if position and event.event == "CursorMoved" and not refresh_position.current(state.replica, window, position) then
+        state.refresh_position[window] = nil
+      end
       if event.event == "BufWinEnter" and state.active and state.replica.status == "Applied" then
-        local window = vim.api.nvim_get_current_win()
         if vim.api.nvim_win_get_buf(window) == state.replica.buffer then view_for(state, window) end
       end
       M.demand(state)

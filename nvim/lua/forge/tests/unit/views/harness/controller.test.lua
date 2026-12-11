@@ -2820,7 +2820,7 @@ local function undo_scene(interaction, busy, earlier_exchanges)
   return scene
 end
 
-T["fork_at_selects_a_turn_and_previews_its_exchange"] = function()
+T["fork_at_previews_a_finished_exchange_and_sends_its_final_turn"] = function()
   local controller = require("forge.views.harness.controller")
   local state = require("forge.session").harness
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -2842,9 +2842,8 @@ T["fork_at_selects_a_turn_and_previews_its_exchange"] = function()
     requests[#requests + 1] = spec
     if spec.method == "session.fork.turn.list" then
       callback({
-        { id = "first", ordinal = 1, turn_id = "turn-1", turn_ordinal = 1, prompt = "First", elapsed_ms = 2000 },
-        { id = "first", ordinal = 1, turn_id = "turn-2", turn_ordinal = 2, prompt = "First" },
-        { id = "running", ordinal = 2, turn_id = "turn-3", turn_ordinal = 1, prompt = "In progress",
+        { id = "first", ordinal = 1, turn_id = "turn-2", prompt = "First", elapsed_ms = 2000 },
+        { id = "second", ordinal = 2, turn_id = "turn-3", prompt = "Second",
           fork_unavailable = "The selected turn has no recorded provider checkpoint" },
       })
     elseif spec.method == "session.fork" then
@@ -2861,11 +2860,10 @@ T["fork_at_selects_a_turn_and_previews_its_exchange"] = function()
   local spec = specs[1]
   local page = spec.page_list[1]
   eq(page.title, "Fork at")
-  eq(page.selected_index, 2)
+  eq(page.selected_index, 1)
   eq(page.option_list[1].columns, { "2s", "—", "First" })
-  eq(page.option_list[1].label, "Exchange 1 · Turn 1")
-  eq(page.option_list[2].label, "Exchange 1 · Turn 2")
-  eq(page.option_list[3].disabled_reason, "The selected turn has no recorded provider checkpoint")
+  eq(page.option_list[1].label, "Exchange 1")
+  eq(page.option_list[2].disabled_reason, "The selected turn has no recorded provider checkpoint")
   spec.on_change({ option = page.option_list[1], preview_height = 8 })
   eq(preview[1], { "first", 8 })
   spec.on_dispose()
@@ -2878,7 +2876,7 @@ T["fork_at_selects_a_turn_and_previews_its_exchange"] = function()
   spec.on_confirm({ option = spec.page_list[1].option_list[1] })
   eq(#requests, 3)
   eq(requests[3].method, "session.fork")
-  eq(requests[3].params, { session_id = "source", exchange_id = "first", turn_id = "turn-1" })
+  eq(requests[3].params, { session_id = "source", exchange_id = "first", turn_id = "turn-2" })
   eq(#specs, 2)
   eq(child, "child")
 end

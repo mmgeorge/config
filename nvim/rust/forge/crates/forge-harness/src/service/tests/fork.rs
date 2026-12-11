@@ -354,11 +354,24 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
         let options = listed["result"].as_array().with_context(|| format!("missing fork options: {listed}"))?;
         assert_eq!(options.len(), 1);
 
+        let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+        let exchanges = store.list_exchange(&fixture.session_id)?;
+        let running = &exchanges[1];
+        let running_fork = super::super::start_session_fork(
+            fixture.service.registry().await?,
+            fixture.session_id.clone(),
+            json!({"exchange_id": running.id, "turn_id": running.turn[0].provider().scope.turn_id}),
+            None,
+            crate::broker::ForkTarget::Conversation,
+            &fixture.sink,
+        )
+        .await;
         fixture
             .release(&fixture.session_id, &fixture.hold_id)
             .await?;
         settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
-        let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+        let refused = running_fork.err().context("historical fork accepted an unfinished exchange")?;
+        assert!(refused.to_string().contains("finished exchange"), "{refused:#}");
         let exchanges = store.list_exchange(&fixture.session_id)?;
         let retained = &exchanges[0];
         assert_eq!(options[0]["id"], retained.id);
@@ -715,6 +728,291 @@ async fn fork_of_a_running_session_uses_the_active_history_boundary() -> Result<
 }
 
 #[tokio::test]
+async fn inline_discussion_opens_fresh_when_the_origin_has_not_run_a_turn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = super::bootstrap::service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let origin_id = registry.initial_session_id().to_owned();
+    let origin = registry.resolve(&origin_id).await?;
+    let origin_provider_id = "unused-native-origin";
+    // MockProvider does not persist a native ID at startup, unlike Copilot.
+    crate::storage::test::raw_connection(&origin.data_root)?.execute(
+        "UPDATE session SET provider_thread_id = ?2 WHERE id = ?1",
+        rusqlite::params![origin_id, origin_provider_id],
+    )?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let origin_session = registry.saved_root(&origin_id)?;
+    assert_eq!(
+        origin_session.provider_session_id.as_deref(),
+        Some(origin_provider_id)
+    );
+
+    let discussion_id = uuid::Uuid::new_v4().to_string();
+    service
+        .dispatch(
+            Some(origin_id.clone()),
+            Request {
+                id: 21,
+                method: "thread.open".into(),
+                params: json!({
+                    "fork_session_id": discussion_id,
+                    "source_label": "Diff discussion",
+                    "reservation": {
+                        "scope": {"kind": "status", "workspace": root.path(), "base": "base"},
+                        "anchor": {"kind": "status", "path": "src/lib.rs", "fingerprint": "raw:new:0"},
+                        "opening_input_id": "discussion-opening",
+                    },
+                }),
+            },
+            &sink,
+        )
+        .await?;
+    let opened = super::response_for(&mut output, 21).await?;
+    assert_eq!(
+        opened["result"]["fork_session_id"], discussion_id,
+        "{opened}"
+    );
+    let saved = registry.saved_root(&discussion_id)?;
+    assert_eq!(
+        saved.purpose,
+        crate::session::SessionPurpose::InlineDiscussion
+    );
+    assert_eq!(saved.access.write_access, crate::session::WriteScope::Off);
+    assert_eq!(saved.provider, origin_session.provider);
+    assert_eq!(
+        saved.provider_fork_state,
+        crate::session::ProviderForkState::Ready
+    );
+    assert!(saved.provider_session_id.is_none());
+
+    let discussion = registry.resolve(&discussion_id).await?;
+    submit_input(
+        &service,
+        &discussion,
+        &discussion_id,
+        22,
+        "discussion-opening",
+        "Explain this change.",
+        &sink,
+    )
+    .await?;
+    let submission = super::response_for(&mut output, 22).await?;
+    assert!(
+        submission["error"].is_null() && submission["result"]["error"].is_null(),
+        "{submission}"
+    );
+    settle_exchanges(&discussion, &discussion_id, 1).await?;
+    let saved = registry.saved_root(&discussion_id)?;
+    assert_ne!(
+        saved
+            .provider_session_id
+            .as_deref()
+            .context("discussion provider ID")?,
+        origin_provider_id
+    );
+    service.shutdown(Duration::from_secs(5)).await
+}
+
+/// Retry a standalone reservation with no fork lineage or selected chat.
+#[tokio::test]
+async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = super::bootstrap::service();
+    service
+        .initialize_services(1, initialize(&root, "mock"))
+        .await?;
+    let registry = service.registry().await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let id = uuid::Uuid::new_v4().to_string();
+    let scope = json!({"kind": "status", "workspace": root.path(), "base": "base"});
+    let opening = json!({
+        "fork_session_id": id,
+        "source_label": "Standalone discussion",
+        "reservation": {
+            "scope": scope,
+            "anchor": {"kind": "status", "path": "source.txt", "fingerprint": "raw:new:0", "line_range": [12, 14]},
+            "opening_input_id": "standalone-opening",
+        },
+    });
+    for request_id in [2, 3] {
+        service
+            .dispatch(
+                None,
+                Request {
+                    id: request_id,
+                    method: "thread.open".into(),
+                    params: opening.clone(),
+                },
+                &sink,
+            )
+            .await?;
+        assert_eq!(
+            super::response_for(&mut output, request_id).await?["result"]["fork_session_id"],
+            id
+        );
+    }
+    let saved = registry.saved_root(&id)?;
+    assert_eq!(saved.provider, "mock");
+    assert_eq!(saved.access.write_access, crate::session::WriteScope::Off);
+    assert_eq!(
+        saved.purpose,
+        crate::session::SessionPurpose::InlineDiscussion
+    );
+    assert!(registry.initial_session_id.get().is_none());
+    let data_root = std::path::Path::new(&registry.initialize.data_root);
+    let lineage = crate::storage::test::raw_connection(data_root)?.query_row(
+        "SELECT parent_id, EXISTS(SELECT 1 FROM fork WHERE session_id = session.id)
+         FROM session WHERE id = ?1",
+        [&id],
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
+    )?;
+    assert_eq!(lineage, (None, false));
+    let mut conflicting = opening;
+    conflicting["reservation"]["opening_input_id"] = json!("different-opening");
+    let refusal = service
+        .dispatch(
+            None,
+            Request {
+                id: 4,
+                method: "thread.open".into(),
+                params: conflicting,
+            },
+            &sink,
+        )
+        .await
+        .err()
+        .context("conflicting standalone reservation was accepted")?;
+    assert!(
+        refusal.to_string().contains("conflicts with the existing"),
+        "{refusal:#}"
+    );
+    let child = registry.resolve(&id).await?;
+    submit_input(
+        &service,
+        &child,
+        &id,
+        5,
+        "standalone-opening",
+        "Explain the changed line.",
+        &sink,
+    )
+    .await?;
+    let submitted = super::response_for(&mut output, 5).await?;
+    assert!(
+        submitted["error"].is_null() && submitted["result"]["error"].is_null(),
+        "{submitted}"
+    );
+    settle_exchanges(&child, &id, 1).await?;
+    service
+        .dispatch(
+            None,
+            Request {
+                id: 6,
+                method: "thread.list".into(),
+                params: scope,
+            },
+            &sink,
+        )
+        .await?;
+    let listed = super::response_for(&mut output, 6).await?;
+    assert_eq!(listed["result"][0]["fork_session_id"], id);
+    forge_recorded_fixtures::assert_matches_recording(
+        "standalone-thread-link.json",
+        &listed["result"],
+    );
+    service
+        .dispatch(
+            Some(id.clone()),
+            Request {
+                id: 7,
+                method: "session.active.permission.set".into(),
+                params: json!({"operation_id":"enable-discussion-writes",
+                    "change":{"kind":"enable_workspace_writes"}}),
+            },
+            &sink,
+        )
+        .await?;
+    let enabled = super::response_for(&mut output, 7).await?;
+    assert_eq!(enabled["result"]["state"], "completed", "{enabled}");
+    let writable = registry.saved_root(&id)?;
+    assert_eq!(
+        writable.access.write_access,
+        crate::session::WriteScope::Workspace
+    );
+    assert_eq!(writable.approval_mode, saved.approval_mode);
+    service.shutdown(Duration::from_secs(5)).await?;
+
+    let reopened = super::bootstrap::service();
+    reopened
+        .initialize_services(1, initialize(&root, "mock"))
+        .await?;
+    reopened
+        .dispatch(
+            Some(id.clone()),
+            Request {
+                id: 8,
+                method: "session.resume".into(),
+                params: json!({"session_id": id}),
+            },
+            &sink,
+        )
+        .await?;
+    let resumed = super::response_for(&mut output, 8).await?;
+    assert_eq!(
+        resumed["result"]["session"]["access"]["write_access"], "workspace",
+        "{resumed}"
+    );
+    reopened.shutdown(Duration::from_secs(5)).await
+}
+
+/// Surface the native provider's rejected checkpoint instead of starting fresh.
+#[tokio::test]
+async fn inline_discussion_reports_native_fork_failure() -> Result<()> {
+    let fixture = RunningSourceFixture::start().await?;
+    let scenario = async {
+        let root = &fixture.controller.data_root;
+        let changed = crate::storage::test::raw_connection(root)?.execute(
+            "UPDATE turn SET provider_boundary_id = 'missing-native-checkpoint'
+             WHERE provider_boundary_id IS NOT NULL AND exchange_id IN
+                 (SELECT id FROM exchange WHERE session_id = ?1)",
+            [&fixture.session_id],
+        )?;
+        assert_eq!(changed, 1);
+        let fork_id = uuid::Uuid::new_v4().to_string();
+        let failure = fixture.service.dispatch(
+            Some(fixture.session_id.clone()),
+            Request { id: 21, method: "thread.open".into(), params: json!({
+                "fork_session_id": fork_id,
+                "source_label": "Diff discussion",
+                "reservation": {
+                    "scope": {"kind": "status", "workspace": root, "base": "base"},
+                    "anchor": {"kind": "status", "path": "source.txt", "fingerprint": "raw:new:0"},
+                    "opening_input_id": "opening",
+                },
+            }) },
+            &fixture.sink,
+        ).await.err().context("the failed native fork opened a fresh conversation")?;
+        let registry = fixture.service.registry().await?;
+        let saved = registry.saved_root(&fork_id)?;
+        let crate::session::ProviderForkState::Failed { message, .. } = saved.provider_fork_state
+        else {
+            anyhow::bail!("native failure was not stored: {failure:#}");
+        };
+        assert!(failure.to_string().contains(&message), "{failure:#}");
+        assert!(saved.provider_session_id.is_none());
+        fixture
+            .release(&fixture.session_id, &fixture.hold_id)
+            .await?;
+        Ok(())
+    }
+    .await;
+    fixture.finish(scenario).await
+}
+
+#[tokio::test]
 async fn inline_discussion_reuses_its_reserved_fork_at_the_committed_boundary() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
@@ -740,6 +1038,8 @@ async fn inline_discussion_reuses_its_reserved_fork_at_the_committed_boundary() 
         let saved = registry.saved_root(&fork_id)?;
         assert_eq!(saved.purpose, crate::session::SessionPurpose::InlineDiscussion);
         assert_eq!(saved.access.write_access, crate::session::WriteScope::Off);
+        assert_ne!(saved.provider_session_id, registry.saved_root(&fixture.session_id)?.provider_session_id);
+        assert_eq!(fixture.native_checkpoints(&fork_id).await?, fixture.native_checkpoints(&fixture.session_id).await?);
         let fork = registry.resolve(&fork_id).await?;
         {
             let broker = fork.broker.lock().await;

@@ -53,6 +53,11 @@ impl PermissionChange {
                     WriteScope::Workspace | WriteScope::Full => WriteScope::Off,
                 }
             }
+            Self::EnableWorkspaceWrites => {
+                if access.write_access == WriteScope::Off {
+                    access.write_access = WriteScope::Workspace;
+                }
+            }
             Self::ToggleWriteScope => {
                 access.write_access = match access.write_access {
                     WriteScope::Off | WriteScope::Workspace => WriteScope::Full,
@@ -227,6 +232,8 @@ pub enum PermissionChange {
     ToggleReadScope,
     /// Toggle writes between off and workspace without remembering full scope.
     ToggleWriteEnabled,
+    /// Enable workspace writes without reducing an existing write scope or changing approvals.
+    EnableWorkspaceWrites,
     /// Toggle enabled writes between workspace and full, enabling full from off.
     ToggleWriteScope,
     /// Change only the tool approval selection.

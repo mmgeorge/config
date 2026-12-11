@@ -199,6 +199,10 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
                            finished_at_ms, provider_boundary_id)
            VALUES (1, 1, 'codex', 2, 2, 3, 'pinned-checkpoint');",
     )?;
+    transaction.execute(
+        "UPDATE exchange SET state = 3, closed_at_ms = 3 WHERE id = 1",
+        [],
+    )?;
     transaction.commit()?;
 
     let mut admission = SqliteStore::open(root.path())?;
@@ -584,7 +588,7 @@ fn fork_publishes_only_the_pinned_finish_and_retries_native_failure() -> Result<
     let fork = child
         .fork
         .context("child should retain its native-copy status")?;
-    assert_eq!(fork.source_turn_id, None);
+    assert_eq!(fork.source_turn_id, Some(1));
     assert!(fork.copied_native_history);
     let copied_count: i64 = connection.query_row(
         "SELECT count(*) FROM exchange WHERE session_id = 'child'",

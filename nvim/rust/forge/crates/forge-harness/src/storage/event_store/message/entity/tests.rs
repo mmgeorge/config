@@ -187,7 +187,7 @@ fn resident_response_uses_the_last_nonempty_uninterrupted_answer() -> Result<()>
 
 fn database() -> Result<Connection> {
     let connection = Connection::open_in_memory()?;
-    connection.execute_batch(include_str!("../../schema_v114.sql"))?;
+    connection.execute_batch(include_str!("../../schema.sql"))?;
     connection.execute_batch(
         "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted,
                               created_at_ms, updated_at_ms)

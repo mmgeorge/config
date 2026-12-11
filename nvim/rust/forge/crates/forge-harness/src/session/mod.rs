@@ -83,6 +83,7 @@ pub(crate) enum ForkCreation {
     /// Reserve the source link and opening input on the same transaction as the fork.
     InlineDiscussion {
         reservation: crate::storage::thread::Reservation,
+        native_fork: bool,
         stops_at_compaction: bool,
     },
 }

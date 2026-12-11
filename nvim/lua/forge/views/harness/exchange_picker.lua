@@ -14,7 +14,6 @@ local M = {}
 ---@field rollback_unavailable? string
 ---@field fork_unavailable? string
 ---@field turn_id? string
----@field turn_ordinal? integer
 
 ---@class ForgeHarnessExchangePickerDestination
 ---@field value { id: string, turn_id?: string, retained_ordinal?: integer, first_removed?: ForgeHarnessExchangePickerRow }
@@ -76,7 +75,7 @@ function M.append(options, exchanges, destination)
       or "—"
     local edits, segments = edit_cell(exchange.edits, file_width, additions_width)
     options[#options + 1] = {
-      id = exchange.turn_id or exchange.id,
+      id = exchange.id,
       label = "Exchange " .. exchange.ordinal .. (action.suffix or "") .. (action.unavailable and " · unavailable" or ""),
       columns = { elapsed, edits, action.unavailable and (action.unavailable .. " · " .. detail) or detail },
       column_segments = { { { elapsed, "ForgePickerDuration" } }, segments },

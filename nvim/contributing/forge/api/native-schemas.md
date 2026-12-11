@@ -995,6 +995,8 @@ pub enum PermissionChange {
     ToggleReadScope,
     /// Toggle writes between off and workspace without remembering full scope.
     ToggleWriteEnabled,
+    /// Enable workspace writes without reducing an existing write scope or changing approvals.
+    EnableWorkspaceWrites,
     /// Toggle enabled writes between workspace and full, enabling full from off.
     ToggleWriteScope,
     /// Change only the tool approval selection.

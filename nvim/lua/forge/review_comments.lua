@@ -710,14 +710,20 @@ function M.ask(state, visual)
     if not anchor then return end
   end
   local session = require("forge.session")
-  local active = card and card.discussion.link.origin_session_id or session.active_session_id()
-  if not active then state.notice("Activate a Harness session before opening a discussion") return end
-  local harness = session.harness_by_id[active]
-  local _, _, _, selection = require("forge.shared.diff_selection").region(target.window, visual)
+  local active = not discussion and session.active_session_id() or nil
+  local target_session = discussion and discussion.link.fork_session_id or active
+  local origin = discussion and discussion.link.origin_session_id
+  local harness = (target_session and session.harness_by_id[target_session])
+    or (origin and session.harness_by_id[origin])
+  local _, _, _, selection = diff_selection.region(target.window, visual)
   if not discussion then
-    local source_lines = target.parent and excerpt or selection
+    local source_lines = not target.parent and selection or excerpt
+    local suffix = anchor.walkthrough and ":step-" .. anchor.walkthrough.step
+      or (anchor.side == "base" and ":base" or "")
+        .. diff_selection.line_suffix(anchor.line_range or { anchor.line, anchor.line })
     discussion = discussions.capture({ scope = scope, anchor = anchor,
       label = label or ("%s:%d"):format(anchor.path, anchor.line),
+      session_name = ("pr#%d@%s%s"):format(scope.number, vim.fs.basename(anchor.path), suffix),
       context = table.concat({ anchor.path, context or "", table.concat(source_lines, "\n") }, "\n") }, active)
   end
   require("forge.shared.comment_input").open(target, true, function() end, harness, {

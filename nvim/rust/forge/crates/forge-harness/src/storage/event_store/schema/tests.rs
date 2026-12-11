@@ -2,7 +2,179 @@ use super::*;
 use crate::storage::{database::HistoryConnection, preferences, state};
 use std::path::Path;
 
-const VERSION: u32 = 114;
+const VERSION: u32 = REVISION;
+
+/// Open a populated historical fixture without running the current writer.
+fn legacy_history(root: &Path) -> Result<Connection> {
+    let lease = state::StateLease::open(root)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "construct revision 114 before opening the current store"
+    )]
+    let connection = Connection::open(state::database(root))?;
+    connection.execute_batch(PREVIOUS_SCHEMA)?;
+    connection.pragma_update(None, "application_id", APPLICATION_ID)?;
+    connection.pragma_update(None, "user_version", PREVIOUS_REVISION)?;
+    connection.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('origin', 'work', 'Origin', 0, NULL, 'mock', '{}', 0, 1, 2),
+                ('discussion', 'work', 'Discussion', 6, 'origin', 'mock', '{}', 0, 2, 3);
+         INSERT INTO fork (session_id, state) VALUES ('discussion', 0);
+         INSERT INTO thread VALUES ('discussion', 'status', 'work/base', '{}', 'opening');
+         INSERT INTO plan (id, session_id, title, state, draft_revision)
+         VALUES ('plan', 'origin', 'Saved plan', 0, 7);
+         CREATE INDEX local_session_name ON session(name);",
+    )?;
+    drop(lease);
+    Ok(connection)
+}
+
+/// Read application-owned rows and their relationships across the rebuilt table.
+fn retained_history(connection: &Connection) -> Result<(String, String, i64, String, String, i64)> {
+    Ok(connection.query_row(
+        "SELECT origin.name, child.id, child.created_at_ms, plan.id, thread.opening_input_id, fork.state
+         FROM session AS child
+         JOIN session AS origin ON origin.id = child.parent_id
+         JOIN plan ON plan.session_id = origin.id
+         JOIN thread ON thread.fork_session_id = child.id
+         JOIN fork ON fork.session_id = child.id
+         WHERE child.id = 'discussion' AND plan.draft_revision = 7",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    )?)
+}
+
+/// Preserve the history graph, reject compatibility downgrades, and relax only inline parents.
+#[test]
+fn writable_startup_migrates_revision_114_in_place() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    preferences::host_set(root, "migration-fixture", &"preserved")?;
+    let legacy = legacy_history(root)?;
+    let before = retained_history(&legacy)?;
+    let old_objects = schema_objects(&legacy)?;
+    assert!(HistoryConnection::read_only(root).is_err());
+    assert_eq!(database_identity(&legacy)?.1, i64::from(PREVIOUS_REVISION));
+    drop(legacy);
+
+    let current = HistoryConnection::open(root)?;
+    assert_eq!(retained_history(&current)?, before);
+    let new_objects = schema_objects(&current)?;
+    assert_eq!(
+        new_objects.keys().collect::<Vec<_>>(),
+        old_objects.keys().collect::<Vec<_>>()
+    );
+    for (object, definition) in old_objects {
+        if object.1 != "session" {
+            assert_eq!(new_objects.get(&object), Some(&definition), "{object:?}");
+        }
+    }
+    assert_eq!(
+        new_objects
+            .keys()
+            .filter(|(kind, _)| kind == "table")
+            .count(),
+        29
+    );
+    let insert = "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+                  VALUES ('new', 'work', 'New discussion', ?1, 'mock', '{}', 0, 4, 4)";
+    for restricted in [1, 4, 5] {
+        assert!(current.execute(insert, [restricted]).is_err());
+    }
+    assert_eq!(current.execute(insert, [6])?, 1);
+    drop(current);
+    let current = HistoryConnection::read_only(root)?;
+    assert!(validate(&current, PREVIOUS_REVISION).is_err());
+    assert_eq!(database_identity(&current)?.1, i64::from(REVISION));
+    assert_eq!(retained_history(&current)?, before);
+    assert_eq!(
+        preferences::host_get::<String>(root, "migration-fixture")?.as_deref(),
+        Some("preserved")
+    );
+    let reopened = HistoryConnection::open(root)?;
+    assert_eq!(schema_objects(&reopened)?, new_objects);
+    Ok(())
+}
+
+/// Reject an upgrade while the old host owns the state version, without touching history.
+#[test]
+fn writable_startup_requires_an_idle_revision_114_lease() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let legacy = legacy_history(root)?;
+    let owner = state::StateLease::open(root)?;
+    let before = std::fs::read(state::database(root))?;
+    let error = HistoryConnection::open(root)
+        .err()
+        .context("migration acquired a live history lease")?;
+    assert!(
+        error.to_string().contains("Close that host and retry"),
+        "{error:#}"
+    );
+    assert!(
+        !error.to_string().contains("ForgeHistoryClear"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read(state::database(root))?, before);
+    assert_eq!(database_identity(&legacy)?.1, i64::from(PREVIOUS_REVISION));
+    drop(legacy);
+    drop(owner);
+    HistoryConnection::open(root)?;
+    Ok(())
+}
+
+/// Roll back the rebuild if post-copy foreign-key validation rejects retained rows.
+#[test]
+fn failed_migration_keeps_revision_schema_and_content() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let legacy = legacy_history(root)?;
+    legacy.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+        INSERT INTO thread VALUES ('missing', 'status', 'other', '{}', 'orphan');",
+    )?;
+    let before = std::fs::read(state::database(root))?;
+    let rows = retained_history(&legacy)?;
+    drop(legacy);
+
+    let error = HistoryConnection::open(root)
+        .err()
+        .context("invalid foreign key survived migration")?;
+    let message = crate::storage::error_message(&error.into());
+    assert!(
+        message.starts_with("Forge history migration failed (114 to 115): foreign key violation"),
+        "{message}"
+    );
+    assert!(message.contains("No history was cleared."), "{message}");
+    assert_eq!(std::fs::read(state::database(root))?, before);
+    let legacy = crate::storage::test::raw_connection(root)?;
+    validate(&legacy, PREVIOUS_REVISION)?;
+    assert_eq!(retained_history(&legacy)?, rows);
+    Ok(())
+}
+
+/// Reject structural mismatches even when the previous revision marker is recognized.
+#[test]
+fn writable_startup_validates_the_exact_migration_input() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let legacy = legacy_history(root)?;
+    legacy.execute_batch("DROP INDEX session_parent")?;
+    let before = schema_objects(&legacy)?;
+    drop(legacy);
+    let error = HistoryConnection::open(root)
+        .err()
+        .context("malformed history was migrated")?;
+    assert!(
+        error.to_string().contains("Required index session_parent"),
+        "{error:#}"
+    );
+    let legacy = crate::storage::test::raw_connection(root)?;
+    assert_eq!(database_identity(&legacy)?.1, i64::from(PREVIOUS_REVISION));
+    assert_eq!(schema_objects(&legacy)?, before);
+    Ok(())
+}
 
 #[test]
 fn detached_and_explicit_reads_seek_by_entity_owner() -> Result<()> {
@@ -60,7 +232,7 @@ fn detached_and_explicit_reads_seek_by_entity_owner() -> Result<()> {
 
 #[test]
 fn older_and_newer_databases_keep_their_version() -> Result<()> {
-    for existing_version in [VERSION - 1, VERSION + 1] {
+    for existing_version in [PREVIOUS_REVISION - 1, VERSION + 1] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -135,7 +307,7 @@ fn matching_version_rejects_a_missing_index_on_both_open_modes() -> Result<()> {
 fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let older_version = VERSION - 1;
+    let older_version = state::VERSION - 1;
     let older = state::StateLease::open_version(root, older_version)?;
     let older_directory = state::version_directory(root, older_version);
     let older_database = older_directory.join("state.sqlite3");
@@ -198,7 +370,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
 }
 
 #[test]
-fn v114_declares_exactly_the_entity_history_tables() -> Result<()> {
+fn current_schema_declares_exactly_the_entity_history_tables() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let writer = HistoryConnection::open_attaching(root, preferences::attach)?;

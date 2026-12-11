@@ -15,13 +15,13 @@ use super::{SessionRow, SessionSettings, read_json};
 
 /// Identify how a session was created and retain its immediate source or spawning session.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::storage::event_store) enum SessionParent {
+pub(in crate::storage) enum SessionParent {
     Conversation,
     Aside(String),
     Background,
     Subagent(String),
     Fork(String),
-    InlineDiscussion(String),
+    InlineDiscussion(Option<String>),
 }
 
 /// Resolve the inherited runtime context separately from the session's creation type.
@@ -35,7 +35,9 @@ pub(in crate::storage::event_store) struct InheritedContext {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::storage::event_store) enum ForkRecord {
     Ready,
-    ReadyCopied,
+    ReadyCopied {
+        source_turn_id: Option<i64>,
+    },
     WaitingForTurn {
         source_turn_id: i64,
     },
@@ -141,7 +143,7 @@ impl SessionParent {
             (SessionType::Aside, Some(parent)) => Ok(Self::Aside(parent)),
             (SessionType::Subagent, Some(parent)) => Ok(Self::Subagent(parent)),
             (SessionType::Fork, Some(parent)) => Ok(Self::Fork(parent)),
-            (SessionType::InlineDiscussion, Some(parent)) => Ok(Self::InlineDiscussion(parent)),
+            (SessionType::InlineDiscussion, parent) => Ok(Self::InlineDiscussion(parent)),
             _ => Err(rusqlite::Error::FromSqlConversionFailure(
                 parent_column,
                 rusqlite::types::Type::Text,
@@ -155,14 +157,14 @@ impl SessionParent {
     }
 
     /// Get the persisted type code and immediate parent for session insertion.
-    pub(super) fn columns(&self) -> (i64, Option<&str>) {
+    pub(in crate::storage) fn columns(&self) -> (i64, Option<&str>) {
         let (kind, parent) = match self {
             Self::Conversation => (SessionType::Conversation, None),
             Self::Aside(parent) => (SessionType::Aside, Some(parent.as_str())),
             Self::Background => (SessionType::Background, None),
             Self::Subagent(parent) => (SessionType::Subagent, Some(parent.as_str())),
             Self::Fork(parent) => (SessionType::Fork, Some(parent.as_str())),
-            Self::InlineDiscussion(parent) => (SessionType::InlineDiscussion, Some(parent.as_str())),
+            Self::InlineDiscussion(parent) => (SessionType::InlineDiscussion, parent.as_deref()),
         };
         (kind.storage_code(), parent)
     }
@@ -170,8 +172,8 @@ impl SessionParent {
     /// Get the immediate history source for a creation type that inherits a timeline.
     pub(super) fn history_source(&self) -> Option<&str> {
         match self {
-            Self::Aside(parent) | Self::Fork(parent)
-            | Self::InlineDiscussion(parent) => Some(parent),
+            Self::Aside(parent) | Self::Fork(parent) => Some(parent),
+            Self::InlineDiscussion(parent) => parent.as_deref(),
             Self::Conversation | Self::Background | Self::Subagent(_) => None,
         }
     }
@@ -195,7 +197,7 @@ impl ForkRecord {
             error,
         ) {
             (Ready, None, None, None, None) => Self::Ready,
-            (ReadyCopied, None, None, None, None) => Self::ReadyCopied,
+            (ReadyCopied, source_turn_id, None, None, None) => Self::ReadyCopied { source_turn_id },
             (WaitingForTurn, Some(source_turn_id), None, None, None) => {
                 Self::WaitingForTurn { source_turn_id }
             }
@@ -230,15 +232,15 @@ impl ForkRecord {
         Ok(record)
     }
 
-    /// Get the exact turn pinned by an unresolved native fork.
+    /// Get the source turn retained by the fork, including after native success.
     pub(super) fn source_turn(&self) -> Option<i64> {
         match self {
-            Self::Ready | Self::ReadyCopied => None,
+            Self::Ready => None,
             Self::WaitingForTurn { source_turn_id }
             | Self::TurnUnavailable { source_turn_id, .. } => Some(*source_turn_id),
-            Self::Preparing { source_turn_id, .. } | Self::Failed { source_turn_id, .. } => {
-                *source_turn_id
-            }
+            Self::ReadyCopied { source_turn_id }
+            | Self::Preparing { source_turn_id, .. }
+            | Self::Failed { source_turn_id, .. } => *source_turn_id,
         }
     }
 
@@ -279,7 +281,7 @@ impl ForkRecord {
     fn preparation(&self) -> (ForkState, Option<&ProviderForkPoint>, Option<&str>) {
         match self {
             Self::Ready => (ForkState::Ready, None, None),
-            Self::ReadyCopied => (ForkState::ReadyCopied, None, None),
+            Self::ReadyCopied { .. } => (ForkState::ReadyCopied, None, None),
             Self::WaitingForTurn { .. } => (ForkState::WaitingForTurn, None, None),
             Self::TurnUnavailable { error, .. } => (ForkState::TurnUnavailable, None, Some(error)),
             Self::Preparing { point, .. } => (ForkState::Preparing, Some(point), None),
@@ -320,11 +322,13 @@ pub(super) fn inherited_context(
                 current = parent;
             }
             SessionParent::Fork(parent) => current = parent,
-            SessionParent::InlineDiscussion(parent) => {
+            SessionParent::InlineDiscussion(Some(parent)) => {
                 resolve_aside = false;
                 current = parent;
             }
-            SessionParent::Conversation | SessionParent::Subagent(_) => return Ok(context),
+            SessionParent::Conversation
+            | SessionParent::Subagent(_)
+            | SessionParent::InlineDiscussion(None) => return Ok(context),
         }
     }
 }
@@ -466,7 +470,7 @@ pub(super) fn update_fork(
     record.validate()?;
     let current = fork(transaction, session)?.context("fork is unavailable")?;
     ensure!(
-        matches!(record, ForkRecord::ReadyCopied) || current.source_turn() == record.source_turn(),
+        current.source_turn() == record.source_turn(),
         "fork for session {session} does not own the selected turn"
     );
     match (&current, record) {
@@ -475,7 +479,10 @@ pub(super) fn update_fork(
             ForkRecord::WaitingForTurn { .. } | ForkRecord::TurnUnavailable { .. },
             ForkRecord::Preparing { .. },
         )
-        | (ForkRecord::Preparing { .. } | ForkRecord::Failed { .. }, ForkRecord::ReadyCopied) => {}
+        | (
+            ForkRecord::Preparing { .. } | ForkRecord::Failed { .. },
+            ForkRecord::ReadyCopied { .. },
+        ) => {}
         (
             ForkRecord::Preparing { point, .. } | ForkRecord::Failed { point, .. },
             ForkRecord::Failed { point: next, .. },
@@ -485,7 +492,7 @@ pub(super) fn update_fork(
     let (state, point, error) = record.preparation();
     let changed = transaction.execute(
         "UPDATE fork SET state = ?2, provider_session_id = ?4, provider_checkpoint_id = ?5,
-                         error = ?6, source_turn_id = ?7
+                         error = ?6
          WHERE session_id = ?1 AND source_turn_id IS ?3",
         params![
             session,
@@ -493,8 +500,7 @@ pub(super) fn update_fork(
             current.source_turn(),
             point.and_then(|point| point.provider_session_id.as_deref()),
             point.and_then(|point| point.checkpoint_id.as_deref()),
-            error,
-            record.source_turn()
+            error
         ],
     )?;
     ensure!(
@@ -693,7 +699,7 @@ pub(in crate::storage::event_store) mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v114.sql"))?;
+        connection.execute_batch(include_str!("../schema.sql"))?;
         Ok(connection)
     }
 
@@ -722,7 +728,7 @@ pub(in crate::storage::event_store) mod tests {
         insert_session(
             &connection,
             "review",
-            SessionParent::InlineDiscussion("fork".into()),
+            SessionParent::InlineDiscussion(Some("fork".into())),
         )?;
         connection.execute(
             "UPDATE session SET name = 'renamed' WHERE id = 'workspace'",
@@ -814,8 +820,9 @@ pub(in crate::storage::event_store) mod tests {
         Ok(())
     }
 
+    /// Keep a completed fork's source turn across a persisted state transition.
     #[test]
-    fn fork_releases_the_selected_turn_after_native_success() -> Result<()> {
+    fn fork_record_keeps_the_selected_turn_after_native_success() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
         insert_session(&transaction, "source", SessionParent::Conversation)?;
@@ -846,12 +853,44 @@ pub(in crate::storage::event_store) mod tests {
         update_fork(&transaction, "fork", &failed)?;
         assert_eq!(fork(&transaction, "fork")?, Some(failed));
         assert!(update_fork(&transaction, "fork", &ForkRecord::Ready).is_err());
-        update_fork(&transaction, "fork", &ForkRecord::ReadyCopied)?;
+        assert!(
+            update_fork(
+                &transaction,
+                "fork",
+                &ForkRecord::ReadyCopied {
+                    source_turn_id: None
+                },
+            )
+            .is_err()
+        );
+        let copied = ForkRecord::ReadyCopied {
+            source_turn_id: Some(7),
+        };
+        update_fork(&transaction, "fork", &copied)?;
         transaction.commit()?;
-        assert_eq!(fork(&connection, "fork")?, Some(ForkRecord::ReadyCopied));
+        assert_eq!(fork(&connection, "fork")?, Some(copied));
         assert_eq!(
             session_parent(&connection, "fork")?.0.history_source(),
             Some("source")
+        );
+        Ok(())
+    }
+
+    /// Read completed forks that never saved a source turn or previously cleared it.
+    #[test]
+    fn copied_fork_without_a_saved_turn_stays_readable() -> Result<()> {
+        let connection = database()?;
+        insert_session(&connection, "source", SessionParent::Conversation)?;
+        insert_session(&connection, "fork", SessionParent::Fork("source".into()))?;
+        connection.execute(
+            "INSERT INTO fork (session_id, state) VALUES ('fork', 5)",
+            [],
+        )?;
+        assert_eq!(
+            fork(&connection, "fork")?,
+            Some(ForkRecord::ReadyCopied {
+                source_turn_id: None
+            })
         );
         Ok(())
     }

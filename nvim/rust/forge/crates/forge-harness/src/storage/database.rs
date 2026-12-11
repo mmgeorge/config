@@ -15,6 +15,13 @@ pub enum DatabaseError {
     Initialization(#[source] anyhow::Error),
 }
 
+/// Report a rolled-back upgrade with its original storage failure.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Forge history migration failed (114 to 115): {0:#}. No history was cleared. To continue using this build of Forge, run `:ForgeHistoryClear`. This discards saved sessions and plans but keeps your settings and permissions."
+)]
+pub(super) struct MigrationError(#[source] anyhow::Error);
+
 /// Keep the state version alive until SQLite closes.
 pub(crate) struct HistoryConnection {
     connection: Connection,
@@ -22,6 +29,11 @@ pub(crate) struct HistoryConnection {
 }
 
 impl HistoryConnection {
+    /// Validate writable history and retain the runtime lease without keeping SQLite open.
+    pub(crate) fn runtime_lease(root: &Path) -> Result<super::state::StateLease, DatabaseError> {
+        Ok(Self::open(root)?._lease)
+    }
+
     /// Open only this executable's history version, leaving older hosts undisturbed.
     pub(crate) fn open(root: &Path) -> Result<Self, DatabaseError> {
         Self::open_attaching(root, super::preferences::attach)
@@ -40,11 +52,35 @@ impl HistoryConnection {
         root: &Path,
         attach: fn(&Connection, &Path) -> anyhow::Result<()>,
     ) -> Result<Self, DatabaseError> {
-        let lease = super::state::StateLease::open(root).map_err(DatabaseError::Initialization)?;
+        let path = super::state::database(root);
+        let lease = super::state::StateLease::open_history(
+            root,
+            || {
+                if !path.try_exists()? {
+                    return Ok(false);
+                }
+                let connection = connection_open(
+                    &path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+                )?;
+                super::event_store::migration_needed(&connection)
+            },
+            || {
+                let result = (|| {
+                    let mut connection = connection_open(
+                        &path,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
+                    )?;
+                    super::event_store::migrate(&mut connection)
+                })();
+                result.map_err(|cause| MigrationError(cause).into())
+            },
+        )
+        .map_err(DatabaseError::Initialization)?;
         let directory = super::state::directory(root);
         let _bootstrap =
             super::bootstrap_lock(&directory, "harness").map_err(DatabaseError::Initialization)?;
-        let mut connection = connection_open(&super::state::database(root), OpenFlags::default())?;
+        let mut connection = connection_open(&path, OpenFlags::default())?;
         super::event_store::initialize_current(&mut connection)
             .map_err(DatabaseError::Initialization)?;
         attach(&connection, root).map_err(DatabaseError::Initialization)?;

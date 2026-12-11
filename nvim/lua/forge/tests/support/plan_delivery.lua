@@ -16,7 +16,7 @@ local function encode(value)
     retained[id] = true
     source_edit.upsert[#source_edit.upsert + 1] = { id = id, source_line = row.source_line, test = row.test, check = row.check,
       test_change = row.test_change, test_file = row.test_file, test_summary = row.test_summary,
-      walkthrough_file = row.walkthrough_file, walkthrough_note = row.walkthrough_note }
+      file_path = row.file_path, walkthrough_file = row.walkthrough_file, walkthrough_note = row.walkthrough_note }
     if type(row.target) == "string" then
       local block = assert(block_by_id[row.block])
       block.metadata.target = block.metadata.target or {}

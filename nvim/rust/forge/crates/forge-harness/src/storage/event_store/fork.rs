@@ -8,11 +8,14 @@ use super::{
     session::{self, ForkLineage, ForkState, SessionRow},
 };
 
-/// Select the head turn or an exact local turn within its exchange.
+/// Select the source head or the final turn of a finished exchange.
 pub(super) enum Boundary<'target> {
     Latest,
-    LatestCommitted { stops_at_compaction: bool },
-    Turn {
+    Fresh,
+    LatestCommitted {
+        stops_at_compaction: bool,
+    },
+    FinishedExchange {
         exchange_id: &'target str,
         turn_id: &'target str,
         stops_at_compaction: bool,
@@ -55,6 +58,7 @@ pub(super) fn admit(
     );
 
     let selection = match boundary {
+        Boundary::Fresh => None,
         Boundary::Latest => match latest_local_turn(transaction, source_id)? {
             Some(turn) => Some(select(transaction, &source, turn, false)?),
             None if source
@@ -67,7 +71,9 @@ pub(super) fn admit(
             }
             None => None,
         },
-        Boundary::LatestCommitted { stops_at_compaction } => {
+        Boundary::LatestCommitted {
+            stops_at_compaction,
+        } => {
             let turn = transaction
                 .prepare_cached(
                     "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
@@ -80,42 +86,52 @@ pub(super) fn admit(
                 )?
                 .query_row([source_id], read_turn)
                 .optional()?;
-            if let Some(turn) = turn {
-                Some(select(transaction, &source, turn, stops_at_compaction)?)
-            } else {
-                let has_exchange: bool = transaction.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM exchange WHERE session_id = ?1
-                       AND history_disposition = 0 AND retracted_at_ms IS NULL)",
-                    [source_id],
-                    |row| row.get(0),
-                )?;
-                ensure!(
-                    !has_exchange && source.provider_thread_id.is_none(),
-                    "source session has no forkable committed turn"
-                );
-                None
+            match (turn, source.provider_thread_id.as_deref()) {
+                (Some(turn), Some(_)) => {
+                    let finished_at_ms = turn
+                        .finished_at_ms
+                        .context("committed turn has no finish time")?;
+                    if stops_at_compaction
+                        && compacted_after(transaction, source_id, finished_at_ms)?
+                    {
+                        None
+                    } else {
+                        Some(select(transaction, &source, turn, false)?)
+                    }
+                }
+                (None, _) | (Some(_), None) => None,
             }
         }
-        Boundary::Turn {
+        Boundary::FinishedExchange {
             exchange_id,
             turn_id,
             stops_at_compaction,
         } => {
-            let turn = transaction
+            let (turn, closed, final_turn) = transaction
                 .prepare_cached(
-                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
+                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
+                            exchange.closed_at_ms IS NOT NULL,
+                            turn.id = (
+                                SELECT last.id FROM turn AS last WHERE last.exchange_id = exchange.id
+                                ORDER BY last.requested_at_ms DESC, last.id DESC LIMIT 1
+                            )
                      FROM turn JOIN exchange ON exchange.id = turn.exchange_id
                      WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3
                        AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL",
                 )?
                 .query_row(
                     params![admission::row_id(turn_id)?, admission::row_id(exchange_id)?, source_id],
-                    read_turn,
+                    |row| Ok((read_turn(row)?, row.get::<_, bool>(3)?, row.get::<_, bool>(4)?)),
                 )
                 .optional()?
                 .with_context(|| {
                     format!("turn {turn_id} is outside session {source_id}'s visible history for exchange {exchange_id}")
                 })?;
+            ensure!(closed, "historical fork requires a finished exchange");
+            ensure!(
+                final_turn && turn.finished_at_ms.is_some(),
+                "historical fork requires the exchange's final completed turn"
+            );
             Some(select(transaction, &source, turn, stops_at_compaction)?)
         }
     };
@@ -280,7 +296,7 @@ mod tests {
     use crate::storage::test::session as fixture_session;
 
     #[test]
-    fn historical_fork_keeps_the_selected_turn_after_a_later_turn_settles() -> Result<()> {
+    fn historical_fork_requires_the_final_completed_turn_of_a_finished_exchange() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
@@ -288,27 +304,47 @@ mod tests {
                                finished_at_ms, provider_boundary_id)
              VALUES (1, 1, 'codex', 2, 2, 3, 'selected-checkpoint'),
                     (2, 1, 'codex', 2, 4, 5, 'later-checkpoint');
+             UPDATE exchange SET state = 3, closed_at_ms = 5 WHERE id = 1;
              INSERT INTO compaction (
                 session_id, item_id, provider_thread_id, provider_operation_id,
                 display_at_ms, observed_at_ms, result_json, state, manual, turn_restarted
              ) VALUES ('source', 'compact', 'native-source', 'compact', 6, 6, '{}', 1, 1, 0);",
         )?;
-        let boundary = |stops_at_compaction| Boundary::Turn {
+        let boundary = |turn_id, stops_at_compaction| Boundary::FinishedExchange {
             exchange_id: "1",
-            turn_id: "1",
+            turn_id,
             stops_at_compaction,
         };
-        let error = admit(&transaction, "source", child("child"), boundary(true))
+        let earlier = admit(&transaction, "source", child("child"), boundary("1", false))
+            .err()
+            .context("an earlier turn must not create a child")?;
+        assert!(earlier.to_string().contains("final completed turn"));
+        let error = admit(&transaction, "source", child("child"), boundary("2", true))
             .err()
             .context("a replaced native boundary must not create a child")?;
         assert!(error.to_string().contains("context was compacted"));
         assert!(session::get(&transaction, "child")?.is_none());
 
-        let row = admit(&transaction, "source", child("child"), boundary(false))?;
+        let mut discussion = child("discussion");
+        discussion.parent = session::SessionParent::InlineDiscussion(Some("source".to_owned()));
+        let discussion = admit(
+            &transaction,
+            "source",
+            discussion,
+            Boundary::LatestCommitted {
+                stops_at_compaction: true,
+            },
+        )?;
+        let lineage = discussion.fork.context("discussion lost its origin")?;
+        assert_eq!(lineage.parent_id, "source");
+        assert!(lineage.source_turn_id.is_none());
+        assert!(lineage.state.is_none());
+
+        let row = admit(&transaction, "source", child("child"), boundary("2", false))?;
         let fork = row.fork.context("child should pin the selected turn")?;
-        assert_eq!(fork.source_turn_id, Some(1));
+        assert_eq!(fork.source_turn_id, Some(2));
         assert!(matches!(fork.state, Some(ForkState::Preparing { point })
-            if point.checkpoint_id.as_deref() == Some("selected-checkpoint")));
+            if point.checkpoint_id.as_deref() == Some("later-checkpoint")));
         let child_exchanges: i64 = transaction.query_row(
             "SELECT count(*) FROM exchange WHERE session_id = 'child'",
             [],
@@ -333,17 +369,6 @@ mod tests {
             turn_id: "2".to_owned(),
         });
         assert_eq!(admitted.fork.and_then(|fork| fork.state), expected);
-        let exact = admit(
-            &transaction,
-            "source",
-            child("exact-child"),
-            Boundary::Turn {
-                exchange_id: "1",
-                turn_id: "2",
-                stops_at_compaction: false,
-            },
-        )?;
-        assert_eq!(exact.fork.and_then(|fork| fork.state), expected);
         assert_eq!(
             advance_waiting(&transaction, "child", 5, false)?
                 .fork
@@ -375,12 +400,6 @@ mod tests {
                     checkpoint_id: Some("selected-checkpoint".to_owned()),
                 },
             })
-        );
-        assert_eq!(
-            advance_waiting(&transaction, "exact-child", 9, false)?
-                .fork
-                .and_then(|fork| fork.state),
-            fork.state,
         );
         transaction.commit()?;
         Ok(())
