@@ -11,7 +11,9 @@ forge-buffer = { workspace = true }
 forge-diff = { workspace = true }
 forge-git = { workspace = true }
 forge-github = { workspace = true }
+hex = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
+sha2 = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }

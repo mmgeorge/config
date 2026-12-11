@@ -11,6 +11,7 @@ local dispatch_save
 local dispatch_submission
 local dispatch_lifecycle
 local load_actor
+local save_draft_from_composer
 ---@class ForgeReviewSave
 ---@field text table<string, string> Native field values accepted by the latest save action.
 ---@field capture? table[]
@@ -20,22 +21,18 @@ local CACHE_LIMIT = 8
 -- Times a session is asked to correct a walkthrough the host rejected before the failure is reported.
 local WALKTHROUGH_REPAIR_LIMIT = 2
 
+--- Take the host's committed draft as the only saved draft projection.
+--- A retained submission freezes draft edits and exposes `gB` recovery at once.
 ---@param state table
----@param capture table[]
----@return table[]
-local function captured_comment_definition(state, capture)
-  local definition = {}
-  for _, field in ipairs(capture) do
-    local comment = state.comment_by_region and state.comment_by_region[field.region]
-    if comment and comment.local_draft then
-      definition[#definition + 1] = {
-        region = field.region,
-        anchor = comment.anchor and vim.deepcopy(comment.anchor) or vim.NIL,
-        reply_to = comment.reply_to or vim.NIL,
-      }
-    end
+---@param draft ForgeReviewDraft?
+local function adopt_draft(state, draft)
+  state.draft = draft
+  local submission = draft and draft.submission
+  state.submission_recovery = nil
+  if submission and submission.phase ~= "running" then
+    state.submission_recovery = submission.operation_id
   end
-  return definition
+  require("forge.review_comments").project_drafts(state, draft)
 end
 
 ---@param state table
@@ -231,10 +228,11 @@ finish_close = function(state, dispose)
 end
 
 local function operation_busy(state)
-  return state.completing or state.saving or state.comment_running or state.submission_running
-    or state.lifecycle_running or state.save_recovering
+  return state.completing or state.saving or state.comment_running or state.lifecycle_running or state.save_recovering
 end
 
+--- Report whether a PR field or published comment publication must wait. Submission has its own
+--- state and does not block behind the generic `saving` flag, so it never appears here.
 local function publication_unavailable(state, comment_recovery)
   if not state.active or state.host_lost or state.save_uncertain or state.rebinding
     or state.submission_recovery or operation_busy(state) then return true end
@@ -248,12 +246,12 @@ end
 
 local function settled(state)
   if M.drain_diff_controls(state) then return end
+  if state.pending_submission and dispatch_submission(state) then return end
   if publication_unavailable(state) then return end
   local pending = state.pending_operation
   if pending then
     if pending.kind == "save" then dispatch_save(state)
     elseif pending.kind == "comment" then M.comment(state)
-    elseif pending.kind == "submission" then dispatch_submission(state)
     elseif pending.kind == "lifecycle" then dispatch_lifecycle(state) end
     return
   end
@@ -387,8 +385,7 @@ function M.sync_dirty(state)
   end
   for region, comment in pairs(state.comment_by_region or {}) do
     local field = replica.editable.region[region]
-    if field and field.pending and (comment.local_draft
-      or table.concat(field.pending.text, "\n") ~= comment.baseline) then modified = true end
+    if field and field.pending and table.concat(field.pending.text, "\n") ~= comment.baseline then modified = true end
   end
   vim.bo[replica.buffer].modified = modified
 end
@@ -538,6 +535,45 @@ function M.resize(state)
   end)
 end
 
+---@param effect any
+---@return boolean
+local function is_compose_effect(effect)
+  return type(effect) == "table" and (effect.kind == "compose_comment" or effect.kind == "compose_reply")
+end
+
+--- Open the composer requested by an Overview action once Review has drawn. Overview never creates a draft.
+--- A reply's target is the published thread, which Review finds after the render.
+---@param state table
+---@return fun()? Refresh callback, or nil when no composer is pending.
+local function open_pending_compose(state)
+  local reply, comment_wanted = state.pending_reply, state.pending_compose
+  state.pending_reply, state.pending_compose = nil, nil
+  if not reply and not comment_wanted then return nil end
+  return function()
+    if not state.active or state.mode ~= "batched" then return end
+    if reply then
+      require("forge.review_comments").compose_reply(state, reply, save_draft_from_composer(state))
+    else
+      M.add_comment(state)
+    end
+  end
+end
+
+--- Carry out a compose effect from an input action. Overview enters Review first and opens the composer after the render.
+---@param state table
+---@param delivery table
+local function open_compose_effect(state, delivery)
+  if delivery.effect.kind == "compose_reply" then
+    if type(delivery.comment) == "table" then M.focus_comment(state, delivery.comment, true) end
+    M.reply_comment(state)
+  elseif state.mode == "batched" then
+    M.add_comment(state)
+  else
+    state.pending_compose = true
+    M.begin_batched(state)
+  end
+end
+
 function M.activate(state, action)
   if not state.active or not state.view or state.action_running then return false end
   action = action or (state.activation_pending and state.activation_pending.action) or "activate"
@@ -579,7 +615,9 @@ function M.activate(state, action)
       state.diff_view = delivery.diff_view
       if state.commands then state.commands.refresh() end
     end
-    if delivery.effect and delivery.effect ~= vim.NIL then state.effect_pending = delivery.effect end
+    if delivery.effect and delivery.effect ~= vim.NIL and not is_compose_effect(delivery.effect) then
+      state.effect_pending = delivery.effect
+    end
     if delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment, true) end
     if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then failed(state, delivery.diagnostic) end
     if delivery.refresh == true then M.read_section(state, "overview") end
@@ -588,6 +626,7 @@ function M.activate(state, action)
     M.sync_editing(state)
     M.sync_dirty(state)
     settled(state)
+    if is_compose_effect(delivery.effect) then open_compose_effect(state, delivery) end
     if type(delivery.choice) == "table" and #delivery.choice > 0 then
       require("forge.infra.choice_popup").open({
         title = "PR #" .. tostring(state.number or "") .. " state", options = delivery.choice,
@@ -890,8 +929,10 @@ function M.reconcile_save(state)
   end)
 end
 
+--- Save PR fields in Overview, or the review summary locally in Review.
 ---@param state table
 function M.save(state)
+  if state.mode == "batched" then return M.save_summary(state) end
   if not state.active or not state.replica or not state.replica.editable.native then return end
   for _, field in ipairs(state.fields or {}) do
     if field.uncertain then state.save_uncertain = true end
@@ -980,8 +1021,9 @@ function M.begin_batched(state, callback)
       return
     end
     state.mode, state.viewed_file = delivery.mode, delivery.viewed_file or {}
+    adopt_draft(state, delivery.draft)
     if state.bind_commands then state.bind_commands() end
-    M.refresh(state)
+    M.refresh(state, open_pending_compose(state))
     if callback then callback(delivery) end
   end)
   return true
@@ -1030,57 +1072,163 @@ local function pick_verdict(state, callback)
   })
 end
 
-dispatch_submission = function(state)
-  if publication_unavailable(state) or not state.pending_operation
-    or state.pending_operation.kind ~= "submission" then return false end
-  local pending = state.pending_operation
-  state.pending_operation, state.submission_running = nil, true
-  for _, field in ipairs(pending.capture) do
-    local entry = state.replica.editable.region[field.region]
-    if entry then field.base = entry.revision end
+--- Review summary text in the editor, including text parked while Overview hides it.
+---@param state table
+---@return string?
+local function summary_text(state)
+  local replica = state.replica
+  local anchor = replica and replica.editable.native and replica.editable.native.anchor.review_summary
+  if anchor then
+    return table.concat(vim.api.nvim_buf_get_text(replica.buffer, anchor.start.row, anchor.start.column,
+      anchor.finish.row, anchor.finish.column, {}), "\n")
   end
-  request(state, "github.review.document.batch.submit", { document = state.document, verdict = pending.verdict,
-    capture = pending.capture, draft_comment = pending.draft_comment }, function(delivery, failure)
-    if delivery then editable.saved_capture(state.replica.editable, pending.capture) end
-    state.submission_running = false
-    if failure or type(delivery) ~= "table" then
-      failed(state, failure or "Missing native review submission delivery")
-    elseif delivery.outcome ~= "confirmed" then
-      state.submission_recovery = delivery.operation_id
-      failed(state, delivery.outcome == "outcome_unknown" and "Review outcome is unknown and requires recovery" or "Review submission was rejected")
+  return state.parked_review_summary and table.concat(state.parked_review_summary.text, "\n") or nil
+end
+
+--- Send one local draft operation with the last observed draft revision and adopt the committed result.
+--- Draft operations run one at a time and never wait for a GitHub write. A conflict adopts the stored
+--- draft and reports failure so the composer or summary keeps its text. A frozen draft reports the retained submission.
+---@param state table
+---@param operation table `summary`, `upsert`, or `delete` operation.
+---@param callback? fun(delivery: table?, failure: string?)
+---@return boolean started
+function M.apply_draft(state, operation, callback)
+  if not state.active or not state.document or not state.draft or state.draft_running then return false end
+  state.draft_running = true
+  local params = { document = state.document, revision = state.draft.revision, draft = operation }
+  request(state, "github.review.document.batch.draft.apply", params, function(delivery, failure)
+    state.draft_running = false
+    if failure or type(delivery) ~= "table" or type(delivery.draft) ~= "table" then
+      failure = failure or "Missing native draft delivery"
+      failed(state, failure)
+      notify_operation(state, callback, nil, failure)
+      settled(state)
+      return
     end
-    M.refresh(state)
-    notify_operation(state, pending.callback, delivery, failure)
+    adopt_draft(state, delivery.draft)
+    local message
+    if delivery.outcome == "conflict" then
+      message = "The draft changed elsewhere. The stored draft is shown and your text is kept."
+    elseif delivery.outcome == "frozen" then
+      message = "The draft is frozen while its review submission is unresolved."
+    end
+    if message then failed(state, message) end
+    notify_operation(state, callback, delivery, message)
     settled(state)
   end)
   return true
 end
 
-function M.submit_batched(state, callback)
-  if not state.active or not state.document or not state.replica then return false end
-  local selected = {}
-  for region in pairs(state.replica.editable.region) do
-    if region ~= "title" and region ~= "body" and region ~= "reviewers" then selected[region] = true end
+--- Save the review summary to the local draft. Typing never sends a request; this runs on `<C-s>` and `:w`.
+---@param state table
+---@param callback? fun(delivery: table?, failure: string?)
+---@return boolean started
+function M.save_summary(state, callback)
+  local text = summary_text(state)
+  if not text then return false end
+  return M.apply_draft(state, { operation = "summary", text = text }, callback)
+end
+
+--- Remove the draft card under the cursor from the local draft.
+---@param state table
+---@param callback? fun(delivery: table?, failure: string?)
+---@return boolean started
+function M.delete_draft(state, callback)
+  local draft = require("forge.review_comments").selected_draft(state)
+  if not draft then return false end
+  return M.apply_draft(state, { operation = "delete", comment = draft.comment }, callback)
+end
+
+--- Composer save callback that upserts one draft and finishes the composer only after the write commits.
+--- A failed or conflicting write leaves the composer open with its text.
+---@param state table
+---@return fun(definition: table, text: string, done: fun(failure: string?))
+save_draft_from_composer = function(state)
+  return function(definition, text, done)
+    local operation = { operation = "upsert", text = text }
+    if definition.comment then operation.comment = definition.comment end
+    if definition.anchor then operation.anchor = definition.anchor end
+    if definition.reply_to then operation.reply_to = definition.reply_to end
+    if not M.apply_draft(state, operation, function(_, failure) done(failure) end) then
+      done("The review draft is busy. Try saving again.")
+    end
   end
-  local capture = editable.capture_draft(state.replica.editable, selected)
-  local pending = { kind = "submission", callback = callback, capture = capture,
-    draft_comment = captured_comment_definition(state, capture) }
-  state.submission_selection = pending
-  pick_verdict(state, function(verdict)
-    if state.submission_selection ~= pending then return end
-    state.submission_selection = nil
-    if not verdict then return end
-    pending.verdict = verdict
-    queue_operation(state, pending)
+end
+
+--- Apply a submission delivery: adopt its committed draft, then report the outcome.
+--- A confirmed outcome clears the submitted cards. A rejected outcome keeps the intact draft. An unknown or
+--- failed-settlement outcome keeps the draft frozen with `gB` available.
+---@param state table
+---@param pending table
+---@return fun(delivery: table?, failure: string?)
+local function finish_submission(state, pending)
+  return function(delivery, failure)
+    state.submission_running = false
+    if type(delivery) == "table" and type(delivery.draft) == "table" then adopt_draft(state, delivery.draft) end
+    if failure or type(delivery) ~= "table" then
+      failed(state, failure or "Missing native review submission delivery")
+    elseif delivery.outcome == "outcome_unknown" then
+      state.submission_recovery = delivery.operation_id
+      failed(state, "Review outcome is unknown and requires recovery")
+    elseif delivery.outcome == "rejected" then
+      failed(state, "Review submission was rejected" .. (delivery.message and (": " .. delivery.message) or ""))
+    elseif delivery.outcome == "settlement_failed" then
+      state.submission_recovery = delivery.operation_id
+      failed(state, "Review was submitted, but its local draft could not be cleared. Recover it with gB.")
+    elseif delivery.outcome == "conflict" then
+      failed(state, "The draft changed before submission. Review it and submit again.")
+    elseif delivery.outcome == "blocked" then
+      local block = delivery.block or {}
+      if block.reason == "stale_anchor" then
+        failed(state, "Some draft comments name an older commit. Refresh them before submitting.")
+      elseif block.reason == "fresh_observation_required" then
+        failed(state, "Review outcome was closed as unknown. Refresh before submitting again.")
+      else
+        failed(state, "Save at least one inline comment or reply before submitting.")
+      end
+    end
+    M.refresh(state)
+    notify_operation(state, pending.callback, delivery, failure)
+    settled(state)
+  end
+end
+
+--- Send the chosen verdict with the summary and the observed draft revision. The host captures the saved
+--- draft comments itself, so Lua sends no comment capture.
+dispatch_submission = function(state)
+  local pending = state.pending_submission
+  if not pending or not state.active or not state.draft or state.submission_running or state.draft_running
+    or state.rebinding or state.host_lost then return false end
+  state.pending_submission, state.submission_running = nil, true
+  local params = { document = state.document, verdict = pending.verdict, revision = state.draft.revision, summary = pending.summary }
+  request(state, "github.review.document.batch.submit", params, finish_submission(state, pending))
+  return true
+end
+
+--- Return the callback that starts a verdict's submission once the picker has chosen it.
+---@param state table
+---@param callback? fun(delivery: table?, failure: string?)
+local function submit_with_verdict(state, callback)
+  return function(verdict)
+    if not verdict or not state.active or not state.draft then return end
+    -- The summary is read after the verdict is chosen, so text typed while the picker is open is included.
+    state.pending_submission = { verdict = verdict, summary = summary_text(state) or "", callback = callback }
     dispatch_submission(state)
-  end)
+  end
+end
+
+--- Choose a verdict and submit. The summary is captured after the verdict is chosen, so text typed
+--- while the picker is open is included.
+function M.submit_batched(state, callback)
+  if not state.active or not state.document or not state.draft or state.draft.submission then return false end
+  pick_verdict(state, submit_with_verdict(state, callback))
   return true
 end
 
 function M.recover_batched_submission(state, resolution, callback)
   local operation_id = state.submission_recovery
-  if not state.active or state.rebinding or state.host_lost or state.save_recovering or state.saving or state.comment_running
-    or state.lifecycle_running or state.submission_running or type(operation_id) ~= "string" or type(resolution) ~= "table" then return false end
+  if not state.active or state.rebinding or state.host_lost or state.draft_running or state.submission_running
+    or type(operation_id) ~= "string" or type(resolution) ~= "table" then return false end
   state.submission_running = true
   request(state, "github.review.document.batch.recover", {
     document = state.document, operation_id = operation_id, resolution = vim.deepcopy(resolution),
@@ -1091,6 +1239,7 @@ function M.recover_batched_submission(state, resolution, callback)
       failed(state, failure)
     else
       state.submission_recovery = nil
+      adopt_draft(state, delivery.submission.draft)
       if delivery.fresh_required then failed(state, "Review outcome was closed as unknown. Refresh before submitting again.") end
       M.refresh(state)
     end
@@ -1172,80 +1321,53 @@ function M.sync_comment_focus(state)
   state.comment_focus = nil
 end
 
+--- Save or delete the focused published comment from Overview. Review shows published comments read-only.
 function M.save_comment(state, action, callback)
   local comment = state.comment_focus
-  if not state.active or not comment or (type(comment.comment) ~= "number" and not comment.local_draft) then return false end
+  if not state.active or not comment or type(comment.comment) ~= "number" or state.mode == "batched" then return false end
   if comment.viewer_did_author == false then return false end
   if action ~= "save" and action ~= "delete" then return false end
-  if action == "delete" and comment.local_draft and not comment.comment then
-    if state.save_recovering or state.comment_running or state.saving or state.submission_running or state.lifecycle_running then return false end
-    local deleted = require("forge.review_comments").delete(state)
-    if deleted and callback then callback({ local_draft = true }) end
-    return deleted
-  end
-  local command = comment.local_draft
-    and { operation = "save_draft", region = comment.region, action = action }
-    or { operation = "save", comment = comment.comment, action = action }
+  local command = { operation = "save", comment = comment.comment, action = action }
   return M.comment(state, command, function(delivery, failure)
     if not failure and delivery and delivery.snapshot and delivery.snapshot ~= vim.NIL then
       if action == "delete" then
         state.comment_by_region[comment.region] = nil
         if state.comment_focus and state.comment_focus.region == comment.region then state.comment_focus = nil end
-        if comment.local_draft then require("forge.draft_comments").remove(state.replica.buffer, comment.region) end
       else M.focus_comment(state, delivery.snapshot) end
     end
     if callback then callback(delivery, failure) end
   end)
 end
 
+--- Reply to the focused published thread. Overview switches to Review and opens the shared composer
+--- at that thread; Review opens the composer directly.
 function M.reply_comment(state, callback)
   local comment = state.comment_focus
-  if not state.active or not state.local_comment_view or not comment
-    or type(comment.comment) ~= "number" or state.mode == "batched" then return false end
-  local created = require("forge.review_comments").add(state, comment)
-  if created and callback then callback({ local_draft = true }) end
-  return created
-end
-
-function M.add_comment(state, callback)
-  if not state.active or not state.replica or not state.view then return false end
-  local comments = require("forge.review_comments")
+  if not state.active or type(comment) ~= "table" or type(comment.comment) ~= "number"
+    or not comment.anchor or comment.anchor == vim.NIL then return false end
   if state.mode == "batched" then
-    local adopted_revision
-    return comments.compose(state, function(definition, text, finish)
-      local existing = state.comment_by_region[definition.region]
-      local capture = editable.capture_text(state.replica.editable, definition.region,
-        adopted_revision or existing and existing.revision or 0, text)
-      local command = { operation = "save_draft", region = definition.region, action = "save" }
-      local function saved(delivery, failure)
-        if delivery and delivery.snapshot and type(delivery.snapshot.revision) == "number" then
-          adopted_revision = delivery.snapshot.revision
-        end
-        finish(delivery, failure)
-      end
-      if not M.comment(state, command, saved, { capture = { capture }, draft_comment = { definition } }) then
-        finish(nil, "The review is no longer available")
-      end
-    end)
+    return require("forge.review_comments").compose_reply(state, comment, save_draft_from_composer(state))
   end
-  if comments.add(state) then
-    if callback then callback({ local_draft = true }) end
-    return true
-  end
-  return false
+  state.pending_reply = comment
+  local started = M.begin_batched(state, callback)
+  if not started then state.pending_reply = nil end
+  return started
 end
 
-function M.comment(state, command, callback, composer)
+--- Open the shared composer on the diff selection, or on the saved draft card under the cursor.
+--- Saving the composer upserts the draft locally; nothing reaches GitHub until submission.
+function M.add_comment(state, callback)
+  if not state.active or not state.replica or state.mode ~= "batched" then return false end
+  return require("forge.review_comments").compose(state, save_draft_from_composer(state))
+end
+
+function M.comment(state, command, callback)
   if not state.active or not state.document or not state.replica then return false end
   local recovering = command and command.operation == "recover"
   local pending
   if recovering then
     if publication_unavailable(state, true) then return false end
-    pending = { kind = "comment", command = vim.deepcopy(command), callback = callback,
-      capture = {}, draft_comment = {} }
-  elseif composer then
-    queue_operation(state, { kind = "comment", command = command, callback = callback,
-      capture = composer.capture, draft_comment = composer.draft_comment, composer = true })
+    pending = { kind = "comment", command = vim.deepcopy(command), callback = callback, capture = {} }
   elseif command then
     local selected = {}
     for region, comment in pairs(state.comment_by_region or {}) do
@@ -1253,10 +1375,9 @@ function M.comment(state, command, callback, composer)
         selected[region] = true
       end
     end
-    local saving = command.operation == "save" or command.operation == "save_draft"
+    local saving = command.operation == "save"
     local capture = saving and editable.capture_draft(state.replica.editable, selected) or {}
-    queue_operation(state, { kind = "comment", command = vim.deepcopy(command), callback = callback,
-      capture = capture, draft_comment = captured_comment_definition(state, capture) })
+    queue_operation(state, { kind = "comment", command = vim.deepcopy(command), callback = callback, capture = capture })
   end
   pending = pending or state.pending_operation
   if not pending or pending.kind ~= "comment" then return command ~= nil end
@@ -1266,14 +1387,13 @@ function M.comment(state, command, callback, composer)
   local capture = pending.capture
   for _, field in ipairs(capture) do
     local entry = state.replica.editable.region[field.region]
-    if entry and not pending.composer then field.base = entry.revision end
+    if entry then field.base = entry.revision end
   end
-  request(state, "github.review.document.comment", { document = state.document, command = pending.command, capture = capture,
-    draft_comment = pending.draft_comment }, function(delivery, failure)
+  request(state, "github.review.document.comment", { document = state.document, command = pending.command, capture = capture },
+    function(delivery, failure)
     if delivery then editable.saved_capture(state.replica.editable, capture) end
     state.comment_running = false
     if not failure and type(delivery) ~= "table" then failure = "Missing native comment delivery" end
-    if not failure and type(delivery.draft_write_failure) == "string" then failure = delivery.draft_write_failure end
     if not failure and recovering and (type(delivery.snapshot) ~= "table"
       or type(delivery.snapshot.region) ~= "string") then failure = "Missing native comment recovery snapshot" end
     if not failure and delivery.patch and delivery.patch ~= vim.NIL then
@@ -1281,15 +1401,11 @@ function M.comment(state, command, callback, composer)
       if applied.kind == "Deferred" then state.refresh_pending = true
       elseif applied.kind ~= "Applied" then failure = applied.reason or applied.kind end
     end
-    if failure and not pending.composer then failed(state, failure) end
+    if failure then failed(state, failure) end
     if not failure and delivery.snapshot and delivery.snapshot ~= vim.NIL
       and type(delivery.snapshot.region) == "string" then
       state.comment_by_region = state.comment_by_region or {}
       state.comment_by_region[delivery.snapshot.region] = vim.deepcopy(delivery.snapshot)
-      if pending.command.operation == "draft_conversation" or pending.command.operation == "draft_inline"
-        or pending.command.operation == "draft_reply" then
-        M.focus_comment(state, delivery.snapshot, true)
-      end
     end
     notify_operation(state, pending.callback, delivery, failure)
     M.sync_editing(state)
@@ -1407,9 +1523,7 @@ function M.rebind(state, callback)
           local previous_field, next_field, source_identity = {}, {}, {}
           for _, field in ipairs(state.fields or {}) do previous_field[field.region] = field end
           for _, field in ipairs(delivery.field or opened.field or {}) do next_field[field.region] = field end
-          for region, comment in pairs(state.comment_by_region or {}) do
-            if not comment.local_draft then previous_field[region] = comment end
-          end
+          for region, comment in pairs(state.comment_by_region or {}) do previous_field[region] = comment end
           for _, comment in ipairs(delivery.comment or {}) do next_field[comment.region] = comment end
           for _, block in ipairs(delivery.snapshot.block) do
             for index in ipairs(block.text) do source_identity[block.id .. ":" .. index] = true end
@@ -1426,26 +1540,20 @@ function M.rebind(state, callback)
             end
           end
           for _, captured in ipairs(required) do
-            local comment = state.comment_by_region and state.comment_by_region[captured.region]
-            if not (comment and comment.local_draft) then
-              local previous, replacement = previous_field[captured.region], next_field[captured.region]
-              local submitted = state.saving and state.saving.text[captured.region]
-              local baseline_matches = previous and replacement and type(previous.baseline) == "string"
-                and type(replacement.baseline) == "string" and (previous.baseline == replacement.baseline
-                or submitted ~= nil and submitted == replacement.baseline)
-              if not baseline_matches or replacement.conflict then
-                reject("Review field changed during recovery: " .. captured.region) return
-              end
+            local previous, replacement = previous_field[captured.region], next_field[captured.region]
+            local submitted = state.saving and state.saving.text[captured.region]
+            local baseline_matches = previous and replacement and type(previous.baseline) == "string"
+              and type(replacement.baseline) == "string" and (previous.baseline == replacement.baseline
+              or submitted ~= nil and submitted == replacement.baseline)
+            if not baseline_matches or replacement.conflict then
+              reject("Review field changed during recovery: " .. captured.region) return
             end
           end
           local staged = buffer.open(candidate.document, { editable = {} })
           local applied = buffer.apply_snapshot(staged, delivery.snapshot)
           local valid = applied.kind == "Applied"
           for _, captured in ipairs(required) do
-            local comment = state.comment_by_region and state.comment_by_region[captured.region]
-            if not (comment and comment.local_draft) then
-              valid = valid and staged.editable.native.anchor[captured.region] ~= nil
-            end
+            valid = valid and staged.editable.native.anchor[captured.region] ~= nil
           end
           local staged_state = { replica = staged, window = -1 }
           if valid and recovery then
@@ -1508,6 +1616,8 @@ function M.rebind(state, callback)
           M.resize(state)
           M.sync_editing(state)
           M.sync_dirty(state)
+          -- Draft cards are not editable regions, so Review reloads its committed draft after the replacement renders.
+          if state.mode == "batched" then M.begin_batched(state) end
           if callback then callback(state) end
         end)
         end
@@ -1756,15 +1866,13 @@ function M.open(options)
         review = function() M.begin_batched(state) end,
         ask = function(visual) require("forge.review_comments").ask(state, visual) end,
         reply = function() if not M.reply_comment(state) then M.refresh(state) end end,
-        comment = function()
-          M.add_comment(state, function(delivery, failure)
-            if not failure and delivery and delivery.snapshot and delivery.snapshot ~= vim.NIL then M.focus_comment(state, delivery.snapshot) end
-          end)
-        end,
+        comment = function() M.add_comment(state) end,
         sync = function()
           if not M.save_comment(state, "save") then M.save(state) end
         end,
-        delete = function() M.save_comment(state, "delete") end,
+        delete = function()
+          if state.mode == "batched" then M.delete_draft(state) else M.save_comment(state, "delete") end
+        end,
         viewed = function(visual) M.set_viewed_active(state, true, visual) end,
         unviewed = function(visual) M.set_viewed_active(state, false, visual) end,
         submit = function() M.submit_batched(state) end,

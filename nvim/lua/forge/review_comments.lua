@@ -30,7 +30,6 @@ end
 ---@field text? string
 ---@field viewer_did_author boolean
 ---@field deleted? boolean
----@field local_draft? boolean
 
 ---@class ForgeReviewCommentOwner
 ---@field replica table
@@ -52,6 +51,45 @@ end
 ---@field comment ForgeReviewLocalComment[]
 ---@field inline_anchor table<string, ForgeReviewCommentAnchor>
 ---@field comparison? {base_commit: string, head_commit: string}
+
+local function draft_card_id(card)
+  return "draft-card/" .. tostring(card.comment)
+end
+
+local function same_anchor(left, right)
+  return type(left) == "table" and type(right) == "table" and left.revision == right.revision
+    and left.path == right.path and left.side == right.side and left.last_line == right.last_line
+end
+
+--- Source row that shows a draft's anchor, or nil while that row is not displayed.
+local function source_row_for_anchor(rows, inline_anchor, anchor)
+  if type(anchor) ~= "table" then return nil end
+  for _, row in ipairs(rows) do
+    if row.target and same_anchor(inline_anchor[row.target], anchor) then return row end
+  end
+  return nil
+end
+
+local function draft_card(card, row)
+  return { id = draft_card_id(card), draft = card, source_line = row.source_line, end_source_line = row.source_line,
+    body = card.text, readonly = true, heading = card.reply_to and "GitHub reply" or "GitHub comment" }
+end
+
+---@return ForgeReviewDraftComment?
+local function draft_by_card(state, card_id)
+  for _, card in ipairs(state.draft and state.draft.comment or {}) do
+    if draft_card_id(card) == card_id then return card end
+  end
+  return nil
+end
+
+---@return ForgeReviewDraftComment?
+local function reply_draft_for(state, parent_comment)
+  for _, card in ipairs(state.draft and state.draft.comment or {}) do
+    if card.reply_to == parent_comment then return card end
+  end
+  return nil
+end
 
 local function discussion_scope(state)
   local comparison, repository = state.comparison, state.repository
@@ -75,7 +113,7 @@ function M.capture(state)
   for _, captured in ipairs(comments.capture(state.replica.buffer)) do
     local comment = state.comment_by_region[captured.id]
     local field = state.replica.editable.region[captured.id]
-    if comment.local_draft or field and field.pending then
+    if comment and field and field.pending then
       local identity
       for _, row in ipairs(source) do
         if row.source_line == captured.source.start_line then identity = row.id break end
@@ -117,6 +155,7 @@ function M.attach(state, delivery, recovery)
   end
   state.comment_by_region = snapshot_by_region
   state.inline_anchor = delivery.inline_anchor or {}
+  state.draft = delivery.draft
   local function source_rows(fragment, excluded, anchors)
     local rows = {}
     for index = 0, fragment.sequence:count() - 1 do
@@ -186,10 +225,14 @@ function M.attach(state, delivery, recovery)
         and anchor.side == comment.anchor.side and anchor.last_line == comment.anchor.last_line then
         annotation[#annotation + 1] = { id = region, source_line = row.source_line,
           end_source_line = row.source_line, body = comment.text,
-          readonly = not comment.viewer_did_author or state.mode == "batched" and comment.local_draft }
+          readonly = not comment.viewer_did_author }
         break
       end
     end
+  end
+  for _, card in ipairs(delivery.draft and delivery.draft.comment or {}) do
+    local row = source_row_for_anchor(source, state.inline_anchor, card.anchor)
+    if row then annotation[#annotation + 1] = draft_card(card, row) end
   end
   table.sort(annotation, function(left, right) return left.id < right.id end)
   local baseline
@@ -225,14 +268,13 @@ function M.attach(state, delivery, recovery)
     vim.api.nvim_buf_clear_namespace(replica.buffer, namespace, 0, -1)
     field_mark = {}
     for region, bounds in pairs(replica.editable.native.anchor) do
-      local comment = state.comment_by_region[region]
       local managed = false
       if local_state then
         for _, annotation in ipairs(local_state.annotation_list) do
           if annotation.id == region then managed = true break end
         end
       else managed = inline_region[region] ~= nil end
-      if not managed and not (comment and comment.local_draft) then
+      if not managed then
         field_mark[region] = {
           vim.api.nvim_buf_set_extmark(replica.buffer, namespace, bounds.start.row, bounds.start.column, { right_gravity = false }),
           vim.api.nvim_buf_set_extmark(replica.buffer, namespace, bounds.finish.row, bounds.finish.column, { right_gravity = true }),
@@ -291,12 +333,6 @@ function M.attach(state, delivery, recovery)
     local anchor = {}
     local present = {}
     for _, annotation in ipairs(local_state and local_state.annotation_list or annotation) do present[annotation.id] = true end
-    for region, comment in pairs(state.comment_by_region) do
-      if comment.local_draft and not present[region] then
-        state.comment_by_region[region], replica.editable.region[region] = nil, nil
-        if state.comment_focus == comment then state.comment_focus = nil end
-      end
-    end
     for region, mark in pairs(field_mark) do
       local first = vim.api.nvim_buf_get_extmark_by_id(replica.buffer, namespace, mark[1], {})
       local last = vim.api.nvim_buf_get_extmark_by_id(replica.buffer, namespace, mark[2], {})
@@ -341,9 +377,6 @@ function M.attach(state, delivery, recovery)
         if not replica.editable.region[region] then
           local comment = state.comment_by_region[region]
           editable.register(replica.editable, region, comment and comment.revision or 0)
-          if comment and comment.local_draft then
-            editable.record(replica.editable, region, vim.split(range.annotation.body, "\n", { plain = true }))
-          end
         end
         local last = range.last_row - 1
         anchor[region] = { start = { row = range.first_row + 1, column = 0 },
@@ -369,7 +402,7 @@ function M.attach(state, delivery, recovery)
     source_label = function(annotation)
       if annotation.walkthrough_label then return annotation.walkthrough_label end
       local comment = state.comment_by_region[annotation.id]
-      local anchor = comment and comment.anchor
+      local anchor = comment and comment.anchor or annotation.draft and annotation.draft.anchor
       if not anchor or anchor == vim.NIL then return "Conversation" end
       return diff_selection.label(anchor.path, { anchor.first_line, anchor.last_line })
     end,
@@ -443,7 +476,7 @@ function M.attach(state, delivery, recovery)
           local item = local_state.annotation_list[index]
           local comment = state.comment_by_region[item.id]
           local field = replica.editable.region[item.id]
-          if comment and not comment.local_draft and not (field and field.pending) then
+          if comment and not (field and field.pending) then
             local updated = by_region[item.id]
             if updated and not updated.deleted and inline_region[item.id] then
               item.body = updated.text
@@ -470,7 +503,7 @@ function M.attach(state, delivery, recovery)
       end
       for _, item in ipairs(local_state.annotation_list) do
         local comment = state.comment_by_region[item.id]
-        local anchor = comment and comment.anchor
+        local anchor = comment and comment.anchor or item.draft and item.draft.anchor
         item.review_source_id = old_id[item.source_line] or item.review_source_id
         local line
         if anchor and anchor ~= vim.NIL then
@@ -625,18 +658,8 @@ function M.apply_snapshot(state, delivery)
   return buffer.fail_apply(replica, result)
 end
 
----@param state ForgeReviewCommentOwner
----@return boolean
-function M.delete(state)
-  local comment = state.comment_focus
-  if not state.local_comment_view or not comment or not comment.local_draft then return false end
-  comments.delete_at_cursor(state.replica.buffer)
-  return state.comment_by_region[comment.region] == nil
-end
-
----@param state ForgeReviewCommentOwner
----@return ForgeReviewLocalComment?
-function M.selected(state)
+---@return table? Annotation whose card contains the cursor.
+local function annotation_at_cursor(state)
   local local_state = state.local_comment_view
   if not local_state or not vim.api.nvim_win_is_valid(state.window) then return nil end
   local row = vim.api.nvim_win_get_cursor(state.window)[1] - 1
@@ -644,10 +667,46 @@ function M.selected(state)
     local first = vim.api.nvim_buf_get_extmark_by_id(state.replica.buffer, local_state.namespace, range.header_mark, {})
     local last = vim.api.nvim_buf_get_extmark_by_id(state.replica.buffer, local_state.namespace, range.footer_mark, {})
     if #first > 0 and #last > 0 and row >= first[1] and row <= last[1] then
-      return state.comment_by_region[range.annotation.id]
+      return range.annotation
     end
   end
   return nil
+end
+
+--- Saved draft whose card contains the cursor.
+---@param state ForgeReviewCommentOwner
+---@return ForgeReviewDraftComment?
+function M.selected_draft(state)
+  local item = annotation_at_cursor(state)
+  return item and item.draft or nil
+end
+
+--- Published comment whose card contains the cursor.
+---@param state ForgeReviewCommentOwner
+---@return ForgeReviewLocalComment?
+function M.selected(state)
+  local item = annotation_at_cursor(state)
+  return item and state.comment_by_region[item.id] or nil
+end
+
+--- Redraw the saved draft cards from a committed host draft without a full render. A card whose
+--- source rows are not displayed keeps its saved text in the draft and reappears when its rows load.
+---@param state ForgeReviewCommentOwner
+---@param draft ForgeReviewDraft?
+function M.project_drafts(state, draft)
+  state.draft = draft
+  local view = state.local_comment_view
+  if not view then return end
+  local list = view.annotation_list
+  for index = #list, 1, -1 do
+    if list[index].draft then table.remove(list, index) end
+  end
+  local rows = view.source_provider(vim.api.nvim_win_get_width(state.window))
+  for _, card in ipairs(draft and draft.comment or {}) do
+    local row = source_row_for_anchor(rows, state.inline_anchor, card.anchor)
+    if row then list[#list + 1] = draft_card(card, row) end
+  end
+  comments.redraw(view)
 end
 
 ---@param state ForgeReviewCommentOwner
@@ -744,10 +803,11 @@ function M.compose(state, save)
   local buf = state.replica.buffer
   local target = comments.input_target(buf, nil, true)
   if not target then return false end
-  local parent = target.parent and state.comment_by_region[target.parent.id]
-  local anchor = parent and parent.anchor
+  local card = target.parent and draft_by_card(state, target.parent.id)
+  local parent = not card and target.parent and state.comment_by_region[target.parent.id] or nil
+  local anchor = card and card.anchor or parent and parent.anchor
   local comparison = vim.deepcopy(state.comparison)
-  if not parent then
+  if not parent and not card then
     local first, last
     for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(target.window))) do
       local candidate = row.target and state.inline_anchor[row.target]
@@ -765,15 +825,10 @@ function M.compose(state, save)
     state.notice("Select commentable lines on one side of the PR diff")
     return false
   end
-  local existing = parent and parent.local_draft and parent or nil
-  if parent and not existing then
-    for _, draft in pairs(state.comment_by_region) do
-      if draft.local_draft and draft.reply_to == parent.comment then existing = draft break end
-    end
-  end
-  local region = existing and existing.region or ("draft-comment/%s/body"):format(require("forge.command").identity())
-  local reply_to = existing and existing.reply_to or parent and not parent.local_draft and parent.comment or nil
-  local definition = { region = region, anchor = vim.deepcopy(anchor), reply_to = reply_to }
+  local existing = card or parent and reply_draft_for(state, parent.comment) or nil
+  local reply_to = existing and existing.reply_to or parent and parent.comment or nil
+  local definition = { comment = existing and existing.comment or nil, anchor = vim.deepcopy(existing and existing.anchor or anchor),
+    reply_to = reply_to }
   local heading = reply_to and "GitHub reply" or "GitHub comment"
   require("forge.shared.comment_input").open(target, false, function() end, nil, {
     plain = true, filetype = "ForgeReviewCommentInput", heading = heading, source_caption = heading,
@@ -784,71 +839,22 @@ function M.compose(state, save)
         done("The PR comparison changed. Reopen the draft on the current diff.")
         return
       end
-      save(definition, draft.text, function(delivery, failure)
-        if failure or not delivery or type(delivery.snapshot) ~= "table" or type(delivery.snapshot.text) ~= "string" then
-          done(failure or "GitHub draft save did not return its saved text")
-          return
-        end
-        if state.local_comment_view == view and vim.deep_equal(comparison, state.comparison) then
-          local annotation = vim.iter(view.annotation_list):find(function(item) return item.id == region end)
-          if not annotation and vim.api.nvim_win_is_valid(target.window) then
-            local row = vim.iter(view.source_provider(vim.api.nvim_win_get_width(target.window))):find(function(item)
-              local current = item.target and state.inline_anchor[item.target]
-              return current and current.path == anchor.path and current.revision == anchor.revision
-                and current.side == anchor.side and current.last_line == anchor.last_line
-            end)
-            if row then
-              annotation = { id = region, source_line = row.source_line, end_source_line = row.source_line, readonly = true, heading = heading }
-              view.annotation_list[#view.annotation_list + 1] = annotation
-            end
-          end
-          if annotation then
-            annotation.body = delivery.snapshot.text
-            comments.redraw(view)
-          end
-        end
-        done()
-      end)
+      -- The save adopts the committed draft, which redraws the card; the composer closes after that.
+      save(definition, draft.text, done)
     end,
   })
   return true
 end
 
+--- Open the composer on a reply to a published thread, reusing that thread's saved reply draft when one exists.
 ---@param state ForgeReviewCommentOwner
----@param parent? ForgeReviewLocalComment
----@return boolean
-function M.add(state, parent)
-  if not state.local_comment_view then return false end
-  if parent and parent.local_draft then
-    state.comment_focus = parent
-    return comments.focus(state.replica.buffer, parent.region)
-  end
-  local cursor = vim.api.nvim_win_get_cursor(state.window)
-  local location = state.replica.locate(cursor[1] - 1, cursor[2])
-  local line = comments.source_line_at_cursor(state.replica.buffer)
-  local anchor = parent and parent.anchor or location and location.target and state.inline_anchor[location.target]
-  if parent and (not parent.comment or not anchor or anchor == vim.NIL) then return false end
-  if parent then
-    for region, draft in pairs(state.comment_by_region) do
-      if draft.local_draft and draft.reply_to == parent.comment then
-        state.comment_focus = draft
-        return comments.focus(state.replica.buffer, region)
-      end
-    end
-  end
-  state.local_comment_sequence = (state.local_comment_sequence or 0) + 1
-  local region = ("draft-comment/%s/%d/body"):format(tostring(vim.uv.hrtime()), state.local_comment_sequence)
-  if parent then
-    for _, annotation in ipairs(state.local_comment_view.annotation_list) do
-      if annotation.id == parent.region then line = annotation.end_source_line break end
-    end
-  end
-  if not line then return false end
-  local comment = { region = region, local_draft = true, anchor = anchor and vim.deepcopy(anchor) or nil,
-    reply_to = parent and parent.comment or nil, viewer_did_author = true }
-  state.comment_by_region[region], state.comment_focus = comment, comment
-  comments.add(state.replica.buffer, { id = region, source_line = line, end_source_line = line, body = "" }, true)
-  return true
+---@param parent ForgeReviewLocalComment
+---@param save fun(definition: table, text: string, done: fun(failure: string?))
+---@return boolean opened False when the thread is not displayed.
+function M.compose_reply(state, parent, save)
+  if not state.local_comment_view or type(parent) ~= "table" or not parent.region then return false end
+  if not comments.focus(state.replica.buffer, parent.region) then return false end
+  return M.compose(state, save)
 end
 
 return M

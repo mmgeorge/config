@@ -5,7 +5,7 @@ use forge_github::comment::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::ReviewDocument;
+use super::{OwnedDraftPatch, ReviewDocument};
 use crate::comments::{
     CommentAnchor, CommentId, CommentSaveAction, CommentSaveOutcome, RemoteComment,
     RemoteCommentIdentity,
@@ -19,13 +19,6 @@ pub enum ReviewCommentCommand {
         comment: CommentId,
         resolution: Option<forge_github::review_mutation::RecoveryResolution>,
     },
-    DraftConversation,
-    DraftInline {
-        anchor: CommentAnchor,
-    },
-    DraftReply {
-        parent: CommentId,
-    },
     LoadThreadComment {
         thread_node_id: String,
         comment_node_id: String,
@@ -36,10 +29,6 @@ pub enum ReviewCommentCommand {
     },
     Save {
         comment: CommentId,
-        action: CommentSaveAction,
-    },
-    SaveDraft {
-        region: RegionId,
         action: CommentSaveAction,
     },
     Reconcile {
@@ -69,8 +58,6 @@ pub struct ReviewCommentSnapshot {
     pub uncertain: bool,
     pub saving: bool,
     pub deleted: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_draft: bool,
     pub viewer_did_author: bool,
     pub anchor: Option<CommentAnchor>,
     pub reply_to: Option<CommentId>,
@@ -82,7 +69,6 @@ pub(crate) enum PreparedComment {
         resolution: Option<forge_github::review_mutation::RecoveryResolution>,
     },
     Snapshot(ReviewCommentSnapshot),
-    DeleteLocal(CommentId),
     Remote {
         request: CommentRequest,
         settlement: CommentSettlement,
@@ -94,20 +80,12 @@ pub(crate) enum CommentRequest {
         target: CommentTarget,
         operation: CommentOperation,
     },
-    Create {
-        mutation: forge_github::review_mutation::ReviewMutation,
-        receipt: String,
-        kind: CommentKind,
-    },
 }
 
 pub(crate) enum CommentSettlement {
     Load {
         target: Box<CommentTarget>,
         anchor: Option<CommentAnchor>,
-    },
-    Create {
-        comment: CommentId,
     },
     Save {
         comment: CommentId,
@@ -174,12 +152,31 @@ impl ReviewDocument {
         self.comment_snapshot(comment)
     }
 
+    /// Published comment fields after a settled mutation, as an owner patch that keeps authored drafts.
     pub(crate) fn comment_settlement_draft(
         &self,
         comment: CommentId,
         result: &CommentResult,
-    ) -> Result<serde_json::Value> {
-        let mut draft = self.draft_payload()?;
+    ) -> Result<OwnedDraftPatch> {
+        let mut patch = self.owned_patch(super::DraftOwner::Published)?;
+        let draft = patch.fields_mut();
+        let entries = draft
+            .get_mut("native_comments")
+            .and_then(serde_json::Value::as_array_mut)
+            .context("published comment entries are missing")?;
+        if !entries.iter().any(|entry| {
+            entry.get("identity").and_then(serde_json::Value::as_u64) == Some(comment.0)
+        }) {
+            // An unsettled creation from an earlier build is stored like a draft comment.
+            let created = self
+                .stored_comment_entries()?
+                .into_iter()
+                .find(|entry| {
+                    entry.get("identity").and_then(serde_json::Value::as_u64) == Some(comment.0)
+                })
+                .context("captured comment is absent from durable draft")?;
+            entries.push(created);
+        }
         let entry = draft
             .get_mut("native_comments")
             .and_then(serde_json::Value::as_array_mut)
@@ -227,7 +224,7 @@ impl ReviewDocument {
                 anyhow::bail!("unknown comment outcome cannot acknowledge a draft")
             }
         }
-        Ok(draft)
+        Ok(patch)
     }
 
     pub(crate) fn restore_comments(&mut self, draft: &serde_json::Value) -> Result<()> {
@@ -324,7 +321,6 @@ impl ReviewDocument {
                     .as_ref()
                     .is_some_and(|save| save.comment() == comment),
             deleted: record.deleted,
-            local_draft: record.remote.is_none(),
             viewer_did_author: record.viewer_did_author,
             anchor: record.anchor.clone(),
             reply_to: record.reply_to,
@@ -335,13 +331,6 @@ impl ReviewDocument {
         &mut self,
         command: ReviewCommentCommand,
     ) -> Result<PreparedComment> {
-        let command = match command {
-            ReviewCommentCommand::SaveDraft { region, action } => ReviewCommentCommand::Save {
-                comment: self.comments.identity_for_region(&region)?,
-                action,
-            },
-            command => command,
-        };
         if let ReviewCommentCommand::Snapshot { comment } = command {
             return Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?));
         }
@@ -364,20 +353,6 @@ impl ReviewDocument {
                     comment,
                     resolution,
                 })
-            }
-            ReviewCommentCommand::DraftConversation => {
-                let comment = self.comments.draft(&mut self.edits, None)?;
-                Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?))
-            }
-            ReviewCommentCommand::DraftInline { anchor } => {
-                anchor.validate()?;
-                u32::try_from(anchor.last_line).context("inline line exceeds GitHub limit")?;
-                let comment = self.comments.draft(&mut self.edits, Some(anchor))?;
-                Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?))
-            }
-            ReviewCommentCommand::DraftReply { parent } => {
-                let comment = self.comments.reply_draft(&mut self.edits, parent)?;
-                Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?))
             }
             ReviewCommentCommand::LoadThreadComment {
                 thread_node_id,
@@ -486,95 +461,30 @@ impl ReviewDocument {
                     "review outcome requires reconciliation"
                 );
                 let record = self.comments.record(comment)?;
-                if record.remote.is_none() && action == CommentSaveAction::Delete {
-                    return Ok(PreparedComment::DeleteLocal(comment));
-                }
-                if self.has_batched_draft() && record.remote.is_none() && record.anchor.is_some() {
-                    return Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?));
-                }
-                let target = self.comment_target.get(&comment).cloned();
-                let creation = if target.is_none() {
-                    ensure!(
-                        record.remote.is_none(),
-                        "remote comment has no native target"
-                    );
-                    let body = self.comments.body(&self.edits, comment)?.text.to_owned();
-                    use forge_github::review_mutation::{DiffSide, ReviewMutation};
-                    Some(if let Some(parent) = record.reply_to {
-                        let parent = self
-                            .comment_target
-                            .get(&parent)
-                            .context("reply parent has no native target")?;
-                        ensure!(
-                            parent.kind == CommentKind::PullRequestReviewComment,
-                            "reply parent is not an inline comment"
-                        );
-                        (
-                            ReviewMutation::ReplyCreate {
-                                body,
-                                parent_comment_id: parent.database_id,
-                            },
-                            CommentKind::PullRequestReviewComment,
-                        )
-                    } else if let Some(anchor) = &record.anchor {
-                        let side = match anchor.side {
-                            crate::comments::CommentSide::Left => DiffSide::Left,
-                            crate::comments::CommentSide::Right => DiffSide::Right,
-                        };
-                        let multiline = anchor.first_line != anchor.last_line;
-                        (
-                            ReviewMutation::InlineCreate {
-                                body,
-                                path: anchor.path.clone(),
-                                line: u32::try_from(anchor.last_line)
-                                    .context("inline line exceeds GitHub limit")?,
-                                side,
-                                start_line: multiline
-                                    .then(|| u32::try_from(anchor.first_line))
-                                    .transpose()?,
-                                start_side: multiline.then_some(side),
-                                commit_id: anchor.revision.clone(),
-                            },
-                            CommentKind::PullRequestReviewComment,
-                        )
-                    } else {
-                        (
-                            ReviewMutation::ConversationCreate { body },
-                            CommentKind::IssueComment,
-                        )
-                    })
-                } else {
-                    None
-                };
+                ensure!(
+                    record.remote.is_some(),
+                    "new comments and replies are saved as review drafts"
+                );
+                let target = self
+                    .comment_target
+                    .get(&comment)
+                    .cloned()
+                    .context("remote comment has no native target")?;
                 let Some(save) = self.comments.save(&mut self.edits, comment, action)? else {
                     return Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?));
                 };
                 let receipt = uuid::Uuid::new_v4().to_string();
-                let (request, settlement) = if let Some(target) = target {
-                    let operation = match action {
-                        CommentSaveAction::Save => CommentOperation::Edit {
-                            body: save.text().into(),
-                            receipt,
-                        },
-                        CommentSaveAction::Delete => CommentOperation::Delete { receipt },
-                    };
-                    (
-                        CommentRequest::Existing { target, operation },
-                        CommentSettlement::Save { comment },
-                    )
-                } else {
-                    (
-                        {
-                            let (mutation, kind) = creation.expect("validated native draft");
-                            CommentRequest::Create {
-                                mutation,
-                                receipt,
-                                kind,
-                            }
-                        },
-                        CommentSettlement::Create { comment },
-                    )
+                let operation = match action {
+                    CommentSaveAction::Save => CommentOperation::Edit {
+                        body: save.text().into(),
+                        receipt,
+                    },
+                    CommentSaveAction::Delete => CommentOperation::Delete { receipt },
                 };
+                let (request, settlement) = (
+                    CommentRequest::Existing { target, operation },
+                    CommentSettlement::Save { comment },
+                );
                 self.pending_comment = Some(save);
                 self.saving = true;
                 Ok(PreparedComment::Remote {
@@ -607,7 +517,7 @@ impl ReviewDocument {
                     },
                 })
             }
-            ReviewCommentCommand::Snapshot { .. } | ReviewCommentCommand::SaveDraft { .. } => {
+            ReviewCommentCommand::Snapshot { .. } => {
                 unreachable!()
             }
         }
@@ -628,26 +538,6 @@ impl ReviewDocument {
                     .comments
                     .merge(&mut self.edits, observed(state, anchor))?;
                 self.comment_target.insert(comment, *target);
-                self.comment_snapshot(comment)
-            }
-            CommentSettlement::Create { comment } => {
-                let target = if let Some(CommentResult::Confirmed { state: Some(state) }) = result {
-                    let target = CommentTarget {
-                        pull_request: self.target.clone(),
-                        kind: state.kind,
-                        node_id: state.id.clone(),
-                        database_id: state.database_id,
-                    };
-                    target.validate()?;
-                    state.validate(&target)?;
-                    Some(target)
-                } else {
-                    None
-                };
-                self.complete_comment_save(result)?;
-                if let Some(target) = target {
-                    self.comment_target.insert(comment, target);
-                }
                 self.comment_snapshot(comment)
             }
             CommentSettlement::Save { comment } => {

@@ -2,9 +2,19 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 mod comment;
+/// Host-owned local review drafts and their revision.
+mod draft;
 mod restore;
 mod reviewer;
 pub(crate) use comment::{CommentRequest, CommentSettlement, PreparedComment};
+pub(crate) use draft::{
+    DraftOwner, DraftWrite, OwnedDraftPatch, draft_revision,
+    stored_submission_operation,
+};
+pub use draft::{
+    ReviewDraftApplyDelivery, ReviewDraftApplyOutcome, ReviewDraftComment, ReviewDraftOperation,
+    ReviewDraftRevision, ReviewDraftState, ReviewSubmissionPhase, ReviewSubmissionState,
+};
 pub use comment::{ReviewCommentCommand, ReviewCommentSnapshot};
 use forge_buffer::editable::EditAcknowledgement;
 use forge_buffer::identity::{DocumentId, EditSequence, RegionId, RegionRevision};
@@ -17,7 +27,7 @@ use forge_github::review_mutation::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::comments::{CommentStore, DraftComment};
+use crate::comments::CommentStore;
 use crate::edit::{EditBudget, EditLimits, EditStore, RegionEdit, SaveOutcome, SaveSubmission};
 
 const REVIEW_PROGRESS_KEY: &str = "review_progress_v2";
@@ -106,30 +116,48 @@ pub struct ReviewDocument {
     comment_target: BTreeMap<crate::comments::CommentId, forge_github::comment::CommentTarget>,
     pub(crate) batched_operation: Option<String>,
     pub(crate) batched_capture: Option<ReviewMutation>,
+    /// This host is dispatching the retained submission. Separate from the PR field `saving` flag.
+    pub(crate) submission_running: bool,
+    /// A submission outcome was closed as unknown. The next submission waits for a fresh PR head read.
+    pub(crate) submission_fresh_required: bool,
+    /// Revision of the stored authored draft as of this host's last durable read or write of it.
+    pub(crate) authored_revision: Option<ReviewDraftRevision>,
     /// Authored review steps, stored beside the draft under their own key.
     pub(crate) walkthrough: Option<crate::service::walkthrough::ReviewWalkthrough>,
 }
 
-impl ReviewDocument {
-    pub(crate) fn draft_payload(&self) -> Result<serde_json::Value> {
-        self.draft_payload_after_deletion(None)
-    }
+/// Validated submission capture, not yet written or committed.
+pub(crate) struct PreparedSubmission {
+    /// Operation identity recorded with the capture.
+    pub(crate) operation_id: String,
+    /// Exact review mutation GitHub receives.
+    pub(crate) mutation: ReviewMutation,
+    /// Highest edit sequence among captured bodies.
+    pub(crate) sequence: u64,
+    /// Summary text captured with the verdict.
+    pub(crate) summary: String,
+}
 
-    pub(crate) fn draft_payload_after_deletion(
-        &self,
-        deleted: Option<crate::comments::CommentId>,
-    ) -> Result<serde_json::Value> {
-        let comments: Vec<_> = self.comments.records().map(|(identity, record)| {
-            let mut field = self.comment_snapshot(identity)?;
-            let mut encoded = serde_json::to_value(record)?;
-            if deleted == Some(identity) {
-                encoded["deleted"] = serde_json::json!(true);
-                encoded["reply_to"] = serde_json::Value::Null;
-                field.deleted = true;
-                field.reply_to = None;
-            }
-            Ok(serde_json::json!({"identity":identity, "record":encoded, "field":field, "target":self.comment_target.get(&identity)}))
-        }).collect::<Result<_>>()?;
+/// Reason a submission cannot be captured, reported before any write.
+#[derive(Debug, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ReviewSubmissionBlock {
+    /// Draft inline comments target a commit other than the retained PR head.
+    StaleAnchor {
+        /// Drafts whose anchors are stale.
+        comment: Vec<crate::comments::CommentId>,
+    },
+    /// The PR head must be read again after an outcome was closed as unknown.
+    FreshObservationRequired,
+    /// No draft inline comment or reply is saved.
+    NoInlineDraft,
+}
+
+impl ReviewDocument {
+    /// Complete stored draft for presentation consistency checks.
+    /// Writers use `owned_patch` so each owner preserves the others' fields.
+    pub(crate) fn draft_payload(&self) -> Result<serde_json::Value> {
+        let comments = self.stored_comment_entries()?;
         Ok(
             serde_json::json!({"repo":self.target.repository.repository_name(), "number":self.target.number,
                 "pr_fields":self.snapshot()?, "pr_pending":self.pending_draft(), "pr_operation":self.pending_operation,
@@ -141,6 +169,23 @@ impl ReviewDocument {
                 "batched_operation": self.batched_operation,
                 "batched_capture": self.batched_capture}),
         )
+    }
+
+    /// Stored `native_comments` entries in the existing `{identity, record, field, target}` layout.
+    /// Draft comments are stored with their saved text, so unsaved editor text never reaches disk.
+    pub(crate) fn stored_comment_entries(&self) -> Result<Vec<serde_json::Value>> {
+        self.comments
+            .records()
+            .map(|(identity, record)| {
+                let mut field = self.comment_snapshot(identity)?;
+                if self.comments.is_local_draft(identity) {
+                    field.text = field.baseline.clone();
+                    field.dirty = false;
+                }
+                Ok(serde_json::json!({"identity":identity, "record":record, "field":field,
+                    "target":self.comment_target.get(&identity)}))
+            })
+            .collect()
     }
 
     /// Adopts validated remote text as the initial baseline without accepting client-owned baselines.
@@ -192,6 +237,9 @@ impl ReviewDocument {
             comment_target: BTreeMap::new(),
             batched_operation: None,
             batched_capture: None,
+            submission_running: false,
+            submission_fresh_required: false,
+            authored_revision: None,
             walkthrough: None,
         })
     }
@@ -204,16 +252,17 @@ impl ReviewDocument {
         Ok(self.edits.accept(edit)?)
     }
 
-    /// Captures permitted fields without projecting typing-time document patches.
-    pub fn capture_draft(
-        &mut self,
-        capture: Vec<RegionEdit>,
-        draft: Vec<DraftComment>,
-    ) -> Result<()> {
+    /// Captures PR fields and published comment edits without projecting typing-time document
+    /// patches. Draft comments and the review summary are saved only through draft operations.
+    pub fn capture_draft(&mut self, capture: Vec<RegionEdit>) -> Result<()> {
         for edit in &capture {
             if self.comments.contains_region(&edit.region) {
                 self.comments.validate_capture(&self.edits, &edit.region)?;
             }
+            ensure!(
+                edit.region.0 != "review_summary",
+                "the review summary is saved through draft operations"
+            );
             if matches!(edit.region.0.as_str(), "title" | "reviewers") {
                 ensure!(
                     !edit.text.contains(['\n', '\r']),
@@ -221,8 +270,7 @@ impl ReviewDocument {
                 );
             }
         }
-        self.comments
-            .accept_capture(&mut self.edits, capture, draft)?;
+        self.comments.accept_capture(&mut self.edits, capture)?;
         Ok(())
     }
 
@@ -388,9 +436,12 @@ impl ReviewDocument {
         // The v106 summary reader requires an array here. Hunk progress belongs to its own key.
         self.has_batched_draft()
             .then(|| {
+                let mut summary = self.summary_field()?;
+                summary.text = summary.baseline.clone();
+                summary.dirty = false;
                 Ok(serde_json::json!({
                     "mode": ReviewMode::Batched,
-                    "summary": self.summary_field()?,
+                    "summary": summary,
                     "viewed_file": [],
                 }))
             })
@@ -445,58 +496,64 @@ impl ReviewDocument {
         Ok(true)
     }
 
-    pub(crate) fn begin_batched_submission(
-        &mut self,
+    /// Validate the saved draft with the latest summary and build one immutable submission
+    /// capture pinned to the retained PR head. It changes no state.
+    pub(crate) fn prepare_submission(
+        &self,
         operation_id: String,
+        summary: String,
         verdict: ReviewVerdict,
-    ) -> Result<(ReviewMutation, u64)> {
+    ) -> Result<std::result::Result<PreparedSubmission, ReviewSubmissionBlock>> {
         ensure!(
             self.mode == ReviewMode::Batched,
             "review submission requires batched mode"
         );
         ensure!(
-            !self.saving
-                && self.pending.is_empty()
-                && self.pending_comment.is_none()
-                && self.restored_uncertain_comment.is_empty()
-                && self.batched_operation.is_none(),
+            self.batched_operation.is_none() && !self.submission_running,
             "review outcome requires explicit recovery"
         );
-        let summary = self.summary_field()?;
+        ensure!(
+            self.pending_comment.is_none() && self.restored_uncertain_comment.is_empty(),
+            "a published comment outcome requires recovery"
+        );
+        if self.submission_fresh_required {
+            return Ok(Err(ReviewSubmissionBlock::FreshObservationRequired));
+        }
+        let head = self
+            .comparison()
+            .context("review submission has no retained PR head")?
+            .head_commit
+            .clone();
+        let stale = self.comments.local_drafts_not_at(&head);
+        if !stale.is_empty() {
+            return Ok(Err(ReviewSubmissionBlock::StaleAnchor { comment: stale }));
+        }
         let mut comment = Vec::new();
         let mut reply = Vec::new();
-        let mut commit_id = None;
-        let mut sequence = summary.sequence.0;
+        let mut sequence = self.summary_field()?.sequence.0;
         for (identity, record) in self.comments.records() {
-            if record.deleted || record.remote.is_some() {
+            if record.deleted || !self.comments.is_local_draft(identity) {
                 continue;
             }
-            let Some(anchor) = &record.anchor else {
-                continue;
-            };
+            let anchor = record.anchor.as_ref().expect("local drafts have anchors");
             let body = self.comments.body(&self.edits, identity)?;
             ensure!(
-                !body.text.trim().is_empty(),
+                !body.baseline.trim().is_empty(),
                 "review draft comment body is empty"
             );
             sequence = sequence.max(body.sequence.0);
             if let Some(parent) = record.reply_to {
                 let parent = self.comments.record(parent)?;
                 ensure!(!parent.deleted, "review reply parent is unavailable");
-                let remote = parent.remote.as_ref().context("review reply parent has no GitHub identity")?;
+                let remote = parent
+                    .remote
+                    .as_ref()
+                    .context("review reply parent has no GitHub identity")?;
                 reply.push(ReviewSubmissionReply {
                     parent_comment_id: remote.database_id,
-                    body: body.text.into(),
+                    body: body.baseline.into(),
                 });
                 continue;
-            }
-            if let Some(existing) = &commit_id {
-                ensure!(
-                    existing == &anchor.revision,
-                    "review drafts span different head revisions"
-                );
-            } else {
-                commit_id = Some(anchor.revision.clone());
             }
             let side = match anchor.side {
                 crate::comments::CommentSide::Left => DiffSide::Left,
@@ -506,7 +563,7 @@ impl ReviewDocument {
                 .then(|| u32::try_from(anchor.first_line))
                 .transpose()?;
             comment.push(ReviewSubmissionComment {
-                body: body.text.into(),
+                body: body.baseline.into(),
                 path: anchor.path.clone(),
                 line: u32::try_from(anchor.last_line)?,
                 side,
@@ -514,59 +571,62 @@ impl ReviewDocument {
                 start_side: start_line.map(|_| side),
             });
         }
-        if !reply.is_empty() {
-            let comparison = self.comparison().context("review reply has no retained PR head")?;
-            ensure!(
-                commit_id.as_ref().is_none_or(|head| head == &comparison.head_commit),
-                "review drafts differ from the retained PR head"
-            );
-            commit_id = Some(comparison.head_commit.clone());
+        if comment.is_empty() && reply.is_empty() {
+            return Ok(Err(ReviewSubmissionBlock::NoInlineDraft));
         }
-        ensure!(
-            commit_id.is_some(),
-            "review submission requires an inline draft at the retained PR head"
-        );
         let mutation = ReviewMutation::ReviewSubmit {
-            body: summary.text,
+            body: summary.clone(),
             event: verdict.event(),
             pending_review_id: None,
-            commit_id,
+            commit_id: Some(head),
             pending_comment: Some(Vec::new()),
             comment,
             reply,
         };
-        self.saving = true;
-        self.batched_operation = Some(operation_id);
-        self.batched_capture = Some(mutation.clone());
-        Ok((mutation, sequence))
+        Ok(Ok(PreparedSubmission {
+            operation_id,
+            mutation,
+            sequence,
+            summary,
+        }))
     }
 
+    /// Record a capture in memory after its write committed. The draft is frozen until settlement.
+    pub(crate) fn commit_submission(&mut self, prepared: &PreparedSubmission) -> Result<()> {
+        self.edits.restore_confirmed_baseline(
+            &RegionId("review_summary".into()),
+            prepared.summary.clone(),
+        )?;
+        self.batched_operation = Some(prepared.operation_id.clone());
+        self.batched_capture = Some(prepared.mutation.clone());
+        self.submission_running = true;
+        Ok(())
+    }
+
+    /// Apply a submission outcome in memory. A confirmed outcome clears the summary and every
+    /// draft comment, a proven rejection unlocks the intact draft, and an uncertain outcome keeps
+    /// the capture frozen.
     pub(crate) fn settle_batched_submission(
         &mut self,
         confirmed: bool,
         terminal: bool,
     ) -> Result<()> {
-        ensure!(
-            self.batched_operation.is_some(),
-            "review submission has no captured operation"
-        );
         if confirmed {
-            let summary = self
-                .edits
-                .snapshot(&RegionId("review_summary".into()))?
-                .text
-                .to_owned();
             self.edits
-                .restore_confirmed_baseline(&RegionId("review_summary".into()), summary)?;
+                .replace_saved_text(&RegionId("review_summary".into()), String::new())?;
             self.comments.mark_local_inline_deleted()?;
-            self.batched_operation = None;
-            self.batched_capture = None;
-        } else if terminal {
+        }
+        if terminal {
             self.batched_operation = None;
             self.batched_capture = None;
         }
-        self.saving = false;
+        self.submission_running = false;
         Ok(())
+    }
+
+    /// Clear the closed-unknown hold after the Overview section reads the PR head again.
+    pub(crate) fn observe_fresh_head(&mut self) {
+        self.submission_fresh_required = false;
     }
 
     pub(crate) fn set_viewed(

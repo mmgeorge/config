@@ -250,18 +250,9 @@ impl ReviewService {
                 }
             }
             ReviewTarget::InlineComment { anchor } => {
-                let drafted = self
-                    .comment(
-                        &input.document,
-                        vec![],
-                        vec![],
-                        crate::review::ReviewCommentCommand::DraftInline { anchor },
-                    )
-                    .await?;
-                if let Some(patch) = drafted.patch {
-                    delivery.patch.push(patch);
-                }
-                delivery.comment = Some(drafted.snapshot);
+                // New comments open the shared composer; nothing is drafted before the reviewer saves.
+                anchor.validate()?;
+                delivery.effect = Some(compose_effect(input, "compose_comment"));
             }
             ReviewTarget::Browser { url } => {
                 validate_browser_url(&url)?;
@@ -286,7 +277,6 @@ impl ReviewService {
                     .comment(
                         &input.document,
                         vec![],
-                        vec![],
                         crate::review::ReviewCommentCommand::LoadThreadComment {
                             thread_node_id: thread,
                             comment_node_id: comment,
@@ -296,32 +286,12 @@ impl ReviewService {
                 if let Some(patch) = imported.patch {
                     delivery.patch.push(patch);
                 }
-                let mut selected = imported.snapshot;
-                if reply {
-                    match self
-                        .comment(
-                            &input.document,
-                            vec![],
-                            vec![],
-                            crate::review::ReviewCommentCommand::DraftReply {
-                                parent: selected.comment,
-                            },
-                        )
-                        .await
-                    {
-                        Ok(result) => {
-                            if let Some(patch) = result.patch {
-                                delivery.patch.push(patch);
-                            }
-                            selected = result.snapshot;
-                        }
-                        Err(failure) => {
-                            delivery.diagnostic = Some(failure.to_string());
-                            return Ok(delivery);
-                        }
-                    }
-                }
+                let selected = imported.snapshot;
                 delivery.comment = Some(selected.clone());
+                if reply {
+                    delivery.effect = Some(compose_effect(input, "compose_reply"));
+                    return Ok(delivery);
+                }
                 let document = owner.document.lock().expect("review document poisoned");
                 if document.input.get(&input.view) == Some(&input.sequence) {
                     let projection = document
@@ -644,6 +614,21 @@ fn workspace_file_path(workspace: &std::path::Path, relative: &str) -> Result<St
         "review working-file path is invalid"
     );
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Effect that asks the editor to open the shared composer in Review.
+fn compose_effect(input: DocumentInput, kind: &'static str) -> ReviewActionEffect {
+    ReviewActionEffect {
+        id: format!("review-{kind}-{}", input.sequence.0),
+        input,
+        kind,
+        url: None,
+        path: None,
+        workspace: None,
+        oid: None,
+        message: None,
+        level: None,
+    }
 }
 
 fn validate_browser_url(url: &str) -> Result<()> {

@@ -32,8 +32,9 @@ impl ReviewDocument {
         &self,
         observed: &BTreeMap<String, String>,
         require_submission_match: bool,
-    ) -> Result<serde_json::Value> {
-        let mut draft = self.draft_payload()?;
+    ) -> Result<OwnedDraftPatch> {
+        let mut patch = self.owned_patch(DraftOwner::Published)?;
+        let mut draft = serde_json::Value::Object(std::mem::take(patch.fields_mut()));
         for submission in &self.pending {
             let text = observed
                 .get(&submission.region().0)
@@ -62,7 +63,11 @@ impl ReviewDocument {
         draft["pr_fields"]["uncertain"] = serde_json::json!(false);
         draft["pr_pending"] = serde_json::json!([]);
         draft["pr_operation"] = serde_json::Value::Null;
-        Ok(draft)
+        let serde_json::Value::Object(fields) = draft else {
+            unreachable!("reconciled draft stays an object")
+        };
+        *patch.fields_mut() = fields;
+        Ok(patch)
     }
 
     pub(crate) fn restore_pr_fields(&mut self, draft: &serde_json::Value) -> Result<()> {
@@ -229,7 +234,6 @@ impl ReviewDocument {
             );
             self.batched_operation = Some(operation.to_owned());
             self.batched_capture = Some(capture);
-            self.saving = true;
         }
         self.comments.set_mode(ReviewMode::Batched)?;
         self.mode = ReviewMode::Batched;

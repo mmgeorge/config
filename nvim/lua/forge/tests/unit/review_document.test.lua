@@ -7,205 +7,105 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
-T["review_capture"] = function()
+-- Draft cases use a mock host runner. Each case answers the requests it sends through `callback`.
+local function draft_harness()
   local review = require("forge.review_document")
-  local requests = {}
+  local requests, notices = {}, {}
   review._set_runner_for_test(function(method, params, callback)
     requests[#requests + 1] = { method = method, params = params, callback = callback }
   end)
   review.sync_editing = function() end
   review.sync_dirty = function() end
   review.refresh = function() end
-
-  local function field(text)
-    return { revision = 0, pending = { sequence = 1, text = { text } } }
-  end
   local state = {
     active = true,
     shown = true,
     explicit_repository = true,
-    document = "review-capture",
-    notice = function(message) error(message) end,
-    replica = {
-      editable = {
-        document = "review-capture",
-        suspended = true,
-        region = {
-          title = field("Unsaved title"),
-          body = field("Unsaved description"),
-          reviewers = field("Unsaved reviewers"),
-          summary = field("Review summary"),
-          ["comment-1/body"] = field("Selected comment\r\n\n"),
-          ["comment-2/body"] = field("Other comment"),
-        },
-      },
-    },
-    comment_by_region = {
-      ["comment-1/body"] = { comment = 1 },
-      ["comment-2/body"] = { comment = 2 },
-    },
+    document = "review-draft",
+    notice = function(message) notices[#notices + 1] = message end,
+    draft = { revision = "rev-1", summary = "", comment = {} },
   }
+  return review, state, requests, notices
+end
 
-  assert(review.comment(state, { operation = "save", comment = 1, action = "save" }))
-  local saved = requests[1]
-  eq(saved.method, "github.review.document.comment")
-  assert(#saved.params.capture == 1 and saved.params.capture[1].region == "comment-1/body",
-    "saving one comment must capture only that comment")
-  assert(saved.params.capture[1].text == "Selected comment\r\n\n",
-    "explicit comment saves must preserve raw body bytes")
-  saved.callback({})
-  wait_until(function() return not state.comment_running end, "comment save did not settle")
-  assert(state.replica.editable.region.title.pending, "comment save must retain unsaved PR fields")
-  assert(state.replica.editable.region["comment-2/body"].pending,
-    "comment save must retain other comment drafts")
+T["review_capture"] = function()
+  local comments = require("forge.review_comments")
+  -- Without a card view there is nothing to carry across a rebind; draft cards come back from the host.
+  eq(comments.capture({ comment_by_region = {}, replica = { editable = { region = {} } } }), nil)
+end
 
+T["draft_apply_adopts_the_committed_draft"] = function()
+  local review, state, requests = draft_harness()
+  assert(review.apply_draft(state, { operation = "summary", text = "Looks good" }))
+  eq(requests[1].method, "github.review.document.batch.draft.apply")
+  eq(requests[1].params.revision, "rev-1")
+  eq(requests[1].params.draft.operation, "summary")
+  local committed = { revision = "rev-2", summary = "Looks good", comment = {} }
+  requests[1].callback({ outcome = "saved", draft = committed })
+  wait_until(function() return not state.draft_running end, "draft write did not settle")
+  eq(state.draft.revision, "rev-2")
+  assert(review.apply_draft(state, { operation = "summary", text = "Again" }))
+  eq(requests[2].params.revision, "rev-2")
+end
+
+T["draft_apply_conflict_keeps_composer_text"] = function()
+  local review, state, requests, notices = draft_harness()
+  local stored = { revision = "rev-stored", summary = "Stored", comment = {} }
+  local reported
+  assert(review.apply_draft(state, { operation = "upsert", text = "Typed" }, function(_, failure)
+    reported = failure or "none"
+  end))
+  requests[1].callback({ outcome = "conflict", draft = stored })
+  wait_until(function() return reported ~= nil end, "conflict callback did not run")
+  assert(reported ~= "none", "a conflict must report failure so the composer keeps its text")
+  eq(state.draft.revision, "rev-stored")
+  assert(notices[#notices]:find("draft changed", 1, true), notices[#notices])
+end
+
+T["submit_sends_latest_summary_and_revision_only"] = function()
+  local review, state, requests = draft_harness()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "Latest summary" })
+  state.replica = { buffer = buf, editable = { native = { anchor = { review_summary = {
+    start = { row = 0, column = 0 }, finish = { row = 0, column = 14 } } } } } }
+  state.draft = { revision = "rev-7", summary = "", comment = { { comment = 1, anchor = {}, text = "Body" } } }
   state.verdict_provider = function(callback) callback("comment") end
   assert(review.submit_batched(state))
-  local submitted = requests[2]
+  local submitted = requests[1]
   eq(submitted.method, "github.review.document.batch.submit")
-  assert(#submitted.params.capture == 2, "review submission must capture the summary and remaining comment")
-  for _, captured in ipairs(submitted.params.capture) do
-    assert(captured.region ~= "title" and captured.region ~= "body" and captured.region ~= "reviewers",
-      "review submission must retain unrelated PR fields")
-  end
-  state.submission_running = false
-  state.replica.editable.region["draft-comment/client-1/body"] = field("Local body\r\n\n")
-  local anchor = { revision = string.rep("a", 40), path = "src/lib.rs", side = "right", first_line = 4, last_line = 4 }
-  state.comment_by_region["draft-comment/client-1/body"] = {
-    region = "draft-comment/client-1/body", local_draft = true, anchor = anchor,
-  }
-  assert(review.comment(state, { operation = "save_draft", region = "draft-comment/client-1/body", action = "save" }))
-  local created = requests[3]
-  assert(#created.params.capture == 1 and created.params.capture[1].text == "Local body\r\n\n")
-  eq(#created.params.draft_comment, 1)
-  eq(created.params.draft_comment[1].region, "draft-comment/client-1/body")
-  assert(vim.deep_equal(created.params.draft_comment[1].anchor, anchor))
-  anchor.last_line = 9
-  assert(created.params.draft_comment[1].anchor.last_line == 4,
-    "later metadata changes must not mutate a submitted comment definition")
-  local editable = require("forge.editable")
-  state.replica.editable.sequence = 10
-  local region = "draft-comment/client-1/body"
-  editable.record(state.replica.editable, region, { "queued explicit body" })
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  assert(#requests == 3, "queued comment save bypassed active operation")
-  editable.record(state.replica.editable, region, { "newer unsaved body" })
-  created.callback({})
-  wait_until(function() return #requests == 4 end, "completion stranded the queued explicit capture")
-  assert(requests[4].params.capture[1].text == "queued explicit body",
-    "queued comment save recaptured later unsaved typing")
-  eq(requests[4].params.capture[1].base, 1)
-  requests[4].callback({})
-  wait_until(function() return not state.comment_running end, "queued comment save did not settle")
-  eq(editable.capture_draft(state.replica.editable, { [region] = true })[1].text, "newer unsaved body")
-  assert(state.replica.editable.region.title.pending, "queued saves cleared unrelated fields")
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  eq(#requests, 5)
-  editable.record(state.replica.editable, "summary", { "queued summary" })
-  assert(review.submit_batched(state))
-  assert(#requests == 5, "submission overlapped the active comment save")
-  editable.record(state.replica.editable, "summary", { "newer unsaved summary" })
-  requests[5].callback({})
-  wait_until(function() return #requests == 6 end, "comment completion stranded submission")
-  eq(requests[6].method, "github.review.document.batch.submit")
-  local captured_summary
-  for _, capture in ipairs(requests[6].params.capture) do
-    if capture.region == "summary" then captured_summary = capture.text end
-  end
-  assert(captured_summary == "queued summary", "submission recaptured newer unsaved text")
-  requests[6].callback({ outcome = "confirmed" })
+  eq(submitted.params.revision, "rev-7")
+  eq(submitted.params.summary, "Latest summary")
+  eq(submitted.params.verdict, "comment")
+  eq(submitted.params.capture, nil)
+  eq(submitted.params.draft_comment, nil)
+  submitted.callback({ outcome = "confirmed", draft = { revision = "rev-8", summary = "", comment = {} } })
   wait_until(function() return not state.submission_running end, "review submission did not settle")
-  eq(editable.capture_draft(state.replica.editable, { summary = true })[1].text, "newer unsaved summary")
-  review.read_section = function() end
-  editable.record(state.replica.editable, region, { "lifecycle interleave body" })
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  eq(#requests, 7)
-  assert(review.transition(state, "draft"))
-  assert(#requests == 7, "lifecycle transition overlapped a comment save")
-  requests[7].callback({})
-  wait_until(function() return #requests == 8 end, "comment completion did not dispatch the queued lifecycle transition")
-  assert(requests[8].method == "github.review.document.transition" and requests[8].params.desired == "DRAFT")
-  editable.record(state.replica.editable, region, { "captured during lifecycle" })
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  assert(#requests == 8, "comment save overlapped a lifecycle transition")
-  editable.record(state.replica.editable, region, { "newer lifecycle typing" })
-  requests[8].callback({ state = "OPEN", is_draft = true })
-  wait_until(function() return #requests == 9 end, "lifecycle completion did not dispatch the queued comment save")
-  eq(requests[9].params.capture[1].text, "captured during lifecycle")
-  requests[9].callback({})
-  wait_until(function() return not state.comment_running end, "comment save after lifecycle did not settle")
-  eq(editable.capture_draft(state.replica.editable, { [region] = true })[1].text, "newer lifecycle typing")
-  local failure_notice
-  state.notice = function(message) failure_notice = message end
-  assert(review.transition(state, "open"))
-  eq(#requests, 10)
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  eq(#requests, 10)
-  requests[10].callback(nil, "lifecycle fixture failure")
-  wait_until(function() return #requests == 11 end, "lifecycle failure stranded queued capture")
-  eq(failure_notice, "lifecycle fixture failure")
-  requests[11].callback({})
-  wait_until(function() return not state.comment_running end, "comment save after lifecycle failure did not settle")
-  state.view = {}
-  state.comment_focus = { comment = 1 }
-  assert(not review.add_comment(state))
-  assert(not review.reply_comment(state))
-  assert(#requests == 11, "missing local presentation fell back to host draft creation")
-  local client = require("forge.client")
-  local original_generation = client.host_get_generation
-  local generation = original_generation()
-  client.host_get_generation = function() return generation end
-  editable.record(state.replica.editable, region, { "retained across restart" })
-  local accepted_revision = state.replica.editable.region[region].revision
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  eq(#requests, 12)
-  editable.record(state.replica.editable, region, { "queued before restart" })
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  editable.record(state.replica.editable, region, { "retained across restart" })
-  generation = generation + 1
-  requests[12].callback({})
-  wait_until(function() return not state.comment_running end, "obsolete host response did not settle the comment save")
-  assert(state.replica.editable.region[region].revision == accepted_revision,
-    "obsolete host response advanced the draft revision")
-  eq(editable.capture_draft(state.replica.editable, { [region] = true })[1].text, "retained across restart")
-  assert(failure_notice:find("host changed", 1, true))
-  assert(#requests == 12, "host loss dispatched a queued capture against the stale document")
-  eq(state.pending_operation.capture[1].text, "queued before restart")
-  state.host_lost, state.pending_operation = false, nil
-  state.generation = generation
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  eq(#requests, 13)
-  generation = generation + 1
-  state.generation = generation
-  state.comment_running = "replacement operation"
-  requests[13].callback({})
-  vim.wait(50, function() return false end, 5)
-  assert(not state.host_lost, "obsolete response invalidated the replacement host binding")
-  assert(state.comment_running == "replacement operation", "obsolete response settled a replacement operation")
-  eq(state.replica.editable.region[region].revision, accepted_revision)
-  state.host_lost, state.comment_running = false, true
-  state.submission_recovery = "recovery-operation"
-  local request_count = #requests
-  assert(review.reconcile_save(state) == false, "save recovery overlapped comment publication")
-  assert(not review.recover_batched_submission(state, { resolution = "not_dispatched" }),
-    "submission recovery overlapped comment publication")
-  eq(#requests, request_count)
-  state.comment_running, state.save_recovering = false, true
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  assert(#requests == request_count and state.pending_operation, "comment bypassed active save recovery")
-  assert(review.transition(state, "CLOSED"))
-  assert(#requests == request_count and state.pending_operation, "lifecycle bypassed active save recovery")
-  state.save_recovering, state.save_uncertain = false, true
-  assert(review.transition(state, "OPEN"))
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  assert(#requests == request_count, "unresolved save outcome dispatched a later mutation")
-  eq(state.pending_operation.kind, "comment")
-  eq(state.pending_operation.capture[1].text, "retained across restart")
-  state.save_uncertain, state.rebinding = false, true
-  assert(review.transition(state, "CLOSED"))
-  assert(review.comment(state, { operation = "save_draft", region = region, action = "save" }))
-  assert(#requests == request_count, "rebinding dispatched a mutation against the obsolete document")
-  eq(state.pending_operation.kind, "comment")
+  eq(state.draft.revision, "rev-8")
+  vim.api.nvim_buf_delete(buf, { force = true })
+end
+
+T["submission_does_not_share_the_pr_save_flag"] = function()
+  local review, state, requests = draft_harness()
+  state.saving = { kind = "save", text = {} }
+  state.verdict_provider = function(callback) callback("comment") end
+  assert(review.submit_batched(state))
+  eq(requests[1].method, "github.review.document.batch.submit")
+  requests[1].callback({ outcome = "confirmed", draft = { revision = "rev-2", summary = "", comment = {} } })
+  wait_until(function() return not state.submission_running end, "review submission did not settle")
+end
+
+T["frozen_draft_exposes_gb_recovery_on_open"] = function()
+  local review, state, requests = draft_harness()
+  state.mode = "overview"
+  assert(review.begin_batched(state))
+  eq(requests[1].method, "github.review.document.batch.begin")
+  requests[1].callback({ mode = "batched", viewed_file = {}, draft = {
+    revision = "rev-frozen", summary = "", comment = {},
+    submission = { operation_id = "op-1", phase = "outcome_unknown" },
+  } })
+  wait_until(function() return not state.batched_running end, "batch begin did not settle")
+  eq(state.submission_recovery, "op-1")
+  assert(not review.submit_batched(state), "a frozen draft must not offer a second submission")
 end
 
 T["review_operation_queue"] = function()
@@ -239,9 +139,9 @@ T["review_operation_queue"] = function()
   review.comment(state, { operation = "save", comment = 1, action = "save" }, function(result, failure)
     assert(not result) superseded_comment = failure
   end)
-  review.submit_batched(state, function(result, failure)
-    assert(not result) superseded_submission = failure
-  end)
+  -- Submission runs under its own state and never joins the PR publication queue.
+  assert(not review.submit_batched(state), "submission without a host draft must not start")
+  superseded_submission = true
   review.transition(state, "CLOSED", function(result, failure)
     assert(not result) superseded_lifecycle = failure
   end)
@@ -432,14 +332,18 @@ T["document"] = function()
       lifecycle_request[#lifecycle_request + 1] = "reconcile"
       callback({ lifecycle = { state = "OPEN", is_draft = false }, recovery = vim.NIL, fresh_required = false })
     elseif method == "github.review.document.batch.begin" then
-      callback({ mode = "batched", viewed_file = {}, snapshot = {} })
+      callback({ mode = "batched", viewed_file = {}, snapshot = {},
+        draft = { revision = "rev-1", summary = "", comment = {} } })
     elseif method == "github.review.document.file.viewed.set" then
       callback({ mode = "batched", viewed_file = params.viewed and { params.path } or {}, snapshot = {} })
     elseif method == "github.review.document.batch.submit" then
-      callback({ mode = "batched", viewed_file = {}, snapshot = {}, outcome = "outcome_unknown", operation_id = "submission-1" })
+      callback({ mode = "batched", viewed_file = {}, snapshot = {}, outcome = "outcome_unknown", operation_id = "submission-1",
+        draft = { revision = "rev-1", summary = "", comment = {},
+          submission = { operation_id = "submission-1", phase = "outcome_unknown" } } })
     elseif method == "github.review.document.batch.recover" then
       eq(params.operation_id, "submission-1")
-      callback({ submission = { mode = "batched", viewed_file = {}, snapshot = {}, outcome = "confirmed", operation_id = vim.NIL }, fresh_required = false })
+      callback({ submission = { mode = "batched", viewed_file = {}, snapshot = {}, outcome = "confirmed", operation_id = vim.NIL,
+        draft = { revision = "rev-2", summary = "", comment = {} } }, fresh_required = false })
     elseif method == "github.review.document.save" then
       save_count = save_count + 1
       pending[#pending + 1] = { capture = vim.deepcopy(params.capture), callback = callback }
@@ -616,6 +520,8 @@ T["document"] = function()
       { region = "body", baseline = current, text = current, revision = captured.base + 1 },
     } }, remote = { outcome = "confirmed" } })
   end
+  -- PR field saves belong to Overview; Review's save key saves the summary locally.
+  state.mode = "overview"
   state.fields = { { region = "body", baseline = current, text = current, revision = 0 } }
   type_text("first")
   assert(#pending == 0, "typing sent a per-edit request")
@@ -643,7 +549,7 @@ T["document"] = function()
   assert(not adapter.add_comment(state), "absent local comment view created a host draft")
   local comment_delivered = false
   state.comment_by_region = { body = { comment = 1, region = "body" } }
-  assert(adapter.comment(state, { operation = "save_draft", region = "body", action = "save" },
+  assert(adapter.comment(state, { operation = "save", comment = 1, action = "save" },
     function(delivery, failure)
       assert(not failure and delivery.snapshot.text == "comment capture")
       comment_delivered = true
@@ -1209,26 +1115,11 @@ T["file expansion preserves the newest multiline draft"] = function()
   wait_until(function() return state.replica.revision == 2 or #errors > 0 end, "diff patch did not settle")
   assert(#errors == 0, table.concat(errors, "\n"))
   eq(vim.api.nvim_win_get_cursor(state.window), { 3, 7 })
-  move("+ first change")
-  assert(adapter.add_comment(state))
-  eq(state.comment_focus.anchor, inline)
-  vim.wait(20, function() return false end, 5)
-  vim.cmd("stopinsert")
-  local comment = vim.deepcopy(state.comment_focus)
-  local function comment_text(text)
-    local bounds = state.replica.editable.native.anchor[comment.region]
-    vim.bo[buffer_id].modifiable = true
-    vim.api.nvim_buf_set_text(buffer_id, bounds.start.row, bounds.start.column, bounds.finish.row, bounds.finish.column, { text })
-  end
-  comment_text("Submitted")
-  assert(adapter.save_comment(state, "save"))
-  wait_until(function() return send ~= nil end, "comment did not dispatch")
-  eq(send.capture[1].text, "Submitted")
-  comment_text("Typed after Send")
+  -- Overview no longer creates inline comments; the unsaved description must survive later expansions.
+  assert(not adapter.add_comment(state), "Overview must not start an inline comment")
   move("second.ts")
   tab("file:second", 2)
   local second_delivery = delivery(2, 4, second_diff)
-  assert(state.comment_running, "comment acknowledgement arrived before expansion")
   action.reply(second_delivery)
   action = nil
   wait_until(function() return state.replica.revision == 3 or #errors > 0 end, "diff patch did not settle")
@@ -1237,17 +1128,10 @@ T["file expansion preserves the newest multiline draft"] = function()
   assert(state.local_comment_view == attached and vim.bo[buffer_id].modified)
   assert(buffer.text(buffer_id):find("+ first change", 1, true) and buffer.text(buffer_id):find("+ second change", 1, true))
   eq(editable.capture_draft(state.replica.editable)[1].text, "Description\nlocal draft\ntyped while loading")
-  local confirmed = vim.tbl_extend("force", comment, {
-    comment = 17, text = "Submitted", baseline = "Submitted", revision = 1, local_draft = false,
-  })
-  send.reply({ snapshot = confirmed })
-  wait_until(function() return not state.comment_running end, "comment did not settle")
-  eq(editable.capture_draft(state.replica.editable, { [comment.region] = true })[1].text, "Typed after Send")
   move("second.ts")
   tab("file:second", 3)
   current = presentation(5, { body, first, first_diff, second, second_diff })
   current.inline_anchor = { ["inline:first"] = inline }
-  current.comment = { confirmed }
   action.reply(delivery(4, 4, second_diff))
   wait_until(function() return state.replica.revision == 5 end, "missing revision did not recover")
   eq(render_count, initial_renders + 1)
@@ -1258,7 +1142,7 @@ T["file expansion preserves the newest multiline draft"] = function()
   assert(state.local_comment_view == attached and #errors == 0, table.concat(errors, "\n"))
   eq(editable.capture_draft(state.replica.editable, { body = true })[1].text,
     "Description\nlocal draft\ntyped while loading")
-  eq(editable.capture_draft(state.replica.editable, { [comment.region] = true })[1].text, "Typed after Send")
+  assert(send == nil, "no comment request may be sent")
   vim.api.nvim_buf_delete(buffer_id, { force = true })
 end
 
@@ -1292,22 +1176,10 @@ T["rebind"] = function()
     notice = function(message) error(message) end }
   local anchor = { revision = string.rep("a", 40), path = "src/assets.rs", side = "right", first_line = 44, last_line = 44 }
   comments.attach(state, { snapshot = snapshot, comment = {}, inline_anchor = { ["inline:assets"] = anchor } })
-  vim.api.nvim_win_set_cursor(window, { 2, 0 })
-  assert(review.add_comment(state), "inline comment creation must use the local renderer")
-  vim.wait(20, function() return false end, 5)
-  vim.cmd("stopinsert")
-  assert(#request == 0, "creation must not send a host request")
-  local region = state.comment_focus.region
-  local bounds = replica.editable.native.anchor[region]
-  assert(bounds and editable.capture_draft(replica.editable)[1].text == "")
-  vim.api.nvim_buf_set_text(replica.buffer, bounds.start.row, 0, bounds.finish.row, bounds.finish.column,
-    { "Sp", "second line αβ", "" })
+  -- Draft cards are host-owned, so the replacement carries no local draft regions; only PR fields survive.
   vim.api.nvim_buf_set_text(replica.buffer, 0, 0, 0, 8, { "Unsaved title" })
-  vim.api.nvim_win_set_cursor(window, { 1, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
-  assert(#request == 0, "collapse must not send a host request")
-  assert(buffer.line(replica.buffer, 1) == "Unsaved title",
-    "comment transitions must preserve other unsaved fields")
+  assert(#request == 0, "typing must not send a host request")
+  assert(buffer.line(replica.buffer, 1) == "Unsaved title")
 
   state.directory, state.number = vim.fn.getcwd(), 7
   state.repository = { hostname = "github.com", owner = "owner", name = "repo" }
@@ -1341,7 +1213,9 @@ T["rebind"] = function()
           comment = {}, inline_anchor = { ["inline:assets"] = replacement_anchor } })
       end
     elseif method == "github.review.document.close" then closed = params.document callback({})
-    elseif method == "github.review.document.batch.begin" then entered_batched = true callback({ mode = "batched" })
+    elseif method == "github.review.document.batch.begin" then
+      entered_batched = true
+      callback({ mode = "batched", draft = { revision = "rev-1", summary = "", comment = {} } })
     elseif method == "github.review.document.transition" then
       assert(params.document == state.document, "queued lifecycle retained the obsolete host identity")
       transitioned = params.document
@@ -1364,7 +1238,6 @@ T["rebind"] = function()
   local capture_by_region = {}
   for _, capture in ipairs(editable.capture_draft(state.replica.editable)) do capture_by_region[capture.region] = capture end
   eq(capture_by_region.title.text, "Latest title")
-  eq(capture_by_region[region].text, "Sp\nsecond line αβ\n")
   assert(vim.bo[retained_buffer].modified)
   wait_until(function() return queued_save ~= nil end, "replacement host did not resume the queued capture")
   assert(queued_save.capture[1].text == "Unsaved title", "recovery recaptured newer typing for the queued save")
@@ -1394,17 +1267,8 @@ T["rebind"] = function()
   assert(closed == replacement_document and state.document == previous_document)
   assert(vim.deep_equal(buffer.lines(retained_buffer), previous_text))
   assert(vim.bo[retained_buffer].modified)
-  baseline, delayed = "Unsaved title", nil
-  replacement_anchor = vim.deepcopy(anchor)
-  replacement_anchor.revision = string.rep("b", 40)
-  conflict = nil
-  assert(review.rebind(state, function(value, failure) assert(not value) conflict = failure end))
-  wait_until(function() return delayed ~= nil end, "inline-revision rebind did not render the replacement document")
-  delayed()
-  wait_until(function() return conflict ~= nil end, "inline revision conflict did not fail the rebind")
-  assert(conflict:find("inline revision", 1, true))
-  assert(closed == replacement_document and state.document == previous_document)
-  assert(vim.deep_equal(buffer.lines(retained_buffer), previous_text))
+  -- Draft cards are no longer editable regions, so a moved inline anchor no longer blocks a rebind.
+  baseline = "Unsaved title"
   replacement_anchor, uncertain, delayed, queued_save = anchor, true, nil, nil
   state.pending_operation = { kind = "save", text = { title = "Latest title" },
     capture = editable.capture_draft(state.replica.editable, { title = true }) }

@@ -195,8 +195,6 @@ struct ReviewDocumentParams {
     document: DocumentId,
     #[serde(default)]
     capture: Vec<RegionEdit>,
-    #[serde(default)]
-    draft_comment: Vec<forge_review::comments::DraftComment>,
 }
 ```
 
@@ -406,12 +404,26 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 struct ReviewBatchSubmitParams {
     document: DocumentId,
     verdict: forge_review::review::ReviewVerdict,
-    #[serde(default)]
-    capture: Vec<RegionEdit>,
-    #[serde(default)]
-    draft_comment: Vec<forge_review::comments::DraftComment>,
+    revision: forge_review::review::ReviewDraftRevision,
+    summary: String,
 }
 ```
+
+## ReviewDraftApplyParams
+
+Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.rs).
+
+```rust
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDraftApplyParams {
+    document: DocumentId,
+    revision: forge_review::review::ReviewDraftRevision,
+    draft: forge_review::review::ReviewDraftOperation,
+}
+```
+
+`ReviewDraftOperation` is tagged by `operation`: `summary { text }`, `upsert { comment?, anchor?, reply_to?, text }`, or `delete { comment }`.
 
 ## ReviewBatchRecoverParams
 
@@ -467,8 +479,6 @@ struct ReviewCommentParams {
     command: ReviewCommentCommand,
     #[serde(default)]
     capture: Vec<RegionEdit>,
-    #[serde(default)]
-    draft_comment: Vec<forge_review::comments::DraftComment>,
 }
 ```
 

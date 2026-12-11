@@ -325,6 +325,22 @@ immediately after a completed `#` issue number or `@` mention to delete it in
 one edit. In Normal mode, `q` deletes the completion when the cursor is on its
 last character. Elsewhere, `q` closes the view.
 
+## Pull request review
+
+Review drafts stay local until you submit. Nothing reaches GitHub while you write a summary, inline comment, or reply.
+
+| Key | Where | Action |
+| --- | --- | --- |
+| `C` | Review | Open the composer on the selected diff rows, a saved draft card, or a published thread. Saving stores the comment or reply as a draft. |
+| `J` | Review | Delete the saved draft card under the cursor. Published comments are not affected. |
+| `<C-s>`, `:w` | Review | Save the review summary locally. |
+| `<C-s>`, `J` | Overview | Save or delete your published GitHub comment. PR title, description, and reviewers stay editable. |
+| Reply action | Overview | Switch to Review and open the composer at the published thread. |
+| `cc` | Review | Choose a verdict and submit the summary and every saved draft comment and reply as one GitHub review. |
+| `gB` | Any | Resolve a submission whose outcome is unknown. |
+
+After you choose a verdict, Forge records the submission before it contacts GitHub. A confirmed review clears the summary and draft cards. A rejected review unlocks the intact draft and shows the reason. An unknown outcome keeps the draft frozen until `gB` resolves it, including after Forge restarts. Other pull requests stay editable.
+
 ## Pull request walkthrough
 
 A walkthrough is an ordered set of review comments that a Harness session writes for a

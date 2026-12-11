@@ -300,6 +300,22 @@ Requires `document` ([ReviewDocumentParams](native-schemas.md#reviewdocumentpara
 
 These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
 
+## `github.review.document.batch.draft.apply`
+
+Save, upsert, or delete one item of the local review draft.
+
+- **Context:** Native GitHub review document; no session envelope.
+- **Input:** document, revision, and draft operation.
+- **Result and effects:** Returns the write outcome and the committed draft.
+- **Boundary:** Never contacts GitHub.
+- **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
+
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+
+### Contract
+
+Requires `document`, the last observed draft `revision`, and `draft`: `{operation: "summary", text}`, `{operation: "upsert", comment?, anchor?, reply_to?, text}`, or `{operation: "delete", comment}`. Returns `{outcome, draft, comment?}` where `outcome` is `saved`, `conflict`, or `frozen` and `draft` is `{revision, summary, comment[], submission?}`. The revision is checked and the authored fields are written under the draft-file lock; the in-memory draft changes only after the write commits. A write failure is an error and leaves the last durable draft. Replies inherit their published parent's anchor, and one reply draft exists per parent.
+
 ## `github.review.document.batch.recover`
 
 Resolve a retained batched-review submission.
@@ -325,7 +341,7 @@ These calls use host-owned document identities, not Harness session IDs. Unknown
 Submit a captured batched review.
 
 - **Context:** Native GitHub review document; no session envelope.
-- **Input:** document, verdict, capture defaulting empty, and draft_comment defaulting empty.
+- **Input:** document, verdict, revision, and summary.
 - **Result and effects:** Returns the submission delivery/outcome.
 - **Boundary:** Retain submission/recovery identities when the remote result is uncertain.
 - **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
@@ -336,7 +352,7 @@ Submit a captured batched review.
 
 ### Contract
 
-Requires `document` and `verdict` ([ReviewVerdict](review-schemas.md#reviewverdict)) with optional capture and draft-comment arrays ([ReviewBatchSubmitParams](native-schemas.md#reviewbatchsubmitparams)). A batched review requires a nonempty inline draft or reply at the retained PR head. Forge captures the reviewer-authored summary, comments, and replies and persists the intent before contacting GitHub. It uses the captured parent comment identity for each reply. The [ReviewBatchedSubmissionDelivery](review-schemas.md#reviewbatchedsubmissiondelivery) includes the snapshot, mode, viewed paths, outcome, and optional operation ID. Preserve that ID for recovery. An uncertain submission blocks a new submission until recovery settles it.
+Requires `document`, `verdict` ([ReviewVerdict](review-schemas.md#reviewverdict)), the observed draft `revision`, and the latest `summary` text ([ReviewBatchSubmitParams](native-schemas.md#reviewbatchsubmitparams)). The host captures the committed draft comments and replies itself, pinned to the retained PR head, and persists the capture before contacting GitHub. A stale revision returns `conflict`, and stale anchors, a pending fresh head read, or no inline draft return `blocked` with a `block` reason; neither makes a GitHub write. The [ReviewBatchedSubmissionDelivery](review-schemas.md#reviewbatchedsubmissiondelivery) includes the snapshot, mode, viewed paths, outcome (`confirmed`, `rejected`, `closed_unknown`, `outcome_unknown`, `settlement_failed`, `conflict`, or `blocked`), optional operation ID and message, and the committed draft. Preserve that ID for recovery. An uncertain submission blocks a new submission until recovery settles it.
 
 These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
 

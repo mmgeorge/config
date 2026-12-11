@@ -61,7 +61,12 @@ pub use walkthrough::{
 };
 
 use crate::edit::{EditBudget, RegionEdit};
-use crate::review::{ReviewDocument, ReviewMode, ReviewSnapshot, ReviewVerdict};
+use crate::review::{
+    DraftOwner, DraftWrite, OwnedDraftPatch, ReviewDocument, ReviewDraftApplyDelivery,
+    ReviewDraftApplyOutcome,
+    ReviewMode, ReviewSnapshot, ReviewSubmissionPhase, ReviewSubmissionState, ReviewVerdict,
+    draft_revision, stored_submission_operation,
+};
 
 const MAX_DOCUMENTS: usize = 64;
 const MAX_JOBS: usize = 32;
@@ -101,6 +106,9 @@ pub struct ReviewBatchedDelivery {
     pub snapshot: ReviewSnapshot,
     pub mode: ReviewMode,
     pub viewed_file: Vec<String>,
+    /// Committed local draft and any retained submission. Present in Review mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<crate::review::ReviewDraftState>,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,15 +116,87 @@ pub struct ReviewBatchedSubmissionDelivery {
     pub snapshot: ReviewSnapshot,
     pub mode: ReviewMode,
     pub viewed_file: Vec<String>,
+    /// One of `confirmed`, `rejected`, `closed_unknown`, `outcome_unknown`, `settlement_failed`,
+    /// `conflict`, or `blocked`.
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Diagnostic for a rejection, an unknown outcome, or a failed local settlement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Why the capture was refused before any write, when the outcome is `blocked`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<crate::review::ReviewSubmissionBlock>,
+    /// Committed draft after the attempt.
+    pub draft: crate::review::ReviewDraftState,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ReviewBatchedRecoveryDelivery {
     pub submission: ReviewBatchedSubmissionDelivery,
     pub fresh_required: bool,
+}
+
+/// Classified result of dispatching or recovering one submission capture.
+struct SubmissionOutcome {
+    /// Wire name: `confirmed`, `rejected`, `closed_unknown`, or `outcome_unknown`.
+    name: &'static str,
+    /// GitHub recorded the review, directly or through a verified link.
+    confirmed: bool,
+    /// The outcome is settled and the capture can leave the draft.
+    terminal: bool,
+    /// A durable journal record exists, so settlement acknowledges it after the draft write.
+    journaled: bool,
+    /// Diagnostic for a rejection or unknown outcome.
+    message: Option<String>,
+}
+
+impl SubmissionOutcome {
+    fn unknown(message: Option<String>) -> Self {
+        Self {
+            name: "outcome_unknown",
+            confirmed: false,
+            terminal: false,
+            journaled: true,
+            message,
+        }
+    }
+
+    fn from_record(record: &forge_github::recovery::RecoveryRecord, journaled: bool) -> Self {
+        use forge_github::recovery::RecoveryPhase;
+        let (name, confirmed, terminal, message) = match &record.state {
+            RecoveryPhase::Confirmed { .. } | RecoveryPhase::UserLinked { .. } => {
+                ("confirmed", true, true, None)
+            }
+            RecoveryPhase::Rejected { diagnostic } => {
+                ("rejected", false, true, Some(diagnostic.clone()))
+            }
+            RecoveryPhase::UserClosedUnknown { diagnostic } => {
+                ("closed_unknown", false, true, Some(diagnostic.clone()))
+            }
+            RecoveryPhase::OutcomeUnknown { diagnostic } => {
+                ("outcome_unknown", false, false, Some(diagnostic.clone()))
+            }
+            _ => ("outcome_unknown", false, false, None),
+        };
+        Self {
+            name,
+            confirmed,
+            terminal,
+            journaled,
+            message,
+        }
+    }
+}
+
+fn journal_is_terminal(record: &forge_github::recovery::RecoveryRecord) -> bool {
+    matches!(
+        record.state,
+        forge_github::recovery::RecoveryPhase::Confirmed { .. }
+            | forge_github::recovery::RecoveryPhase::Rejected { .. }
+            | forge_github::recovery::RecoveryPhase::UserLinked { .. }
+            | forge_github::recovery::RecoveryPhase::UserClosedUnknown { .. }
+    )
 }
 
 #[derive(Debug, Default)]
@@ -238,32 +318,300 @@ impl ReviewService {
     }
 
     /// Enter batched mode or get the current review when it is already open.
+    /// Every call reloads the stored authored draft, retries any pending local settlement of a
+    /// terminal submission, and returns the committed draft with its submission state.
     pub async fn begin_batched(&self, id: &DocumentId) -> Result<ReviewBatchedDelivery> {
         let owner = self.owner(id)?;
-        let mut publication = owner.publication.lock().await;
-        let (delivery, resource, draft) = {
-            let mut document = owner.document.lock().expect("review document poisoned");
-            if document.mode == ReviewMode::Overview && document.begin_batched()? {
-                publication.batched_start_pending = true;
-            }
-            let delivery = ReviewBatchedDelivery {
-                snapshot: document.snapshot()?,
-                mode: document.mode,
-                viewed_file: document.viewed_file.complete().cloned().collect(),
+        let resource = {
+            let mut publication = owner.publication.lock().await;
+            let (resource, patch) = {
+                let mut document = owner.document.lock().expect("review document poisoned");
+                if document.mode == ReviewMode::Overview && document.begin_batched()? {
+                    publication.batched_start_pending = true;
+                }
+                let patch = publication
+                    .batched_start_pending
+                    .then(|| document.owned_patch(DraftOwner::Authored))
+                    .transpose()?;
+                (lifecycle_resource(&document.target), patch)
             };
-            if !publication.batched_start_pending {
-                return Ok(delivery);
-            }
-            let resource = forge_github::recovery::RecoveryResource {
-                repository: document.target.repository.clone(),
-                kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
-                number: document.target.number,
-            };
-            (delivery, resource, document.draft_payload()?)
+            let stored = self
+                .github
+                .review_draft_update(resource.clone(), move |fields| {
+                    if let Some(patch) = patch {
+                        patch.apply(fields)?;
+                    }
+                    Ok(fields.clone())
+                })
+                .await?;
+            publication.batched_start_pending = false;
+            owner
+                .document
+                .lock()
+                .expect("review document poisoned")
+                .adopt_authored_fields(&stored)?;
+            resource
         };
-        self.github.review_draft_write(resource, draft).await?;
-        publication.batched_start_pending = false;
-        Ok(delivery)
+        self.resume_submission_settlement(&owner, resource.clone())
+            .await?;
+        let draft = self.draft_delivery(&owner, resource).await?;
+        let document = owner.document.lock().expect("review document poisoned");
+        Ok(ReviewBatchedDelivery {
+            snapshot: document.snapshot()?,
+            mode: document.mode,
+            viewed_file: document.viewed_file.complete().cloned().collect(),
+            draft: Some(draft),
+        })
+    }
+
+    /// Write one owner's fields of the review draft under the draft-file lock.
+    async fn write_owned(
+        &self,
+        resource: forge_github::recovery::RecoveryResource,
+        patch: OwnedDraftPatch,
+    ) -> Result<()> {
+        self.github
+            .review_draft_update(resource, move |fields| patch.apply(fields))
+            .await
+    }
+
+    /// Save the summary, upsert a comment or reply, or delete a draft comment locally.
+    /// The stored revision is checked under the draft-file lock, and the in-memory draft changes
+    /// only after the write succeeds. It makes no GitHub request.
+    pub async fn apply_draft(
+        &self,
+        id: &DocumentId,
+        revision: crate::review::ReviewDraftRevision,
+        operation: crate::review::ReviewDraftOperation,
+    ) -> Result<crate::review::ReviewDraftApplyDelivery> {
+        let owner = self.owner(id)?;
+        let applied = {
+            let _publication = owner.publication.lock().await;
+            let (prepared, resource) = {
+                let document = owner.document.lock().expect("review document poisoned");
+                (
+                    document.prepare_draft_operation(revision, operation)?,
+                    lifecycle_resource(&document.target),
+                )
+            };
+            let (written, stored, prepared) = self
+                .github
+                .review_draft_update(resource.clone(), move |fields| {
+                    let written = prepared.write(fields)?;
+                    Ok((written, fields.clone(), prepared))
+                })
+                .await?;
+            let mut document = owner.document.lock().expect("review document poisoned");
+            let (outcome, comment) = match written {
+                DraftWrite::Saved(revision) => (
+                    ReviewDraftApplyOutcome::Saved,
+                    document.commit_draft_operation(prepared, revision)?,
+                ),
+                DraftWrite::Conflict => {
+                    document.adopt_authored_fields(&stored)?;
+                    (ReviewDraftApplyOutcome::Conflict, None)
+                }
+                DraftWrite::Frozen => {
+                    document.adopt_authored_fields(&stored)?;
+                    (ReviewDraftApplyOutcome::Frozen, None)
+                }
+            };
+            drop(document);
+            (resource, outcome, comment)
+        };
+        let (resource, outcome, comment) = applied;
+        Ok(ReviewDraftApplyDelivery {
+            outcome,
+            draft: self.draft_delivery(&owner, resource).await?,
+            comment,
+        })
+    }
+
+    /// Committed draft with the submission phase derived from this host's dispatch state and the journal.
+    async fn draft_delivery(
+        &self,
+        owner: &Arc<DocumentOwner>,
+        resource: forge_github::recovery::RecoveryResource,
+    ) -> Result<crate::review::ReviewDraftState> {
+        let (operation, running) = {
+            let document = owner.document.lock().expect("review document poisoned");
+            (document.batched_operation.clone(), document.submission_running)
+        };
+        let submission = match operation {
+            None => None,
+            Some(operation_id) => {
+                let phase = if running {
+                    ReviewSubmissionPhase::Running
+                } else {
+                    match self.github.recovery_inspect(resource).await? {
+                        Some(record)
+                            if record.capture.operation_id == operation_id
+                                && journal_is_terminal(&record) =>
+                        {
+                            ReviewSubmissionPhase::SettlementPending
+                        }
+                        _ => ReviewSubmissionPhase::OutcomeUnknown,
+                    }
+                };
+                Some(ReviewSubmissionState {
+                    operation_id,
+                    phase,
+                })
+            }
+        };
+        owner
+            .document
+            .lock()
+            .expect("review document poisoned")
+            .draft_state(submission)
+    }
+
+    /// Finish settlement left by an earlier attempt or process, using the durable journal.
+    async fn resume_submission_settlement(
+        &self,
+        owner: &Arc<DocumentOwner>,
+        resource: forge_github::recovery::RecoveryResource,
+    ) -> Result<()> {
+        let Some(record) = self.github.recovery_inspect(resource.clone()).await? else {
+            return Ok(());
+        };
+        if record.capture.operation != forge_github::recovery::RecoveryOperation::ReviewSubmit
+            || record
+                .capture
+                .submitted
+                .get("draft_target")
+                .and_then(serde_json::Value::as_str)
+                != Some("review:submission")
+            || !journal_is_terminal(&record)
+        {
+            return Ok(());
+        }
+        let (retained, running) = {
+            let document = owner.document.lock().expect("review document poisoned");
+            (document.batched_operation.clone(), document.submission_running)
+        };
+        if running {
+            return Ok(());
+        }
+        let operation_id = record.capture.operation_id.clone();
+        if retained.as_deref() == Some(operation_id.as_str()) {
+            self.settle_submission(
+                owner.clone(),
+                resource,
+                operation_id,
+                SubmissionOutcome::from_record(&record, true),
+            )
+            .await?;
+        } else if retained.is_none() {
+            let settled = operation_id.clone();
+            self.github
+                .recovery_acknowledge_settled(resource, operation_id, move |fields| {
+                    Ok(stored_submission_operation(fields) != Some(settled.as_str()))
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Apply a submission outcome to the stored draft, then to memory. The stored draft commits
+    /// before the journal is acknowledged, so a failed local write is retried from the journal.
+    async fn settle_submission(
+        &self,
+        owner: Arc<DocumentOwner>,
+        resource: forge_github::recovery::RecoveryResource,
+        operation_id: String,
+        outcome: SubmissionOutcome,
+    ) -> Result<ReviewBatchedSubmissionDelivery> {
+        let failure = {
+            let _publication = owner.publication.lock().await;
+            if !outcome.terminal {
+                owner
+                    .document
+                    .lock()
+                    .expect("review document poisoned")
+                    .submission_running = false;
+                None
+            } else {
+                let patch = owner
+                    .document
+                    .lock()
+                    .expect("review document poisoned")
+                    .settled_authored_patch(outcome.confirmed)?;
+                let slot = Arc::new(Mutex::new(None));
+                let written_revision = Arc::clone(&slot);
+                let apply = move |fields: &mut serde_json::Map<String, serde_json::Value>| {
+                    patch.apply(fields)?;
+                    *written_revision.lock().expect("settled revision poisoned") =
+                        Some(draft_revision(fields)?);
+                    Ok(())
+                };
+                let written = if outcome.journaled {
+                    self.github
+                        .recovery_settle_draft_update(
+                            resource.clone(),
+                            operation_id.clone(),
+                            move |fields, _| apply(fields),
+                        )
+                        .await
+                } else {
+                    self.github
+                        .review_draft_update(resource.clone(), apply)
+                        .await
+                }
+                .and_then(|()| {
+                    slot.lock()
+                        .expect("settled revision poisoned")
+                        .take()
+                        .context("settled draft revision is missing")
+                });
+                let mut document = owner.document.lock().expect("review document poisoned");
+                match written {
+                    Ok(revision) => {
+                        document.settle_batched_submission(outcome.confirmed, true)?;
+                        document.authored_revision = Some(revision);
+                        if outcome.name == "closed_unknown" {
+                            document.submission_fresh_required = true;
+                        }
+                        None
+                    }
+                    Err(failure) => {
+                        document.submission_running = false;
+                        Some(format!("{failure:#}"))
+                    }
+                }
+            }
+        };
+        let (name, operation, message) = match (&failure, outcome.terminal) {
+            (Some(failure), _) => ("settlement_failed", Some(operation_id), Some(failure.clone())),
+            (None, false) => (outcome.name, Some(operation_id), outcome.message.clone()),
+            (None, true) => (outcome.name, None, outcome.message.clone()),
+        };
+        self.submission_delivery(&owner, resource, name, operation, message, None)
+            .await
+    }
+
+    /// Submission delivery built from the current document and committed draft.
+    async fn submission_delivery(
+        &self,
+        owner: &Arc<DocumentOwner>,
+        resource: forge_github::recovery::RecoveryResource,
+        outcome: &str,
+        operation_id: Option<String>,
+        message: Option<String>,
+        block: Option<crate::review::ReviewSubmissionBlock>,
+    ) -> Result<ReviewBatchedSubmissionDelivery> {
+        let draft = self.draft_delivery(owner, resource).await?;
+        let document = owner.document.lock().expect("review document poisoned");
+        Ok(ReviewBatchedSubmissionDelivery {
+            snapshot: document.snapshot()?,
+            mode: document.mode,
+            viewed_file: document.viewed_file.complete().cloned().collect(),
+            outcome: outcome.into(),
+            operation_id,
+            message,
+            block,
+            draft,
+        })
     }
 
     pub async fn set_viewed(
@@ -274,37 +622,36 @@ impl ReviewService {
     ) -> Result<ReviewBatchedDelivery> {
         let owner = self.owner(id)?;
         let _publication = owner.publication.lock().await;
-        let (delivery, resource, draft) = {
+        let (delivery, resource, patch) = {
             let mut document = owner.document.lock().expect("review document poisoned");
             document.set_viewed(&selection, viewed)?;
-            let resource = forge_github::recovery::RecoveryResource {
-                repository: document.target.repository.clone(),
-                kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
-                number: document.target.number,
-            };
             let delivery = ReviewBatchedDelivery {
                 snapshot: document.snapshot()?,
                 mode: document.mode,
                 viewed_file: document.viewed_file.complete().cloned().collect(),
+                draft: document.draft_state_cached()?,
             };
-            (delivery, resource, document.draft_payload()?)
+            (
+                delivery,
+                lifecycle_resource(&document.target),
+                document.owned_patch(DraftOwner::Viewed)?,
+            )
         };
-        self.github.review_draft_write(resource, draft).await?;
+        self.write_owned(resource, patch).await?;
         Ok(delivery)
     }
+    /// Submit the saved draft with the latest summary and a verdict. The capture is written under
+    /// the draft-file lock before GitHub is contacted, and a blocked, conflicting, or failed capture
+    /// makes no GitHub write.
     pub async fn submit_batched(
         &self,
         id: &DocumentId,
-        capture: Vec<RegionEdit>,
-        draft: Vec<crate::comments::DraftComment>,
+        revision: crate::review::ReviewDraftRevision,
+        summary: String,
         verdict: ReviewVerdict,
     ) -> Result<ReviewBatchedSubmissionDelivery> {
         use forge_github::recovery::RecoveryPhase;
         use forge_github::review_mutation::ReviewMutationRequest;
-        ensure!(
-            capture.iter().all(|edit| &edit.document == id),
-            "capture belongs to another review"
-        );
         let job = Arc::clone(&self.job_admission)
             .try_acquire_owned()
             .context("review job admission is full")?;
@@ -315,31 +662,71 @@ impl ReviewService {
             let _job = job;
             let result = async {
                 let operation_id = uuid::Uuid::new_v4().to_string();
-                let (target, mutation, sequence, draft) = {
+                let captured = {
+                    let _publication = guard.owner.publication.lock().await;
+                    let (target, prepared) = {
+                        let document = guard
+                            .owner
+                            .document
+                            .lock()
+                            .expect("review document poisoned");
+                        (
+                            document.target.clone(),
+                            document.prepare_submission(operation_id.clone(), summary, verdict)?,
+                        )
+                    };
+                    let resource = lifecycle_resource(&target);
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(block) => {
+                            return service
+                                .submission_delivery(
+                                    &guard.owner,
+                                    resource,
+                                    "blocked",
+                                    None,
+                                    None,
+                                    Some(block),
+                                )
+                                .await;
+                        }
+                    };
+                    let patch = guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned")
+                        .capture_authored_patch(&prepared)?;
+                    let expected = revision;
+                    let written = service
+                        .github
+                        .review_draft_update(resource.clone(), move |fields| {
+                            if draft_revision(fields)? != expected
+                                || stored_submission_operation(fields).is_some()
+                            {
+                                return Ok(None);
+                            }
+                            patch.apply(fields)?;
+                            draft_revision(fields).map(Some)
+                        })
+                        .await?;
+                    let Some(written) = written else {
+                        return service
+                            .submission_delivery(&guard.owner, resource, "conflict", None, None, None)
+                            .await;
+                    };
                     let mut document = guard
                         .owner
                         .document
                         .lock()
                         .expect("review document poisoned");
-                    document.capture_draft(capture, draft)?;
-                    let (mutation, sequence) =
-                        document.begin_batched_submission(operation_id.clone(), verdict)?;
-                    (
-                        document.target.clone(),
-                        mutation,
-                        sequence,
-                        document.draft_payload()?,
-                    )
+                    document.commit_submission(&prepared)?;
+                    document.authored_revision = Some(written);
+                    (target, resource, prepared)
                 };
-                let resource = forge_github::recovery::RecoveryResource {
-                    repository: target.repository.clone(),
-                    kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
-                    number: target.number,
-                };
-                service
-                    .github
-                    .review_draft_write(resource.clone(), draft)
-                    .await?;
+                let (target, resource, prepared) = captured;
+                let mutation = prepared.mutation;
+                let sequence = prepared.sequence;
                 let mut dispatch_attempted = false;
                 let outcome = async {
                     let actor = guard
@@ -365,53 +752,53 @@ impl ReviewService {
                         .await
                 }
                 .await;
-                let (outcome_name, confirmed, terminal) = match &outcome {
+                let settled = match &outcome {
                     Ok(record) => match &record.state {
-                        RecoveryPhase::Confirmed { .. } => ("confirmed", true, true),
-                        RecoveryPhase::Rejected { .. } => ("rejected", false, true),
-                        _ => ("outcome_unknown", false, false),
+                        RecoveryPhase::Confirmed { .. } => SubmissionOutcome {
+                            name: "confirmed",
+                            confirmed: true,
+                            terminal: true,
+                            journaled: true,
+                            message: None,
+                        },
+                        RecoveryPhase::Rejected { diagnostic } => SubmissionOutcome {
+                            name: "rejected",
+                            confirmed: false,
+                            terminal: true,
+                            journaled: true,
+                            message: Some(diagnostic.clone()),
+                        },
+                        RecoveryPhase::OutcomeUnknown { diagnostic } => {
+                            SubmissionOutcome::unknown(Some(diagnostic.clone()))
+                        }
+                        _ => SubmissionOutcome::unknown(None),
                     },
                     Err(error)
                         if !dispatch_attempted
                             || error.is::<forge_github::service::MutationNotStarted>() =>
                     {
-                        ("rejected", false, true)
-                    }
-                    Err(_) => ("outcome_unknown", false, false),
-                };
-
-                async {
-                    let _publication = guard.owner.publication.lock().await;
-                    let (snapshot, viewed_file, draft) = {
-                        let mut document = guard
-                            .owner
-                            .document
-                            .lock()
-                            .expect("review document poisoned");
-                        document.settle_batched_submission(confirmed, terminal)?;
-                        (
-                            document.snapshot()?,
-                            document.viewed_file.complete().cloned().collect(),
-                            document.draft_payload()?,
-                        )
-                    };
-                    if terminal {
-                        service
+                        let journal = service
                             .github
-                            .recovery_settle_draft(resource.clone(), operation_id.clone(), draft)
-                            .await?;
-                    } else {
-                        service.github.review_draft_write(resource, draft).await?;
+                            .recovery_inspect(resource.clone())
+                            .await?
+                            .filter(|record| record.capture.operation_id == operation_id);
+                        if let Some(record) = journal {
+                            SubmissionOutcome::from_record(&record, true)
+                        } else {
+                            SubmissionOutcome {
+                                name: "rejected",
+                                confirmed: false,
+                                terminal: true,
+                                journaled: false,
+                                message: Some(error.to_string()),
+                            }
+                        }
                     }
-                    Ok(ReviewBatchedSubmissionDelivery {
-                        mode: ReviewMode::Batched,
-                        viewed_file,
-                        snapshot,
-                        outcome: outcome_name.into(),
-                        operation_id: (!terminal).then_some(operation_id),
-                    })
-                }
-                .await
+                    Err(error) => SubmissionOutcome::unknown(Some(error.to_string())),
+                };
+                service
+                    .settle_submission(guard.owner.clone(), resource, operation_id, settled)
+                    .await
             }
             .await;
             drop(guard);
@@ -506,30 +893,22 @@ impl ReviewService {
                 closed,
             )
         };
-        let (snapshot, viewed_file, draft) = {
-            let mut document = owner.document.lock().expect("review document poisoned");
-            document.settle_batched_submission(confirmed, true)?;
-            (
-                document.snapshot()?,
-                document.viewed_file.complete().cloned().collect(),
-                document.draft_payload()?,
+        let submission = self
+            .settle_submission(
+                owner,
+                resource,
+                operation_id,
+                SubmissionOutcome {
+                    name: outcome,
+                    confirmed,
+                    terminal: true,
+                    journaled: has_retained,
+                    message: None,
+                },
             )
-        };
-        if has_retained {
-            self.github
-                .recovery_settle_draft(resource, operation_id, draft)
-                .await?;
-        } else {
-            self.github.review_draft_write(resource, draft).await?;
-        }
+            .await?;
         Ok(ReviewBatchedRecoveryDelivery {
-            submission: ReviewBatchedSubmissionDelivery {
-                snapshot,
-                mode: ReviewMode::Batched,
-                viewed_file,
-                outcome: outcome.into(),
-                operation_id: None,
-            },
+            submission,
             fresh_required,
         })
     }
@@ -762,6 +1141,9 @@ impl ReviewService {
                     document.restore_comments(&draft)?;
                     document.restore_batched(&draft)?;
                     document.restore_walkthrough(&draft);
+                    if let Some(fields) = draft.as_object() {
+                        document.authored_revision = Some(draft_revision(fields)?);
+                    }
                 }
                 let snapshot = document.snapshot()?;
                 let owner = Arc::new(DocumentOwner {
@@ -812,21 +1194,18 @@ impl ReviewService {
             let _job = job;
             let _publication = owner.publication.lock().await;
             let result = async {
-                let (acknowledgement, target, draft) = {
+                let (acknowledgement, target, patch) = {
                     let mut document = owner.document.lock().expect("review document poisoned");
                     let acknowledgement = document.projected_edit(edit)?;
                     (
                         acknowledgement,
                         document.target.clone(),
-                        document.draft_payload()?,
+                        document.owned_patch(DraftOwner::Published)?,
                     )
                 };
-                let resource = forge_github::recovery::RecoveryResource {
-                    repository: target.repository,
-                    kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
-                    number: target.number,
-                };
-                service.github.review_draft_write(resource, draft).await?;
+                service
+                    .write_owned(lifecycle_resource(&target), patch)
+                    .await?;
                 Ok::<_, anyhow::Error>(acknowledgement)
             }
             .await;
@@ -851,7 +1230,6 @@ impl ReviewService {
         &self,
         id: &DocumentId,
         capture: Vec<RegionEdit>,
-        draft: Vec<crate::comments::DraftComment>,
     ) -> Result<ReviewSaveResult> {
         ensure!(
             capture.iter().all(|edit| &edit.document == id),
@@ -872,7 +1250,7 @@ impl ReviewService {
                         .document
                         .lock()
                         .expect("review document poisoned");
-                    document.capture_draft(capture, draft)?;
+                    document.capture_draft(capture)?;
                     document.target.repository.clone()
                 };
                 let actor = guard.owner.remote.read_actor(repository).await?;
@@ -942,24 +1320,18 @@ impl ReviewService {
         };
         let Some((target, mutation, sequence, submitted)) = prepared else {
             let _publication = guard.owner.publication.lock().await;
-            let (target, draft) = {
+            let (target, patch) = {
                 let document = guard
                     .owner
                     .document
                     .lock()
                     .expect("review document poisoned");
-                (document.target.clone(), document.draft_payload()?)
-            };
-            self.github
-                .review_draft_write(
-                    forge_github::recovery::RecoveryResource {
-                        repository: target.repository,
-                        kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
-                        number: target.number,
-                    },
-                    draft,
+                (
+                    document.target.clone(),
+                    document.owned_patch(DraftOwner::Published)?,
                 )
-                .await?;
+            };
+            self.write_owned(lifecycle_resource(&target), patch).await?;
             return Ok(ReviewSaveResult {
                 snapshot: guard
                     .owner
@@ -981,16 +1353,13 @@ impl ReviewService {
         let outcome = async {
             {
                 let _publication = guard.owner.publication.lock().await;
-                let draft = guard
+                let patch = guard
                     .owner
                     .document
                     .lock()
                     .expect("review document poisoned")
-                    .draft_payload()?;
-                service
-                    .github
-                    .review_draft_write(resource.clone(), draft)
-                    .await?;
+                    .owned_patch(DraftOwner::Published)?;
+                service.write_owned(resource.clone(), patch).await?;
                 draft_published = true;
             }
             dispatch_attempted = true;
@@ -1066,10 +1435,10 @@ impl ReviewService {
                     let draft = {
                         let mut document = guard.owner.document.lock().expect("review document poisoned");
                         document.complete_save(Some(&remote_result))?;
-                        draft_published.then(|| document.draft_payload()).transpose()?
+                        draft_published.then(|| document.owned_patch(DraftOwner::Published)).transpose()?
                     };
                     if let Some(draft) = draft {
-                        service.github.review_draft_write(resource.clone(), draft).await
+                        service.write_owned(resource.clone(), draft).await
                             .map_err(forge_github::service::not_started)?;
                     }
                     return Err(forge_github::service::not_started(error));
@@ -1285,7 +1654,9 @@ impl ReviewService {
                     )?;
                 service
                     .github
-                    .recovery_settle_draft(resource, record.capture.operation_id, draft)
+                    .recovery_settle_draft_update(resource, record.capture.operation_id, move |fields, _| {
+                        draft.apply(fields)
+                    })
                     .await?;
                 let mut document = guard
                     .owner

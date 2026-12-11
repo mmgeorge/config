@@ -114,16 +114,6 @@ pub struct CommentRecord {
     pub deleted: bool,
 }
 
-/// Client-owned comment identity and immutable source coordinates admitted with its captured body.
-/// Reply declarations retain the existing remote parent's anchor and permit one draft per parent.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DraftComment {
-    pub region: RegionId,
-    pub anchor: Option<CommentAnchor>,
-    pub reply_to: Option<CommentId>,
-}
-
 /// Owns comment identity and occurrence focus. Bodies live in the document's shared EditStore.
 /// One reply draft per parent survives occurrence changes and remote refreshes.
 pub struct CommentStore {
@@ -151,93 +141,197 @@ impl CommentStore {
             .context("unknown comment region")
     }
 
-    /// Admits comment definitions and field bodies together after all validation and text reservation.
-    /// Invalid anchors, reply ownership, reused identities, missing bodies, and capacity failures
-    /// preserve existing comments and fields. Retries retain the accepted numeric identity.
-    pub fn accept_capture(
-        &mut self,
-        edits: &mut EditStore,
-        capture: Vec<RegionEdit>,
-        draft: Vec<DraftComment>,
-    ) -> Result<()> {
+    /// Admits captured bodies of existing published or conversation comments after all validation
+    /// and text reservation. Capacity failures preserve existing fields. Draft comments are saved
+    /// through draft operations and are never captured here.
+    pub fn accept_capture(&mut self, edits: &mut EditStore, capture: Vec<RegionEdit>) -> Result<()> {
         self.check_owner(edits)?;
-        let mut declared = BTreeSet::new();
-        let mut reply = BTreeSet::new();
-        let mut prepared = Vec::new();
-        let mut next_comment = self.next_comment;
-        for draft in draft {
-            draft.region.validate()?;
-            ensure!(
-                declared.insert(draft.region.clone()),
-                "duplicate draft comment"
-            );
-            ensure!(
-                draft.region.0.starts_with("draft-comment/") && draft.region.0.ends_with("/body"),
-                "invalid local comment identity"
-            );
-            if let Some(anchor) = &draft.anchor {
-                anchor.validate()?;
-            }
-            if let Some(parent) = draft.reply_to {
-                let record = self.record(parent)?;
-                ensure!(
-                    record.remote.is_some() && record.anchor.is_some() && !record.deleted,
-                    "inline reply requires a remote review comment"
-                );
-                ensure!(
-                    record.anchor == draft.anchor,
-                    "reply anchor differs from its parent"
-                );
-                ensure!(reply.insert(parent), "duplicate reply draft");
-                if let Some(existing) = self.reply.get(&parent) {
-                    ensure!(
-                        self.record(*existing)?.region == draft.region,
-                        "reply draft already exists"
-                    );
-                }
-            }
-            if let Some(existing) = self.region.get(&draft.region) {
-                let record = self.record(*existing)?;
-                ensure!(
-                    record.anchor == draft.anchor && record.reply_to == draft.reply_to,
-                    "captured comment identity changed"
-                );
-                self.validate_capture(edits, &draft.region)?;
-                continue;
-            }
-            ensure!(next_comment < MAX_COUNTER, "comment identity exhausted");
-            next_comment += 1;
-            prepared.push((
-                CommentId(next_comment),
-                CommentRecord {
-                    region: draft.region,
-                    remote: None,
-                    anchor: draft.anchor,
-                    viewer_did_author: true,
-                    reply_to: draft.reply_to,
-                    deleted: false,
-                },
-            ));
-        }
         for edit in &capture {
             if self.contains_region(&edit.region) {
                 self.validate_capture(edits, &edit.region)?;
+                ensure!(
+                    self.is_published_or_conversation(&edit.region),
+                    "draft comments are saved through draft operations"
+                );
             }
         }
-        let new_region = prepared
-            .iter()
-            .map(|(_, record)| record.region.clone())
-            .collect::<Vec<_>>();
-        edits.prepare_capture(capture, &new_region)?.commit();
-        for (identity, record) in prepared {
-            if let Some(parent) = record.reply_to {
-                self.reply.insert(parent, identity);
-            }
-            self.region.insert(record.region.clone(), identity);
-            self.comment.insert(identity, record);
-        }
-        self.next_comment = next_comment;
+        edits.prepare_capture(capture, &[])?.commit();
         Ok(())
+    }
+
+    /// Report whether a region belongs to a published comment or a conversation comment rather
+    /// than a draft inline comment or reply.
+    pub(crate) fn is_published_or_conversation(&self, region: &RegionId) -> bool {
+        self.region
+            .get(region)
+            .is_some_and(|identity| !self.is_local_draft(*identity))
+    }
+
+    /// Report whether a comment is a saved draft inline comment or reply: no GitHub identity and an anchor.
+    pub(crate) fn is_local_draft(&self, comment: CommentId) -> bool {
+        self.comment
+            .get(&comment)
+            .is_some_and(|record| record.remote.is_none() && record.anchor.is_some())
+    }
+
+    /// Saved draft record, rejecting published, conversation, and deleted comments.
+    pub(crate) fn local_draft(&self, comment: CommentId) -> Result<&CommentRecord> {
+        let record = self.record(comment)?;
+        ensure!(
+            self.is_local_draft(comment) && !record.deleted,
+            "comment is not a saved review draft"
+        );
+        Ok(record)
+    }
+
+    /// Validate a new or replaced draft and resolve its stored record.
+    /// A reply inherits the anchor of its published inline parent and permits one draft per
+    /// parent. An inline draft requires a valid anchor. Replacing a draft keeps its anchor and parent.
+    pub fn prepare_local_draft(
+        &self,
+        existing: Option<CommentId>,
+        anchor: Option<CommentAnchor>,
+        reply_to: Option<CommentId>,
+    ) -> Result<CommentRecord> {
+        if let Some(existing) = existing {
+            let record = self.local_draft(existing)?;
+            return Ok(CommentRecord {
+                region: record.region.clone(),
+                remote: None,
+                anchor: record.anchor.clone(),
+                viewer_did_author: true,
+                reply_to: record.reply_to,
+                deleted: false,
+            });
+        }
+        if let Some(parent) = reply_to {
+            let record = self.record(parent)?;
+            ensure!(
+                record.remote.is_some() && record.anchor.is_some() && !record.deleted,
+                "inline reply requires a remote review comment"
+            );
+            ensure!(
+                !self.reply.contains_key(&parent),
+                "reply draft already exists"
+            );
+            return Ok(CommentRecord {
+                region: RegionId(String::new()),
+                remote: None,
+                anchor: record.anchor.clone(),
+                viewer_did_author: true,
+                reply_to: Some(parent),
+                deleted: false,
+            });
+        }
+        let anchor = anchor.context("inline draft requires an anchor")?;
+        anchor.validate()?;
+        u32::try_from(anchor.last_line).context("inline line exceeds GitHub limit")?;
+        Ok(CommentRecord {
+            region: RegionId(String::new()),
+            remote: None,
+            anchor: Some(anchor),
+            viewer_did_author: true,
+            reply_to: None,
+            deleted: false,
+        })
+    }
+
+    /// Identity a prepared draft will use: the existing draft, or the next unallocated identity.
+    pub fn reserve_local_draft(&self, existing: Option<CommentId>) -> Result<CommentId> {
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+        ensure!(self.next_comment < MAX_COUNTER, "comment identity exhausted");
+        Ok(CommentId(self.next_comment + 1))
+    }
+
+    /// Insert or replace a draft whose write already committed, setting its saved body as the baseline.
+    pub fn commit_local_draft(
+        &mut self,
+        edits: &mut EditStore,
+        comment: CommentId,
+        record: CommentRecord,
+        text: String,
+    ) -> Result<()> {
+        let mut record = record;
+        self.check_owner(edits)?;
+        if let Some(existing) = self.comment.get(&comment) {
+            edits.replace_saved_text(&existing.region, text)?;
+            return Ok(());
+        }
+        ensure!(
+            comment.0 == self.next_comment + 1,
+            "draft identity reservation expired"
+        );
+        record.region = RegionId(String::new());
+        let reply = record.reply_to;
+        let inserted = self.insert(edits, text, record)?;
+        ensure!(inserted == comment, "draft identity changed");
+        if let Some(parent) = reply {
+            self.reply.insert(parent, comment);
+        }
+        Ok(())
+    }
+
+    /// Replace every in-memory draft with stored drafts after a conflict or reopen.
+    /// Published comments and their identities stay unchanged.
+    pub(crate) fn replace_local_drafts(
+        &mut self,
+        edits: &mut EditStore,
+        stored: Vec<(CommentId, CommentRecord, String)>,
+    ) -> Result<()> {
+        self.check_owner(edits)?;
+        let kept: BTreeSet<_> = stored.iter().map(|(identity, _, _)| *identity).collect();
+        let current: Vec<_> = self
+            .comment
+            .iter()
+            .filter(|(identity, record)| {
+                self.is_local_draft(**identity) && !record.deleted && !kept.contains(identity)
+            })
+            .map(|(identity, _)| *identity)
+            .collect();
+        for identity in current {
+            self.delete_local_draft(identity)?;
+        }
+        for (identity, record, text) in stored {
+            if let Some(existing) = self.comment.get_mut(&identity) {
+                ensure!(
+                    existing.remote.is_none() && existing.anchor == record.anchor,
+                    "stored draft differs from its retained identity"
+                );
+                existing.deleted = false;
+                existing.reply_to = record.reply_to;
+                let region = existing.region.clone();
+                if let Some(parent) = record.reply_to {
+                    self.reply.insert(parent, identity);
+                }
+                edits.replace_saved_text(&region, text)?;
+                continue;
+            }
+            ensure!(
+                identity.0 > self.next_comment,
+                "stored draft identity is older than retained comments"
+            );
+            self.restore(edits, identity, record, text)?;
+        }
+        Ok(())
+    }
+
+    /// Draft inline comments whose anchors name a commit other than `head`. Replies follow their parent.
+    pub(crate) fn local_drafts_not_at(&self, head: &str) -> Vec<CommentId> {
+        self.comment
+            .iter()
+            .filter(|(identity, record)| {
+                self.is_local_draft(**identity)
+                    && !record.deleted
+                    && record.reply_to.is_none()
+                    && record
+                        .anchor
+                        .as_ref()
+                        .is_some_and(|anchor| anchor.revision != head)
+            })
+            .map(|(identity, _)| *identity)
+            .collect()
     }
 
     pub(crate) fn set_mode(&mut self, mode: ReviewMode) -> Result<()> {
@@ -322,58 +416,6 @@ impl CommentStore {
                 revision: RegionRevision(0),
             },
         ))
-    }
-
-    /// Creates an empty local draft. An anchor binds inline drafts to one exact source revision.
-    pub fn draft(
-        &mut self,
-        edits: &mut EditStore,
-        anchor: Option<CommentAnchor>,
-    ) -> Result<CommentId> {
-        self.check_owner(edits)?;
-        if let Some(anchor) = &anchor {
-            anchor.validate()?;
-        }
-        self.insert(
-            edits,
-            String::new(),
-            CommentRecord {
-                region: RegionId(String::new()),
-                remote: None,
-                anchor,
-                viewer_did_author: true,
-                reply_to: None,
-                deleted: false,
-            },
-        )
-    }
-
-    /// Return the parent's single local reply draft.
-    pub fn reply_draft(&mut self, edits: &mut EditStore, parent: CommentId) -> Result<CommentId> {
-        self.check_owner(edits)?;
-        let record = self.comment.get(&parent).context("unknown reply parent")?;
-        ensure!(
-            record.remote.is_some() && record.anchor.is_some() && !record.deleted,
-            "inline reply requires a remote review comment"
-        );
-        if let Some(draft) = self.reply.get(&parent) {
-            return Ok(*draft);
-        }
-        let anchor = record.anchor.clone();
-        let draft = self.insert(
-            edits,
-            String::new(),
-            CommentRecord {
-                region: RegionId(String::new()),
-                remote: None,
-                anchor,
-                viewer_did_author: true,
-                reply_to: Some(parent),
-                deleted: false,
-            },
-        )?;
-        self.reply.insert(parent, draft);
-        Ok(draft)
     }
 
     /// Accepts native text only for a viewer-authored owner, regardless of its current occurrence.

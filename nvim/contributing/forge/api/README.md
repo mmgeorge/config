@@ -35,6 +35,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `github.recovery.resolve` | [github](github.md#githubrecoveryresolve) | Session ID forbidden |
 | `github.repository.metadata` | [github](github.md#githubrepositorymetadata) | Session ID forbidden |
 | `github.review.document.batch.begin` | [github](github.md#githubreviewdocumentbatchbegin) | Session ID forbidden |
+| `github.review.document.batch.draft.apply` | [github](github.md#githubreviewdocumentbatchdraftapply) | Session ID forbidden |
 | `github.review.document.batch.recover` | [github](github.md#githubreviewdocumentbatchrecover) | Session ID forbidden |
 | `github.review.document.batch.submit` | [github](github.md#githubreviewdocumentbatchsubmit) | Session ID forbidden |
 | `github.review.document.close` | [github](github.md#githubreviewdocumentclose) | Session ID forbidden |

@@ -496,6 +496,7 @@ impl ReviewService {
                 match outcome {
                     Ok(candidate) => {
                         if section == ReviewSectionKind::Overview {
+                            document.observe_fresh_head();
                             let comparison = candidate
                                 .item
                                 .first()

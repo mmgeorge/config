@@ -27,7 +27,8 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
     ["github.review.document.close"] = {},
     ["github.review.document.batch.begin"] = function(_, reply)
       batched = true
-      reply({ mode = "batched", viewed_file = { "file.lua" } })
+      reply({ mode = "batched", viewed_file = { "file.lua" },
+        draft = { revision = "r1", summary = summary, comment = {} } })
     end,
     ["github.review.document.render"] = function(spec, reply)
       if spec.params.overview then batched = false end
@@ -72,6 +73,106 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
   local draft = require("forge.editable").capture_draft(state.replica.editable, { review_summary = true })
   MiniTest.expect.equality(draft[1] and draft[1].text, "Unsaved finding\nFollow-up")
   MiniTest.expect.equality(state.viewed_file, { "file.lua" })
+  MiniTest.expect.equality(state.draft.summary, summary)
+end
+
+--- Attaches a Review document with one published thread on the diff row, without a host.
+local function review_fixture(draft)
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.markdown_preview"), "request", function() end)
+  local forge_buffer = require("forge.buffer")
+  local comments = require("forge.review_comments")
+  local review = require("forge.review_document")
+  local request = {}
+  review._set_runner_for_test(function(method, params, callback)
+    request[#request + 1] = { method = method, params = params, callback = callback }
+  end)
+  local function metadata()
+    return { target = {}, decoration = {}, visible_decoration = {}, gutter = {}, fold = {}, editable_region = {} }
+  end
+  local code = metadata()
+  code.target = { { id = "inline:assets", range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } } }
+  local snapshot = { document = "review-local-comments", revision = 0, block = {
+    { id = "title", text = { "Original" }, metadata = metadata() },
+    { id = "diff:assets", text = { "+ pub mod assets;" }, metadata = code },
+  } }
+  local replica = forge_buffer.open(snapshot.document, { editable = {} })
+  assert(forge_buffer.apply_snapshot(replica, snapshot).kind == "Applied")
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, replica.buffer)
+  local anchor = { revision = string.rep("a", 40), path = "src/assets.rs", side = "right", first_line = 44, last_line = 44 }
+  local state = { active = true, shown = true, explicit_repository = true, document = snapshot.document, mode = "batched",
+    window = window, replica = replica, view = { id = "local-view" }, draft = draft, notices = {} }
+  state.notice = function(message) state.notices[#state.notices + 1] = message end
+  comments.attach(state, { snapshot = snapshot, comment = {}, draft = draft,
+    inline_anchor = { ["inline:assets"] = anchor } })
+  MiniTest.finally(function()
+    pcall(comments.detach, state)
+    pcall(forge_buffer.close, replica)
+  end)
+  return state, request, anchor
+end
+
+T["review_comments"] = function()
+  local review = require("forge.review_document")
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local state, request, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
+  vim.api.nvim_win_set_cursor(state.window, { 2, 0 })
+  assert(review.add_comment(state), "C must open the shared composer")
+  local composer = vim.api.nvim_get_current_buf()
+  assert(vim.bo[composer].filetype == "ForgeReviewCommentInput")
+  assert(#request == 0, "opening the composer must not contact the host")
+  vim.cmd("stopinsert")
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Draft finding" })
+  keymap.invoke("<CR>", { buffer = composer })
+  assert(#request == 1 and request[1].method == "github.review.document.batch.draft.apply")
+  MiniTest.expect.equality(request[1].params.revision, "r1")
+  MiniTest.expect.equality(request[1].params.draft.operation, "upsert")
+  MiniTest.expect.equality(request[1].params.draft.text, "Draft finding")
+  assert(vim.deep_equal(request[1].params.draft.anchor, anchor))
+  request[1].callback(nil, "Fixture draft write failed")
+  wait_until(function() return not state.draft_running end, "failed draft save did not settle")
+  assert(vim.api.nvim_get_current_buf() == composer and buffer.line(composer, 1) == "Draft finding",
+    "a failed draft save must keep the composer text")
+  keymap.invoke("<CR>", { buffer = composer })
+  request[2].callback({ outcome = "saved", comment = 3, draft = { revision = "r2", summary = "",
+    comment = { { comment = 3, anchor = anchor, text = "Draft finding" } } } })
+  wait_until(function() return vim.api.nvim_get_current_buf() == state.replica.buffer end,
+    "successful draft save did not close the composer")
+  MiniTest.expect.equality(state.draft.revision, "r2")
+  assert(buffer.find_row(state.replica.buffer, "Draft finding"), "the saved draft must draw as a card")
+end
+
+T["review_save_keys_save_the_summary_locally"] = function()
+  local review = require("forge.review_document")
+  local state, request = review_fixture({ revision = "r1", summary = "", comment = {} })
+  state.parked_review_summary = { revision = 0, text = { "Local summary" } }
+  assert(review.save(state))
+  MiniTest.expect.equality(#request, 1)
+  MiniTest.expect.equality(request[1].method, "github.review.document.batch.draft.apply")
+  MiniTest.expect.equality(request[1].params.draft, { operation = "summary", text = "Local summary" })
+end
+
+T["submitted_cards_disappear_after_confirmation"] = function()
+  local state, _, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
+  require("forge.review_comments").project_drafts(state, { revision = "r1", summary = "",
+    comment = { { comment = 3, anchor = anchor, text = "Card body" } } })
+  assert(buffer.find_row(state.replica.buffer, "Card body"))
+  require("forge.review_comments").project_drafts(state, { revision = "r2", summary = "", comment = {} })
+  assert(not buffer.find_row(state.replica.buffer, "Card body"), "confirmed submission must remove draft cards")
+end
+
+T["draft_card_keeps_its_width_as_the_cursor_moves"] = function()
+  local state, _, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
+  require("forge.review_comments").project_drafts(state, { revision = "r1", summary = "",
+    comment = { { comment = 3, anchor = anchor, text = "Card body" } } })
+  local before = buffer.lines(state.replica.buffer)
+  local row = assert(buffer.find_row(state.replica.buffer, "Card body"))
+  vim.api.nvim_win_set_cursor(state.window, { row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.replica.buffer })
+  vim.api.nvim_win_set_cursor(state.window, { 1, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.replica.buffer })
+  MiniTest.expect.equality(buffer.lines(state.replica.buffer), before)
 end
 
 T["reference_titles_follow_the_cursor"] = function()
@@ -117,159 +218,6 @@ T["reference_titles_follow_the_cursor"] = function()
     assert(screen(1) == "See #4 (Cached issue) and #7 or #99 and other/repo#4", screen(1))
     assert(vim.api.nvim_get_current_line() == line and not vim.bo.modified)
   ]])
-end
-
-T["review_comments"] = function()
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  stub(require("forge.markdown_preview"), "request", function() end)
-  local forge_buffer = require("forge.buffer")
-  local comments = require("forge.review_comments")
-  local review = require("forge.review_document")
-  local editable = require("forge.editable")
-  local request = {}
-  review._set_runner_for_test(function(method, params, callback)
-    request[#request + 1] = { method = method, params = params, callback = callback }
-  end)
-  local function metadata()
-    return { target = {}, decoration = {}, visible_decoration = {}, gutter = {}, fold = {}, editable_region = {} }
-  end
-  local title = metadata()
-  title.editable_region = { { id = "title", revision = 0, sequence = 0,
-    range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 8 } } } }
-  local code = metadata()
-  code.target = { { id = "inline:assets", range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } } }
-  local snapshot = { document = "review-local-comments", revision = 0, block = {
-    { id = "region:title", text = { "Original" }, metadata = title },
-    { id = "diff:assets", text = { "+ pub mod assets;" }, metadata = code },
-  } }
-  local replica = forge_buffer.open(snapshot.document, { editable = {} })
-  assert(forge_buffer.apply_snapshot(replica, snapshot).kind == "Applied")
-  local window = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(window, replica.buffer)
-  local state = { active = true, shown = true, explicit_repository = true, document = snapshot.document,
-    window = window, replica = replica, view = { id = "local-view" },
-    notice = function(message) error(message) end }
-  local anchor = { revision = string.rep("a", 40), path = "src/assets.rs", side = "right", first_line = 44, last_line = 44 }
-  comments.attach(state, { snapshot = snapshot, comment = {}, inline_anchor = { ["inline:assets"] = anchor } })
-  vim.api.nvim_win_set_cursor(window, { 2, 0 })
-  assert(review.add_comment(state), "inline comment creation must use the local renderer")
-  vim.wait(20, function() return false end, 5)
-  vim.cmd("stopinsert")
-  assert(#request == 0, "creation must not send a host request")
-  local region = state.comment_focus.region
-  local bounds = replica.editable.native.anchor[region]
-  assert(bounds and editable.capture_draft(replica.editable)[1].text == "")
-  vim.api.nvim_buf_set_text(replica.buffer, bounds.start.row, 0, bounds.finish.row, bounds.finish.column,
-    { "Sp", "second line αβ", "" })
-  vim.api.nvim_buf_set_text(replica.buffer, 0, 0, 0, 8, { "Unsaved title" })
-  vim.api.nvim_win_set_cursor(window, { 1, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
-  assert(#request == 0, "collapse must not send a host request")
-  assert(buffer.line(replica.buffer, 1) == "Unsaved title",
-    "comment transitions must preserve other unsaved fields")
-  local range = state.local_comment_view.range_list[1]
-  local card = buffer.lines(replica.buffer)
-  vim.api.nvim_win_set_cursor(window, { range.first_row + 2, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
-  review.sync_comment_focus(state)
-  local eq = MiniTest.expect.equality
-  eq(buffer.lines(replica.buffer), card)
-  eq(state.local_comment_view.range_list[1].compact, true)
-  eq(replica.editable.native.anchor[region], nil)
-  eq(state.comment_focus.region, region)
-  eq(review.activate(state, "open"), true)
-  eq(state.local_comment_view.range_list[1].compact, false)
-  eq(#request, 0)
-  assert(review.save_comment(state, "save"))
-  assert(#request == 1 and request[1].method == "github.review.document.comment")
-  assert(request[1].params.command.operation == "save_draft")
-  assert(#request[1].params.capture == 1 and request[1].params.capture[1].region == region)
-  assert(request[1].params.capture[1].text == "Sp\nsecond line αβ\n")
-  assert(vim.deep_equal(request[1].params.draft_comment[1].anchor, anchor))
-  assert(replica.editable.region.title.pending, "comment save must leave the title unsent")
-  bounds = replica.editable.native.anchor[region]
-  vim.api.nvim_buf_set_text(replica.buffer, bounds.start.row, 2, bounds.start.row, 2, { " newer" })
-  assert(request[1].params.capture[1].text == "Sp\nsecond line αβ\n", "newer typing must not change a submitted capture")
-  assert(editable.capture_draft(replica.editable)[1].text == "Sp newer\nsecond line αβ\n")
-  assert(not review.save_comment(state, "delete"), "an in-flight creation must retain its draft identity")
-  request[1].callback({ snapshot = { document = snapshot.document, comment = 1, region = region,
-    revision = 1, sequence = request[1].params.capture[1].sequence,
-    text = request[1].params.capture[1].text, baseline = request[1].params.capture[1].text,
-    anchor = anchor, viewer_did_author = true, dirty = false } })
-  wait_until(function() return not state.comment_running end, "comment save completion did not settle")
-  assert(replica.editable.region[region].revision == 1 and replica.editable.region[region].pending,
-    "save completion must adopt the accepted revision and retain newer typing")
-  vim.api.nvim_win_set_cursor(window, { 1, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
-  assert(not replica.editable.native.anchor[region], "accepted compact comments must not leave editable box rows")
-  vim.api.nvim_win_set_cursor(window, { replica.physical_row(1) + 1, 0 })
-  assert(review.add_comment(state))
-  vim.wait(20, function() return false end, 5)
-  vim.cmd("stopinsert")
-  local discarded = state.comment_focus.region
-  assert(review.save_comment(state, "delete"), "unsaved local comments must delete locally")
-  assert(#request == 1 and not state.comment_by_region[discarded] and not replica.editable.region[discarded],
-    "local deletion must release the draft without a host request")
-  vim.api.nvim_win_set_cursor(window, { replica.physical_row(1) + 1, 0 })
-  assert(review.add_comment(state))
-  vim.wait(20, function() return false end, 5)
-  vim.cmd("stopinsert")
-  local empty = state.comment_focus.region
-  vim.api.nvim_win_set_cursor(window, { 1, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
-  assert(not state.comment_by_region[empty] and not replica.editable.region[empty],
-    "abandoned empty drafts must not leave a body queued for submission")
-  assert(#request == 1)
-  vim.api.nvim_win_set_cursor(window, { 1, 0 })
-  assert(review.add_comment(state), "conversation drafts must create locally")
-  vim.wait(20, function() return false end, 5)
-  vim.cmd("stopinsert")
-  assert(state.comment_focus.local_draft and not state.comment_focus.anchor)
-  assert(#request == 1, "conversation creation must not contact Rust")
-  assert(review.save_comment(state, "delete"))
-  local parent = state.comment_by_region[region]
-  state.comment_focus = parent
-  state.mode = "overview"
-  assert(review.reply_comment(state), "reply drafts must create locally")
-  vim.wait(20, function() return false end, 5)
-  vim.cmd("stopinsert")
-  local reply = state.comment_focus
-  assert(reply.reply_to == parent.comment and vim.deep_equal(reply.anchor, parent.anchor))
-  state.comment_focus = parent
-  assert(review.reply_comment(state) and state.comment_focus == reply, "repeated reply creation must reuse one draft")
-  assert(#request == 1, "reply creation and re-entry must not contact Rust")
-  state.comment_focus = reply
-  assert(review.save_comment(state, "delete"))
-  state.mode = "batched"
-  local parent_range = assert(vim.iter(state.local_comment_view.range_list):find(function(item)
-    return item.annotation.id == parent.region
-  end))
-  local mark = vim.api.nvim_buf_get_extmark_by_id(replica.buffer, state.local_comment_view.namespace, parent_range.header_mark, {})
-  vim.api.nvim_win_set_cursor(window, { mark[1] + 1, 0 })
-  assert(review.add_comment(state), "the batched comment action must reply to the selected GitHub thread")
-  local composer = vim.api.nvim_get_current_buf()
-  assert(vim.bo[composer].filetype == "ForgeReviewCommentInput")
-  assert(#request == 1, "opening the composer must leave the draft local")
-  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
-  local body = "Reply from the shared composer"
-  vim.cmd("stopinsert")
-  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { body })
-  keymap.invoke("<CR>", { buffer = composer })
-  assert(request[2].params.capture[1].text == body)
-  local draft = request[2].params.draft_comment[1]
-  assert(draft.reply_to == parent.comment and vim.deep_equal(draft.anchor, parent.anchor))
-  request[2].callback({ draft_write_failure = "Fixture draft write failed", snapshot = { revision = 1 } })
-  wait_until(function() return not state.comment_running end, "failed reply save did not settle")
-  assert(vim.api.nvim_get_current_buf() == composer and buffer.line(composer, 1) == body)
-  keymap.invoke("<CR>", { buffer = composer })
-  assert(request[3].params.draft_comment[1].region == draft.region)
-  assert(request[3].params.capture[1].base == 1)
-  request[3].callback({ snapshot = { comment = 2, region = draft.region, revision = 2,
-    text = body, anchor = draft.anchor, reply_to = draft.reply_to, local_draft = true, viewer_did_author = true } })
-  wait_until(function() return vim.api.nvim_get_current_buf() == replica.buffer end, "successful reply save did not close the composer")
-  assert(buffer.find_row(replica.buffer, body))
-  comments.detach(state)
-  forge_buffer.close(replica)
 end
 
 return T

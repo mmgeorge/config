@@ -261,6 +261,87 @@ impl GithubService {
         .context("durable draft settlement ended without collection")?
     }
 
+    /// Writes one owner's fields of a terminal journaled operation's draft, then acknowledges the
+    /// journal. The draft write commits first, so a failed acknowledgement is retried later by
+    /// `recovery_acknowledge_settled` without repeating the owner's change.
+    pub async fn recovery_settle_draft_update(
+        &self,
+        resource: crate::recovery::RecoveryResource,
+        operation_id: String,
+        apply: impl FnOnce(&mut crate::draft::DraftFields, &crate::recovery::RecoveryRecord) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let store = self.recovery_store()?;
+        resource.validate()?;
+        let publication = crate::draft::DraftStore::new(&store, &resource)?;
+        self.submit(move || {
+            let journal = store.resume(&resource, &operation_id)?;
+            let record = journal.record();
+            ensure!(
+                matches!(
+                    record.state,
+                    crate::recovery::RecoveryPhase::Confirmed { .. }
+                        | crate::recovery::RecoveryPhase::Rejected { .. }
+                        | crate::recovery::RecoveryPhase::UserLinked { .. }
+                        | crate::recovery::RecoveryPhase::UserClosedUnknown { .. }
+                ),
+                "uncertain operation cannot settle a draft"
+            );
+            let creation_receipt = if record.resource.kind
+                == crate::recovery::RecoveryResourceKind::Repository
+            {
+                Some(serde_json::to_value(record)?)
+            } else {
+                None
+            };
+            let retired = matches!(
+                record.state,
+                crate::recovery::RecoveryPhase::UserClosedUnknown { .. }
+            );
+            publication.update(|fields| {
+                apply(fields, record)?;
+                if let Some(receipt) = creation_receipt {
+                    fields.insert("creation_receipt".to_owned(), receipt);
+                }
+                if retired {
+                    let retained = fields
+                        .entry("retired_operation")
+                        .or_insert_with(|| serde_json::json!({}))
+                        .as_object_mut()
+                        .context("retired operation store is malformed")?;
+                    retained.insert(operation_id.clone(), serde_json::to_value(record)?);
+                }
+                Ok(())
+            })?;
+            journal.acknowledge(&operation_id)
+        })?
+        .await
+        .context("durable draft settlement ended without collection")?
+    }
+
+    /// Retries the acknowledgement of a journal whose draft settlement already committed. It
+    /// acknowledges only while the stored draft no longer names the operation as its batched
+    /// submission, so a newer draft is never cleared.
+    pub async fn recovery_acknowledge_settled(
+        &self,
+        resource: crate::recovery::RecoveryResource,
+        operation_id: String,
+        settled: impl FnOnce(&crate::draft::DraftFields) -> Result<bool> + Send + 'static,
+    ) -> Result<()> {
+        let store = self.recovery_store()?;
+        resource.validate()?;
+        let publication = crate::draft::DraftStore::new(&store, &resource)?;
+        self.submit(move || {
+            let journal = store.resume(&resource, &operation_id)?;
+            publication.update(|fields| {
+                ensure!(settled(fields)?, "stored draft still references the operation");
+                Ok(())
+            })?;
+            journal.acknowledge(&operation_id)
+        })?
+        .await
+        .context("settled recovery acknowledgement ended without collection")?
+    }
+
     pub(crate) async fn recovery_prepare(
         &self,
         resource: crate::recovery::RecoveryResource,

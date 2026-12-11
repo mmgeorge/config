@@ -114,8 +114,6 @@ struct ReviewDocumentParams {
     document: DocumentId,
     #[serde(default)]
     capture: Vec<RegionEdit>,
-    #[serde(default)]
-    draft_comment: Vec<forge_review::comments::DraftComment>,
 }
 
 #[derive(Deserialize)]
@@ -235,10 +233,21 @@ struct ReviewWalkthroughRevealParams {
 struct ReviewBatchSubmitParams {
     document: DocumentId,
     verdict: forge_review::review::ReviewVerdict,
-    #[serde(default)]
-    capture: Vec<RegionEdit>,
-    #[serde(default)]
-    draft_comment: Vec<forge_review::comments::DraftComment>,
+    /// Draft revision the editor last observed.
+    revision: forge_review::review::ReviewDraftRevision,
+    /// Latest summary text from the editor, saved or not.
+    summary: String,
+}
+
+/// Parameters of `github.review.document.batch.draft.apply`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDraftApplyParams {
+    document: DocumentId,
+    /// Draft revision the editor last observed.
+    revision: forge_review::review::ReviewDraftRevision,
+    /// One summary save, comment upsert, or comment deletion.
+    draft: forge_review::review::ReviewDraftOperation,
 }
 
 #[derive(Deserialize)]
@@ -272,8 +281,6 @@ struct ReviewCommentParams {
     command: ReviewCommentCommand,
     #[serde(default)]
     capture: Vec<RegionEdit>,
-    #[serde(default)]
-    draft_comment: Vec<forge_review::comments::DraftComment>,
 }
 
 #[derive(Deserialize)]
@@ -447,6 +454,7 @@ pub(crate) enum RoutedMethod {
     GithubReviewDocumentBatchBegin,
     GithubReviewDocumentFileViewedSet,
     GithubReviewDocumentBatchSubmit,
+    GithubReviewDocumentBatchDraftApply,
     GithubReviewDocumentBatchRecover,
     GithubReviewDocumentWalkthroughPrompt,
     GithubReviewDocumentWalkthroughSet,
@@ -541,6 +549,9 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
             Ok(RoutedMethod::GithubReviewDocumentFileViewedSet)
         }
         "github.review.document.batch.submit" => Ok(RoutedMethod::GithubReviewDocumentBatchSubmit),
+        "github.review.document.batch.draft.apply" => {
+            Ok(RoutedMethod::GithubReviewDocumentBatchDraftApply)
+        }
         "github.review.document.batch.recover" => {
             Ok(RoutedMethod::GithubReviewDocumentBatchRecover)
         }
@@ -1024,7 +1035,6 @@ impl HostRouter {
                     .comment(
                         &params.document,
                         params.capture,
-                        params.draft_comment,
                         params.command,
                     )
                     .await?;
@@ -1161,10 +1171,19 @@ impl HostRouter {
                     .review
                     .submit_batched(
                         &params.document,
-                        params.capture,
-                        params.draft_comment,
+                        params.revision,
+                        params.summary,
                         params.verdict,
                     )
+                    .await?;
+                send_completed_result(sink, request.id, result).await?;
+            }
+            RoutedMethod::GithubReviewDocumentBatchDraftApply => {
+                let params: ReviewDraftApplyParams = serde_json::from_value(request.params)?;
+                let result = self
+                    .host
+                    .review
+                    .apply_draft(&params.document, params.revision, params.draft)
                     .await?;
                 send_completed_result(sink, request.id, result).await?;
             }
@@ -1281,7 +1300,7 @@ impl HostRouter {
                     request.id,
                     self.host
                         .review
-                        .save(&params.document, params.capture, params.draft_comment)
+                        .save(&params.document, params.capture)
                         .await?,
                 )
                 .await?;

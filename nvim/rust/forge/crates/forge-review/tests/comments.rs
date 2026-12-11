@@ -56,11 +56,23 @@ fn change(comments: &CommentStore, edits: &mut EditStore, comment: CommentId, bo
     comments.accept(edits, edit).unwrap();
 }
 
+/// Commits one draft inline comment through the draft operation path.
+fn local_draft(comments: &mut CommentStore, edits: &mut EditStore, text: &str) -> CommentId {
+    let record = comments
+        .prepare_local_draft(None, Some(anchor()), None)
+        .unwrap();
+    let comment = comments.reserve_local_draft(None).unwrap();
+    comments
+        .commit_local_draft(edits, comment, record, text.into())
+        .unwrap();
+    comment
+}
+
 #[test]
 fn created_comment_keeps_identity_and_newer_native_text() {
     use forge_review::comments::{CommentMutation, CommentSaveAction, CommentSaveOutcome};
     let (mut comments, mut edits) = stores(ReviewMode::Overview);
-    let comment = comments.draft(&mut edits, Some(anchor())).unwrap();
+    let comment = local_draft(&mut comments, &mut edits, "");
     change(&comments, &mut edits, comment, "submitted");
     let save = comments
         .save(&mut edits, comment, CommentSaveAction::Save)
@@ -104,7 +116,7 @@ fn created_comment_keeps_identity_and_newer_native_text() {
 fn unknown_creation_cannot_be_cleared_by_absence_or_reposted() {
     use forge_review::comments::{CommentSaveAction, CommentSaveOutcome};
     let (mut comments, mut edits) = stores(ReviewMode::Overview);
-    let comment = comments.draft(&mut edits, Some(anchor())).unwrap();
+    let comment = local_draft(&mut comments, &mut edits, "");
     change(&comments, &mut edits, comment, "submitted");
     let save = comments
         .save(&mut edits, comment, CommentSaveAction::Save)
@@ -128,5 +140,25 @@ fn unknown_creation_cannot_be_cleared_by_absence_or_reposted() {
             .save(&mut edits, comment, CommentSaveAction::Save)
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn reply_draft_inherits_its_published_parent_anchor() {
+    let (mut comments, mut edits) = stores(ReviewMode::Batched);
+    let (parent, _) = comments.merge(&mut edits, remote("parent")).unwrap();
+    let record = comments
+        .prepare_local_draft(None, None, Some(parent))
+        .unwrap();
+    assert_eq!(record.anchor, Some(anchor()));
+    assert_eq!(record.reply_to, Some(parent));
+    let reply = comments.reserve_local_draft(None).unwrap();
+    comments
+        .commit_local_draft(&mut edits, reply, record, "reply".into())
+        .unwrap();
+    assert!(
+        comments
+            .prepare_local_draft(None, None, Some(parent))
+            .is_err()
     );
 }

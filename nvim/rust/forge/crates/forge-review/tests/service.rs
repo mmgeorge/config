@@ -1216,7 +1216,7 @@ async fn acknowledged_local_text_survives_document_and_service_replacement() {
     assert!(body.dirty);
     assert!(
         replacement
-            .save(&reopened.document, vec![], vec![])
+            .save(&reopened.document, vec![])
             .await
             .is_err(),
         "reopened remote conflict was overwritten"
@@ -1240,7 +1240,7 @@ async fn uncertain_pr_capture_survives_restart_and_settles_without_reposting() {
         .await
         .unwrap();
     remote.uncertain.store(true, Ordering::Release);
-    let _ = first.save(&opened.document, vec![], vec![]).await;
+    let _ = first.save(&opened.document, vec![]).await;
     let snapshot = first.snapshot(&opened.document).unwrap();
     assert!(snapshot.uncertain);
     let body = snapshot
@@ -1270,7 +1270,7 @@ async fn uncertain_pr_capture_survives_restart_and_settles_without_reposting() {
     assert_eq!(body.sequence, EditSequence(200));
     assert!(
         replacement
-            .save(&reopened.document, vec![], vec![])
+            .save(&reopened.document, vec![])
             .await
             .is_err()
     );
@@ -1303,106 +1303,6 @@ async fn uncertain_pr_capture_survives_restart_and_settles_without_reposting() {
     assert_eq!(remote.writes.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn unknown_creation_links_after_restart_without_reposting_and_keeps_newer_text() {
-    use forge_github::review_mutation::RecoveryResolution;
-    use forge_review::{comments::CommentSaveAction, review::ReviewCommentCommand};
-    let remote = remote();
-    let first = ReviewService::new(github(&remote));
-    let opened = first.open_pr(remote.clone(), target()).await.unwrap();
-    let draft = first
-        .comment(
-            &opened.document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::DraftConversation,
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    edit_comment(&first, &draft, "captured create").await;
-    remote.uncertain.store(true, Ordering::Release);
-    let uncertain = first
-        .comment(
-            &opened.document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::Save {
-                comment: draft.comment,
-                action: CommentSaveAction::Save,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    edit_comment(&first, &uncertain, "newer unsent text").await;
-    first.close_document(&opened.document).unwrap();
-    let replacement = ReviewService::new(github(&remote));
-    let reopened = replacement.open_pr(remote.clone(), target()).await.unwrap();
-    let restored = replacement
-        .comment(
-            &reopened.document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::Snapshot {
-                comment: draft.comment,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    assert!(restored.uncertain);
-    assert_eq!(restored.sequence, EditSequence(2));
-    assert!(
-        replacement
-            .comment(
-                &reopened.document,
-                vec![],
-                vec![],
-                ReviewCommentCommand::Save {
-                    comment: draft.comment,
-                    action: CommentSaveAction::Save
-                }
-            )
-            .await
-            .is_err()
-    );
-    let linked = replacement
-        .comment(
-            &reopened.document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::Recover {
-                comment: draft.comment,
-                resolution: Some(RecoveryResolution::Link { remote_id: 123 }),
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    assert_eq!(
-        (linked.text.as_str(), linked.baseline.as_str()),
-        ("newer unsent text", "captured create")
-    );
-    assert!(linked.dirty && !linked.uncertain);
-    assert_eq!(remote.creation.lock().unwrap().len(), 1);
-    remote.uncertain.store(false, Ordering::Release);
-    replacement
-        .comment(
-            &reopened.document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::Save {
-                comment: draft.comment,
-                action: CommentSaveAction::Save,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(remote.creation.lock().unwrap().len(), 1);
-    assert_eq!(remote.comment_writes.lock().unwrap().len(), 1);
-}
-
 async fn change(service: &ReviewService, document: &DocumentId, region: &str, text: &str) {
     let snapshot = service.snapshot(document).unwrap();
     let field = snapshot
@@ -1433,7 +1333,7 @@ async fn held_save_keeps_newer_native_edits_and_batches_dirty_fields() {
     let initial = service.open_pr(remote.clone(), target()).await.unwrap();
     assert!(
         service
-            .save(&initial.document, vec![], vec![])
+            .save(&initial.document, vec![])
             .await
             .unwrap()
             .remote
@@ -1444,11 +1344,11 @@ async fn held_save_keeps_newer_native_edits_and_batches_dirty_fields() {
     remote.hold.store(true, Ordering::Release);
     let owner = service.clone();
     let document = initial.document.clone();
-    let saving = tokio::spawn(async move { owner.save(&document, vec![], vec![]).await });
+    let saving = tokio::spawn(async move { owner.save(&document, vec![]).await });
     entered(&remote).await;
     assert!(
         service
-            .save(&initial.document, vec![], vec![])
+            .save(&initial.document, vec![])
             .await
             .is_err()
     );
@@ -1467,7 +1367,7 @@ async fn held_save_keeps_newer_native_edits_and_batches_dirty_fields() {
     };
     assert!(
         service
-            .save(&initial.document, vec![rejected], vec![])
+            .save(&initial.document, vec![rejected])
             .await
             .is_err()
     );
@@ -1483,25 +1383,17 @@ async fn held_save_keeps_newer_native_edits_and_batches_dirty_fields() {
             .comment(
                 &initial.document,
                 vec![rejected_comment],
-                vec![],
                 load_comment()
             )
             .await
             .is_err()
     );
-    let rejected_submission = RegionEdit {
-        document: initial.document.clone(),
-        region: body.region.clone(),
-        base: body.revision,
-        sequence: EditSequence(body.sequence.0 + 1),
-        text: "rejected submission capture".into(),
-    };
     assert!(
         service
             .submit_batched(
                 &initial.document,
-                vec![rejected_submission],
-                vec![],
+                forge_review::review::ReviewDraftRevision(String::new()),
+                "rejected submission summary".into(),
                 forge_review::review::ReviewVerdict::Comment,
             )
             .await
@@ -1521,7 +1413,7 @@ async fn held_save_keeps_newer_native_edits_and_batches_dirty_fields() {
     assert_eq!(remote.writes.lock().unwrap().len(), 1);
     remote.hold.store(false, Ordering::Release);
     let result = service
-        .save(&initial.document, vec![], vec![])
+        .save(&initial.document, vec![])
         .await
         .unwrap();
     assert!(result.snapshot.field.iter().all(|field| !field.dirty));
@@ -1664,14 +1556,14 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
         .unwrap()
         .document;
     let loaded = service
-        .comment(&document, vec![], vec![], load_comment())
+        .comment(&document, vec![], load_comment())
         .await
         .unwrap()
         .snapshot;
     edit_comment(&service, &loaded, "local draft").await;
     remote.comment.lock().unwrap().as_mut().unwrap().body = "remote edit".into();
     let refreshed = service
-        .comment(&document, vec![], vec![], load_comment())
+        .comment(&document, vec![], load_comment())
         .await
         .unwrap()
         .snapshot;
@@ -1682,7 +1574,6 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
         service
             .comment(
                 &document,
-                vec![],
                 vec![],
                 ReviewCommentCommand::Save {
                     comment: loaded.comment,
@@ -1697,7 +1588,6 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
             .comment(
                 &document,
                 vec![],
-                vec![],
                 ReviewCommentCommand::Resolve {
                     comment: loaded.comment,
                     base: loaded.revision,
@@ -1710,7 +1600,6 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
     let resolved = service
         .comment(
             &document,
-            vec![],
             vec![],
             ReviewCommentCommand::Resolve {
                 comment: loaded.comment,
@@ -1730,7 +1619,6 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
         .comment(
             &document,
             vec![],
-            vec![],
             ReviewCommentCommand::Save {
                 comment: loaded.comment,
                 action: CommentSaveAction::Save,
@@ -1741,150 +1629,6 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
         .snapshot;
     assert_eq!(saved.baseline, "local draft");
     assert!(!saved.dirty);
-}
-
-#[tokio::test]
-async fn inline_and_reply_creation_retain_native_anchors_and_distinct_endpoints() {
-    use forge_github::review_mutation::{DiffSide, ReviewMutation};
-    use forge_review::{
-        comments::{CommentAnchor, CommentSaveAction, CommentSide},
-        review::ReviewCommentCommand,
-    };
-    let remote = remote();
-    let service = ReviewService::new(github(&remote));
-    let document = service
-        .open_pr(remote.clone(), target())
-        .await
-        .unwrap()
-        .document;
-    let anchor = CommentAnchor {
-        revision: "a".repeat(40),
-        path: "src/lib.rs".into(),
-        side: CommentSide::Right,
-        first_line: 3,
-        last_line: 5,
-    };
-    let draft = service
-        .comment(
-            &document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::DraftInline { anchor },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    edit_comment(&service, &draft, "inline λ\n").await;
-    let saved = service
-        .comment(
-            &document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::Save {
-                comment: draft.comment,
-                action: CommentSaveAction::Save,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    assert!(!saved.dirty && !saved.uncertain);
-    let reply = service
-        .comment(
-            &document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::DraftReply {
-                parent: saved.comment,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    let repeated = service
-        .comment(
-            &document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::DraftReply {
-                parent: saved.comment,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    assert_eq!(reply.comment, repeated.comment);
-    service
-        .region_edit(RegionEdit {
-            document: document.clone(),
-            region: reply.region.clone(),
-            base: reply.revision,
-            sequence: EditSequence(203),
-            text: "reply".into(),
-        })
-        .await
-        .unwrap();
-    service.close_document(&document).unwrap();
-    let service = ReviewService::new(github(&remote));
-    let document = service
-        .open_pr(remote.clone(), target())
-        .await
-        .unwrap()
-        .document;
-    let restored = service
-        .comment(
-            &document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::DraftReply {
-                parent: saved.comment,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    assert_eq!(restored.comment, reply.comment);
-    assert_eq!(restored.sequence, EditSequence(203));
-    assert_eq!(restored.text, "reply");
-    let saved_reply = service
-        .comment(
-            &document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::Save {
-                comment: reply.comment,
-                action: CommentSaveAction::Save,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    assert_eq!(saved_reply.baseline, "reply");
-    assert_eq!(saved_reply.sequence, EditSequence(203));
-    service.close_document(&document).unwrap();
-    let replacement = ReviewService::new(github(&remote));
-    let reopened = replacement.open_pr(remote.clone(), target()).await.unwrap();
-    let next_reply = replacement
-        .comment(
-            &reopened.document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::DraftReply {
-                parent: saved.comment,
-            },
-        )
-        .await
-        .unwrap()
-        .snapshot;
-    assert_ne!(next_reply.comment, saved_reply.comment);
-    let creation = remote.inline_creation.lock().unwrap();
-    assert!(
-        matches!(&creation[0], ReviewMutation::InlineCreate { body, path, line:5, start_line:Some(3), side:DiffSide::Right, start_side:Some(DiffSide::Right), commit_id } if body == "inline λ\n" && path == "src/lib.rs" && commit_id == &"a".repeat(40))
-    );
-    assert!(
-        matches!(&creation[1], ReviewMutation::ReplyCreate { body, parent_comment_id:501 } if body == "reply")
-    );
-    assert!(remote.creation.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2095,7 +1839,7 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
     assert_eq!(resumed.snapshot.summary.unwrap().text, "Keep this finding");
     assert_eq!(
         store.review_draft(resource.clone()).await.unwrap(),
-        Some(draft)
+        Some(draft.clone())
     );
     service.show_overview(&restored.document).await.unwrap();
     assert!(
@@ -2107,7 +1851,8 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
     );
     change(&service, &restored.document, "title", "Edited title").await;
     let saved = store.review_draft(resource.clone()).await.unwrap().unwrap();
-    assert_eq!(saved["review_progress_v2"]["progress"]["whole"], json!([]));
+    // A PR field edit writes only published fields, so the stored review draft is untouched.
+    assert_eq!(saved["batched"], draft["batched"]);
     assert_eq!(saved["batched"]["summary"]["text"], "Keep this finding");
     let resumed = service.begin_batched(&restored.document).await.unwrap();
     assert_eq!(resumed.snapshot.summary.unwrap().text, "Keep this finding");
@@ -2148,50 +1893,255 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
     );
 }
 
-#[tokio::test]
-async fn batched_submission_captures_summary_and_inline_draft_in_one_mutation() {
-    use forge_github::review_mutation::{ReviewEvent, ReviewMutation};
-    use forge_review::{
-        comments::{CommentAnchor, CommentSide},
-        review::ReviewVerdict,
-    };
-    let remote = remote();
-    let service = ReviewService::new(github(&remote));
-    let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    service.begin_batched(&opened.document).await.unwrap();
-    let region = RegionId("draft-comment/local-batched/body".into());
-    let capture = vec![
-        RegionEdit {
-            document: opened.document.clone(),
-            region: RegionId("review_summary".into()),
-            base: forge_buffer::identity::RegionRevision(0),
-            sequence: EditSequence(1),
-            text: "Summary".into(),
-        },
-        RegionEdit {
-            document: opened.document.clone(),
-            region: region.clone(),
-            base: forge_buffer::identity::RegionRevision(0),
-            sequence: EditSequence(2),
-            text: "Inline finding".into(),
-        },
-    ];
-    let draft = vec![forge_review::comments::DraftComment {
-        region,
-        anchor: Some(CommentAnchor {
-            revision: "b".repeat(40),
-            path: "src/lib.rs".into(),
-            side: CommentSide::Right,
-            first_line: 4,
-            last_line: 4,
-        }),
+fn draft_anchor(revision: char, line: u64) -> forge_review::comments::CommentAnchor {
+    forge_review::comments::CommentAnchor {
+        revision: revision.to_string().repeat(40),
+        path: "src/lib.rs".into(),
+        side: forge_review::comments::CommentSide::Right,
+        first_line: line,
+        last_line: line,
+    }
+}
+
+/// Opens the PR, reads its Overview so the PR head `b…` is retained, and enters Review.
+async fn review_at_head(
+    remote: &Arc<TestRemote>,
+) -> (ReviewService, DocumentId, forge_review::review::ReviewDraftState) {
+    use forge_diff::workers::{AnalysisPool, PoolLimits};
+    let service = ReviewService::with_analysis(
+        github(remote),
+        Arc::new(AnalysisPool::new(PoolLimits { workers: 1, jobs: 8 })),
+    );
+    let document = service.open_pr(remote.clone(), target()).await.unwrap().document;
+    read_head(&service, &document, remote).await;
+    let draft = service
+        .begin_batched(&document)
+        .await
+        .unwrap()
+        .draft
+        .unwrap();
+    (service, document, draft)
+}
+
+async fn read_head(service: &ReviewService, document: &DocumentId, remote: &Arc<TestRemote>) {
+    remote
+        .section_page
+        .lock()
+        .unwrap()
+        .push_back(forge_github::review_api::ReviewPage {
+            records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title",
+                "state":"open", "html_url": "https://github.com/owner/repo/pull/7",
+                "base":{"sha":"a".repeat(40)}, "head":{"sha":"b".repeat(40)}})],
+            next_cursor: None,
+            complete: true,
+        });
+    service
+        .read_section(
+            document,
+            remote.recovery.path().into(),
+            remote.clone(),
+            forge_review::service::ReviewSectionKind::Overview,
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+async fn apply(
+    service: &ReviewService,
+    document: &DocumentId,
+    revision: &forge_review::review::ReviewDraftRevision,
+    draft: forge_review::review::ReviewDraftOperation,
+) -> forge_review::review::ReviewDraftApplyDelivery {
+    service
+        .apply_draft(document, revision.clone(), draft)
+        .await
+        .unwrap()
+}
+
+fn inline_draft(line: u64, text: &str) -> forge_review::review::ReviewDraftOperation {
+    forge_review::review::ReviewDraftOperation::Upsert {
+        comment: None,
+        anchor: Some(draft_anchor('b', line)),
         reply_to: None,
-    }];
+        text: text.into(),
+    }
+}
+
+fn stored_draft(remote: &TestRemote) -> std::path::PathBuf {
+    remote
+        .recovery
+        .path()
+        .join("forge/github/github.com/repos/owner/repo/reviews/7/review.json")
+}
+
+/// Loads the published GitHub thread comment that replies answer.
+async fn load_parent(
+    service: &ReviewService,
+    document: &DocumentId,
+    remote: &TestRemote,
+) -> forge_review::comments::CommentId {
+    *remote.comment.lock().unwrap() = Some(CommentState {
+        kind: CommentKind::PullRequestReviewComment,
+        id: "COMMENT_original".into(),
+        database_id: 501,
+        body: "Original GitHub thread".into(),
+        url: "https://github.com/owner/repo/pull/7#discussion_r501".into(),
+        viewer_did_author: false,
+    });
+    service
+        .comment(
+            document,
+            vec![],
+            forge_review::review::ReviewCommentCommand::Load {
+                target: Box::new(CommentTarget {
+                    pull_request: target(),
+                    kind: CommentKind::PullRequestReviewComment,
+                    node_id: "COMMENT_original".into(),
+                    database_id: 501,
+                }),
+                anchor: Some(draft_anchor('b', 3)),
+            },
+        )
+        .await
+        .unwrap()
+        .snapshot
+        .comment
+}
+
+#[tokio::test]
+async fn draft_operations_save_locally_without_remote_writes() {
+    use forge_review::review::{ReviewDraftApplyOutcome, ReviewDraftOperation};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let parent = load_parent(&service, &document, &remote).await;
+    let summary = apply(&service, &document, &draft.revision,
+        ReviewDraftOperation::Summary { text: "Summary".into() }).await;
+    assert_eq!(summary.outcome, ReviewDraftApplyOutcome::Saved);
+    assert_ne!(summary.draft.revision, draft.revision);
+    let inline = apply(&service, &document, &summary.draft.revision, inline_draft(4, "Finding")).await;
+    let reply = apply(&service, &document, &inline.draft.revision, ReviewDraftOperation::Upsert {
+        comment: None, anchor: None, reply_to: Some(parent), text: "Reply".into(),
+    }).await;
+    assert_eq!(reply.draft.comment.len(), 2);
+    assert_eq!(reply.draft.comment[1].anchor, draft_anchor('b', 3));
+    let deleted = apply(&service, &document, &reply.draft.revision, ReviewDraftOperation::Delete {
+        comment: inline.comment.unwrap(),
+    }).await;
+    assert_eq!(deleted.draft.comment.len(), 1);
+    assert_eq!(deleted.draft.summary, "Summary");
+    assert_ne!(deleted.draft.revision, reply.draft.revision);
+    assert!(remote.inline_creation.lock().unwrap().is_empty());
+    assert!(remote.submission.lock().unwrap().is_empty());
+    assert!(remote.comment_writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn saved_draft_reopens_with_text_anchor_and_reply_target() {
+    use forge_review::review::ReviewDraftOperation;
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let parent = load_parent(&service, &document, &remote).await;
+    let summary = apply(&service, &document, &draft.revision,
+        ReviewDraftOperation::Summary { text: "Keep me".into() }).await;
+    let inline = apply(&service, &document, &summary.draft.revision, inline_draft(4, "Finding")).await;
+    let saved = apply(&service, &document, &inline.draft.revision, ReviewDraftOperation::Upsert {
+        comment: None, anchor: None, reply_to: Some(parent), text: "Reply".into(),
+    }).await;
+    service.close_document(&document).unwrap();
+    let (_, _, reopened) = review_at_head(&remote).await;
+    assert_eq!(reopened.revision, saved.draft.revision);
+    assert_eq!(reopened.summary, "Keep me");
+    let pairs = |state: &forge_review::review::ReviewDraftState| {
+        state.comment.iter()
+            .map(|card| (card.comment, card.anchor.clone(), card.reply_to, card.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pairs(&reopened), pairs(&saved.draft));
+}
+
+#[tokio::test]
+async fn stale_draft_revision_returns_conflict_and_keeps_the_stored_draft() {
+    use forge_review::review::ReviewDraftApplyOutcome;
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let first = apply(&service, &document, &draft.revision, inline_draft(4, "First")).await;
+    let stored = std::fs::read(stored_draft(&remote)).unwrap();
+    let second = apply(&service, &document, &draft.revision, inline_draft(5, "Second")).await;
+    assert_eq!(second.outcome, ReviewDraftApplyOutcome::Conflict);
+    assert_eq!(second.draft.revision, first.draft.revision);
+    assert_eq!(second.draft.comment.len(), 1);
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(stored_draft(&remote)).unwrap()).unwrap();
+    assert_eq!(after, serde_json::from_slice::<serde_json::Value>(&stored).unwrap());
+}
+
+#[tokio::test]
+async fn draft_write_failure_keeps_the_last_durable_draft() {
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Durable")).await;
+    let path = stored_draft(&remote);
+    let durable = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{ malformed").unwrap();
+    assert!(
+        service
+            .apply_draft(&document, saved.draft.revision.clone(), inline_draft(5, "Lost"))
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"{ malformed");
+    std::fs::write(&path, durable).unwrap();
+    let reloaded = service.begin_batched(&document).await.unwrap().draft.unwrap();
+    assert_eq!(reloaded.revision, saved.draft.revision);
+    assert_eq!(reloaded.comment.len(), 1);
+    assert_eq!(reloaded.comment[0].text, "Durable");
+}
+
+#[tokio::test]
+async fn viewed_progress_and_published_settlement_preserve_draft_comments() {
+    use forge_review::{comments::CommentSaveAction, review::ReviewCommentCommand};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Kept")).await;
+    service
+        .set_viewed(&document, forge_review::service::ReviewSelection::Path { path: "src/lib.rs".into() }, true)
+        .await
+        .unwrap();
+    let published = service
+        .comment(&document, vec![], load_comment())
+        .await
+        .unwrap()
+        .snapshot;
+    edit_comment(&service, &published, "edited published").await;
+    *remote.comment.lock().unwrap() = Some(CommentState { body: "edited published".into(), ..comment_state() });
+    service
+        .comment(&document, vec![], ReviewCommentCommand::Save {
+            comment: published.comment,
+            action: CommentSaveAction::Save,
+        })
+        .await
+        .unwrap();
+    service.close_document(&document).unwrap();
+    let (_, _, reopened) = review_at_head(&remote).await;
+    assert_eq!(reopened.revision, saved.draft.revision);
+    assert_eq!(reopened.comment[0].text, "Kept");
+}
+
+#[tokio::test]
+async fn submission_captures_unsaved_summary_and_saved_comments_in_one_review_write() {
+    use forge_github::review_mutation::{ReviewEvent, ReviewMutation};
+    use forge_review::review::ReviewVerdict;
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let first = apply(&service, &document, &draft.revision, inline_draft(4, "Inline finding")).await;
+    let second = apply(&service, &document, &first.draft.revision, inline_draft(6, "Second finding")).await;
     let delivered = service
-        .submit_batched(&opened.document, capture, draft, ReviewVerdict::Comment)
+        .submit_batched(&document, second.draft.revision.clone(), "Summary".into(), ReviewVerdict::Comment)
         .await
         .unwrap();
     assert_eq!(delivered.outcome, "confirmed");
+    assert!(delivered.draft.comment.is_empty());
+    assert_eq!(delivered.draft.summary, "");
     assert!(delivered.operation_id.is_none());
     let submitted = remote.submission.lock().unwrap();
     assert_eq!(submitted.len(), 1);
@@ -2206,116 +2156,257 @@ async fn batched_submission_captures_summary_and_inline_draft_in_one_mutation() 
     };
     assert_eq!(body, "Summary");
     assert!(matches!(event, ReviewEvent::Comment));
-    assert_eq!(comment.len(), 1);
+    assert_eq!(comment.len(), 2);
     assert_eq!(comment[0].body, "Inline finding");
     assert_eq!(comment[0].path, "src/lib.rs");
 }
 
 #[tokio::test]
-async fn batched_review_saves_replies_locally_and_submits_the_restored_draft() {
-    use forge_diff::workers::{AnalysisPool, PoolLimits};
-    use forge_github::review_api::ReviewPage;
+async fn batched_submission_captures_summary_and_inline_draft_in_one_mutation() {
     use forge_github::review_mutation::ReviewMutation;
-    use forge_review::{
-        comments::{CommentAnchor, CommentSaveAction, CommentSide, DraftComment},
-        review::{ReviewCommentCommand, ReviewVerdict},
-        service::ReviewSectionKind,
-    };
+    use forge_review::review::ReviewVerdict;
     let remote = remote();
-    *remote.comment.lock().unwrap() = Some(CommentState {
-        kind: CommentKind::PullRequestReviewComment,
-        id: "COMMENT_original".into(),
-        database_id: 501,
-        body: "Original GitHub thread".into(),
-        url: "https://github.com/owner/repo/pull/7#discussion_r501".into(),
-        viewer_did_author: false,
-    });
-    let service = ReviewService::new(github(&remote));
-    let document = service.open_pr(remote.clone(), target()).await.unwrap().document;
-    let anchor = CommentAnchor {
-        revision: "a".repeat(40),
-        path: "src/lib.rs".into(),
-        side: CommentSide::Right,
-        first_line: 3,
-        last_line: 5,
+    let (service, document, draft) = review_at_head(&remote).await;
+    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Inline finding")).await;
+    let delivered = service
+        .submit_batched(&document, saved.draft.revision.clone(), "Summary".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    assert_eq!(delivered.outcome, "confirmed");
+    assert!(delivered.operation_id.is_none());
+    let submitted = remote.submission.lock().unwrap();
+    assert_eq!(submitted.len(), 1);
+    let ReviewMutation::ReviewSubmit { body, comment, .. } = &submitted[0].mutation else {
+        panic!("missing review submission");
     };
-    let parent = service.comment(&document, vec![], vec![], ReviewCommentCommand::Load {
-        target: Box::new(CommentTarget {
-            pull_request: target(),
-            kind: CommentKind::PullRequestReviewComment,
-            node_id: "COMMENT_original".into(),
-            database_id: 501,
-        }),
-        anchor: Some(anchor.clone()),
-    }).await.unwrap().snapshot;
-    service.begin_batched(&document).await.unwrap();
-    let draft_region = RegionId("draft-comment/review-reply/body".into());
-    let saved = service.comment(&document, vec![RegionEdit {
-        document: document.clone(),
-        region: draft_region.clone(),
-        base: forge_buffer::identity::RegionRevision(0),
-        sequence: EditSequence(2),
-        text: "Reply stays local until submit.".into(),
-    }], vec![DraftComment {
-        region: draft_region.clone(), anchor: Some(anchor), reply_to: Some(parent.comment),
-    }], ReviewCommentCommand::SaveDraft {
-        region: draft_region, action: CommentSaveAction::Save,
-    }).await.unwrap().snapshot;
-    assert!(saved.local_draft);
+    assert_eq!(body, "Summary");
+    assert_eq!(comment.len(), 1);
+}
+
+#[tokio::test]
+async fn submission_blocks_stale_anchors_without_remote_writes() {
+    use forge_review::review::{ReviewDraftOperation, ReviewSubmissionBlock, ReviewVerdict};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let stale = apply(&service, &document, &draft.revision, ReviewDraftOperation::Upsert {
+        comment: None, anchor: Some(draft_anchor('c', 4)), reply_to: None, text: "Old head".into(),
+    }).await;
+    assert!(stale.draft.comment[0].stale);
+    let delivered = service
+        .submit_batched(&document, stale.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    assert_eq!(delivered.outcome, "blocked");
+    assert!(matches!(&delivered.block, Some(ReviewSubmissionBlock::StaleAnchor { comment })
+        if comment == &vec![stale.comment.unwrap()]));
+    assert!(remote.submission.lock().unwrap().is_empty());
+    let edited = apply(&service, &document, &stale.draft.revision, inline_draft(5, "Still editable")).await;
+    assert_eq!(edited.outcome, forge_review::review::ReviewDraftApplyOutcome::Saved);
+}
+
+#[tokio::test]
+async fn submission_with_conflicting_revision_makes_no_remote_write() {
+    use forge_review::review::ReviewVerdict;
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    apply(&service, &document, &draft.revision, inline_draft(4, "Finding")).await;
+    let delivered = service
+        .submit_batched(&document, draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    assert_eq!(delivered.outcome, "conflict");
+    assert!(remote.submission.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn submission_waits_behind_an_unrelated_unresolved_mutation() {
+    use forge_review::{comments::CommentSaveAction, review::{ReviewCommentCommand, ReviewVerdict}};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Finding")).await;
+    let published = service.comment(&document, vec![], load_comment()).await.unwrap().snapshot;
+    edit_comment(&service, &published, "uncertain edit").await;
+    remote.uncertain.store(true, Ordering::Release);
+    let _ = service
+        .comment(&document, vec![], ReviewCommentCommand::Save {
+            comment: published.comment,
+            action: CommentSaveAction::Save,
+        })
+        .await;
+    remote.uncertain.store(false, Ordering::Release);
+    let delivered = service
+        .submit_batched(&document, saved.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await;
+    assert!(delivered.is_err() || delivered.unwrap().outcome != "confirmed");
+    assert!(remote.submission.lock().unwrap().is_empty());
+    let reloaded = service.begin_batched(&document).await.unwrap().draft.unwrap();
+    let edited = apply(&service, &document, &reloaded.revision, inline_draft(5, "Local save")).await;
+    assert_eq!(edited.outcome, forge_review::review::ReviewDraftApplyOutcome::Saved);
+}
+
+#[tokio::test]
+async fn rejected_submission_unlocks_the_intact_draft() {
+    use forge_review::review::{ReviewDraftApplyOutcome, ReviewDraftOperation, ReviewVerdict};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let summary = apply(&service, &document, &draft.revision,
+        ReviewDraftOperation::Summary { text: "Summary".into() }).await;
+    let saved = apply(&service, &document, &summary.draft.revision, inline_draft(4, "Finding")).await;
+    remote.reject.store(true, Ordering::Release);
+    let delivered = service
+        .submit_batched(&document, saved.draft.revision.clone(), "Summary".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    remote.reject.store(false, Ordering::Release);
+    assert_eq!(delivered.outcome, "rejected");
+    assert!(delivered.message.is_some());
+    assert_eq!(delivered.draft.comment.len(), 1);
+    assert_eq!(delivered.draft.summary, "Summary");
+    assert!(delivered.draft.submission.is_none());
+    let edited = apply(&service, &document, &delivered.draft.revision, inline_draft(5, "Later")).await;
+    assert_eq!(edited.outcome, ReviewDraftApplyOutcome::Saved);
+}
+
+#[tokio::test]
+async fn uncertain_submission_freezes_the_draft_until_recovery() {
+    use forge_github::review_mutation::RecoveryResolution;
+    use forge_review::review::{ReviewDraftApplyOutcome, ReviewVerdict};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Finding")).await;
+    remote.uncertain.store(true, Ordering::Release);
+    let delivered = service
+        .submit_batched(&document, saved.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    remote.uncertain.store(false, Ordering::Release);
+    assert_eq!(delivered.outcome, "outcome_unknown");
+    let operation = delivered.operation_id.clone().unwrap();
+    assert_eq!(delivered.draft.submission.as_ref().unwrap().operation_id, operation);
+    let frozen = apply(&service, &document, &delivered.draft.revision, inline_draft(5, "Blocked")).await;
+    assert_eq!(frozen.outcome, ReviewDraftApplyOutcome::Frozen);
+    let recovered = service
+        .recover_batched_submission(&document, operation, RecoveryResolution::CloseUnknown)
+        .await
+        .unwrap();
+    assert_eq!(recovered.submission.outcome, "closed_unknown");
+    assert!(recovered.submission.draft.submission.is_none());
+    assert_eq!(recovered.submission.draft.comment.len(), 1);
+    assert_eq!(remote.submission.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn restart_recovers_each_journal_phase_without_resubmitting() {
+    use forge_review::review::{ReviewSubmissionPhase, ReviewVerdict};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Finding")).await;
+    remote.uncertain.store(true, Ordering::Release);
+    let delivered = service
+        .submit_batched(&document, saved.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    remote.uncertain.store(false, Ordering::Release);
+    assert_eq!(delivered.outcome, "outcome_unknown");
+    service.close_document(&document).unwrap();
+    let (replacement, reopened, restored) = review_at_head(&remote).await;
+    let submission = restored.submission.unwrap();
+    assert_eq!(submission.phase, ReviewSubmissionPhase::OutcomeUnknown);
+    assert_eq!(Some(submission.operation_id), delivered.operation_id);
+    assert!(
+        replacement
+            .submit_batched(&reopened, restored.revision.clone(), "S".into(), ReviewVerdict::Comment)
+            .await
+            .is_err()
+    );
+    assert_eq!(remote.submission.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn close_unknown_requires_a_fresh_head_before_resubmission() {
+    use forge_github::review_mutation::RecoveryResolution;
+    use forge_review::review::{ReviewSubmissionBlock, ReviewVerdict};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Finding")).await;
+    remote.uncertain.store(true, Ordering::Release);
+    let delivered = service
+        .submit_batched(&document, saved.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    remote.uncertain.store(false, Ordering::Release);
+    let recovered = service
+        .recover_batched_submission(&document, delivered.operation_id.unwrap(), RecoveryResolution::CloseUnknown)
+        .await
+        .unwrap();
+    assert!(recovered.fresh_required);
+    let revision = recovered.submission.draft.revision.clone();
+    let blocked = service
+        .submit_batched(&document, revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    assert!(matches!(blocked.block, Some(ReviewSubmissionBlock::FreshObservationRequired)));
+    read_head(&service, &document, &remote).await;
+    let submitted = service
+        .submit_batched(&document, revision, "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    assert_eq!(submitted.outcome, "confirmed");
+}
+
+#[tokio::test]
+async fn batched_review_saves_replies_locally_and_submits_the_restored_draft() {
+    use forge_github::review_mutation::ReviewMutation;
+    use forge_review::review::{ReviewDraftOperation, ReviewVerdict};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let parent = load_parent(&service, &document, &remote).await;
+    let saved = apply(&service, &document, &draft.revision, ReviewDraftOperation::Upsert {
+        comment: None, anchor: None, reply_to: Some(parent), text: "Reply stays local until submit.".into(),
+    }).await;
     assert!(remote.inline_creation.lock().unwrap().is_empty());
     assert!(remote.submission.lock().unwrap().is_empty());
     service.close_document(&document).unwrap();
 
-    let service = ReviewService::with_analysis(github(&remote), Arc::new(AnalysisPool::new(PoolLimits {
-        workers: 1,
-        jobs: 8,
-    })));
-    let document = service.open_pr(remote.clone(), target()).await.unwrap().document;
-    service.show_overview(&document).await.unwrap();
-    let restored = service
-        .comment(
-            &document,
-            vec![],
-            vec![],
-            ReviewCommentCommand::Save {
-                comment: saved.comment,
-                action: CommentSaveAction::Save,
-            },
-        )
+    let (service, document, restored) = review_at_head(&remote).await;
+    load_parent(&service, &document, &remote).await;
+    assert_eq!(restored.comment[0].reply_to, Some(parent));
+    assert_eq!(restored.comment[0].text, "Reply stays local until submit.");
+    let result = service
+        .submit_batched(&document, restored.revision.clone(), String::new(), ReviewVerdict::Comment)
         .await
-        .unwrap()
-        .snapshot;
-    assert_eq!(restored.text, saved.text);
-    assert_eq!(restored.reply_to, Some(parent.comment));
-    assert!(restored.local_draft);
-    service.begin_batched(&document).await.unwrap();
-    remote.section_page.lock().unwrap().push_back(ReviewPage {
-        records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title",
-            "state":"open", "html_url": "https://github.com/owner/repo/pull/7",
-            "base":{"sha":"a".repeat(40)}, "head":{"sha":"b".repeat(40)}})],
-        next_cursor: None,
-        complete: true,
-    });
-    service.read_section(&document, remote.recovery.path().into(), remote.clone(), ReviewSectionKind::Overview, None)
-        .await.unwrap();
-    let result = service.submit_batched(&document, vec![], vec![], ReviewVerdict::Comment).await.unwrap();
+        .unwrap();
     assert_eq!(result.outcome, "confirmed");
-    {
-        let submitted = remote.submission.lock().unwrap();
-        assert_eq!(submitted.len(), 1);
-        let ReviewMutation::ReviewSubmit { reply, comment, commit_id, .. } = &submitted[0].mutation else {
-            panic!("expected a captured review submission");
-        };
-        assert!(comment.is_empty());
-        assert_eq!(reply.len(), 1);
-        assert_eq!(reply[0].parent_comment_id, 501);
-        assert_eq!(reply[0].body, saved.text);
-        assert_eq!(commit_id.as_deref(), Some("b".repeat(40).as_str()));
-    }
-    let next = service.comment(&document, vec![], vec![],
-        ReviewCommentCommand::DraftReply { parent: parent.comment },
-    ).await.unwrap().snapshot;
-    assert_ne!(next.comment, saved.comment);
+    let submitted = remote.submission.lock().unwrap();
+    assert_eq!(submitted.len(), 1);
+    let ReviewMutation::ReviewSubmit { reply, comment, commit_id, .. } = &submitted[0].mutation else {
+        panic!("expected a captured review submission");
+    };
+    assert!(comment.is_empty());
+    assert_eq!(reply.len(), 1);
+    assert_eq!(reply[0].parent_comment_id, 501);
+    assert_eq!(reply[0].body, "Reply stays local until submit.");
+    assert_eq!(commit_id.as_deref(), Some("b".repeat(40).as_str()));
+    assert_eq!(saved.draft.comment.len(), 1);
+}
+
+#[tokio::test]
+async fn submission_with_replies_stages_them_only_after_capture() {
+    use forge_review::review::{ReviewDraftOperation, ReviewVerdict};
+    let remote = remote();
+    let (service, document, draft) = review_at_head(&remote).await;
+    let parent = load_parent(&service, &document, &remote).await;
+    let saved = apply(&service, &document, &draft.revision, ReviewDraftOperation::Upsert {
+        comment: None, anchor: None, reply_to: Some(parent), text: "Reply".into(),
+    }).await;
+    assert!(remote.inline_creation.lock().unwrap().is_empty());
+    let delivered = service
+        .submit_batched(&document, saved.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
+        .await
+        .unwrap();
+    assert_eq!(delivered.outcome, "confirmed");
+    assert!(remote.inline_creation.lock().unwrap().is_empty());
+    assert_eq!(remote.submission.lock().unwrap().len(), 1);
 }
 
 /// Opens an editable reviewer field through the same section boundary used by the PR header.
@@ -2360,7 +2451,7 @@ async fn reviewer_save_preserves_teams_and_newer_edits_then_restores_the_draft()
     change(&service, &document, "title", "Edited title").await;
     change(&service, &document, "body", "Edited description").await;
     change(&service, &document, "reviewers", "@bob @owner/core").await;
-    let saved = service.save(&document, vec![], vec![]).await.unwrap();
+    let saved = service.save(&document, vec![]).await.unwrap();
     assert!(saved.snapshot.field.iter().all(|field| !field.dirty));
     let writes = remote.reviewer_writes.lock().unwrap().clone();
     let forge_github::review_mutation::ReviewMutation::ReviewerChange { add, remove } = &writes[0]
@@ -2383,7 +2474,7 @@ async fn reviewer_save_preserves_teams_and_newer_edits_then_restores_the_draft()
     let saving = {
         let service = service.clone();
         let document = document.clone();
-        tokio::spawn(async move { service.save(&document, vec![], vec![]).await })
+        tokio::spawn(async move { service.save(&document, vec![]).await })
     };
     remote.entered.acquire().await.unwrap().forget();
     change(&service, &document, "reviewers", "@dave @owner/core").await;

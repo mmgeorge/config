@@ -555,6 +555,12 @@
       "admission": "ordinary",
       "recovery": "service"
     },
+    "github.review.document.batch.draft.apply": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "service"
+    },
     "github.review.document.batch.recover": {
       "session_context": "none",
       "readiness": "host",

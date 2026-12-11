@@ -115,6 +115,8 @@ pub struct ReviewBatchedDelivery {
     pub snapshot: ReviewSnapshot,
     pub mode: ReviewMode,
     pub viewed_file: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<crate::review::ReviewDraftState>,
 }
 ```
 
@@ -128,11 +130,61 @@ pub struct ReviewBatchedSubmissionDelivery {
     pub snapshot: ReviewSnapshot,
     pub mode: ReviewMode,
     pub viewed_file: Vec<String>,
+    /// `confirmed`, `rejected`, `closed_unknown`, `outcome_unknown`, `settlement_failed`, `conflict`, or `blocked`.
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<crate::review::ReviewSubmissionBlock>,
+    pub draft: crate::review::ReviewDraftState,
 }
 ```
+
+## ReviewDraftState
+
+Source: [review/draft.rs](../../../rust/forge/crates/forge-review/src/review/draft.rs).
+
+```rust
+#[derive(Debug, Serialize)]
+pub struct ReviewDraftState {
+    pub revision: ReviewDraftRevision,
+    pub summary: String,
+    pub comment: Vec<ReviewDraftComment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submission: Option<ReviewSubmissionState>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewDraftComment {
+    pub comment: CommentId,
+    pub anchor: CommentAnchor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<CommentId>,
+    pub text: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewSubmissionState {
+    pub operation_id: String,
+    /// `running`, `outcome_unknown`, or `settlement_pending`.
+    pub phase: ReviewSubmissionPhase,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewDraftApplyDelivery {
+    /// `saved`, `conflict`, or `frozen`.
+    pub outcome: ReviewDraftApplyOutcome,
+    pub draft: ReviewDraftState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<CommentId>,
+}
+```
+
+`ReviewDraftRevision` is the lowercase hex SHA-256 of the stored summary, draft comments, and retained submission identity. `ReviewSubmissionBlock` is tagged by `reason`: `stale_anchor { comment }`, `fresh_observation_required`, or `no_inline_draft`.
 
 ## ReviewBatchedRecoveryDelivery
 

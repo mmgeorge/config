@@ -14,8 +14,6 @@ pub struct ReviewCommentResult {
     pub remote: Option<CommentResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<forge_buffer::patch::BufferPatch>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub draft_write_failure: Option<String>,
 }
 
 struct CommentCapture {
@@ -28,11 +26,12 @@ struct CommentCapture {
 }
 
 impl ReviewService {
+    /// Load, edit, delete, reconcile, resolve, or recover a published comment. Settlement writes
+    /// replace only published draft fields, so saved review drafts survive.
     pub async fn comment(
         &self,
         id: &DocumentId,
         capture: Vec<crate::edit::RegionEdit>,
-        draft: Vec<crate::comments::DraftComment>,
         command: ReviewCommentCommand,
     ) -> Result<ReviewCommentResult> {
         ensure!(
@@ -40,10 +39,7 @@ impl ReviewService {
             "capture belongs to another review"
         );
         if let ReviewCommentCommand::Snapshot { comment } = command {
-            ensure!(
-                capture.is_empty() && draft.is_empty(),
-                "snapshot cannot adopt a draft capture"
-            );
+            ensure!(capture.is_empty(), "snapshot cannot adopt a capture");
             let owner = self.owner(id)?;
             let snapshot = owner
                 .document
@@ -54,7 +50,6 @@ impl ReviewService {
                 snapshot,
                 remote: None,
                 patch: None,
-                draft_write_failure: None,
             });
         }
         let job = Arc::clone(&self.job_admission)
@@ -72,7 +67,7 @@ impl ReviewService {
                         .document
                         .lock()
                         .expect("review document poisoned");
-                    document.capture_draft(capture, draft)?;
+                    document.capture_draft(capture)?;
                     let prepared = document.prepare_comment(command)?;
                     let capture = capture_comment(&document, &prepared)?;
                     let resource = RecoveryResource {
@@ -157,7 +152,9 @@ impl ReviewService {
                         .comment_settlement_draft(comment, &remote)?;
                     service
                         .github
-                        .recovery_settle_draft(resource, capture.operation_id, draft)
+                        .recovery_settle_draft_update(resource, capture.operation_id, move |fields, _| {
+                            draft.apply(fields)
+                        })
                         .await?;
                     let snapshot = guard
                         .owner
@@ -169,7 +166,6 @@ impl ReviewService {
                         snapshot,
                         remote: Some(remote),
                         patch: None,
-                        draft_write_failure: None,
                     });
                 }
                 let PreparedComment::Remote {
@@ -177,38 +173,21 @@ impl ReviewService {
                     settlement,
                 } = prepared
                 else {
-                    let _publication = guard.owner.publication.lock().await;
-                    let deletion = match &prepared {
-                        PreparedComment::DeleteLocal(comment) => Some(*comment),
-                        _ => None,
+                    let PreparedComment::Snapshot(snapshot) = prepared else {
+                        unreachable!("recovery and remote comments returned above");
                     };
-                    let draft = guard
+                    let _publication = guard.owner.publication.lock().await;
+                    let patch = guard
                         .owner
                         .document
                         .lock()
                         .expect("review document poisoned")
-                        .draft_payload_after_deletion(deletion)?;
-                    let stored = service.github.review_draft_write(resource, draft).await;
-                    let draft_write_failure = if matches!(&prepared, PreparedComment::Snapshot(snapshot) if snapshot.local_draft) {
-                        stored.err().map(|failure| format!("{failure:#}"))
-                    } else {
-                        stored?;
-                        None
-                    };
-                    let snapshot = match prepared {
-                        PreparedComment::Snapshot(snapshot) => snapshot,
-                        PreparedComment::DeleteLocal(comment) => {
-                            let mut document = guard.owner.document.lock().expect("review document poisoned");
-                            document.comments.delete_local_draft(comment)?;
-                            document.comment_snapshot(comment)?
-                        }
-                        _ => unreachable!(),
-                    };
+                        .owned_patch(crate::review::DraftOwner::Published)?;
+                    service.write_owned(resource, patch).await?;
                     return Ok(ReviewCommentResult {
                         snapshot,
                         remote: None,
                         patch: None,
-                        draft_write_failure,
                     });
                 };
                 if let Some(capture) = capture {
@@ -283,7 +262,9 @@ impl ReviewService {
                             .comment_settlement_draft(capture.comment, &translated)?;
                         service
                             .github
-                            .recovery_settle_draft(resource, capture.operation_id, draft)
+                            .recovery_settle_draft_update(resource, capture.operation_id, move |fields, _| {
+                                draft.apply(fields)
+                            })
                             .await?;
                     }
                     let snapshot = guard
@@ -297,12 +278,9 @@ impl ReviewService {
                         snapshot,
                         remote: Some(translated),
                         patch: None,
-                        draft_write_failure: None,
                     });
                 }
-                let CommentRequest::Existing { target, operation } = request else {
-                    unreachable!()
-                };
+                let CommentRequest::Existing { target, operation } = request;
                 let mut recovery = None;
                 if let CommentSettlement::Reconcile { comment, .. } = &settlement {
                     recovery = service.github.recovery_inspect(resource.clone()).await?;
@@ -352,7 +330,11 @@ impl ReviewService {
                         .comment_settlement_draft(*comment, &observed)?;
                     service
                         .github
-                        .recovery_settle_draft(resource.clone(), record.capture.operation_id, draft)
+                        .recovery_settle_draft_update(
+                            resource.clone(),
+                            record.capture.operation_id,
+                            move |fields, _| draft.apply(fields),
+                        )
                         .await?;
                 }
                 let (snapshot, draft) = {
@@ -362,14 +344,16 @@ impl ReviewService {
                         .lock()
                         .expect("review document poisoned");
                     let snapshot = document.settle_comment(settlement, Some(&observed))?;
-                    (snapshot, document.draft_payload()?)
+                    (
+                        snapshot,
+                        document.owned_patch(crate::review::DraftOwner::Published)?,
+                    )
                 };
-                service.github.review_draft_write(resource, draft).await?;
+                service.write_owned(resource, draft).await?;
                 Ok(ReviewCommentResult {
                     snapshot,
                     remote: Some(observed),
                     patch: None,
-                    draft_write_failure: None,
                 })
             }
             .await;
@@ -456,15 +440,10 @@ fn capture_comment(
         return Ok(None);
     };
     let comment = match settlement {
-        CommentSettlement::Create { comment } | CommentSettlement::Save { comment } => *comment,
+        CommentSettlement::Save { comment } => *comment,
         _ => return Ok(None),
     };
     let (mutation, operation_id, kind) = match request {
-        CommentRequest::Create {
-            mutation,
-            receipt,
-            kind,
-        } => (mutation.clone(), receipt.clone(), *kind),
         CommentRequest::Existing { target, operation } => {
             let (mutation, receipt) = match operation {
                 CommentOperation::Edit { body, receipt } => (

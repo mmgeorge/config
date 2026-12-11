@@ -54,6 +54,9 @@ pub struct ReviewMaterialization {
     /// Authored review steps for the published comparison. Absent when there are none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walkthrough: Option<super::WalkthroughPresentation>,
+    /// Committed local draft whose cards Review draws. Absent in Overview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<crate::review::ReviewDraftState>,
 }
 
 struct RegionPresentation {
@@ -126,7 +129,7 @@ impl ReviewService {
             }
             for (identity, _) in document.comments.records() {
                 let comment = document.comment_snapshot(identity)?;
-                if !comment.deleted {
+                if !comment.deleted && !document.comments.is_local_draft(identity) {
                     region.push(RegionPresentation {
                         region: comment.region,
                         revision: comment.revision,
@@ -814,8 +817,10 @@ impl ReviewService {
             comment: document
                 .comments
                 .records()
+                .filter(|(identity, _)| !document.comments.is_local_draft(*identity))
                 .map(|(identity, _)| document.comment_snapshot(identity))
                 .collect::<Result<Vec<_>>>()?,
+            draft: document.draft_state_cached()?,
             timing: std::collections::BTreeMap::from([
                 (
                     "capture_us",

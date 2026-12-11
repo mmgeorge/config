@@ -619,6 +619,29 @@ impl EditStore {
         Ok(())
     }
 
+    /// Replace a field's text and baseline with saved text, keeping its revision.
+    pub(crate) fn replace_saved_text(
+        &mut self,
+        region: &RegionId,
+        saved: String,
+    ) -> Result<(), EditError> {
+        self.validate_text(&saved)?;
+        if self
+            .pending
+            .values()
+            .any(|pending| &pending.record.region == region)
+        {
+            return Err(EditError::AlreadySaving);
+        }
+        let field = self.field.get(region).ok_or(EditError::UnknownRegion)?;
+        let text = self.retain_text(field, saved)?;
+        let field = self.field.get_mut(region).expect("validated review region");
+        field.current = Arc::clone(&text);
+        field.baseline = text;
+        field.remote = None;
+        Ok(())
+    }
+
     pub(crate) fn restore_confirmed_baseline(
         &mut self,
         region: &RegionId,
