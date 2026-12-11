@@ -4691,6 +4691,11 @@ impl Exchange {
         {
             return false;
         }
+        // A steer carried into a committed replacement is that turn's prompt, so the transcript
+        // shows it at once rather than after the replacement reports consumption.
+        if input.restarted_submission.is_some() {
+            return false;
+        }
         // The old invocation can lose its ability to echo before a replacement starts.
         // Keep ordinary steers in status across that gap and reveal unconfirmed rows at close.
         input.is_awaiting_consumption()
@@ -5745,6 +5750,33 @@ mod test {
                 .count(),
             1
         );
+    }
+
+    /// A Ctrl-I steer leaves the status area as soon as the replacement turn adopts it as its
+    /// prompt, before the replacement reports consumption.
+    #[test]
+    fn steer_carried_into_a_replacement_leaves_the_status_area() {
+        let mut exchange = interaction();
+        exchange.resume(1).unwrap();
+        let first = running_turn(&mut exchange, "first", 1);
+        let prompt = acknowledge(&mut exchange, &first, &submission("steer"), 2);
+        exchange.pause_for_restart(3).unwrap();
+        exchange.resume(4).unwrap();
+        assert!(
+            exchange
+                .pending_status_inputs()
+                .any(|input| input.id == prompt.id),
+            "the unread steer waits in status until a replacement adopts it"
+        );
+        exchange
+            .bind_restarted_steering(&prompt.id, submission("replacement"))
+            .unwrap();
+        assert!(
+            exchange
+                .pending_status_inputs()
+                .all(|input| input.id != prompt.id)
+        );
+        assert!(displayed(&exchange).iter().any(|id| *id == prompt.id));
     }
 
     /// Acknowledgement waits for consumption, and the echo places the row where it arrived.
