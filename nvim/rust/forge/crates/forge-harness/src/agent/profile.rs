@@ -125,9 +125,20 @@ pub(super) struct ProfileSummary {
 /// Publish source rows separately from the effective catalog of names.
 #[derive(Serialize)]
 pub struct AgentProfileSnapshot {
+    mode: ProfileMode,
     sources: Vec<Source>,
     pub(super) document: ProfileDocument,
     pub(crate) error: Option<String>,
+}
+
+const PROFILE_MODE_KEY: &str = "subagent-profile-mode";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProfileMode {
+    #[default]
+    Global,
+    Provider,
 }
 
 /// Discover Rulesync Markdown definitions and overlay per-source settings.
@@ -141,10 +152,18 @@ pub struct AgentProfileStore {
 #[serde(deny_unknown_fields)]
 struct Update {
     id: String,
+    #[serde(default)]
+    mode: ProfileMode,
     enabled: Option<bool>,
     provider: Option<String>,
     model_provider: Option<String>,
     model_override: Option<ModelSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeUpdate {
+    set_mode: ProfileMode,
 }
 
 impl AgentProfileStore {
@@ -157,12 +176,18 @@ impl AgentProfileStore {
         }
     }
 
-    fn key(id: &str, field: &str) -> String {
-        format!("subagent:{id}:{field}")
+    fn key(&self, mode: ProfileMode, id: &str, field: &str) -> String {
+        match mode {
+            ProfileMode::Global => format!("subagent:{id}:{field}"),
+            ProfileMode::Provider => {
+                format!("subagent-provider:{}:{id}:{field}", self.root_provider.as_str())
+            }
+        }
     }
 
-    fn definitions(&self) -> Result<(Vec<Definition>, Option<String>)> {
+    fn definitions(&self) -> Result<(Vec<Definition>, Option<String>, ProfileMode)> {
         let settings = preferences::open(&self.data_root)?;
+        let mode = preferences::host_get_on(&settings, PROFILE_MODE_KEY)?.unwrap_or_default();
         let roots = ResourceCatalog::rulesync_roots(
             preferences::catalog_root(&settings)?.as_deref(),
             &self.workspace,
@@ -191,7 +216,7 @@ impl AgentProfileStore {
                 {
                     continue;
                 }
-                match self.definition(&settings, &path, scope) {
+                match self.definition(&settings, mode, &path, scope) {
                     Ok(definition) => {
                         if let Some(previous) =
                             names.insert(definition.source.name.clone(), definitions.len())
@@ -219,6 +244,7 @@ impl AgentProfileStore {
             };
             let source = self.configured_source(
                 &settings,
+                mode,
                 Source {
                     id: format!("builtin:{}", definition.name),
                     name: definition.name.into(),
@@ -253,12 +279,14 @@ impl AgentProfileStore {
         Ok((
             definitions.into_iter().flatten().collect(),
             (!errors.is_empty()).then(|| errors.join("\n")),
+            mode,
         ))
     }
 
     fn definition(
         &self,
         settings: &rusqlite::Connection,
+        mode: ProfileMode,
         path: &Path,
         scope: Scope,
     ) -> Result<Definition> {
@@ -314,6 +342,7 @@ impl AgentProfileStore {
         Ok(Definition {
             source: self.configured_source(
                 settings,
+                mode,
                 Source {
                     id,
                     name: name.clone(),
@@ -335,11 +364,14 @@ impl AgentProfileStore {
     fn configured_source(
         &self,
         settings: &rusqlite::Connection,
+        mode: ProfileMode,
         mut source: Source,
     ) -> Result<Source> {
-        if let Some(provider) =
-            preferences::host_get_on::<String>(settings, &Self::key(&source.id, "provider"))?
-                .filter(|provider| source.provider_choices.contains(provider))
+        if let Some(provider) = preferences::host_get_on::<String>(
+            settings,
+            &self.key(mode, &source.id, "provider"),
+        )?
+        .filter(|provider| source.provider_choices.contains(provider))
         {
             source.provider = provider;
         }
@@ -349,16 +381,18 @@ impl AgentProfileStore {
             &source.provider
         };
         source.model_override =
-            preferences::host_get_on(settings, &Self::key(&source.id, actual_provider))?;
-        source.enabled =
-            !preferences::host_get_on::<bool>(settings, &Self::key(&source.id, "disabled"))?
-                .unwrap_or(false);
+            preferences::host_get_on(settings, &self.key(mode, &source.id, actual_provider))?;
+        source.enabled = !preferences::host_get_on::<bool>(
+            settings,
+            &self.key(mode, &source.id, "disabled"),
+        )?
+        .unwrap_or(false);
         Ok(source)
     }
 
     /// List sources for the picker and enabled names for spawn.
     pub fn snapshot(&self) -> Result<AgentProfileSnapshot> {
-        let (definitions, error) = self.definitions()?;
+        let (definitions, error, mode) = self.definitions()?;
         let mut profiles = BTreeMap::new();
         for definition in &definitions {
             let source = &definition.source;
@@ -375,6 +409,7 @@ impl AgentProfileStore {
         }
         let default_profile = default_profile(&definitions);
         Ok(AgentProfileSnapshot {
+            mode,
             sources: definitions
                 .into_iter()
                 .map(|definition| definition.source)
@@ -389,7 +424,7 @@ impl AgentProfileStore {
 
     /// Find the enabled definition for a name, preferring the workspace source.
     pub(super) fn resolve(&self, name: Option<&str>) -> Result<(String, AgentProfile)> {
-        let (definitions, error) = self.definitions()?;
+        let (definitions, error, _) = self.definitions()?;
         let default;
         let name = if let Some(name) = name {
             name
@@ -473,24 +508,34 @@ impl AgentProfileStore {
         Ok(())
     }
 
-    /// Save one setting for a discovered source without editing its file.
+    /// Save the active mode or one profile override without editing its source file.
     pub fn save(&self, params: serde_json::Value) -> Result<AgentProfileSnapshot> {
+        if params.get("set_mode").is_some() {
+            let ModeUpdate { set_mode } = serde_json::from_value(params)?;
+            preferences::host_set(&self.data_root, PROFILE_MODE_KEY, &set_mode)?;
+            return self.snapshot();
+        }
         let Update {
             id,
+            mode,
             enabled,
             provider,
             model_provider,
             model_override,
         } = serde_json::from_value(params)?;
-        let source = self
-            .snapshot()?
+        let snapshot = self.snapshot()?;
+        ensure!(
+            snapshot.mode == mode,
+            "the subagent profile scope changed before the setting was saved"
+        );
+        let source = snapshot
             .sources
             .into_iter()
             .find(|source| source.id == id)
             .context("subagent definition is no longer available")?;
         match (enabled, provider, model_provider, model_override) {
             (Some(enabled), None, None, None) => {
-                let key = Self::key(&id, "disabled");
+                let key = self.key(mode, &id, "disabled");
                 if enabled {
                     preferences::host_remove(&self.data_root, &key)?;
                 } else {
@@ -502,7 +547,7 @@ impl AgentProfileStore {
                     source.provider_choices.contains(&provider),
                     "provider is not available for this agent"
                 );
-                preferences::host_set(&self.data_root, &Self::key(&id, "provider"), &provider)?;
+                preferences::host_set(&self.data_root, &self.key(mode, &id, "provider"), &provider)?;
             }
             (None, None, Some(provider), model) => {
                 let provider = registry::select(&provider)?;
@@ -515,7 +560,7 @@ impl AgentProfileStore {
                     provider.as_str() == actual,
                     "the agent provider changed before the model was saved"
                 );
-                let key = Self::key(&id, actual);
+                let key = self.key(mode, &id, actual);
                 if let Some(model) = model {
                     ensure!(
                         model
@@ -592,6 +637,46 @@ mod tests {
     use super::*;
     use crate::settings::SettingsStore;
     use serde_json::json;
+
+    #[test]
+    fn profile_mode_persists_and_isolates_root_provider_overrides() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let store = |provider| -> Result<_> {
+            Ok(AgentProfileStore::new(
+                data.path().into(),
+                workspace.path().into(),
+                registry::select(provider)?,
+            ))
+        };
+        let worker = "builtin:worker";
+        let codex = store("codex")?;
+        let claude = store("claude")?;
+        codex.save(json!({"id":worker,"provider":"copilot"}))?;
+        codex.save(json!({"id":worker,"model_provider":"copilot",
+            "model_override":{"model":"shared"}}))?;
+        assert_eq!(claude.resolve(Some("worker"))?.1.model, "shared");
+
+        codex.save(json!({"set_mode":"provider"}))?;
+        assert_eq!(claude.snapshot()?.mode, ProfileMode::Provider);
+        assert_eq!(claude.resolve(Some("worker"))?.1.provider.as_str(), "claude");
+        codex.save(json!({"id":worker,"mode":"provider","provider":"copilot"}))?;
+        codex.save(json!({"id":worker,"mode":"provider","model_provider":"copilot",
+            "model_override":{"model":"codex-choice"}}))?;
+        let selection = store("codex")?.resolve(Some("worker"))?.1;
+        assert_eq!(selection.provider.as_str(), "copilot");
+        assert_eq!(selection.model, "codex-choice");
+        claude.save(json!({"id":worker,"mode":"provider","enabled":false}))?;
+        assert!(claude.require_enabled("worker").is_err());
+        codex.require_enabled("worker")?;
+
+        claude.save(json!({"set_mode":"global"}))?;
+        assert_eq!(codex.snapshot()?.mode, ProfileMode::Global);
+        assert_eq!(codex.resolve(Some("worker"))?.1.model, "shared");
+        assert_eq!(claude.resolve(Some("worker"))?.1.model, "shared");
+        assert!(codex.save(json!({"id":worker,"mode":"provider","enabled":false})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn rulesync_targets_do_not_block_forge_provider_overrides() -> Result<()> {

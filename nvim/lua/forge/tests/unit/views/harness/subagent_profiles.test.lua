@@ -30,12 +30,12 @@ T["shows scoped Markdown sources and toggles through settings"] = function()
     { window_list = { window }, control_win = window }
   )
   local spec = assert(picker._state_for_test()).spec
-  local row = spec.page_list[1].option_list[1]
+  local row = spec.page_list[1].option_list[2]
   eq(row and row.section, "User")
   for _, action in ipairs(spec.action_list) do
     if action.id == "toggle-agent" then action.callback({ option = row }) end
   end
-  eq(saved, { id = "source-id", enabled = false })
+  eq(saved, { id = "source-id", mode = "global", enabled = false })
 end
 
 T["tabs between highlighted fields and applies the focused option"] = function()
@@ -91,7 +91,7 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   local picker_win = assert(picker._state_for_test()).win
   local footer = vim.api.nvim_win_get_config(picker_win).footer[1][1]
   eq(footer:find("? help  . open file", 1, true) ~= nil, true)
-  local row = spec().page_list[1].option_list[1]
+  local row = spec().page_list[1].option_list[2]
   eq(row.section, "Workspace")
   eq(row.columns, { "● example", "Inherit", "Inherit" })
   eq(focused_text(), "Inherit")
@@ -100,13 +100,13 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   eq(saved, nil)
   keymap.invoke("<Down>")
   keymap.invoke("<CR>")
-  eq(saved, { id = "source-id", provider = "codex" })
+  eq(saved, { id = "source-id", mode = "global", provider = "codex" })
   eq(focused_text(), "codex")
   keymap.invoke("<CR>")
   eq(spec().page_list[1].selected_index, 2)
   keymap.invoke("<Up>")
   keymap.invoke("<CR>")
-  eq(saved, { id = "source-id", provider = "inherit" })
+  eq(saved, { id = "source-id", mode = "global", provider = "inherit" })
   local before_tab = vim.api.nvim_buf_get_lines(0, 0, -1, false)
   keymap.invoke("<Tab>")
   eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), before_tab)
@@ -119,7 +119,7 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   keymap.invoke("<Tab>")
   keymap.invoke("<Right>")
   keymap.invoke("<CR>")
-  eq(saved, { id = "source-id", model_provider = "copilot", model_override = {
+  eq(saved, { id = "source-id", mode = "global", model_provider = "copilot", model_override = {
     model = "fixture-model", effort = "high", context_window = "long_context", service_tier = "fast",
   } })
   eq(focused_text(), "fixture-model · high · long_context · fast")
@@ -176,7 +176,7 @@ T["selects a named built-in profile and skips its Markdown action"] = function()
   profiles.open(state, host, "plan-implementor")
   local page = assert(picker._state_for_test()).spec.page_list[1]
   local row = page.option_list[page.selected_index]
-  eq(page.selected_index, 2)
+  eq(page.selected_index, 3)
   eq(row.id, builtin.id)
   eq(row.section, "Built-in")
   eq(row.value.path, nil)
@@ -189,13 +189,56 @@ T["selects a named built-in profile and skips its Markdown action"] = function()
     if action.id == "toggle-agent" then action.callback({ option = row }) end
   end
   eq(requests[3].spec.method, "agent.profile.save")
-  eq(requests[3].spec.params, { id = builtin.id, enabled = false })
+  eq(requests[3].spec.params, { id = builtin.id, mode = "global", enabled = false })
   page = assert(picker._state_for_test()).spec.page_list[1]
   eq(page.option_list[page.selected_index].label, "○ plan-implementor")
 
   profiles.open(state, host, "example")
   eq(picker.is_open("subagent-profiles"), false)
   eq(vim.api.nvim_buf_get_name(0), vim.fn.fnamemodify(path, ":p"))
+end
+
+T["switches profile scope and saves edits in the displayed scope"] = function()
+  local mock_client = require("forge.tests.support.mock_client")
+  local keymap = require("forge.tests.support.keymap")
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close) end)
+  local source = { id = "worker", name = "worker", scope = "builtin", provider = "inherit", enabled = true }
+  local snapshot = { mode = "global", sources = { source } }
+  local saved
+  mock_client.respond({
+    ["agent.profile.get"] = snapshot,
+    ["agent.profile.save"] = function(request, callback)
+      saved = request.params
+      if saved.set_mode then
+        snapshot.mode = saved.set_mode
+        source.provider = saved.set_mode == "provider" and "copilot" or "inherit"
+      else
+        source.enabled = saved.enabled
+      end
+      callback(snapshot)
+    end,
+  })
+  local window = vim.api.nvim_get_current_win()
+  local state = require("forge.session").new_harness_state()
+  state.session = { id = "scope-fixture", provider = "fixture-main" }
+  require("forge.views.harness.subagent_profiles").open(state, { window_list = { window }, control_win = window })
+  local function rows()
+    return assert(picker._state_for_test()).spec.page_list[1].option_list
+  end
+  eq(rows()[1].columns[2], "Global")
+  keymap.invoke("<Up>")
+  keymap.invoke("<CR>")
+  eq(saved, { set_mode = "provider" })
+  eq(rows()[1].columns[2], "Provider · fixture-main")
+  eq(rows()[2].columns[2], "copilot")
+  keymap.invoke("<Down>")
+  keymap.invoke("<Space>")
+  eq(saved, { id = "worker", mode = "provider", enabled = false })
+  keymap.invoke("<Up>")
+  keymap.invoke("<Space>")
+  eq(saved, { set_mode = "global" })
+  eq(rows()[2].columns[2], "Inherit")
 end
 
 return T

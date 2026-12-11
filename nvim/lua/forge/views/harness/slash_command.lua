@@ -22,7 +22,7 @@ M.completions = {
   { label = "/agents", detail = "Inspect and manage Main and child-agent timelines" },
   { label = "/agents on", detail = "Enable subagent tools" },
   { label = "/agents off", detail = "Disable subagent tools" },
-  { label = "/agents edit", detail = "Edit global subagent profiles" },
+  { label = "/agents edit", detail = "Edit global or provider-specific subagent profiles" },
   { label = "/agents spawn", detail = "Create a fresh child from a profile" },
   { label = "/artifacts", detail = "Browse artifacts in the current session" },
   { label = "/detach", detail = "Remove a file from the composer" },

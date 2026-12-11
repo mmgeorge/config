@@ -16,6 +16,7 @@ local notifications = require("forge.infra.notifications")
 ---@field model_override? {model: string, effort?: string, context_window?: string, service_tier?: string}
 
 local owner = "subagent-profiles"
+local mode_option_id = "profile-mode"
 local sections = {
   { scope = "user", label = "User" },
   { scope = "workspace", label = "Workspace" },
@@ -31,6 +32,7 @@ function Profiles.open(state, host, selected_name)
   local generation = client.host_get_generation()
   local field, selected_id = "provider", nil
   local pending = false
+  local mode = "global"
   local model_open = false
   ---@type ForgeAgentSource[]
   local sources = {}
@@ -41,6 +43,7 @@ function Profiles.open(state, host, selected_name)
   end
 
   local function load(result)
+    mode = result.mode or "global"
     sources = result.sources or {}
     source_error = result.error ~= vim.NIL and result.error or nil
   end
@@ -52,12 +55,20 @@ function Profiles.open(state, host, selected_name)
   end
 
   local function save(params, done)
+    if params.id then params.mode = mode end
     pending = true
     client.request({ session_id = session_id, method = "agent.profile.save", params = params }, function(result, failure)
       pending = false
       if not current() then return end
       if failure then notifications.error(failure, "Subagents") else load(result) end
       done(not failure)
+    end)
+  end
+
+  local function toggle_mode()
+    if pending or not current() then return end
+    save({ set_mode = mode == "global" and "provider" or "global" }, function(saved)
+      if saved and picker.is_open(owner) then show() end
     end)
   end
 
@@ -151,11 +162,15 @@ function Profiles.open(state, host, selected_name)
   end
 
   show = function(reset_selection)
-    local options, selected_index = {}, 1
+    local mode_label = mode == "provider"
+      and ("Provider · " .. model_options.provider_label(state.session.provider)) or "Global"
+    local options, selected_index = {
+      { id = mode_option_id, label = "Profile scope", columns = { "Profile scope", mode_label, "" } },
+    }, 1
     for _, section in ipairs(sections) do
       for _, source in ipairs(sources) do
         if source.scope == section.scope then
-          local selected = selected_id == source.id or (not selected_id and #options == 0)
+          local selected = selected_id == source.id or (not selected_id and #options == 1)
           if selected then selected_index = #options + 1 end
           local label = (source.enabled and "● " or "○ ") .. source.name
           local provider = source.provider == "inherit" and "Inherit" or source.provider
@@ -198,13 +213,15 @@ function Profiles.open(state, host, selected_name)
       end,
       on_confirm = function(result)
         if pending or not result.option then return false end
-        if field == "model" then open_model(result.option.value)
+        if result.option.id == mode_option_id then toggle_mode()
+        elseif field == "model" then open_model(result.option.value)
         else open_provider(result.option.value) end
         return false
       end,
       action_list = {
-        { id = "toggle-agent", command = "toggle_field", label = "toggle", desc = "Enable or disable this agent",
+        { id = "toggle-agent", command = "toggle_field", label = "toggle", desc = "Switch scope or toggle agent enablement",
           show_hint = true, callback = function(context)
+            if context.option and context.option.id == mode_option_id then toggle_mode() return end
             local source = context.option and context.option.value
             if pending or not source then return end
             save({ id = source.id, enabled = not source.enabled }, function()
@@ -212,7 +229,7 @@ function Profiles.open(state, host, selected_name)
             end)
           end },
         { id = "next-field", command = "next_field", label = "next field", show_hint = true, callback = function(context)
-          if pending or not context.option then return end
+          if pending or not context.option or context.option.id == mode_option_id then return end
           selected_id = context.option.id
           field = field == "provider" and "model" or "provider"
           show()
@@ -227,7 +244,7 @@ function Profiles.open(state, host, selected_name)
           end },
         { id = "open-source", key = ".", label = "open file", desc = "Open the agent’s Markdown definition",
           show_hint = "after_help", callback = function(context)
-            if context.option then open_source(context.option.value) end
+            if context.option and context.option.id ~= mode_option_id then open_source(context.option.value) end
           end },
       },
     }
