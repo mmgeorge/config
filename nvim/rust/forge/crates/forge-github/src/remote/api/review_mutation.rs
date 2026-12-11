@@ -266,6 +266,11 @@ impl GithubClient {
             ..
         } = &request.mutation
         {
+            // A single review POST creates every comment or fails as a whole, so its 2xx response
+            // is proof enough; only a pending review built in steps needs its members re-read.
+            if pending_review_id.is_none() && reply.is_empty() {
+                return Ok(());
+            }
             let review = value
                 .get("id")
                 .and_then(Value::as_u64)

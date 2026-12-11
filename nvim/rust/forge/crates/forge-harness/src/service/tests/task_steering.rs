@@ -325,20 +325,39 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
     fixture.submit(2, "Inspect startup").await?;
     fixture.wait_hold(&chat).await?;
     let running = fixture.running_exchange().await?;
-    let _check = crate::checks::hold_tool_check(
+    let finish_check = crate::checks::hold_tool_check(
         fixture.controller.checks.clone(),
         &running,
         &running.turn[0].provider().scope,
         "chat-check",
     )?;
     let resumed = fixture.hold().await?;
-    fixture
-        .dispatch(
-            10,
-            "session.active.command.apply",
-            json!({"operation_id":"resume-over-check","action":"resume"}),
-        )
-        .await?;
+    // The resume's collection cancels the chat turn's check and waits for it to end, which it
+    // does as a real run does once its cancellation lands, leaving its result owed to the parked
+    // exchange. The dispatch can wait on that collection, so the check ends concurrently.
+    let resume = fixture.dispatch(
+        10,
+        "session.active.command.apply",
+        json!({"operation_id":"resume-over-check","action":"resume"}),
+    );
+    let end_check = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !fixture
+                .controller
+                .checks
+                .exchange_owes_only_retired_checks(&running.id)?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("the resume never cancelled the chat turn's check")??;
+        finish_check()
+    };
+    let (dispatched, ended) = tokio::join!(resume, end_check);
+    dispatched?;
+    ended?;
     let response = fixture.response(10).await?;
     assert!(
         response.get("error").is_none() && response["result"]["state"] != "failed",

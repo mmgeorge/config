@@ -563,32 +563,6 @@ impl ReviewDocument {
         self.draft_state(submission).map(Some)
     }
 
-    /// Authored fields with a submission capture recorded, built without changing the document.
-    pub(crate) fn capture_authored_patch(
-        &self,
-        prepared: &super::PreparedSubmission,
-    ) -> Result<OwnedDraftPatch> {
-        let mut patch = self.owned_patch(DraftOwner::Authored)?;
-        let fields = &mut patch.fields;
-        if let Some(summary) = fields
-            .get_mut("batched")
-            .and_then(|batched| batched.get_mut("summary"))
-        {
-            summary["text"] = prepared.summary.clone().into();
-            summary["baseline"] = prepared.summary.clone().into();
-            summary["dirty"] = false.into();
-        }
-        fields.insert(
-            "batched_operation".into(),
-            prepared.operation_id.clone().into(),
-        );
-        fields.insert(
-            "batched_capture".into(),
-            serde_json::to_value(&prepared.mutation)?,
-        );
-        Ok(patch)
-    }
-
     /// Authored fields after a terminal submission outcome. A confirmed review clears the summary
     /// and every draft comment; any terminal outcome clears the capture.
     pub(crate) fn settled_authored_patch(&self, confirmed: bool) -> Result<OwnedDraftPatch> {

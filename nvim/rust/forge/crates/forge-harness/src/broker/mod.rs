@@ -12064,19 +12064,24 @@ impl HarnessBroker {
         Ok(ParkedDisposition::Closed)
     }
 
-    /// Retire the cancelled checks a parked exchange still owes when a new admission supersedes it.
+    /// Retire the check results a parked exchange still owes when a new admission supersedes it.
     ///
     /// A task change or other collection cancels the running turn's checks and parks its
     /// exchange for the next admission to close. Their results can no longer reach that exchange,
-    /// so they are dropped as a Stop drops them. Children, steers, and checks that finished or
-    /// still run uncancelled keep their claim, and the admission guard still waits for them.
-    fn retire_superseded_cancelled_checks(&mut self, parked: &Exchange) -> Result<()> {
+    /// so they are dropped as a Stop drops them. Children, steers, and checks still running
+    /// uncancelled keep their claim, and the admission guard still waits for them. An exchange
+    /// no collection parked (`Exchange::collection` unset), such as one waiting for a check
+    /// result to start its next turn, keeps every claim.
+    fn retire_superseded_check_results(&mut self, parked: &Exchange) -> Result<()> {
+        if parked.collection.is_none() {
+            return Ok(());
+        }
         let waiting = self.exchange_waiting_for_deliverables()?;
         if waiting.as_ref().map(|id| id.as_str()) != Some(parked.id.as_str())
             || self.agent_coordinator.has_active_task(&parked.id)
             || !self
                 .check_runner
-                .exchange_owes_only_cancelled_checks(&parked.id)?
+                .exchange_owes_only_retired_checks(&parked.id)?
         {
             return Ok(());
         }
@@ -12113,7 +12118,7 @@ impl HarnessBroker {
             .as_ref()
             .filter(|exchange| exchange.state() == ExchangeState::Running)
         {
-            self.retire_superseded_cancelled_checks(parked)?;
+            self.retire_superseded_check_results(parked)?;
         }
         anyhow::ensure!(
             !self.exchange_waits_for_deliverables()?,

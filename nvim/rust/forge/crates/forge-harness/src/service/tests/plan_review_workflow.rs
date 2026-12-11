@@ -1613,15 +1613,37 @@ async fn acceptance_questions_are_published_and_resume_reports_the_wait() -> Res
         .plan()?
         .and_then(|plan| plan.review_questions().map(|q| q.question_set.id.clone()))
         .context("acceptance questions are missing")?;
-    let published = fixture
-        .frame_list
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|frame| frame["event"] == "question")
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(published.len(), 1, "{published:?}");
+    // The questions are stored while acceptance prepares; the event follows once its command
+    // commits, so wait for the frame rather than reading the frames received so far.
+    let questions = || {
+        fixture
+            .frame_list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|frame| frame["event"] == "question")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while questions().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let published = questions();
+    assert_eq!(
+        published.len(),
+        1,
+        "{published:?}; received {:?}",
+        fixture
+            .frame_list
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["event"].clone())
+            .collect::<Vec<_>>()
+    );
     let payload = &published[0]["payload"];
     assert_eq!(payload["owner"], "plan_review", "{payload}");
     assert_eq!(payload["plan_id"], plan.id, "{payload}");

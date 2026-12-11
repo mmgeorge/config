@@ -1293,6 +1293,7 @@ task is current at once, and `/task` shows it. The running turn finishes on its
 own, and the new task starts as the next turn. A new goal is also announced to
 the running turn so the model can wrap up; a tool call that turn makes for the
 replaced task is refused with the name of the new task.
+
 When a plan acceptance waits for your answers to its execution questions,
 `/task resume` opens those questions instead of resuming.
 **Paused** appears while the session has no foreground work.

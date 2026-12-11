@@ -152,16 +152,6 @@ struct SubmissionOutcome {
 }
 
 impl SubmissionOutcome {
-    fn unknown(message: Option<String>) -> Self {
-        Self {
-            name: "outcome_unknown",
-            confirmed: false,
-            terminal: false,
-            journaled: true,
-            message,
-        }
-    }
-
     fn from_record(record: &forge_github::recovery::RecoveryRecord, journaled: bool) -> Self {
         use forge_github::recovery::RecoveryPhase;
         let (name, confirmed, terminal, message) = match &record.state {
@@ -684,8 +674,9 @@ impl ReviewService {
         summary: String,
         verdict: ReviewVerdict,
     ) -> Result<ReviewBatchedSubmissionDelivery> {
-        use forge_github::recovery::RecoveryPhase;
-        use forge_github::review_mutation::ReviewMutationRequest;
+        use forge_github::review_mutation::{
+            GithubReviewWriteRemote, ReviewMutationOutcome, ReviewMutationRequest,
+        };
         let job = Arc::clone(&self.job_admission)
             .try_acquire_owned()
             .context("review job admission is full")?;
@@ -725,110 +716,73 @@ impl ReviewService {
                                 .await;
                         }
                     };
-                    let patch = guard
+                    // The draft file is the only record: submission writes no journal or capture.
+                    let expected = revision;
+                    let current = service
+                        .github
+                        .review_draft_update(resource.clone(), move |fields| {
+                            Ok(draft_revision(fields)? == expected)
+                        })
+                        .await?;
+                    if !current {
+                        return service
+                            .submission_delivery(&guard.owner, resource, "conflict", None, None, None)
+                            .await;
+                    }
+                    guard
                         .owner
                         .document
                         .lock()
                         .expect("review document poisoned")
-                        .capture_authored_patch(&prepared)?;
-                    let expected = revision;
-                    let written = service
-                        .github
-                        .review_draft_update(resource.clone(), move |fields| {
-                            if draft_revision(fields)? != expected
-                                || stored_submission_operation(fields).is_some()
-                            {
-                                return Ok(None);
-                            }
-                            patch.apply(fields)?;
-                            draft_revision(fields).map(Some)
-                        })
-                        .await?;
-                    let Some(written) = written else {
-                        return service
-                            .submission_delivery(&guard.owner, resource, "conflict", None, None, None)
-                            .await;
-                    };
-                    let mut document = guard
-                        .owner
-                        .document
-                        .lock()
-                        .expect("review document poisoned");
-                    document.commit_submission(&prepared)?;
-                    document.authored_revision = Some(written);
+                        .commit_submission(&prepared)?;
                     (target, resource, prepared)
                 };
                 let (target, resource, prepared) = captured;
                 let mutation = prepared.mutation;
                 let sequence = prepared.sequence;
-                let mut dispatch_attempted = false;
                 let outcome = async {
                     let actor = guard
                         .owner
                         .remote
                         .read_actor(target.repository.clone())
                         .await?;
-                    dispatch_attempted = true;
-                    service
-                        .github
-                        .review_mutation(
-                            guard.owner.remote.clone(),
-                            ReviewMutationRequest {
-                                parent_node_id: Some(target.node_id.clone()),
-                                resource: resource.clone(),
-                                operation_id: operation_id.clone(),
-                                actor_node_id: actor.node_id,
-                                edit_sequence: Some(sequence),
-                                draft_target: Some("review:submission".into()),
-                                mutation,
-                            },
-                        )
-                        .await
+                    let request = ReviewMutationRequest {
+                        parent_node_id: Some(target.node_id.clone()),
+                        resource: resource.clone(),
+                        operation_id: operation_id.clone(),
+                        actor_node_id: actor.node_id,
+                        edit_sequence: Some(sequence),
+                        draft_target: Some("review:submission".into()),
+                        mutation,
+                    };
+                    request.validate()?;
+                    guard
+                        .owner
+                        .remote
+                        .validate_review_write(request.clone())
+                        .await?;
+                    anyhow::Ok(guard.owner.remote.mutate_review(request).await)
                 }
                 .await;
-                let settled = match &outcome {
-                    Ok(record) => match &record.state {
-                        RecoveryPhase::Confirmed { .. } => SubmissionOutcome {
-                            name: "confirmed",
-                            confirmed: true,
-                            terminal: true,
-                            journaled: true,
-                            message: None,
-                        },
-                        RecoveryPhase::Rejected { diagnostic } => SubmissionOutcome {
-                            name: "rejected",
-                            confirmed: false,
-                            terminal: true,
-                            journaled: true,
-                            message: Some(diagnostic.clone()),
-                        },
-                        RecoveryPhase::OutcomeUnknown { diagnostic } => {
-                            SubmissionOutcome::unknown(Some(diagnostic.clone()))
-                        }
-                        _ => SubmissionOutcome::unknown(None),
+                // Success clears the draft; any failure reports it and leaves the draft editable.
+                let failed = |message: String| SubmissionOutcome {
+                    name: "rejected",
+                    confirmed: false,
+                    terminal: true,
+                    journaled: false,
+                    message: Some(message),
+                };
+                let settled = match outcome {
+                    Ok(ReviewMutationOutcome::Confirmed(_)) => SubmissionOutcome {
+                        name: "confirmed",
+                        confirmed: true,
+                        terminal: true,
+                        journaled: false,
+                        message: None,
                     },
-                    Err(error)
-                        if !dispatch_attempted
-                            || error.is::<forge_github::service::MutationNotStarted>() =>
-                    {
-                        let journal = service
-                            .github
-                            .recovery_inspect(resource.clone())
-                            .await?
-                            .filter(|record| record.capture.operation_id == operation_id);
-                        if let Some(record) = journal {
-                            SubmissionOutcome::from_record(&record, true)
-                        } else {
-                            SubmissionOutcome {
-                                name: "rejected",
-                                confirmed: false,
-                                terminal: true,
-                                journaled: false,
-                                message: Some(error.to_string()),
-                            }
-                        }
-                    }
-                    Err(error) => SubmissionOutcome::unknown(Some(error.to_string())),
+                    Ok(ReviewMutationOutcome::Rejected(failure))
+                    | Ok(ReviewMutationOutcome::OutcomeUnknown(failure)) => failed(failure.to_string()),
+                    Err(error) => failed(format!("{error:#}")),
                 };
                 service
                     .settle_submission(guard.owner.clone(), resource, operation_id, settled)

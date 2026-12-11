@@ -2268,8 +2268,7 @@ async fn rejected_submission_unlocks_the_intact_draft() {
 }
 
 #[tokio::test]
-async fn uncertain_submission_freezes_the_draft_until_recovery() {
-    use forge_github::review_mutation::RecoveryResolution;
+async fn failed_submission_reports_the_error_and_leaves_the_draft_editable() {
     use forge_review::review::{ReviewDraftApplyOutcome, ReviewVerdict};
     let remote = remote();
     let (service, document, draft) = review_at_head(&remote).await;
@@ -2280,75 +2279,14 @@ async fn uncertain_submission_freezes_the_draft_until_recovery() {
         .await
         .unwrap();
     remote.uncertain.store(false, Ordering::Release);
-    assert_eq!(delivered.outcome, "outcome_unknown");
-    let operation = delivered.operation_id.clone().unwrap();
-    assert_eq!(delivered.draft.submission.as_ref().unwrap().operation_id, operation);
-    let frozen = apply(&service, &document, &delivered.draft.revision, inline_draft(5, "Blocked")).await;
-    assert_eq!(frozen.outcome, ReviewDraftApplyOutcome::Frozen);
-    let recovered = service
-        .recover_batched_submission(&document, operation, RecoveryResolution::CloseUnknown)
-        .await
-        .unwrap();
-    assert_eq!(recovered.submission.outcome, "closed_unknown");
-    assert!(recovered.submission.draft.submission.is_none());
-    assert_eq!(recovered.submission.draft.comment.len(), 1);
-    assert_eq!(remote.submission.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn restart_recovers_each_journal_phase_without_resubmitting() {
-    use forge_review::review::{ReviewSubmissionPhase, ReviewVerdict};
-    let remote = remote();
-    let (service, document, draft) = review_at_head(&remote).await;
-    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Finding")).await;
-    remote.uncertain.store(true, Ordering::Release);
-    let delivered = service
-        .submit_batched(&document, saved.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
-        .await
-        .unwrap();
-    remote.uncertain.store(false, Ordering::Release);
-    assert_eq!(delivered.outcome, "outcome_unknown");
-    service.close_document(&document).unwrap();
-    let (replacement, reopened, restored) = review_at_head(&remote).await;
-    let submission = restored.submission.unwrap();
-    assert_eq!(submission.phase, ReviewSubmissionPhase::OutcomeUnknown);
-    assert_eq!(Some(submission.operation_id), delivered.operation_id);
-    assert!(
-        replacement
-            .submit_batched(&reopened, restored.revision.clone(), "S".into(), ReviewVerdict::Comment)
-            .await
-            .is_err()
-    );
-    assert_eq!(remote.submission.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn close_unknown_requires_a_fresh_head_before_resubmission() {
-    use forge_github::review_mutation::RecoveryResolution;
-    use forge_review::review::{ReviewSubmissionBlock, ReviewVerdict};
-    let remote = remote();
-    let (service, document, draft) = review_at_head(&remote).await;
-    let saved = apply(&service, &document, &draft.revision, inline_draft(4, "Finding")).await;
-    remote.uncertain.store(true, Ordering::Release);
-    let delivered = service
-        .submit_batched(&document, saved.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
-        .await
-        .unwrap();
-    remote.uncertain.store(false, Ordering::Release);
-    let recovered = service
-        .recover_batched_submission(&document, delivered.operation_id.unwrap(), RecoveryResolution::CloseUnknown)
-        .await
-        .unwrap();
-    assert!(recovered.fresh_required);
-    let revision = recovered.submission.draft.revision.clone();
-    let blocked = service
-        .submit_batched(&document, revision.clone(), "S".into(), ReviewVerdict::Comment)
-        .await
-        .unwrap();
-    assert!(matches!(blocked.block, Some(ReviewSubmissionBlock::FreshObservationRequired)));
-    read_head(&service, &document, &remote).await;
+    assert_eq!(delivered.outcome, "rejected");
+    assert!(delivered.message.is_some());
+    assert!(delivered.draft.submission.is_none());
+    assert_eq!(delivered.draft.comment.len(), 1);
+    let edited = apply(&service, &document, &delivered.draft.revision, inline_draft(5, "Later")).await;
+    assert_eq!(edited.outcome, ReviewDraftApplyOutcome::Saved);
     let submitted = service
-        .submit_batched(&document, revision, "S".into(), ReviewVerdict::Comment)
+        .submit_batched(&document, edited.draft.revision.clone(), "S".into(), ReviewVerdict::Comment)
         .await
         .unwrap();
     assert_eq!(submitted.outcome, "confirmed");
