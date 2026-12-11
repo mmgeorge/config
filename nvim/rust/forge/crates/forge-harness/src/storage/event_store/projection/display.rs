@@ -32,6 +32,7 @@ use super::super::{
     checkpoint::IndexedCheckpointDiff,
     exchange::ExchangeOwner,
     exchange_summary::record::CompletedExchangeSummary,
+    fork_lineage,
     notice::{self, Notice, NoticeKind, PlanNotice, StatusNotice},
     question::display::{self as saved_question, SavedQuestion, SavedQuestionDetails},
     state_code::{OpeningKind, StateCode},
@@ -339,24 +340,40 @@ pub(in crate::storage::event_store) fn capture_open_exchange(
     }))
 }
 
-/// Project the session's visible local exchanges in opening source order.
+/// Hold the inherited prefix and the local exchanges that interleave with notices.
+pub(super) struct CollapsedExchanges {
+    pub(super) inherited: Vec<ProjectedEntry>,
+    pub(super) local: Vec<(DisplayOrder, ProjectedEntry)>,
+}
+
+/// Project inherited and local exchanges in opening source order.
 ///
 /// Use the caller's read snapshot for both the heading facts and the pinned text ranges.
 pub(super) fn collapsed_exchanges(
     connection: &Connection,
     session_id: &str,
+    inherited_ids: &[i64],
     width: &WidthProfile,
     heading_display: HeadingDisplay,
-) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
+) -> Result<CollapsedExchanges> {
     let sql = format!(
-        "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
+        "WITH visible(id, ordinal) AS (
+             SELECT id, NULL FROM exchange
+             WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
+             UNION ALL
+             SELECT value, key FROM json_each(?2)
+         )
+         SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
                 owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
+                owner.closing_checkpoint_id AS file_checkpoint_after_id
+         FROM visible JOIN exchange AS owner ON owner.id = visible.id
          JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-         {VISIBLE_OPENINGS} ORDER BY owner.opened_at_ms, owner.id"
+         LEFT JOIN question ON question.id = owner.opening_question_id
+         ORDER BY visible.ordinal IS NULL, visible.ordinal, owner.opened_at_ms, owner.id"
     );
+    let inherited_json = serde_json::to_string(inherited_ids)?;
     let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = statement.query([session_id])?;
+    let mut rows = statement.query(params![session_id, inherited_json])?;
     let mut exchanges = Vec::new();
     while let Some(row) = rows.next()? {
         exchanges.push(read_exchange(row)?);
@@ -384,21 +401,25 @@ pub(super) fn collapsed_exchanges(
         exchange.questions = questions.remove(&exchange.id()).unwrap_or_default();
     }
     let prefixes = read_text_prefixes(connection, &exchanges)?;
-    exchanges
-        .iter()
-        .map(|exchange| {
-            let entry = render_exchange_with_sections(
-                connection,
-                width,
-                exchange,
-                heading_display,
-                ExpandedSections::default(),
-                TextRead::Batch(&prefixes),
-                session_id,
-            )?;
-            Ok((exchange.display_order(), entry))
-        })
-        .collect()
+    let mut inherited = Vec::with_capacity(inherited_ids.len());
+    let mut local = Vec::new();
+    for exchange in &exchanges {
+        let entry = render_exchange_with_sections(
+            connection,
+            width,
+            exchange,
+            heading_display,
+            ExpandedSections::default(),
+            TextRead::Batch(&prefixes),
+            session_id,
+        )?;
+        if exchange.session_id == session_id {
+            local.push((exchange.display_order(), entry));
+        } else {
+            inherited.push(entry);
+        }
+    }
+    Ok(CollapsedExchanges { inherited, local })
 }
 
 fn read_text_prefixes<'source>(
@@ -467,36 +488,70 @@ fn read_text_prefixes<'source>(
         .collect())
 }
 
-/// Project one visible local exchange from the same saved fields as the history list.
+/// Project one visible exchange from the same saved fields as the history list.
 pub(super) fn collapsed_exchange(
     connection: &Connection,
     session_id: &str,
     exchange_id: i64,
     width: &WidthProfile,
     heading_display: HeadingDisplay,
-) -> Result<Option<(DisplayOrder, ProjectedEntry)>> {
-    let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
+) -> Result<Option<ProjectedEntry>> {
+    let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)? else {
         return Ok(None);
     };
-    let entry = render_exchange(connection, width, &exchange, heading_display)?;
-    Ok(Some((exchange.display_order(), entry)))
+    let mut entry = render_exchange_with_sections(
+        connection,
+        width,
+        &exchange,
+        heading_display,
+        ExpandedSections::default(),
+        TextRead::Preview,
+        session_id,
+    )?;
+    if has_preceding_entry(
+        connection,
+        session_id,
+        &inherited_ids,
+        &exchange,
+    )? {
+        super::prepend_exchange_separator(width, &mut entry)?;
+    }
+    Ok(Some(entry))
 }
 
-/// Load the display facts for one visible local exchange without reading its text bytes.
+/// Load the display facts for one visible local or inherited exchange without reading its text bytes.
 pub(in crate::storage::event_store) fn saved_exchange(
     connection: &Connection,
     session_id: &str,
     exchange_id: i64,
+    inherited_ids: &[i64],
 ) -> Result<Option<SavedExchange>> {
-    let sql = format!(
-        "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
-                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
-         JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-         {VISIBLE_OPENINGS} AND owner.id = ?2"
-    );
+    let inherited = inherited_ids.contains(&exchange_id);
+    let sql = if inherited {
+        format!(
+            "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
+                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                    owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
+             JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
+             LEFT JOIN question ON question.id = owner.opening_question_id
+             WHERE owner.id = ?1"
+        )
+    } else {
+        format!(
+            "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
+                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+                    owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
+             JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
+             {VISIBLE_OPENINGS} AND owner.id = ?2"
+        )
+    };
     let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = statement.query(params![session_id, exchange_id])?;
+    let mut rows = if inherited {
+        statement.query([exchange_id])?
+    } else {
+        statement.query(params![session_id, exchange_id])?
+    };
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -568,12 +623,23 @@ pub(super) fn standalone_compaction(
     activity_render::render_compaction(width, None, row.id, compaction)
 }
 
-/// Check whether a saved local exchange needs a separator before its opening.
+/// Check whether a saved exchange needs a separator before its opening.
+///
+/// Inherited exchanges strictly precede local entries, so only the first inherited exchange has
+/// none before it when any inherited history exists.
 pub(super) fn has_preceding_entry(
     connection: &Connection,
     session_id: &str,
-    opening: DisplayOrder,
+    inherited_ids: &[i64],
+    exchange: &SavedExchange,
 ) -> Result<bool> {
+    if exchange.session_id != session_id {
+        return Ok(inherited_ids.first().is_some_and(|first| *first != exchange.id()));
+    }
+    if !inherited_ids.is_empty() {
+        return Ok(true);
+    }
+    let opening = exchange.display_order();
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM exchange
                        WHERE session_id = ?1 AND (opened_at_ms, id) < (?2, ?3)
@@ -616,7 +682,8 @@ pub(super) fn expanded_saved_exchange(
         width,
         heading_display,
     } = view;
-    let mut exchange = saved_exchange(connection, session_id, exchange_id)?;
+    let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
+    let mut exchange = saved_exchange(connection, session_id, exchange_id, &inherited_ids)?;
     if detail_scope.is_some() && exchange.is_none() {
         exchange = open::unfinished_exchange(connection, session_id, Some(exchange_id), true)?;
     }
@@ -641,7 +708,7 @@ pub(super) fn expanded_saved_exchange(
         if detail_scope.is_some() { TextRead::AddressOnly } else { TextRead::Preview },
         session_id,
     )?;
-    if has_preceding_entry(connection, session_id, exchange.display_order())? {
+    if has_preceding_entry(connection, session_id, &inherited_ids, &exchange)? {
         super::prepend_exchange_separator(width, &mut entry)?;
     }
     Ok(Some(entry))
@@ -1008,7 +1075,18 @@ pub(super) fn body_page(
         .strip_prefix("notice:")
         .and_then(|id| id.parse().ok())
     {
-        let Some(notice) = visible_notice(connection, session_id, notice_id)? else {
+        let mut notice = visible_notice(connection, session_id, notice_id)?;
+        if notice.is_none()
+            && let Some(exchange_id) = inherited_row_exchange(
+                connection,
+                session_id,
+                "SELECT exchange_id FROM notice WHERE id = ?1",
+                notice_id,
+            )?
+        {
+            notice = exchange_notice(connection, exchange_id, notice_id)?;
+        }
+        let Some(notice) = notice else {
             return Ok(None);
         };
         if let NoticeKind::ImplementationReport(artifact_id) = notice.kind {
@@ -1051,9 +1129,19 @@ pub(super) fn body_page(
         .strip_prefix("compaction:")
         .and_then(|id| id.parse().ok())
     {
-        let Some(compaction) =
-            activity::visible_local_compaction_by_id(connection, session_id, compaction_id)?
-        else {
+        let mut compaction =
+            activity::visible_local_compaction_by_id(connection, session_id, compaction_id)?;
+        if compaction.is_none()
+            && let Some(exchange_id) = inherited_row_exchange(
+                connection,
+                session_id,
+                "SELECT exchange_id FROM compaction WHERE id = ?1",
+                compaction_id,
+            )?
+        {
+            compaction = exchange_compaction(connection, exchange_id, compaction_id)?;
+        }
+        let Some(compaction) = compaction else {
             return Ok(None);
         };
         return compaction_page(connection, compaction, offset, limit).map(Some);
@@ -1067,7 +1155,8 @@ pub(super) fn body_page(
     if !matches!(suffix, "prompt" | "start" | "origin") {
         return Ok(None);
     }
-    let mut exchange = saved_exchange(connection, session_id, exchange_id)?;
+    let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
+    let mut exchange = saved_exchange(connection, session_id, exchange_id, &inherited_ids)?;
     if exchange.is_none() {
         exchange = open::unfinished_exchange(connection, session_id, Some(exchange_id), true)?;
     }
@@ -1454,7 +1543,74 @@ fn render_exchange_with_sections(
             notice_patches.remove(&notice.id),
         )?]);
     }
+    if exchange.session_id != viewing_session_id {
+        retain_inherited_navigation(&mut entry);
+    }
     Ok(entry)
+}
+
+fn retain_inherited_navigation(entry: &mut ProjectedEntry) {
+    // Source links keep their original destinations. Session actions require a local owner.
+    entry.action.retain(|_, action| {
+        matches!(
+            action,
+            TranscriptAction::File { .. }
+                | TranscriptAction::Url { .. }
+                | TranscriptAction::SourceLine { .. }
+        )
+    });
+    for block in &mut entry.entry.block {
+        block.metadata.prompt_input_id = None;
+        block
+            .metadata
+            .target
+            .retain(|target| entry.action.contains_key(&target.id));
+    }
+}
+
+fn inherited_row_exchange(
+    connection: &Connection,
+    session_id: &str,
+    owner_query: &str,
+    row_id: i64,
+) -> Result<Option<i64>> {
+    let owner = connection
+        .prepare_cached(owner_query)?
+        .query_row([row_id], |row| row.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten();
+    let Some(exchange_id) = owner else {
+        return Ok(None);
+    };
+    let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
+    Ok(inherited_ids.contains(&exchange_id).then_some(exchange_id))
+}
+
+/// Find a notice inside an exchange whose visibility the caller already validated.
+pub(super) fn exchange_notice(
+    connection: &Connection,
+    exchange_id: i64,
+    notice_id: i64,
+) -> Result<Option<Notice>> {
+    Ok(
+        notice::current_for_exchanges(connection, &[exchange_id])?
+            .into_iter()
+            .find(|notice| notice.id == notice_id),
+    )
+}
+
+/// Find a settled compaction inside an exchange whose visibility the caller already validated.
+pub(super) fn exchange_compaction(
+    connection: &Connection,
+    exchange_id: i64,
+    compaction_id: i64,
+) -> Result<Option<activity::Compaction>> {
+    Ok(activity::exchange(connection, exchange_id)?
+        .into_iter()
+        .find_map(|row| match row.activity {
+            Activity::Compaction(compaction) if row.id == compaction_id => Some(compaction),
+            _ => None,
+        }))
 }
 
 fn message_block_id(stream_id: &str, other_id: impl FnOnce() -> String) -> BlockId {

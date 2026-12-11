@@ -143,10 +143,19 @@ The provider adapter receives the source conversation and its saved boundary.
 Later source turns leave that selection intact. A missing boundary or a
 compaction that replaced the provider's history makes the selection unavailable.
 
-Each child starts with an empty local timeline. The native copy carries the
-provider conversation through the selected turn. After native success the fork
-row clears its preparation and records that native history was copied. The same
-source-turn reference retains the turn and its exchange until the fork is deleted.
+Each child starts with no exchanges of its own. Every fork and aside saves its
+source turn in `fork.source_turn_id`: the selected turn for `/fork`, `/fork-at`,
+and `/btw`, and the source's last finished turn for a provider fork, whose
+`Ready` row has no native preparation. `fork_lineage::inherited_exchanges` walks
+those turns up the fork chain using SQLite entity rows only (preserving source
+exchanges rolled back after the fork via `exchange.rolled_back_at_ms`), and the
+provider fork's `<handoff>`, saved transcript, preview, retention graph, and
+session listing all read that lineage. Inherited entries precede the child's own
+exchanges and strip session-local actions while keeping navigation links. The
+native copy carries the provider conversation through the selected turn. After
+native success the fork row clears its preparation and records that native
+history was copied. Retention keeps every inherited ancestor exchange until the
+fork is deleted.
 Forking an unused native copy reserves that source's idle provider binding while
 the adapter copies its head. A source with no local turns or copied native
 history gives the child a fresh provider binding.

@@ -7,7 +7,7 @@ use rusqlite::{Connection, types::FromSql};
 
 use crate::task::{Task, WorkflowSnapshot};
 
-use super::super::{artifact::record::ArtifactId, pending_messages};
+use super::super::{artifact::record::ArtifactId, fork_lineage, pending_messages};
 
 /// Identify the history to keep after applying a set of eligible session tombstones.
 #[derive(Default)]
@@ -188,6 +188,7 @@ fn retain_session(
          WHERE fork.session_id = ?1",
         [id],
     )?);
+    pending.exchanges.extend(fork_lineage::inherited_exchange_ids(connection, id)?);
     if let Some(task) = task {
         let task: Task = crate::codec::from_str(&task)
             .with_context(|| format!("decode retained task for {id}"))?;
@@ -355,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_retains_only_its_selected_exchange_until_deleted() -> Result<()> {
+    fn fork_retains_its_inherited_prefix_until_deleted() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
@@ -363,10 +364,12 @@ mod tests {
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Deleted source', 0, NULL, 'mock', '{}', 1, 1, 1),
                     ('fork', '.', 'Live fork', 5, 'source', 'mock', '{}', 0, 3, 3);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms)
-             VALUES (1, 'source', 3, 1, 0, 2),
-                    (2, 'source', 3, 2, 0, 3),
-                    (3, 'source', 3, 4, 0, 5);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms,
+                                   history_disposition, rolled_back_at_ms)
+             VALUES (1, 'source', 3, 1, 0, 2, 0, NULL),
+                    (2, 'source', 3, 2, 0, 3, 1, 10),
+                    (3, 'source', 3, 4, 0, 5, 0, NULL),
+                    (4, 'source', 3, 1, 0, 2, 1, 2);
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
              VALUES (1, 2, 'mock', 2, 2, 3);
              INSERT INTO fork (session_id, state, source_turn_id)
@@ -374,13 +377,15 @@ mod tests {
         )?;
         let deleting = ["source".into()].into();
         let waiting = retained_history(&transaction, &deleting)?;
-        assert_eq!(waiting.exchanges, [2].into());
+        // Retains exchange 1 and post-fork rolled-back exchange 2, but not pre-fork rolled-back 4
+        // or post-fork exchange 3.
+        assert_eq!(waiting.exchanges, [1, 2].into());
         assert_eq!(waiting.turns, [1].into());
         assert!(waiting.artifacts.is_empty());
 
         transaction.execute("UPDATE fork SET state = 5 WHERE session_id = 'fork'", [])?;
         let copied = retained_history(&transaction, &deleting)?;
-        assert_eq!(copied.exchanges, [2].into());
+        assert_eq!(copied.exchanges, [1, 2].into());
         assert_eq!(copied.turns, [1].into());
         assert!(copied.artifacts.is_empty());
         assert!(

@@ -384,7 +384,12 @@ pub(super) fn create(transaction: &Connection, session: &SessionRow) -> Result<(
                     point: point.clone(),
                 }
             }
-            (None, None) => ForkRecord::Ready,
+            (None, source_turn_id) => {
+                if let Some(source_turn_id) = source_turn_id {
+                    validate_turn_owner(transaction, &fork.parent_id, source_turn_id)?;
+                }
+                ForkRecord::Ready { source_turn_id }
+            }
             _ => anyhow::bail!("invalid initial fork boundary"),
         })
     } else {
@@ -503,7 +508,7 @@ pub(super) fn set_settings(
            AND (provider_thread_id IS ?3 OR NOT EXISTS (SELECT 1 FROM fork WHERE session_id = ?1 AND state <> 0))
            AND (provider_thread_id IS ?3 OR provider_thread_id IS NULL OR (
                NOT EXISTS (SELECT 1 FROM fork WHERE session_id = ?1
-                   AND (source_turn_id IS NOT NULL OR state = ?5))
+                   AND ((source_turn_id IS NOT NULL AND state <> ?6) OR state = ?5))
                AND NOT EXISTS (
                    SELECT 1 FROM exchange JOIN turn ON turn.exchange_id = exchange.id
                    WHERE exchange.session_id = ?1
@@ -516,6 +521,8 @@ pub(super) fn set_settings(
             provider_thread_id,
             now_ms,
             super::state_code::StateCode(record::ForkState::ReadyCopied),
+            // A continued chat's source turn bounds displayed history, not a native copy.
+            super::state_code::StateCode(record::ForkState::Ready),
         ],
     )?;
     ensure!(
@@ -725,7 +732,7 @@ fn waiting_fork(transaction: &Connection, id: &str, source_turn_id: i64) -> Resu
     let pinned = match record {
         ForkRecord::WaitingForTurn { source_turn_id }
         | ForkRecord::TurnUnavailable { source_turn_id, .. } => Some(source_turn_id),
-        ForkRecord::Ready
+        ForkRecord::Ready { .. }
         | ForkRecord::ReadyCopied { .. }
         | ForkRecord::Preparing { .. }
         | ForkRecord::Failed { .. } => None,
@@ -793,7 +800,7 @@ fn with_fork(connection: &Connection, mut session: SessionRow) -> Result<Session
     let source_turn_id = fork.source_turn();
     let copied_native_history = matches!(fork, ForkRecord::ReadyCopied { .. });
     let state = match fork {
-        ForkRecord::Ready | ForkRecord::ReadyCopied { .. } => None,
+        ForkRecord::Ready { .. } | ForkRecord::ReadyCopied { .. } => None,
         ForkRecord::WaitingForTurn { source_turn_id } => Some(ForkState::WaitingForTurn {
             turn_id: source_turn_id.to_string(),
         }),

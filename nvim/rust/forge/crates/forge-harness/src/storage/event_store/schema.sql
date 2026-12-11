@@ -37,7 +37,7 @@ CREATE TABLE thread (
 
 CREATE INDEX thread_source ON thread(source_kind, source_scope);
 
-CREATE TABLE exchange (
+CREATE TABLE "exchange" (
     id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES session(id),
     state INTEGER NOT NULL CHECK(typeof(state) = 'integer' AND state >= 0),
@@ -77,6 +77,7 @@ CREATE TABLE exchange (
     question_elicitation_json TEXT,
     question_elicitation_task_id TEXT,
     history_disposition INTEGER NOT NULL DEFAULT 0 CHECK(typeof(history_disposition) = 'integer' AND history_disposition >= 0),
+    rolled_back_at_ms INTEGER,
     retracted_at_ms INTEGER,
     UNIQUE(session_id, id),
     FOREIGN KEY(session_id, opening_prompt_id) REFERENCES prompt(session_id, id) DEFERRABLE INITIALLY DEFERRED,

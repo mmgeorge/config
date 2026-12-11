@@ -1,16 +1,16 @@
 //! Read a continued chat's source lineage into a `<handoff>`.
 //!
 //! A continued chat is a fork whose provider differs from its parent's, saved as a `Ready` fork
-//! with no selected turn. Its creation time bounds the source history it inherits. The handoff
-//! stays owed until the chat's own history holds a visible turn that started, which means the
-//! new provider accepted a prompt that carried it. A rewind that removes every such turn makes it
+//! whose source turn bounds the history it inherits, like every other fork. The handoff stays
+//! owed until the chat's own history holds a visible turn that started, which means the new
+//! provider accepted a prompt that carried it. A rewind that removes every such turn makes it
 //! owed again, matching the provider's rolled-back conversation.
 //!
 //! Every read here uses entity tables and never `session_event`, so building a handoff keeps the
 //! saved-history hydration rule.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
@@ -26,7 +26,7 @@ use super::{
     artifact::record::ArtifactId,
     check::CheckOwner,
     exchange::host_effect,
-    session::{self, SessionParent},
+    fork_lineage,
     state_code::{OpeningKind, StateCode},
 };
 use crate::{
@@ -45,30 +45,8 @@ struct ContinuationSource {
     source_name: String,
     /// Provider that ran the source chat.
     from_provider: String,
-    /// Model the source chat last used.
+    /// Model the source chat last used at the fork boundary.
     from_model: String,
-    /// Creation time of the continued chat; source exchanges opened before it are inherited.
-    created_at_ms: i64,
-}
-
-/// A fork's parent and the bound it sets on inherited history.
-struct ForkParent {
-    parent_id: String,
-    /// The selected turn of a native fork; absent for a continuation or a fork without one.
-    source_turn_id: Option<i64>,
-    parent_provider: String,
-    own_provider: String,
-    created_at_ms: i64,
-}
-
-/// Bound on the exchanges one lineage step inherits from its parent.
-enum Cutoff {
-    /// Exchanges opened strictly before this time, for a continuation.
-    OpenedBefore(i64),
-    /// Exchanges up to and including the one that owns this turn, for a native fork.
-    ThroughTurn(i64),
-    /// Every visible exchange, for the session being handed off.
-    Everything,
 }
 
 /// An entry with the time it was recorded, before the exchange sorts them into display order.
@@ -105,14 +83,10 @@ fn build_handoff(
     if has_started_turn(connection, session_id)? {
         return Ok(None);
     }
-    let mut seen = HashSet::new();
-    let mut exchanges = lineage_exchanges(
-        connection,
-        objects,
-        &source.source_session_id,
-        Cutoff::OpenedBefore(source.created_at_ms),
-        &mut seen,
-    )?;
+    let mut exchanges = fork_lineage::inherited_exchanges(connection, session_id)?
+        .into_iter()
+        .map(|(owner, exchange_id)| read_exchange(connection, objects, &owner, exchange_id))
+        .collect::<Result<Vec<_>>>()?;
     for (index, exchange) in exchanges.iter_mut().enumerate() {
         exchange.number = u32::try_from(index + 1).context("handoff has too many exchanges")?;
     }
@@ -130,46 +104,89 @@ fn build_handoff(
     Ok(Some(handoff))
 }
 
-/// Read the source of a fork whose provider differs from its parent's and that selects no turn.
+/// Read the source of a fork whose provider differs from its parent's.
 ///
 /// Only a continuation has a different provider from its parent: native forks copy the provider
 /// and aside or inline children always share it. A continuation has no native history to copy, so
-/// its fork row carries no source turn, provider session, checkpoint, or error.
+/// its fork row carries no provider session, checkpoint, or error.
 fn continuation_source(connection: &Connection, session_id: &str) -> Result<Option<ContinuationSource>> {
-    let row = connection
+    let row: Option<(String, String, String, Option<i64>, i64)> = connection
         .prepare_cached(
-            "SELECT parent.id, parent.name, parent.provider, child.created_at_ms
+            "SELECT parent.id, parent.name, parent.provider, fork.source_turn_id,
+                    child.created_at_ms
              FROM session AS child
              JOIN fork ON fork.session_id = child.id
              JOIN session AS parent ON parent.id = child.parent_id
              WHERE child.id = ?1 AND child.deleted = 0
                AND child.provider <> parent.provider
-               AND fork.source_turn_id IS NULL AND fork.provider_session_id IS NULL
+               AND fork.provider_session_id IS NULL
                AND fork.provider_checkpoint_id IS NULL AND fork.error IS NULL",
         )?
         .query_row(params![session_id], |row| {
-            Ok(ContinuationSource {
-                source_session_id: row.get(0)?,
-                source_name: row.get(1)?,
-                from_provider: row.get(2)?,
-                from_model: String::new(),
-                created_at_ms: row.get(3)?,
-            })
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
         })
         .optional()?;
-    let Some(mut source) = row else {
+    let Some((source_session_id, source_name, from_provider, source_turn_id, created_at_ms)) = row
+    else {
         return Ok(None);
     };
-    source.from_model = connection
-        .prepare_cached(
-            "SELECT turn.model_id FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-             WHERE exchange.session_id = ?1 AND turn.model_id IS NOT NULL
-             ORDER BY turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
-        )?
-        .query_row(params![source.source_session_id], |row| row.get(0))
-        .optional()?
-        .unwrap_or_default();
-    Ok(Some(source))
+    let from_model = source_model(connection, &source_session_id, source_turn_id, created_at_ms)?;
+    Ok(Some(ContinuationSource {
+        source_session_id,
+        source_name,
+        from_provider,
+        from_model,
+    }))
+}
+
+/// Read the latest non-empty model recorded on `source_session_id` at or before the fork boundary.
+fn source_model(
+    connection: &Connection,
+    source_session_id: &str,
+    source_turn_id: Option<i64>,
+    created_at_ms: i64,
+) -> Result<String> {
+    let model = match source_turn_id {
+        Some(turn_id) => connection
+            .prepare_cached(
+                "WITH boundary AS (
+                     SELECT exchange.opened_at_ms, exchange.id AS exchange_id,
+                            turn.requested_at_ms, turn.id AS turn_id
+                     FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+                     WHERE turn.id = ?2 AND exchange.session_id = ?1
+                 )
+                 SELECT turn.model_id
+                 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+                 JOIN boundary
+                 WHERE exchange.session_id = ?1 AND turn.model_id IS NOT NULL
+                   AND (exchange.history_disposition = 0 OR exchange.rolled_back_at_ms > ?3)
+                   AND exchange.retracted_at_ms IS NULL
+                   AND (
+                       (exchange.opened_at_ms, exchange.id) < (boundary.opened_at_ms, boundary.exchange_id)
+                       OR (exchange.id = boundary.exchange_id
+                           AND (turn.requested_at_ms, turn.id) <= (boundary.requested_at_ms, boundary.turn_id))
+                   )
+                 ORDER BY exchange.opened_at_ms DESC, exchange.id DESC,
+                          turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
+            )?
+            .query_row(params![source_session_id, turn_id, created_at_ms], |row| {
+                row.get(0)
+            })
+            .optional()?,
+        None => connection
+            .prepare_cached(
+                "SELECT turn.model_id FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+                 WHERE exchange.session_id = ?1 AND turn.model_id IS NOT NULL
+                   AND (exchange.history_disposition = 0 OR exchange.rolled_back_at_ms > ?2)
+                   AND exchange.retracted_at_ms IS NULL
+                   AND exchange.opened_at_ms < ?2
+                 ORDER BY exchange.opened_at_ms DESC, exchange.id DESC,
+                          turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
+            )?
+            .query_row(params![source_session_id, created_at_ms], |row| row.get(0))
+            .optional()?,
+    };
+    Ok(model.unwrap_or_default())
 }
 
 /// Report whether the session's visible history holds a turn the provider started.
@@ -183,110 +200,6 @@ fn has_started_turn(connection: &Connection, session_id: &str) -> Result<bool> {
         [session_id],
         |row| row.get(0),
     )?)
-}
-
-/// Read a session's fork parent when the session is a fork. Aside and inline children have none.
-fn fork_parent(connection: &Connection, session_id: &str) -> Result<Option<ForkParent>> {
-    let Some(child) = session::get(connection, session_id)? else {
-        return Ok(None);
-    };
-    let SessionParent::Fork(parent_id) = &child.parent else {
-        return Ok(None);
-    };
-    let source_turn_id = child.fork.as_ref().and_then(|fork| fork.source_turn_id);
-    let parent_provider: String = connection.query_row(
-        "SELECT provider FROM session WHERE id = ?1",
-        [parent_id],
-        |row| row.get(0),
-    )?;
-    Ok(Some(ForkParent {
-        parent_id: parent_id.clone(),
-        source_turn_id,
-        parent_provider,
-        own_provider: child.provider.clone(),
-        created_at_ms: child.created_at_ms,
-    }))
-}
-
-/// Collect a session's visible root exchanges within `cutoff`, preceded by the history it
-/// inherited through its own fork parent, oldest first.
-fn lineage_exchanges(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    cutoff: Cutoff,
-    seen: &mut HashSet<String>,
-) -> Result<Vec<HandoffExchange>> {
-    if !seen.insert(session_id.to_owned()) {
-        return Ok(Vec::new());
-    }
-    let mut exchanges = Vec::new();
-    if let Some(parent) = fork_parent(connection, session_id)? {
-        match parent.source_turn_id {
-            Some(turn_id) => {
-                exchanges = lineage_exchanges(
-                    connection,
-                    objects,
-                    &parent.parent_id,
-                    Cutoff::ThroughTurn(turn_id),
-                    seen,
-                )?;
-            }
-            None if parent.parent_provider != parent.own_provider => {
-                exchanges = lineage_exchanges(
-                    connection,
-                    objects,
-                    &parent.parent_id,
-                    Cutoff::OpenedBefore(parent.created_at_ms),
-                    seen,
-                )?;
-            }
-            None => {}
-        }
-    }
-    for exchange_id in visible_root_exchanges(connection, session_id, cutoff)? {
-        exchanges.push(read_exchange(connection, objects, session_id, exchange_id)?);
-    }
-    Ok(exchanges)
-}
-
-/// List the visible root exchange IDs of a session within `cutoff`, oldest first.
-///
-/// Visible means history disposition current and not retracted. Child exchanges that a parent
-/// assigned are excluded, because their work reaches the handoff through `AgentSpawned`.
-fn visible_root_exchanges(
-    connection: &Connection,
-    session_id: &str,
-    cutoff: Cutoff,
-) -> Result<Vec<i64>> {
-    let (filter, bound) = match cutoff {
-        Cutoff::OpenedBefore(at_ms) => ("AND exchange.opened_at_ms < ?2", Some(at_ms)),
-        Cutoff::ThroughTurn(turn_id) => (
-            "AND (exchange.opened_at_ms, exchange.id) <= (
-                 SELECT owner.opened_at_ms, owner.id FROM turn
-                 JOIN exchange AS owner ON owner.id = turn.exchange_id
-                 WHERE turn.id = ?2)",
-            Some(turn_id),
-        ),
-        Cutoff::Everything => ("", None),
-    };
-    let sql = format!(
-        "SELECT exchange.id FROM exchange
-         WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
-           AND exchange.retracted_at_ms IS NULL AND exchange.assigning_exchange_id IS NULL
-           {filter}
-         ORDER BY exchange.opened_at_ms, exchange.id"
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let ids: Vec<i64> = match bound {
-        Some(bound) => statement
-            .query_map(params![session_id, bound], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?,
-        None => statement
-            .query_map(params![session_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?,
-    };
-    Ok(ids)
 }
 
 /// Read one exchange's opening and recorded entries in display order.
@@ -773,7 +686,10 @@ pub(super) fn source_has_active_check(transaction: &Connection, source_id: &str)
 mod tests {
     use rusqlite::Connection;
 
-    use super::super::fork;
+    use super::super::{
+        fork,
+        session::{self, SessionParent},
+    };
     use super::*;
     use crate::storage::test::session as fixture_session;
 
@@ -792,8 +708,8 @@ mod tests {
             "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
                                    opening_text)
              VALUES (1, 'source', 3, 10, 12, 0, 'first prompt');
-             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-             VALUES (10, 1, 'mock', 1, 10);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, model_id)
+             VALUES (10, 1, 'mock', 2, 10, 12, 'pinned-model');
              INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id,
                                         display_at_ms, kind, content_json, pending_check_ids_json,
                                         state, finished_at_ms, stream_id, body, text_end_byte)
@@ -851,6 +767,39 @@ mod tests {
             })
             .collect();
         assert_eq!(prompts, ["first prompt"]);
+        Ok(())
+    }
+
+    /// A continuation keeps its pinned turn's model and inherits source exchanges rolled back
+    /// after the fork, while ignoring exchanges rolled back before the fork or opened after it.
+    #[test]
+    fn handoff_preserves_post_fork_rollback_and_pinned_model() -> Result<()> {
+        let (connection, _directory, objects) = continued()?;
+        connection.execute_batch(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
+                                   opening_text, history_disposition, rolled_back_at_ms)
+             VALUES (2, 'source', 3, 5, 6, 0, 'undone before fork', 1, 50),
+                    (3, 'source', 3, 200, 210, 0, 'after fork', 0, NULL);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
+                               model_id)
+             VALUES (30, 3, 'mock', 2, 200, 210, 'later-model');
+             UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 150 WHERE id = 1;",
+        )?;
+        let handoff = build_handoff(&connection, &objects, "child")?.context("handoff is owed")?;
+        assert_eq!(handoff.from_model, "pinned-model");
+        assert_eq!(handoff.exchanges.len(), 1);
+        assert_eq!(
+            handoff.exchanges[0].entries,
+            [
+                HandoffEntry::Prompt {
+                    text: "first prompt".to_owned(),
+                    attachments: Vec::new(),
+                },
+                HandoffEntry::Commentary {
+                    text: "working on it".to_owned(),
+                },
+            ]
+        );
         Ok(())
     }
 

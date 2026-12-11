@@ -319,6 +319,31 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
 }
 
 /// Open one mock session whose first exchange finished and whose second is held mid-turn.
+pub(super) async fn fork_transcript(
+    service: &crate::service::HarnessService,
+    session_id: &str,
+    sink: &forge_protocol::outbound::MessageSender,
+) -> Result<String> {
+    use crate::buffer::session::PresentationRequest;
+    use forge_buffer::{
+        identity::{DocumentId, ViewId},
+        width::WidthProfile,
+    };
+
+    Ok(service
+        .document(
+            Some(session_id.to_owned()),
+            PresentationRequest::Open {
+                document: DocumentId(format!("fork-document:{session_id}")),
+                view: ViewId(format!("fork-view:{session_id}")),
+                width: WidthProfile::default(),
+            },
+            sink,
+        )
+        .await?
+        .to_string())
+}
+
 struct RunningSourceFixture {
     service: super::super::HarnessService,
     controller: Arc<SessionController>,
@@ -417,7 +442,7 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
         });
         let (_, child_id) = fixture.fork_with(params.clone()).await?;
         let timeline = fixture.transcript(&child_id).await?;
-        assert!(!timeline.contains("Remember the word harbor"), "{timeline}");
+        assert!(timeline.contains("Remember the word harbor"), "{timeline}");
         assert!(!timeline.contains("Keep working on the task"), "{timeline}");
         assert_eq!(
             fixture.native_checkpoints(&child_id).await?,
@@ -456,8 +481,10 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
         let timeline = { fixture.transcript(&retry_id).await? };
         assert!(!timeline.contains("Keep working on the task"), "{timeline}");
         assert!(!timeline.contains("Advance the source"), "{timeline}");
-        assert!(!timeline.contains("Remember the word harbor"), "{timeline}");
+        assert!(timeline.contains("Remember the word harbor"), "{timeline}");
         assert!(timeline.contains("Continue in the fork"), "{timeline}");
+        let inherited = timeline.find("Remember the word harbor");
+        assert!(inherited < timeline.find("Continue in the fork"), "{timeline}");
         fixture.release(&fixture.session_id, &hold).await?;
         Ok(())
     }
@@ -615,25 +642,7 @@ impl RunningSourceFixture {
     }
 
     async fn transcript(&self, session_id: &str) -> Result<String> {
-        use crate::buffer::session::PresentationRequest;
-        use forge_buffer::{
-            identity::{DocumentId, ViewId},
-            width::WidthProfile,
-        };
-
-        Ok(self
-            .service
-            .document(
-                Some(session_id.to_owned()),
-                PresentationRequest::Open {
-                    document: DocumentId(format!("fork-document:{session_id}")),
-                    view: ViewId(format!("fork-view:{session_id}")),
-                    width: WidthProfile::default(),
-                },
-                &self.sink,
-            )
-            .await?
-            .to_string())
+        fork_transcript(&self.service, session_id, &self.sink).await
     }
 
     async fn fork(&self) -> Result<(Arc<SessionController>, String)> {

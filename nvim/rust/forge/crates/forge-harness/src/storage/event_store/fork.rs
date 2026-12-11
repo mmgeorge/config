@@ -25,9 +25,14 @@ pub(super) enum Boundary<'target> {
         turn_id: &'target str,
         stops_at_compaction: bool,
     },
-    /// Continue the source on a different provider: no native copy and no selected turn. The
-    /// child's creation time bounds the source history its handoff covers.
+    /// Continue the source on a different provider without a native copy. The source's last
+    /// completed turn bounds the history its handoff and transcript inherit.
     Continuation,
+}
+
+enum TurnHistory {
+    Completed,
+    WithCheckpoint,
 }
 
 struct SelectedTurn {
@@ -84,12 +89,17 @@ pub(super) fn admit(
         "fork child already has a history boundary"
     );
 
-    let selection = match boundary {
-        // A continuation selects no turn and copies no native history, so its fork is Ready.
-        Boundary::Fresh | Boundary::Continuation => None,
+    let (source_turn_id, state) = match boundary {
+        Boundary::Fresh => (None, None),
+        // A continuation copies no native history, so its fork is Ready with only its bound.
+        Boundary::Continuation => (
+            latest_finished_turn(transaction, source_id, TurnHistory::Completed)?
+                .map(|turn| turn.id),
+            None,
+        ),
         Boundary::Latest {
             stops_at_compaction,
-        } => match latest_committed_turn(transaction, source_id)? {
+        } => match latest_finished_turn(transaction, source_id, TurnHistory::WithCheckpoint)? {
             Some(turn) => {
                 let finished_at_ms = turn
                     .finished_at_ms
@@ -99,7 +109,7 @@ pub(super) fn admit(
                         || !compacted_after(transaction, source_id, finished_at_ms)?,
                     "cannot fork at the last completed turn because the provider compacted its context after it; wait for the current turn to finish"
                 );
-                Some(select(transaction, &source, turn, false)?)
+                select(transaction, &source, turn, false)?
             }
             None if source
                 .fork
@@ -107,14 +117,14 @@ pub(super) fn admit(
                 .is_some_and(|fork| fork.copied_native_history) =>
             {
                 let point = native_point(source.provider_thread_id.as_deref(), None)?;
-                Some((None, ForkState::Preparing { point }))
+                (None, Some(ForkState::Preparing { point }))
             }
-            None => None,
+            None => (None, None),
         },
         Boundary::LatestCommitted {
             stops_at_compaction,
         } => {
-            let turn = latest_committed_turn(transaction, source_id)?;
+            let turn = latest_finished_turn(transaction, source_id, TurnHistory::WithCheckpoint)?;
             match (turn, source.provider_thread_id.as_deref()) {
                 (Some(turn), Some(_)) => {
                     let finished_at_ms = turn
@@ -123,12 +133,12 @@ pub(super) fn admit(
                     if stops_at_compaction
                         && compacted_after(transaction, source_id, finished_at_ms)?
                     {
-                        None
+                        (None, None)
                     } else {
-                        Some(select(transaction, &source, turn, false)?)
+                        select(transaction, &source, turn, false)?
                     }
                 }
-                (None, _) | (Some(_), None) => None,
+                (None, _) | (Some(_), None) => (None, None),
             }
         }
         Boundary::FinishedExchange {
@@ -161,12 +171,8 @@ pub(super) fn admit(
                 final_turn && turn.finished_at_ms.is_some(),
                 "historical fork requires the exchange's final completed turn"
             );
-            Some(select(transaction, &source, turn, stops_at_compaction)?)
+            select(transaction, &source, turn, stops_at_compaction)?
         }
-    };
-    let (source_turn_id, state) = match selection {
-        Some((id, state)) => (id, Some(state)),
-        None => (None, None),
     };
     child.fork = Some(ForkLineage {
         parent_id: source_id.to_owned(),
@@ -237,24 +243,26 @@ pub(super) fn advance_waiting(
     session::get(transaction, child_id)?.context("advanced fork child is unavailable")
 }
 
-/// Find the newest finished turn in visible history that saved a native checkpoint.
+/// Find the newest finished turn in visible history, optionally requiring a native checkpoint.
 ///
 /// A later turn may still be running; it never delays or changes the selection.
-fn latest_committed_turn(
+fn latest_finished_turn(
     connection: &Connection,
     session_id: &str,
+    history: TurnHistory,
 ) -> Result<Option<SelectedTurn>> {
+    let checkpoint = matches!(history, TurnHistory::WithCheckpoint);
     Ok(connection
         .prepare_cached(
             "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
              FROM exchange JOIN turn ON turn.exchange_id = exchange.id
              WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
                AND exchange.retracted_at_ms IS NULL AND turn.finished_at_ms IS NOT NULL
-               AND turn.provider_boundary_id IS NOT NULL
+               AND (?2 = 0 OR turn.provider_boundary_id IS NOT NULL)
              ORDER BY exchange.opened_at_ms DESC, exchange.id DESC,
                       turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
         )?
-        .query_row([session_id], read_turn)
+        .query_row(params![session_id, checkpoint], read_turn)
         .optional()?)
 }
 
@@ -271,7 +279,7 @@ fn select(
     source: &SessionRow,
     turn: SelectedTurn,
     stops_at_compaction: bool,
-) -> Result<(Option<i64>, ForkState)> {
+) -> Result<(Option<i64>, Option<ForkState>)> {
     let SelectedTurn {
         id,
         finished_at_ms,
@@ -284,7 +292,7 @@ fn select(
     );
     let boundary = provider_boundary_id.context("selected turn has no usable native checkpoint")?;
     let point = native_point(source.provider_thread_id.as_deref(), Some(boundary))?;
-    Ok((Some(id), ForkState::Preparing { point }))
+    Ok((Some(id), Some(ForkState::Preparing { point })))
 }
 
 fn native_point(
@@ -497,14 +505,30 @@ mod tests {
     fn continuation_admits_a_ready_fork_on_a_different_provider() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
+        let mut fresh = child("fresh");
+        fresh.provider = "other-provider".to_owned();
+        let admitted = admit(&transaction, "source", fresh, Boundary::Continuation)?;
+        let fork = admitted.fork.context("continuation lost its fork lineage")?;
+        assert_eq!(
+            fork.source_turn_id, None,
+            "a source without a finished turn bounds nothing"
+        );
+
+        // The bound is the last finished turn, even without a native checkpoint.
+        transaction.execute_batch(
+            "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
+                               finished_at_ms, provider_boundary_id)
+             VALUES (1, 1, 'codex', 2, 2, 3, 'checkpoint'), (2, 1, 'codex', 2, 4, 5, NULL);",
+        )?;
         let mut other = child("child");
         other.provider = "other-provider".to_owned();
         let admitted = admit(&transaction, "source", other, Boundary::Continuation)?;
         let fork = admitted.fork.context("continuation lost its fork lineage")?;
         assert_eq!(fork.parent_id, "source");
-        assert_eq!(fork.source_turn_id, None);
+        assert_eq!(fork.source_turn_id, Some(2));
         assert!(fork.state.is_none(), "a continuation is saved Ready");
-        assert!(session::get(&transaction, "child")?.is_some());
+        let saved = session::get(&transaction, "child")?.context("continuation was not saved")?;
+        assert_eq!(saved.fork.and_then(|fork| fork.source_turn_id), Some(2));
 
         let same = admit(&transaction, "source", child("same"), Boundary::Continuation)
             .err()

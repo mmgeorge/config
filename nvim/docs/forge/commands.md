@@ -953,7 +953,8 @@ files containing NUL in their first 8 KiB are excluded from comparison and file
 restoration. The binary check runs during the existing read, without a separate
 file scan.
 
-`/fork [name]` opens a child with an empty Forge timeline. Its provider continues
+`/fork [name]` opens a child whose timeline shows the source's completed exchanges
+through the turn it forked at, followed by the child's own. Its provider continues
 from the source conversation through the selected checkpoint. The child starts
 with its own task, question, and agent state. `/fork` and `/btw` require native
 fork support, which Antigravity lacks.
@@ -1674,7 +1675,7 @@ which models the section lists. Activating
 Main's Provider opens the same picker as `/provider`. From an empty chat, selecting a
 different provider opens a new chat immediately. If the current chat has exchanges,
 choose **Fork to *provider*** (a fresh conversation on that provider seeded with a handoff
-of this chat), **New chat**, or **Resume session…** after selecting the provider. Only
+of this chat, whose timeline shows this chat's exchanges above its own), **New chat**, or **Resume session…** after selecting the provider. Only
 Fork to *provider* requires the current tab to be idle: finish or cancel running or queued
 work and submit or clear any unsent draft before forking. New chat and Resume session…
 leave running work in the current tab going in the background. Other tabs

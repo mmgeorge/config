@@ -4715,7 +4715,14 @@ async fn assert_indexed_live_session_fork(
     assert!(child.store.list_exchange(&child_id)?.is_empty());
     assert!(child.task_controller.current()?.is_none());
 
-    assert!(blocks(&child.store, &child_id)?.is_empty());
+    // The child has no exchanges of its own but displays the source exchange it inherited.
+    let inherited = blocks(&child.store, &child_id)?;
+    assert!(!inherited.is_empty());
+    let source_blocks = blocks(&source.store, &source_id)?;
+    assert_eq!(
+        inherited.iter().map(|block| (&block.id, &block.text)).collect::<Vec<_>>(),
+        source_blocks.iter().map(|block| (&block.id, &block.text)).collect::<Vec<_>>()
+    );
 
     let failed_preparation = prepare(&source_id, None)?;
     let failed_id = failed_preparation.child.id;
@@ -4729,7 +4736,7 @@ async fn assert_indexed_live_session_fork(
     assert!(
         matches!(failed.provider_fork_state(), ProviderForkState::Failed { message, .. } if message == "native fork failed")
     );
-    assert!(blocks(&failed.store, &failed_id)?.is_empty());
+    assert!(!blocks(&failed.store, &failed_id)?.is_empty());
 
     for (broker, text) in [
         (&mut *source, "source-only later message"),
@@ -4749,14 +4756,21 @@ async fn assert_indexed_live_session_fork(
         );
     }
     let after_child = blocks(&child.store, &child_id)?;
-    assert!(after_child.iter().all(|block| block.id != opening));
-    assert!(after_child.iter().any(|block| {
-        block.metadata.transcript_exchange.is_some()
-            && block
-                .text
-                .rows()
-                .any(|row| row.contains("child-only new message"))
-    }));
+    let inherited_opening = after_child
+        .iter()
+        .position(|block| block.id == opening)
+        .context("child lost its inherited opening block")?;
+    let local_opening = after_child
+        .iter()
+        .position(|block| {
+            block.metadata.transcript_exchange.is_some()
+                && block
+                    .text
+                    .rows()
+                    .any(|row| row.contains("child-only new message"))
+        })
+        .context("child missing its local exchange")?;
+    assert!(inherited_opening < local_opening);
     assert!(after_child.iter().all(|block| {
         block
             .text
@@ -4781,7 +4795,17 @@ async fn assert_indexed_live_session_fork(
     assert!(!preview.contains("source-only later message"), "{preview}");
 
     let grandchild = prepare(&child_id, None)?;
-    assert!(blocks(&child.store, &grandchild.child.id)?.is_empty());
+    let grandchild_blocks = blocks(&child.store, &grandchild.child.id)?;
+    assert_eq!(
+        grandchild_blocks
+            .iter()
+            .map(|block| (&block.id, &block.text))
+            .collect::<Vec<_>>(),
+        after_child
+            .iter()
+            .map(|block| (&block.id, &block.text))
+            .collect::<Vec<_>>()
+    );
     let stored_source = source
         .store
         .load_session(&source_id)?

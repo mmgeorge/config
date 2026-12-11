@@ -558,9 +558,12 @@ exchange until the owner settles its marker.
 
 In indexed history, the tool opening records its original commentary and group position. Later native metadata, lifecycle, and output events keep that same owner, including callbacks from a certified background tool after its turn settles. Each output event records the selected stream and its committed extent. Range reads use that extent and stream from one database snapshot.
 
-`/undo` uses the durable exchange boundary. `/fork-at` reads the selected
-turn's saved native boundary. The provider copies its conversation through that
-turn, and the fork starts with an empty local timeline.
+`/undo` uses the durable exchange boundary and records `exchange.rolled_back_at_ms`
+so forks created earlier still retain and display those exchanges. `/fork-at` reads
+the selected turn's saved native boundary. The provider copies its conversation
+through that turn, and the fork's saved transcript shows the completed ancestral
+exchanges through that turn before the fork's own exchanges, stripping
+session-local actions on inherited rows.
 
 The Thinking and Thought headings place the workspace file tally after elapsed
 time, then show tool and token usage. The edit tally counts distinct workspace

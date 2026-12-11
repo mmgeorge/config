@@ -34,7 +34,11 @@ pub(in crate::storage::event_store) struct InheritedContext {
 /// Keep the selected source turn and any native preparation required to materialize it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::storage::event_store) enum ForkRecord {
-    Ready,
+    /// Needs no native preparation. A chat continued on another provider keeps the source turn
+    /// that bounds its inherited history.
+    Ready {
+        source_turn_id: Option<i64>,
+    },
     ReadyCopied {
         source_turn_id: Option<i64>,
     },
@@ -130,7 +134,7 @@ pub(in crate::storage::event_store) enum ForkState {
 
 impl SessionParent {
     /// Decode the persisted creation type and validate its parent relationship.
-    pub(super) fn decode(
+    pub(in crate::storage::event_store) fn decode(
         row: &rusqlite::Row<'_>,
         kind_column: usize,
         parent_column: usize,
@@ -181,7 +185,7 @@ impl SessionParent {
 
 impl ForkRecord {
     /// Decode one fork row and reject payloads that cannot belong to its state.
-    pub(super) fn decode(row: &rusqlite::Row<'_>) -> Result<Self> {
+    pub(in crate::storage::event_store) fn decode(row: &rusqlite::Row<'_>) -> Result<Self> {
         use ForkState::{Failed, Preparing, Ready, ReadyCopied, TurnUnavailable, WaitingForTurn};
 
         let StateCode(state) = row.get::<_, StateCode<ForkState>>(0)?;
@@ -196,7 +200,7 @@ impl ForkRecord {
             checkpoint_id,
             error,
         ) {
-            (Ready, None, None, None, None) => Self::Ready,
+            (Ready, source_turn_id, None, None, None) => Self::Ready { source_turn_id },
             (ReadyCopied, source_turn_id, None, None, None) => Self::ReadyCopied { source_turn_id },
             (WaitingForTurn, Some(source_turn_id), None, None, None) => {
                 Self::WaitingForTurn { source_turn_id }
@@ -235,10 +239,10 @@ impl ForkRecord {
     /// Get the source turn retained by the fork, including after native success.
     pub(super) fn source_turn(&self) -> Option<i64> {
         match self {
-            Self::Ready => None,
             Self::WaitingForTurn { source_turn_id }
             | Self::TurnUnavailable { source_turn_id, .. } => Some(*source_turn_id),
-            Self::ReadyCopied { source_turn_id }
+            Self::Ready { source_turn_id }
+            | Self::ReadyCopied { source_turn_id }
             | Self::Preparing { source_turn_id, .. }
             | Self::Failed { source_turn_id, .. } => *source_turn_id,
         }
@@ -280,7 +284,7 @@ impl ForkRecord {
 
     fn preparation(&self) -> (ForkState, Option<&ProviderForkPoint>, Option<&str>) {
         match self {
-            Self::Ready => (ForkState::Ready, None, None),
+            Self::Ready { .. } => (ForkState::Ready, None, None),
             Self::ReadyCopied { .. } => (ForkState::ReadyCopied, None, None),
             Self::WaitingForTurn { .. } => (ForkState::WaitingForTurn, None, None),
             Self::TurnUnavailable { error, .. } => (ForkState::TurnUnavailable, None, Some(error)),
@@ -441,7 +445,7 @@ pub(super) fn create_fork(
     ensure!(
         matches!(
             record,
-            ForkRecord::Ready | ForkRecord::WaitingForTurn { .. } | ForkRecord::Preparing { .. }
+            ForkRecord::Ready { .. } | ForkRecord::WaitingForTurn { .. } | ForkRecord::Preparing { .. }
         ),
         "invalid initial fork state"
     );
@@ -852,7 +856,7 @@ pub(in crate::storage::event_store) mod tests {
         };
         update_fork(&transaction, "fork", &failed)?;
         assert_eq!(fork(&transaction, "fork")?, Some(failed));
-        assert!(update_fork(&transaction, "fork", &ForkRecord::Ready).is_err());
+        assert!(update_fork(&transaction, "fork", &ForkRecord::Ready { source_turn_id: None }).is_err());
         assert!(
             update_fork(
                 &transaction,

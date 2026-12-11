@@ -64,7 +64,7 @@ pub(crate) enum SavedTranscriptDetail {
 }
 
 impl SqliteStore {
-    /// Project the locally recorded timeline and resolve an optional focus by its owning exchange and stream.
+    /// Project the recorded timeline and resolve an optional focus by its owning exchange and stream.
     pub(crate) fn saved_transcript(
         &self,
         session_id: &str,
@@ -347,26 +347,57 @@ fn section_version(
     if block.metadata.fold.is_empty() {
         return Ok(None);
     }
+    let exchange_id = match owner {
+        EntryOwner::Exchange(exchange) => Some(exchange.parse::<i64>()?),
+        EntryOwner::Notice(_) | EntryOwner::Compaction(_) => None,
+    };
     if let Some(id) = key.strip_prefix("notice:").and_then(|id| id.parse().ok()) {
-        return display::visible_notice(connection, session_id, id)?
-            .map(|notice| fingerprint(&notice)).transpose();
+        let notice = match exchange_id {
+            Some(exchange_id) => display::exchange_notice(connection, exchange_id, id)?,
+            None => display::visible_notice(connection, session_id, id)?,
+        };
+        return notice.map(|notice| fingerprint(&notice)).transpose();
     }
     if let Some(id) = key.strip_prefix("compaction:").and_then(|id| id.parse().ok()) {
-        return activity::visible_local_compaction_by_id(connection, session_id, id)?
-            .map(|compaction| fingerprint(&compaction)).transpose();
+        let compaction = match exchange_id {
+            Some(exchange_id) => display::exchange_compaction(connection, exchange_id, id)?,
+            None => activity::visible_local_compaction_by_id(connection, session_id, id)?,
+        };
+        return compaction.map(|compaction| fingerprint(&compaction)).transpose();
     }
-    let EntryOwner::Exchange(exchange) = owner else { return Ok(None) };
-    let exchange_id = exchange.parse::<i64>()?;
+    let (EntryOwner::Exchange(exchange), Some(exchange_id)) = (owner, exchange_id) else {
+        return Ok(None);
+    };
     if key.starts_with("history-tools:") {
         let end = &block.metadata.fold[0].end.block;
+        let mut inherited_tools = None;
         let mut tools = Vec::new();
         for member in &blocks[index + 1..] {
             if let Some(id) = member.id.0.strip_prefix("display:indexed:")
                 .and_then(|id| id.strip_suffix(":tool"))
                 .and_then(|id| id.parse().ok())
             {
-                let Some(tool) = activity::visible_local_tool_by_id(connection, session_id, id)? else {
-                    return Ok(None);
+                let tool = match activity::visible_local_tool_by_id(connection, session_id, id)? {
+                    Some(tool) => tool,
+                    None => {
+                        if inherited_tools.is_none() {
+                            inherited_tools = Some(
+                                activity::exchange(connection, exchange_id)?
+                                    .into_iter()
+                                    .filter_map(|row| match row.activity {
+                                        activity::Activity::Tool(tool) => Some((row.id, tool)),
+                                        _ => None,
+                                    })
+                                    .collect::<HashMap<_, _>>(),
+                            );
+                        }
+                        let Some(tool) =
+                            inherited_tools.as_mut().and_then(|tools| tools.remove(&id))
+                        else {
+                            return Ok(None);
+                        };
+                        tool
+                    }
                 };
                 tools.push((id, tool));
             }
@@ -397,8 +428,14 @@ fn section_version(
             return fingerprint(&display::saved_agents(connection, exchange_id)?).map(Some);
         }
         Some("results:checks") => {
+            let source_session_id: String = connection.query_row(
+                "SELECT session_id FROM exchange WHERE id = ?1",
+                [exchange_id],
+                |row| row.get(0),
+            )?;
             let runs = check::runs_in_order(connection, ExchangeOwner {
-                session_id, exchange_id: exchange,
+                session_id: &source_session_id,
+                exchange_id: exchange,
             })?;
             return fingerprint(&runs).map(Some);
         }

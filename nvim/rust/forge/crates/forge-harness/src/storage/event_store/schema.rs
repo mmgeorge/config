@@ -4,10 +4,10 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 const APPLICATION_ID: i64 = 0x464f5247;
 /// SQLite revision within the current state directory.
-pub(crate) const REVISION: u32 = 116;
-const PREVIOUS_REVISION: u32 = 115;
+pub(crate) const REVISION: u32 = 117;
+const PREVIOUS_REVISION: u32 = 116;
 const SCHEMA: &str = include_str!("schema.sql");
-const PREVIOUS_SCHEMA: &str = include_str!("schema_v115.sql");
+const PREVIOUS_SCHEMA: &str = include_str!("schema_v116.sql");
 
 /// Identify the supported migration without touching the database.
 pub(in crate::storage) fn migration_needed(connection: &Connection) -> Result<bool> {
@@ -19,8 +19,8 @@ pub(in crate::storage) fn migration_needed(connection: &Connection) -> Result<bo
 /// exclusive state lease.
 ///
 /// A rebuilt table keeps every retained row: the copy names the previous revision's columns,
-/// and a column the current revision adds takes its declared default. Revision 116 adds the
-/// nullable context measurements to `turn` and `exchange_summary`.
+/// and a column the current revision adds takes its declared default. Revision 117 adds the
+/// nullable `rolled_back_at_ms` timestamp to `exchange`.
 pub(in crate::storage) fn migrate(connection: &mut Connection) -> Result<()> {
     if !migration_needed(connection)? {
         return validate_current(connection);
@@ -33,11 +33,23 @@ pub(in crate::storage) fn migrate(connection: &mut Connection) -> Result<()> {
     validate(&transaction, PREVIOUS_REVISION)?;
     let previous = canonical_objects(PREVIOUS_REVISION)?;
     let current = canonical_objects(REVISION)?;
+    // SQLite validates views during `ALTER TABLE ... RENAME TO`, so drop views referencing rebuilt
+    // tables before rebuilding and recreate them from the current schema afterward.
+    for (kind, view) in previous.keys() {
+        if kind == "view" {
+            transaction.execute_batch(&format!("DROP VIEW IF EXISTS \"{view}\";"))?;
+        }
+    }
     for ((kind, table), definition) in current {
         if kind != "table" || previous.get(&(kind.clone(), table.clone())) == Some(definition) {
             continue;
         }
         rebuild_table(&transaction, table, definition)?;
+    }
+    for ((kind, _), definition) in current {
+        if kind == "view" {
+            transaction.execute_batch(definition)?;
+        }
     }
     validate_objects(&transaction, REVISION)?;
     let mut statement = transaction.prepare("PRAGMA foreign_key_check")?;

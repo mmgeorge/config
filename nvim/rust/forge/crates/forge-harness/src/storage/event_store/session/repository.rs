@@ -7,7 +7,7 @@ use crate::{
     task::Task,
 };
 
-use super::super::{configuration, continuation, fork, session};
+use super::super::{configuration, continuation, fork, fork_lineage, session};
 use super::{NativeForkOutcome, SessionParent, SessionRow, SessionSettings, observation, record};
 
 impl SqliteStore {
@@ -96,11 +96,20 @@ impl SqliteStore {
                         .map(|owner| owner.client_id.clone());
                     let (has_conversation, last_exchange_closed_at_ms): (bool, Option<i64>) =
                         conversation_query.query_row([&row.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    let has_conversation = match &row.fork {
+                        Some(fork) => {
+                            has_conversation
+                                || fork.source_turn_id.is_some()
+                                || fork.copied_native_history
+                                || !fork_lineage::inherited_exchange_ids(&self.connection, &row.id)?
+                                    .is_empty()
+                        }
+                        None => has_conversation,
+                    };
                     Ok(ListedSession {
                         last_activity_at_ms: last_exchange_closed_at_ms.unwrap_or(row.created_at_ms),
                         artifact_count: counts.get(&row.id).copied().unwrap_or_default(),
-                        has_conversation: has_conversation
-                            || row.fork.as_ref().is_some_and(|fork| fork.source_turn_id.is_some() || fork.copied_native_history),
+                        has_conversation,
                         pinned: pins.contains(&row.id),
                         archived: archives.contains(&row.id),
                         session: project(&self.connection, row, owner)?,
@@ -533,7 +542,7 @@ impl SqliteStore {
             );
             ensure!(
                 selected_turn.is_none(),
-                "a continuation selects no turn"
+                "a provider continuation selects its latest completed turn"
             );
             ensure!(
                 !continuation::source_has_open_exchange(&transaction, source_id)?,

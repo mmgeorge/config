@@ -9,7 +9,7 @@ fn legacy_history(root: &Path) -> Result<Connection> {
     let lease = state::StateLease::open(root)?;
     #[expect(
         clippy::disallowed_methods,
-        reason = "construct revision 115 before opening the current store"
+        reason = "construct revision 116 before opening the current store"
     )]
     let connection = Connection::open(state::database(root))?;
     connection.execute_batch(PREVIOUS_SCHEMA)?;
@@ -76,9 +76,9 @@ fn retained_history(connection: &Connection) -> Result<RetainedHistory> {
     )?)
 }
 
-/// Preserve the history graph, reject compatibility downgrades, and add empty context columns.
+/// Preserve the history graph, reject compatibility downgrades, and add the rollback timestamp.
 #[test]
-fn writable_startup_migrates_revision_115_in_place() -> Result<()> {
+fn writable_startup_migrates_revision_116_in_place() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     preferences::host_set(root, "migration-fixture", &"preserved")?;
@@ -97,7 +97,7 @@ fn writable_startup_migrates_revision_115_in_place() -> Result<()> {
         old_objects.keys().collect::<Vec<_>>()
     );
     for (object, definition) in old_objects {
-        if object.1 != "turn" && object.1 != "exchange_summary" {
+        if object.1 != "exchange" {
             assert_eq!(new_objects.get(&object), Some(&definition), "{object:?}");
         }
     }
@@ -108,14 +108,9 @@ fn writable_startup_migrates_revision_115_in_place() -> Result<()> {
             .count(),
         29
     );
-    for table in ["turn", "exchange_summary"] {
-        let context: (Option<i64>, Option<i64>, Option<i64>) = current.query_row(
-            &format!("SELECT context_before, context_after, context_compacted FROM {table}"),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        assert_eq!(context, (None, None, None), "{table}");
-    }
+    let rolled_back_at: Option<i64> =
+        current.query_row("SELECT rolled_back_at_ms FROM exchange", [], |row| row.get(0))?;
+    assert_eq!(rolled_back_at, None);
     drop(current);
     let current = HistoryConnection::read_only(root)?;
     assert!(validate(&current, PREVIOUS_REVISION).is_err());
@@ -132,7 +127,7 @@ fn writable_startup_migrates_revision_115_in_place() -> Result<()> {
 
 /// Reject an upgrade while the old host owns the state version, without touching history.
 #[test]
-fn writable_startup_requires_an_idle_revision_115_lease() -> Result<()> {
+fn writable_startup_requires_an_idle_revision_116_lease() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let legacy = legacy_history(root)?;
@@ -176,7 +171,7 @@ fn failed_migration_keeps_revision_schema_and_content() -> Result<()> {
         .context("invalid foreign key survived migration")?;
     let message = crate::storage::error_message(&error.into());
     assert!(
-        message.starts_with("Forge history migration failed (115 to 116): foreign key violation"),
+        message.starts_with("Forge history migration failed (116 to 117): foreign key violation"),
         "{message}"
     );
     assert!(message.contains("No history was cleared."), "{message}");

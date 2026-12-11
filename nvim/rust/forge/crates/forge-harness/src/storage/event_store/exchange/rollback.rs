@@ -209,7 +209,7 @@ impl SqliteStore {
             } else {
                 HistoryDisposition::Superseded
             };
-            owner.record_rollback(connection, disposition)?;
+            owner.record_rollback(connection, disposition, now)?;
         }
         let mut publication = retire_pending_work(connection, &scope)?;
         if let Some(root) = rollback.roots.first()

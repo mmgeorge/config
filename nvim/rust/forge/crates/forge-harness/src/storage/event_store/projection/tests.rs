@@ -402,12 +402,71 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
             .iter()
             .any(|row| row.contains("Post-fork tool"))
     );
+    // `fork` pinned turn 10, which has a later turn 11 on exchange 1, so exchange 1 is excluded
+    // while earlier completed exchange 2 is inherited. A fork pinned at turn 11 (the final turn of
+    // exchange 1) inherits both exchanges with session-local actions stripped and zero event reads.
+    connection.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+                              settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('fork-full', 'workspace', 'Fork full', 5, 'session', 'mock', '{}', 0, 15, 15);
+         INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork-full', 5, 11);",
+    )?;
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read { table_name: "session_event", .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let (partial_fork, _, _) = store.saved_transcript("fork", &width, SHOWN, None)?;
+    assert!(partial_fork.block.iter().any(|block| block.id.0 == "2:prompt"));
+    assert!(!partial_fork.block.iter().any(|block| block.id.0 == "1:prompt"));
+
+    let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
+    assert!(inherited.block.iter().any(|block| block.id.0 == "2:prompt"));
+    assert!(inherited.block.iter().any(|block| block.id.0 == "1:prompt"));
+    assert!(
+        inherited
+            .block
+            .iter()
+            .find(|block| block.id.0 == "1:prompt")
+            .and_then(|block| block.metadata.prompt_input_id.as_deref())
+            .is_none()
+    );
+    let fork_preview = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
+    assert_eq!(fork_preview.entries.len(), 2);
+    assert!(
+        store
+            .indexed_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?
+            .is_some()
+    );
+    assert!(
+        store
+            .indexed_transcript_expansion_with_usage("fork-full", "1", &width, &folds, SHOWN)?
+            .is_some()
+    );
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+
+    // A rollback recorded after the fork keeps exchange 1 visible to `fork-full`, while hiding it
+    // from the source session.
     connection.execute(
-        "UPDATE exchange SET history_disposition = 1 WHERE id = 1",
+        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1",
         [],
     )?;
     assert_eq!(read_detail(thought)?["status"], "missing");
-    assert!(store.saved_transcript("fork", &width, SHOWN,None)?.0.block.is_empty());
+    assert!(
+        store
+            .saved_transcript("fork-full", &width, SHOWN, None)?
+            .0
+            .block
+            .iter()
+            .any(|block| block.id.0 == "1:prompt")
+    );
+
+    // A rollback recorded before the fork hides both exchanges from both forks.
+    connection.execute(
+        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 0 WHERE id IN (1, 2)",
+        [],
+    )?;
+    assert!(store.saved_transcript("fork", &width, SHOWN, None)?.0.block.is_empty());
     let fork = store.indexed_session_preview_with_usage("fork", &width, SHOWN)?;
     assert!(fork.entries.is_empty());
     assert!(

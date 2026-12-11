@@ -63,7 +63,7 @@ impl SqliteStore {
                      WHERE child.session_type = 4
                  ), owners(id, profile, provider, native_id, forked) AS (
                      SELECT session.id, subagent.profile, provider, provider_thread_id,
-                            fork.source_turn_id IS NOT NULL
+                            (fork.source_turn_id IS NOT NULL AND fork.state <> ?4)
                                 OR coalesce(fork.state = ?3, 0) OR coalesce(subagent.forked, 0)
                      FROM member JOIN session USING (id)
                      LEFT JOIN subagent ON subagent.session_id = session.id
@@ -81,7 +81,9 @@ impl SqliteStore {
             let mut rows = statement.query(params![
                 root,
                 include_model,
-                StateCode(ForkState::ReadyCopied)
+                StateCode(ForkState::ReadyCopied),
+                // A continued chat's source turn inherits no native context.
+                StateCode(ForkState::Ready),
             ])?;
             while let Some(row) = rows.next()? {
                 let breakdown: Option<String> = row.get(6)?;
@@ -492,7 +494,44 @@ mod tests {
     use forge_provider_api::{UsageReportId, usage::TokenUsage};
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+    use super::super::{fork, session};
     use super::*;
+    use crate::storage::test::session as fixture_session;
+
+    #[test]
+    fn a_provider_continuation_owns_a_fresh_usage_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = SqliteStore::open(root.path())?;
+        let transaction = store.connection.transaction()?;
+        let source = session::SessionRow::from_session(&fixture_session("source", "/workspace"), None);
+        session::create(&transaction, &source)?;
+        transaction.execute_batch(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
+             VALUES (1, 'source', 3, 1, 3, 0);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
+                               started_at_ms, finished_at_ms)
+             VALUES (1, 1, 'codex', 2, 1, 2, 3);",
+        )?;
+        let mut child = session::SessionRow::from_session(&fixture_session("child", "/workspace"), None);
+        child.provider = "other-provider".to_owned();
+        child.parent = session::SessionParent::Fork("source".to_owned());
+        fork::admit(&transaction, "source", child, fork::Boundary::Continuation)?;
+        transaction.execute_batch(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+             VALUES (2, 'child', 1, 4, 0);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, started_at_ms)
+             VALUES (2, 2, 'other-provider', 1, 4, 5);",
+        )?;
+        transaction.commit()?;
+
+        let mut owners = Vec::new();
+        store.usage_turns("child", false, |turn| {
+            owners.push((turn.session_id.to_owned(), turn.forked));
+            Ok(())
+        })?;
+        assert_eq!(owners, [("child".to_owned(), false)]);
+        Ok(())
+    }
 
     #[test]
     fn resident_usage_correction_writes_only_changed_totals() -> Result<()> {

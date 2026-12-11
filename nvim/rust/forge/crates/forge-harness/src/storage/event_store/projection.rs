@@ -13,7 +13,7 @@ use crate::buffer::transcript::TranscriptRenderer;
 use crate::storage::SqliteStore;
 pub(crate) use display::render_resident_compaction;
 
-use super::content;
+use super::{content, fork_lineage};
 
 pub(super) mod display;
 mod saved_transcript;
@@ -165,7 +165,7 @@ impl SqliteStore {
         })
     }
 
-    /// Read all collapsed entries owned by the selected session in one snapshot.
+    /// Read all collapsed entries in the selected transcript in one snapshot.
     #[cfg(test)]
     pub(crate) fn indexed_transcript_summaries(
         &self,
@@ -175,7 +175,7 @@ impl SqliteStore {
         self.indexed_transcript_summaries_with_usage(session_id, width, HeadingDisplay::default())
     }
 
-    /// Read collapsed local rows with the session's token display preference.
+    /// Read collapsed rows with the session's token display preference.
     pub(crate) fn indexed_transcript_summaries_with_usage(
         &self,
         session_id: &str,
@@ -207,7 +207,7 @@ impl SqliteStore {
         })
     }
 
-    /// Read the latest committed projection of one settled local exchange.
+    /// Read the latest committed projection of one visible settled exchange.
     #[cfg(test)]
     pub(crate) fn indexed_transcript_summary(
         &self,
@@ -235,19 +235,13 @@ impl SqliteStore {
             .parse::<i64>()
             .context("invalid saved exchange ID")?;
         self.read_snapshot(|| {
-            if let Some((position, mut entry)) = display::collapsed_exchange(
+            display::collapsed_exchange(
                 &self.connection,
                 session_id,
                 exchange_id,
                 width,
                 heading_display,
-            )? {
-                if display::has_preceding_entry(&self.connection, session_id, position)? {
-                    prepend_exchange_separator(width, &mut entry)?;
-                }
-                return Ok(Some(entry));
-            }
-            Ok(None)
+            )
         })
     }
 
@@ -383,11 +377,18 @@ impl SqliteStore {
         heading_display: HeadingDisplay,
         view: HistoryView,
     ) -> Result<DocumentPage> {
-        let mut local =
-            display::collapsed_exchanges(&self.connection, session_id, width, heading_display)?
-                .into_iter()
-                .map(|(position, entry)| (position, entry, true))
-                .collect::<Vec<_>>();
+        let inherited_ids = fork_lineage::inherited_exchange_ids(&self.connection, session_id)?;
+        let display::CollapsedExchanges { inherited, local } = display::collapsed_exchanges(
+            &self.connection,
+            session_id,
+            &inherited_ids,
+            width,
+            heading_display,
+        )?;
+        let mut local = local
+            .into_iter()
+            .map(|(position, entry)| (position, entry, true))
+            .collect::<Vec<_>>();
         local.extend(
             display::standalone_notices(&self.connection, session_id, width)?
                 .into_iter()
@@ -415,8 +416,12 @@ impl SqliteStore {
             local.push((position, entry, true));
         }
         local.sort_unstable_by_key(|(position, ..)| *position);
-        let mut entries = Vec::with_capacity(local.len());
-        for (_, mut entry, exchange) in local {
+        let mut entries = Vec::with_capacity(inherited.len() + local.len());
+        for (mut entry, exchange) in inherited
+            .into_iter()
+            .map(|entry| (entry, true))
+            .chain(local.into_iter().map(|(_, entry, exchange)| (entry, exchange)))
+        {
             if exchange && !entries.is_empty() {
                 prepend_exchange_separator(width, &mut entry)?;
             }

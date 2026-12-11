@@ -26,6 +26,7 @@ mod exchange_summary;
 pub(super) use exchange::host_effect::record as record_host_file_change;
 pub(super) use exchange::report::record as record_implementation_report;
 mod fork;
+mod fork_lineage;
 pub(super) mod inspection;
 #[cfg(test)]
 mod lineage;

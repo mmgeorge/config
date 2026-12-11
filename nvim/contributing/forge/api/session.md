@@ -533,11 +533,17 @@ A tip fork, and an aside, selects the source's last completed turn: the newest f
 
 A child saved by an earlier host in `waiting_for_turn` still resumes when its pinned turn commits, and reports `boundary_unavailable` if that turn cannot supply a native checkpoint. The next provider-bound request retries a failed native fork.
 
-Pass both `exchange_id` and `turn_id` from `session.exchange.list` for an exact
+Pass both `exchange_id` and `turn_id` from `session.fork.turn.list` for an exact
 historical boundary. Both IDs are decimal strings. The host checks that the
 turn belongs to the selected exchange in the source's visible history and that
 the provider can fork at that point. The first provider attempt and any retry
 use the same checkpoint.
+
+The child transcript starts with the completed ancestral exchanges through the
+selected boundary, oldest first, followed by the child's own exchanges. An
+exchange still open at the boundary stays omitted even if it finishes later in
+the source. Source undo after the fork and source deletion leave inherited
+exchanges available to the child until the child is deleted.
 
 ## `session.active.goal.clear`
 
@@ -833,6 +839,12 @@ Create a new session using explicit creation/inheritance context.
 
 Accepts optional `name`, `source_session_id`, and `provider`. When both source and outer session context are supplied they must match. The provider defaults to the source session's provider, or to the startup choice when no source is supplied. An explicit different provider uses its own model defaults and inherits the source's access and approval policy. Every new session starts with fresh provider history and no active task.
 
+Pass `fork: true` with an explicit source and a different provider to continue
+on that provider. The new transcript starts with the source's completed
+ancestral exchanges in order, bounded by the source turn saved at creation
+(or the creation timestamp for older continuations without a saved turn).
+The first prompt to the destination provider carries a one-time handoff.
+
 Pass `wait_for_provider: true` to wait for provider readiness and receive an open failure in the request. On success, the host returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) and publishes `session_created` with the new identity. Use the returned `session.id` for subsequent requests. Unknown providers, missing sources, and storage or lease failures fail the request.
 
 ## `session.active.permission.set`
@@ -1029,7 +1041,7 @@ Read a compact preview of a saved session's timeline.
 
 ### Contract
 
-The indexed preview uses collapsed local summaries and eligible standalone rows. For a fork, the first row derives from the saved parent and identifies the source session. Preview display limits are separate from the open document, which includes all collapsed local exchanges. A missing target fails the request. The editor aligns the final row with the bottom of the area the session picker leaves uncovered.
+The indexed preview uses collapsed exchange summaries and eligible standalone rows. For a fork, the first row identifies the source session, followed by inherited exchanges and then the child's rows. Preview display limits are separate from the open document. A missing target fails the request. The editor aligns the final row with the bottom of the area the session picker leaves uncovered.
 
 ## `session.active.prompt.history.record`
 

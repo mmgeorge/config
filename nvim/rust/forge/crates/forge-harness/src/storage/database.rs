@@ -18,7 +18,7 @@ pub enum DatabaseError {
 /// Report a rolled-back upgrade with its original storage failure.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Forge history migration failed (115 to 116): {0:#}. No history was cleared. To continue using this build of Forge, run `:ForgeHistoryClear`. This discards saved sessions and plans but keeps your settings and permissions."
+    "Forge history migration failed (116 to 117): {0:#}. No history was cleared. To continue using this build of Forge, run `:ForgeHistoryClear`. This discards saved sessions and plans but keeps your settings and permissions."
 )]
 pub(super) struct MigrationError(#[source] anyhow::Error);
 

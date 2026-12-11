@@ -261,6 +261,7 @@ impl ExchangeOwner<'_> {
         self,
         connection: &Connection,
         disposition: HistoryDisposition,
+        rolled_back_at_ms: i64,
     ) -> Result<()> {
         require_transaction(connection)?;
         ensure!(
@@ -268,13 +269,16 @@ impl ExchangeOwner<'_> {
             "rollback must retire history"
         );
         let changed = connection.execute(
-            "UPDATE exchange SET history_disposition = ?3
+            "UPDATE exchange
+             SET history_disposition = ?3,
+                 rolled_back_at_ms = COALESCE(rolled_back_at_ms, ?4)
              WHERE session_id = ?1 AND id = ?2 AND closed_at_ms IS NOT NULL
                AND state IN (3, 4, 5, 6) AND history_disposition IN (0, ?3)",
             params![
                 self.session_id,
                 row_id(self.exchange_id)?,
-                StateCode(disposition)
+                StateCode(disposition),
+                rolled_back_at_ms
             ],
         )?;
         ensure!(

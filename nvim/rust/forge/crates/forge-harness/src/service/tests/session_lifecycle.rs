@@ -2,6 +2,7 @@
 
 use super::super::{prepare_new_session, start_session_fork};
 use super::bootstrap::{initialize, service};
+use super::fork::fork_transcript;
 use super::owner_transition::{finish_first_exchange, settle_exchanges, submit_input};
 use super::response_for;
 use crate::provider::mock_response::MockResponseCommand;
@@ -473,6 +474,15 @@ async fn verify_provider_fork_handoff() -> Result<()> {
         .collect();
     assert_eq!(prompts, ["Remember the word harbor"], "{handoff:?}");
     assert!(recorded[1].is_none(), "the handoff was sent twice");
+
+    let timeline = fork_transcript(&host, &fork_id, &sink).await?;
+    let inherited = timeline
+        .find("Remember the word harbor")
+        .context("missing inherited prompt")?;
+    let local = timeline
+        .find("Which word did I ask you to remember?")
+        .context("missing first child prompt")?;
+    assert!(inherited < local, "{timeline}");
 
     // The original chat keeps working on its own provider.
     Box::pin(submit_input(
