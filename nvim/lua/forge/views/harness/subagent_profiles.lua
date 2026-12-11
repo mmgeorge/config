@@ -11,8 +11,9 @@ local notifications = require("forge.infra.notifications")
 ---@field path? string
 ---@field scope "builtin"|"user"|"workspace"
 ---@field enabled boolean
----@field provider string
+---@field provider string `inherit`, `default`, or a provider ID
 ---@field provider_choices string[]
+---@field default_provider? string provider that `default` selects for a Markdown definition
 ---@field model_override? {model: string, effort?: string, context_window?: string, service_tier?: string}
 
 local owner = "subagent-profiles"
@@ -72,14 +73,24 @@ function Profiles.open(state, host, selected_name)
     end)
   end
 
+  --- Inherit and Default supply the whole model selection, so only a named provider takes a model.
   ---@param source ForgeAgentSource
-  local function effective_provider(source)
-    return source.provider == "inherit" and state.session.provider or source.provider
+  local function model_editable(source)
+    return source.provider ~= "inherit" and source.provider ~= "default"
+  end
+
+  ---@param source ForgeAgentSource
+  local function provider_label(source)
+    if source.provider == "inherit" then return "Inherit" end
+    if source.provider == "default" then
+      return source.default_provider and ("Default · " .. source.default_provider) or "Default"
+    end
+    return source.provider
   end
 
   ---@param source ForgeAgentSource
   local function open_model(source)
-    local provider = effective_provider(source)
+    local provider = source.provider
     selected_id = source.id
     pending = true
     client.request({ session_id = session_id, method = "session.active.agent.model.list", params = { provider = provider } },
@@ -133,8 +144,16 @@ function Profiles.open(state, host, selected_name)
     local provider_map = client.provider_map()
     for index, provider in ipairs(source.provider_choices) do
       local descriptor = provider_map[provider]
-      local label = provider == "inherit" and "Inherit" or model_options.provider_label(provider)
-      local detail = provider == "inherit" and "Use the parent session's provider" or descriptor and descriptor.detail
+      local label, detail
+      if provider == "inherit" then
+        label, detail = "Inherit", "Use the parent session's provider and model"
+      elseif provider == "default" then
+        label = "Default"
+        detail = "Use the definition's provider and model settings"
+          .. (source.default_provider and (" (" .. source.default_provider .. ")") or "")
+      else
+        label, detail = model_options.provider_label(provider), descriptor and descriptor.detail
+      end
       options[index] = { id = provider, label = label, detail = detail, value = provider }
       if provider == source.provider then selected_index = index end
     end
@@ -177,9 +196,10 @@ function Profiles.open(state, host, selected_name)
           local selected = selected_id == source.id or (not selected_id and #options == 1)
           if selected then selected_index = #options + 1 end
           local label = (source.enabled and "● " or "○ ") .. source.name
-          local provider = source.provider == "inherit" and "Inherit" or source.provider
-          local override = type(source.model_override) == "table" and source.model_override or nil
-          local model = override and override.model or "Inherit"
+          local provider = provider_label(source)
+          local editable = model_editable(source)
+          local override = editable and type(source.model_override) == "table" and source.model_override or nil
+          local model = not editable and "—" or override and override.model or "Default"
           if override then
             local settings = { model }
             for _, key in ipairs({ "effort", "context_window", "service_tier" }) do
@@ -190,8 +210,9 @@ function Profiles.open(state, host, selected_name)
           end
           local column_segments
           if selected then
-            local column = field == "provider" and 2 or 3
-            local value = field == "provider" and provider or model
+            local on_model = field == "model" and editable
+            local column = on_model and 3 or 2
+            local value = on_model and model or provider
             column_segments = { [column] = { { value, "ForgePickerSelected" } } }
           end
           options[#options + 1] = {
@@ -218,7 +239,7 @@ function Profiles.open(state, host, selected_name)
       on_confirm = function(result)
         if pending or not result.option then return false end
         if result.option.id == mode_option_id then toggle_mode()
-        elseif field == "model" then open_model(result.option.value)
+        elseif field == "model" and model_editable(result.option.value) then open_model(result.option.value)
         else open_provider(result.option.value) end
         return false
       end,
@@ -241,8 +262,9 @@ function Profiles.open(state, host, selected_name)
         { id = "inherit-model", key = "<BS>", label = "inherit model", show_hint = true,
           desc = "Clear the entire model override for the selected agent and provider", callback = function(context)
             local source = context.option and context.option.value
-            if pending or field ~= "model" or not source or type(source.model_override) ~= "table" then return end
-            save({ id = source.id, model_provider = effective_provider(source), model_override = vim.NIL }, function()
+            if pending or field ~= "model" or not source or not model_editable(source)
+              or type(source.model_override) ~= "table" then return end
+            save({ id = source.id, model_provider = source.provider, model_override = vim.NIL }, function()
               if picker.is_open(owner) then show() end
             end)
           end },

@@ -230,31 +230,26 @@ impl AgentProviderFactory {
             forge_providers::registry::resolve(&provider)?.selectable || same_provider,
             "This provider is not available for manual selection"
         );
-        let model = if profile.model == "inherit" {
-            if same_provider {
-                root.model.clone()
-            } else {
-                "default".into()
-            }
-        } else {
-            profile.model.clone()
-        };
-        let inherits_model = same_provider && model == root.model;
-        let effort = if profile.reasoning_effort == "inherit" && inherits_model {
-            root.effort.clone()
-        } else if profile.reasoning_effort == "inherit" {
-            "default".into()
-        } else {
-            profile.reasoning_effort.clone()
-        };
-        let service_tier = if profile.service_tier == "inherit" && inherits_model {
-            root.service_tier
-        } else if profile.service_tier == "inherit" {
-            Default::default()
-        } else {
-            serde_json::from_value(serde_json::json!(profile.service_tier))?
-        };
+        ensure!(
+            !profile.inherit_model || same_provider,
+            "profile {profile_name} inherits the parent's model but resolved provider {provider}"
+        );
         let explicit_context = profile.context_window;
+        let (model, effort, context_window, service_tier) = if profile.inherit_model {
+            (
+                root.model.clone(),
+                root.effort.clone(),
+                root.context_window.clone(),
+                root.service_tier,
+            )
+        } else {
+            (
+                profile.model,
+                profile.reasoning_effort,
+                explicit_context.clone(),
+                serde_json::from_value(serde_json::json!(profile.service_tier))?,
+            )
+        };
         let mut selection = AgentSelection {
             profile: profile_name,
             instructions: profile.instructions,
@@ -263,25 +258,14 @@ impl AgentProviderFactory {
             forked: false,
             model,
             reasoning_effort: effort,
-            context_window: if explicit_context.is_some() {
-                explicit_context.clone()
-            } else if inherits_model && profile.inherit_context {
-                root.context_window.clone()
-            } else {
-                None
-            },
+            context_window,
             service_tier,
             access: forge_providers::registry::resolve(&provider)?
                 .capability
                 .resolve_access(access),
             approval_mode: root.approval_mode,
         };
-        if profile.model != "inherit"
-            || profile.reasoning_effort != "inherit"
-            || explicit_context.is_some()
-            || profile.service_tier != "inherit"
-            || !same_provider
-        {
+        if !profile.inherit_model {
             let model_list = self.catalog(provider.clone(), root.clone()).await?.models;
             let model = if selection.model == "default" {
                 model_list

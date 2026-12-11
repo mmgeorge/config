@@ -33,15 +33,17 @@ pub(super) struct AgentProfile {
     pub(super) builtin: Option<BuiltinAgentId>,
     /// Provider selected for this child independently of its parent.
     pub(super) provider: ProviderId,
-    /// Configured model, or `inherit` when unset.
+    /// Copy the parent's provider, model, effort, context tier, and service tier.
+    ///
+    /// When set, the model fields below are unused and the provider is the parent's.
+    pub(super) inherit_model: bool,
+    /// Configured model, or `default` for the provider's default model.
     pub(super) model: String,
-    /// Configured reasoning effort, or `inherit` when unset.
+    /// Configured reasoning effort, or `default` for the model's default.
     pub(super) reasoning_effort: String,
     /// Explicit context tier, if the source or picker selected one.
     pub(super) context_window: Option<String>,
-    /// Whether an absent context tier can use the parent's tier.
-    pub(super) inherit_context: bool,
-    /// Configured service tier, or `inherit` when unset.
+    /// Configured service tier, or `default` for standard processing.
     pub(super) service_tier: String,
     /// Write scope required by the definition.
     pub(super) write_access: AgentProfileAccess,
@@ -96,10 +98,20 @@ pub(super) struct Source {
     scope: Scope,
     description: String,
     enabled: bool,
+    /// `inherit`, `default`, or a specific provider ID.
     provider: String,
     provider_choices: Vec<String>,
+    /// Provider that `default` selects for a Markdown definition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_provider: Option<String>,
+    /// Saved model override, present only while a specific provider is selected.
     model_override: Option<ModelSettings>,
 }
+
+/// Provider choice that copies the parent's provider and its model settings.
+const INHERIT: &str = "inherit";
+/// Provider choice that applies a Markdown definition's provider and model settings.
+const DEFAULT: &str = "default";
 
 struct Definition {
     source: Source,
@@ -252,8 +264,8 @@ impl AgentProfileStore {
                     scope: Scope::Builtin,
                     description: definition.description.into(),
                     enabled: true,
-                    provider: "inherit".into(),
-                    provider_choices: std::iter::once("inherit".into())
+                    provider: INHERIT.into(),
+                    provider_choices: std::iter::once(INHERIT.into())
                         .chain(
                             registry::descriptors()
                                 .into_iter()
@@ -261,6 +273,7 @@ impl AgentProfileStore {
                                 .map(|registration| registration.id.to_string()),
                         )
                         .collect(),
+                    default_provider: None,
                     model_override: None,
                 },
             )?;
@@ -327,9 +340,9 @@ impl AgentProfileStore {
             "{}:{identity}",
             scope == Scope::User
         )));
-        let mut provider_choices = vec!["inherit".into()];
-        let mut default_provider =
-            matches_target(&metadata, &self.root_provider)?.then(|| "inherit".to_owned());
+        let mut provider_choices = vec![DEFAULT.into(), INHERIT.into()];
+        let mut default_provider = matches_target(&metadata, &self.root_provider)?
+            .then(|| self.root_provider.to_string());
         for registration in registry::descriptors() {
             if !registration.selectable {
                 continue;
@@ -350,8 +363,11 @@ impl AgentProfileStore {
                     scope,
                     description: metadata.description.clone(),
                     enabled: true,
-                    provider: default_provider.unwrap_or_else(|| "inherit".into()),
+                    provider: DEFAULT.into(),
                     provider_choices,
+                    default_provider: Some(
+                        default_provider.unwrap_or_else(|| self.root_provider.to_string()),
+                    ),
                     model_override: None,
                 },
             )?,
@@ -375,13 +391,11 @@ impl AgentProfileStore {
         {
             source.provider = provider;
         }
-        let actual_provider = if source.provider == "inherit" {
-            self.root_provider.as_str()
+        source.model_override = if is_specific(&source.provider) {
+            preferences::host_get_on(settings, &self.key(mode, &source.id, &source.provider))?
         } else {
-            &source.provider
+            None
         };
-        source.model_override =
-            preferences::host_get_on(settings, &self.key(mode, &source.id, actual_provider))?;
         source.enabled = !preferences::host_get_on::<bool>(
             settings,
             &self.key(mode, &source.id, "disabled"),
@@ -440,18 +454,17 @@ impl AgentProfileStore {
             .find(|definition| definition.source.name == name && definition.source.enabled)
             .with_context(|| format!("subagent profile is missing or disabled: {name}"))?;
         let source = definition.source;
-        let provider = if source.provider == "inherit" {
-            self.root_provider.clone()
-        } else {
-            registry::select(&source.provider)?
-        };
-        let inherit_context = source.model_override.is_none();
-        let fallback = if inherit_context {
-            "inherit"
-        } else {
-            "default"
+        let inherit_model = source.provider == INHERIT;
+        let provider = match source.provider.as_str() {
+            INHERIT => self.root_provider.clone(),
+            DEFAULT => match &source.default_provider {
+                Some(provider) => registry::select(provider)?,
+                None => self.root_provider.clone(),
+            },
+            provider => registry::select(provider)?,
         };
         let settings = match source.model_override {
+            _ if inherit_model => ModelSettings::default(),
             Some(settings) => settings,
             None => {
                 let target = registry::resolve(&provider)?
@@ -484,11 +497,11 @@ impl AgentProfileStore {
                 instructions: definition.instructions,
                 builtin: definition.builtin,
                 provider,
-                model: model.unwrap_or_else(|| fallback.into()),
-                reasoning_effort: effort.unwrap_or_else(|| fallback.into()),
+                inherit_model,
+                model: model.unwrap_or_else(|| DEFAULT.into()),
+                reasoning_effort: effort.unwrap_or_else(|| DEFAULT.into()),
                 context_window,
-                inherit_context,
-                service_tier: service_tier.unwrap_or_else(|| fallback.into()),
+                service_tier: service_tier.unwrap_or_else(|| DEFAULT.into()),
                 write_access: definition.metadata.forge.write_access,
             },
         ))
@@ -547,20 +560,25 @@ impl AgentProfileStore {
                     source.provider_choices.contains(&provider),
                     "provider is not available for this agent"
                 );
-                preferences::host_set(&self.data_root, &self.key(mode, &id, "provider"), &provider)?;
+                let key = self.key(mode, &id, "provider");
+                if provider == DEFAULT {
+                    preferences::host_remove(&self.data_root, &key)?;
+                } else {
+                    preferences::host_set(&self.data_root, &key, &provider)?;
+                }
             }
             (None, None, Some(provider), model) => {
-                let provider = registry::select(&provider)?;
-                let actual = if source.provider == "inherit" {
-                    self.root_provider.as_str()
-                } else {
-                    &source.provider
-                };
                 ensure!(
-                    provider.as_str() == actual,
+                    is_specific(&source.provider),
+                    "model overrides require a specific provider, not {}",
+                    source.provider
+                );
+                let provider = registry::select(&provider)?;
+                ensure!(
+                    provider.as_str() == source.provider,
                     "the agent provider changed before the model was saved"
                 );
-                let key = self.key(mode, &id, actual);
+                let key = self.key(mode, &id, &source.provider);
                 if let Some(model) = model {
                     ensure!(
                         model
@@ -587,6 +605,11 @@ impl AgentProfileStore {
         }
         self.snapshot()
     }
+}
+
+/// Whether a provider choice names a provider rather than `inherit` or `default`.
+fn is_specific(provider: &str) -> bool {
+    provider != INHERIT && provider != DEFAULT
 }
 
 fn matches_target(metadata: &Metadata, provider: &ProviderId) -> Result<bool> {
@@ -694,16 +717,72 @@ mod tests {
         );
         let snapshot = store.snapshot()?;
         let source = &snapshot.sources[0];
-        assert_eq!(source.provider, "codex");
-        assert_eq!(store.resolve(None)?.1.model, "codex-default");
+        assert_eq!(source.provider, DEFAULT);
+        assert_eq!(source.default_provider.as_deref(), Some("codex"));
+        let profile = store.resolve(None)?.1;
+        assert_eq!(profile.provider.as_str(), "codex");
+        assert_eq!(profile.model, "codex-default");
+        assert!(!profile.inherit_model);
         assert!(source.provider_choices.contains(&"claude".into()));
         store.save(json!({"id":source.id,"provider":"claude"}))?;
         let profile = store.resolve(None)?.1;
         assert_eq!(profile.provider.as_str(), "claude");
-        assert_eq!(profile.model, "inherit");
+        assert_eq!(profile.model, DEFAULT);
         store.save(json!({"id":source.id,"provider":"inherit"}))?;
-        assert_eq!(store.resolve(None)?.1.provider.as_str(), "copilot");
+        let profile = store.resolve(None)?.1;
+        assert_eq!(profile.provider.as_str(), "copilot");
+        assert!(profile.inherit_model);
+        store.save(json!({"id":source.id,"provider":"default"}))?;
+        assert_eq!(store.snapshot()?.sources[0].provider, DEFAULT);
+        assert_eq!(store.resolve(None)?.1.model, "codex-default");
         assert_eq!(fs::read_to_string(path)?, markdown);
+        Ok(())
+    }
+
+    /// Inherit and Default carry no model override, so the picker never offers one for them.
+    #[test]
+    fn inherit_and_default_reject_and_ignore_model_overrides() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let directory = workspace.path().join(".rulesync/subagents");
+        fs::create_dir_all(&directory)?;
+        fs::write(
+            directory.join("helper.md"),
+            "---\nname: helper\ncopilotcli:\n  model: file-model\n---\nHelp.\n",
+        )?;
+        let store = AgentProfileStore::new(
+            data.path().into(),
+            workspace.path().into(),
+            registry::select("copilot")?,
+        );
+        let id = store.snapshot()?.sources[0].id.clone();
+        let save_model = || {
+            store.save(json!({"id":id,"model_provider":"copilot",
+                "model_override":{"model":"chosen-model"}}))
+        };
+        assert!(save_model().is_err());
+        store.save(json!({"id":id,"provider":"inherit"}))?;
+        assert!(save_model().is_err());
+        store.save(json!({"id":id,"provider":"copilot"}))?;
+        save_model()?;
+        assert_eq!(store.resolve(None)?.1.model, "chosen-model");
+        store.save(json!({"id":id,"provider":"inherit"}))?;
+        let snapshot = store.snapshot()?;
+        assert!(snapshot.sources[0].model_override.is_none());
+        let profile = store.resolve(None)?.1;
+        assert!(profile.inherit_model);
+        assert_eq!(profile.model, DEFAULT);
+        store.save(json!({"id":id,"provider":"default"}))?;
+        let profile = store.resolve(None)?.1;
+        assert!(!profile.inherit_model);
+        assert_eq!(profile.model, "file-model");
+        store.save(json!({"id":id,"provider":"copilot"}))?;
+        assert_eq!(store.resolve(None)?.1.model, "chosen-model");
+        assert!(
+            store
+                .save(json!({"id":"builtin:worker","provider":"default"}))
+                .is_err()
+        );
         Ok(())
     }
 
@@ -742,6 +821,7 @@ mod tests {
         assert_eq!(profile.write_access, AgentProfileAccess::Read);
         assert_eq!(profile.model, "file-model");
         assert_eq!(profile.reasoning_effort, "medium");
+        store.save(json!({"id":user,"provider":"copilot"}))?;
         store.save(json!({"id":user,"model_provider":"copilot","model_override":{
             "model":"chosen-model","effort":"high","context_window":"long_context","service_tier":"fast"
         }}))?;
@@ -758,20 +838,12 @@ mod tests {
         assert_eq!(profile.model, "chosen-model");
         assert_eq!(profile.reasoning_effort, "default");
         assert_eq!(profile.context_window, None);
-        assert!(!profile.inherit_context);
         assert_eq!(profile.service_tier, "default");
-        let codex = AgentProfileStore::new(
-            data.path().into(),
-            workspace.path().into(),
-            registry::select("codex")?,
-        );
-        assert_eq!(codex.resolve(None)?.1.model, "inherit");
         reopened.save(json!({"id":user,"model_provider":"copilot","model_override":null}))?;
         let restored = reopened.resolve(None)?.1;
         assert_eq!(restored.model, "file-model");
         assert_eq!(restored.reasoning_effort, "medium");
         assert_eq!(restored.context_window.as_deref(), Some("file-context"));
-        assert!(restored.inherit_context);
         assert_eq!(restored.service_tier, "fast");
         assert_eq!(fs::read_to_string(file)?, user_definition);
         assert!(reopened.require_enabled("retired-profile").is_err());
@@ -817,8 +889,9 @@ mod tests {
         let (_, profile) = profiles.resolve(Some("plan-implementor"))?;
         assert_eq!(profile.builtin, Some(BuiltinAgentId::PlanImplementor));
         assert_eq!(profile.write_access, AgentProfileAccess::Write);
-        assert_eq!(profile.model, "inherit");
+        assert!(profile.inherit_model);
         assert!(profile.instructions.is_empty());
+        profiles.save(json!({"id":source.id,"provider":"codex"}))?;
         profiles.save(json!({"id":source.id,"model_provider":"codex",
             "model_override":{"model":"selected-model","effort":"high"}}))?;
         let (_, profile) = profiles.resolve(Some("plan-implementor"))?;
@@ -829,7 +902,7 @@ mod tests {
         let (name, profile) = profiles.resolve(Some("worker"))?;
         assert_eq!(name, "worker");
         assert_eq!(profile.provider, registry::select("codex")?);
-        assert_eq!(profile.model, "inherit");
+        assert!(profile.inherit_model);
         assert_eq!(profile.write_access, AgentProfileAccess::Inherit);
         assert_eq!(profile.builtin, None);
         assert!(
@@ -837,6 +910,7 @@ mod tests {
                 .instructions
                 .starts_with("Complete the task assigned by your parent.")
         );
+        profiles.save(json!({"id":worker.id,"provider":"codex"}))?;
         profiles.save(json!({"id":worker.id,"model_provider":"codex",
             "model_override":{"model":"worker-model"}}))?;
         assert_eq!(profiles.resolve(Some("worker"))?.1.model, "worker-model");

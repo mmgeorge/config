@@ -31,10 +31,6 @@ pub(super) struct NativeCommandRun {
     write_scope_change: bool,
     /// The change applies on the existing native process, so children and checks keep running.
     settled_change: bool,
-    /// The continuation prompt of the replay this command dispatched, kept for one resend.
-    replay_prompt: Option<String>,
-    /// The replay already failed once and is being resent; a second failure is final.
-    replay_resent: bool,
     write_drain: Option<crate::provider::tool_timeout::WriteScopeDrain>,
     work: NativeWork,
     stage: NativeCommandStage,
@@ -225,8 +221,6 @@ impl NativeCommandRun {
             transition: None,
             write_scope_change: false,
             settled_change: false,
-            replay_prompt: None,
-            replay_resent: false,
             write_drain: None,
             work,
             stage,
@@ -599,17 +593,6 @@ impl NativeCommandRun {
             }
             NativeCommandEvent::Execution(result) => {
                 self.execution = Some(result.map_err(|_| OperationFailure::ExecutionUnavailable)?);
-                if self.replay_resent
-                    && let Some(prompt) = self.replay_prompt.clone()
-                {
-                    self.stage = NativeCommandStage::PreparingReplacement {
-                        prompt: Some(prompt),
-                    };
-                    return Ok(NativeCommandProgress::Waiting {
-                        events: Vec::new(),
-                        updates: Vec::new(),
-                    });
-                }
                 match &mut self.work {
                     NativeWork::SteeringInterrupt { .. } => {
                         let scope = self
@@ -687,28 +670,6 @@ impl NativeCommandRun {
                     }
                     return Err(OperationFailure::SteeringAcceptanceUnconfirmed);
                 }
-                // Harness stopped this turn itself, so it resends the continuation once even when
-                // the failed attempt's delivery is unknown: the continuation tells the model not
-                // to repeat completed work, and a stranded exchange costs more than a duplicate.
-                if !self.replay_resent && self.replay_prompt.is_some() {
-                    self.replay_resent = true;
-                    // An unconfirmed send leaves the provider's state unknown, so the owner may
-                    // restart the provider before execution is free again; the resend's deadline
-                    // starts now rather than when the configuration was admitted.
-                    self.deadline =
-                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
-                    let execution = services.execution.clone();
-                    self.stage = NativeCommandStage::AcquiringExecution(tokio::spawn(async move {
-                        execution
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| CommandFailure::OwnershipUnavailable)
-                    }));
-                    return Ok(NativeCommandProgress::Waiting {
-                        events: Vec::new(),
-                        updates: Vec::new(),
-                    });
-                }
                 Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED))
             }
             NativeCommandEvent::Ready => {
@@ -756,20 +717,13 @@ impl NativeCommandRun {
                                 None => false,
                             };
                         let Some(prompt) = prompt.filter(|_| eligible) else {
-                            // A resend that finds the exchange no longer resumable did not resume it.
-                            self.stage = NativeCommandStage::Ready(if self.replay_resent {
-                                InvocationDisposition::RESUME_FAILED
-                            } else {
-                                InvocationDisposition::COMMITTED
-                            });
+                            self.stage =
+                                NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
                             return Ok(NativeCommandProgress::Waiting {
                                 events: Vec::new(),
                                 updates: Vec::new(),
                             });
                         };
-                        if !matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
-                            self.replay_prompt = Some(prompt.clone());
-                        }
                         let mut events = Vec::new();
                         let steering =
                             if let NativeWork::SteeringInterrupt { inputs } = &mut self.work {

@@ -46,7 +46,7 @@ List built-in and Rulesync subagent definitions and effective spawn names.
 
 - **Context:** Shared service with explicit evaluation context.
 - **Input:** Empty object. The optional envelope session supplies the workspace and root provider. Otherwise the method uses the initialized workspace and provider.
-- **Result and effects:** `sources` lists the picker rows with source ID, name, scope, enabled state, provider choices, selected provider, and model override. File-backed rows also carry a path. Built-in rows use scope `builtin` and a stable ID such as `builtin:worker`. `document` lists profiles by spawn name and the default Rulesync profile, if any. `error` describes rejected source files.
+- **Result and effects:** `sources` lists the picker rows with source ID, name, scope, enabled state, provider choices, selected provider, and the model override for a specific provider. File-backed rows also carry a path and `default_provider`, the provider their `default` choice selects. Built-in rows use scope `builtin` and a stable ID such as `builtin:worker`. `document` lists profiles by spawn name and the default Rulesync profile, if any. `error` describes rejected source files.
 - **Boundary:** The response does not include subagent instructions or change existing children.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
 
@@ -57,7 +57,7 @@ List built-in and Rulesync subagent definitions and effective spawn names.
 Save one setting for a built-in or Rulesync profile.
 
 - **Context:** Shared service with explicit evaluation context.
-- **Input:** `id` from the source row and exactly one setting: `enabled`, `provider`, or `model_provider` with `model_override`. The model override replaces the definition's settings. It includes `model` and optional `effort`, `context_window`, and `service_tier`, which use provider or model defaults when absent. Use a null `model_override` to restore the definition's settings for that provider.
+- **Input:** `id` from the source row and exactly one setting: `enabled`, `provider`, or `model_provider` with `model_override`. `provider` is one of the row's `provider_choices`: `inherit`, `default` for Markdown rows, or a provider ID. A model override requires a specific provider. The model override replaces the definition's settings. It includes `model` and optional `effort`, `context_window`, and `service_tier`, which use provider or model defaults when absent. Use a null `model_override` to restore the definition's settings for that provider.
 - **Result and effects:** Updates `settings.db` and returns a fresh snapshot in the same format as `agent.profile.get`.
 - **Boundary:** The definition must still exist. The current provider must match `model_provider` when saving a model choice. This method never writes to the Markdown file.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
