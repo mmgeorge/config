@@ -1481,9 +1481,8 @@ impl HarnessBroker {
         let policy = request
             .control_context
             .as_ref()
-            .and_then(|context| context.permission_snapshot.as_ref())
-            .context("foreground permission authority is missing")?
-            .compiled();
+            .and_then(|context| context.permission_policy.clone())
+            .context("foreground permission policy is missing")?;
         let (repository, repository_lease) = crate::tools::repository::RepositoryToolScope::open(
             self.session.id.clone(),
             staged.exchange.id.clone(),

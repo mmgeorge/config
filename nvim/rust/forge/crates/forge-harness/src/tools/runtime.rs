@@ -25,7 +25,10 @@ pub struct ControlTurnContext {
     pub(crate) task_permit: Option<crate::task::TaskPermit>,
     pub(crate) task_authority_progress: Option<Arc<super::TaskAuthorityProgress>>,
     pub(crate) task_generation: Option<u64>,
-    pub(crate) permission_snapshot: Option<super::authority::PermissionAuthoritySnapshot>,
+    /// Saved rules read when this turn's context was built, used only by host-tool scopes that
+    /// filter the data they return, such as repository tools.
+    pub(crate) permission_policy:
+        Option<Arc<crate::permissions::matcher::CompiledPermissionDocument>>,
     pub(crate) permission_required: bool,
     /// Observe root permission calls until the native item settles.
     pub(crate) tool_watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
@@ -212,7 +215,7 @@ impl ControlTurnContext {
             task_permit: None,
             task_authority_progress: None,
             task_generation: None,
-            permission_snapshot: None,
+            permission_policy: None,
             permission_required: false,
             tool_watchdog: None,
             file_permissions: None,
@@ -1075,7 +1078,7 @@ mod test {
             task_permit: None,
             task_authority_progress: None,
             task_generation: None,
-            permission_snapshot: None,
+            permission_policy: None,
             permission_required: false,
             tool_watchdog: None,
             file_permissions: None,

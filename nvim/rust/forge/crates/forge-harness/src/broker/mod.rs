@@ -3430,13 +3430,16 @@ impl HarnessBroker {
     }
 
     fn control_turn_context(&self, mode: PromptMode) -> Result<crate::tools::ControlTurnContext> {
-        let permission_snapshot =
-            crate::tools::PermissionAuthoritySnapshot::load(&self.permission_store)?;
+        let permission_policy = self
+            .permission_store
+            .write()
+            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+            .refreshed()?;
         if mode == PromptMode::Background {
             let mut context = crate::tools::ControlTurnContext::inactive(mode);
             context.task_controller = Some(self.task_controller.clone());
             context.permission_required = true;
-            context.permission_snapshot = Some(permission_snapshot);
+            context.permission_policy = Some(permission_policy);
             if let Ok((generation, task)) = self.task_controller.callback_snapshot() {
                 context.task_generation = Some(generation);
                 context.task_permit = task.map(|task| task.permit());
@@ -3476,7 +3479,7 @@ impl HarnessBroker {
                 .as_ref()
                 .and_then(|(_, task)| task.as_ref().map(|task| task.permit())),
             task_generation: callback_snapshot.map(|(generation, _)| generation),
-            permission_snapshot: Some(permission_snapshot),
+            permission_policy: Some(permission_policy),
             permission_required: true,
             tool_watchdog: None,
             file_permissions: None,

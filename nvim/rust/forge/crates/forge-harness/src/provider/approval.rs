@@ -12,7 +12,7 @@ use crate::permissions::matcher::{
     PendingCommand, PermissionEvaluation, PermissionRequest, PermissionTarget,
 };
 use crate::permissions::shell;
-use crate::permissions::store::{PermissionRevocationEpoch, PermissionStore};
+use crate::permissions::store::PermissionStore;
 use crate::provider::ScopeOwner;
 use crate::provider::events::{HarnessEventSink, HostEvent};
 use crate::provider::host_event::*;
@@ -36,14 +36,54 @@ struct ApprovalExecution<'scope> {
     requires_tui_test: bool,
     authority: Option<Arc<ApprovalAuthority>>,
     kind: ApprovalExecutionKind,
-    /// The policy that first left this tool request to the user. Proposal reviews have no epoch.
-    policy_epoch: Option<PermissionRevocationEpoch>,
+    /// The evaluated tool request, re-checked against current rules before an Allow decision or
+    /// rule commits. Proposal reviews have none.
+    policy_recheck: Option<PolicyRecheck>,
 }
+
+/// The request an approval answers, kept so its decision can be re-evaluated against the rules
+/// current when the answer commits.
+///
+/// Only a rule that now denies this request revokes the approval. A change to any other rule,
+/// made by this session or another writer of the shared document, leaves it valid.
+#[derive(Clone)]
+struct PolicyRecheck {
+    /// The request as it was evaluated, with canonical file targets.
+    request: PermissionRequest,
+    /// Directory scope the request was evaluated under, when it had one.
+    directory_policy: Option<Arc<DirectoryPolicy>>,
+    /// Whether the request runs `tui-test`.
+    requires_tui_test: bool,
+}
+
+impl PolicyRecheck {
+    /// Fail when the store's current rules deny the request or protect one of its targets.
+    fn admits(&self, store: &PermissionStore) -> Result<()> {
+        let mut request = self.request.clone();
+        let compiled = store.compiled();
+        let evaluation = match &self.directory_policy {
+            Some(policy) => {
+                policy.evaluate_with_tui_test(&compiled, &mut request, self.requires_tui_test)?
+            }
+            None => compiled.evaluate(&request)?,
+        };
+        if evaluation.decision == PermissionDecision::Deny || protected_target(&request, store) {
+            return Err(PolicyNowDenies.into());
+        }
+        Ok(())
+    }
+}
+
+/// Explain that a saved rule now denies a request the user was asked about.
+#[derive(Debug, thiserror::Error)]
+#[error("the saved permission policy now denies this request")]
+struct PolicyNowDenies;
 
 struct PendingApproval {
     token: Uuid,
     view: ApprovalRequestView,
-    policy_epoch: Option<PermissionRevocationEpoch>,
+    /// The evaluated tool request an answer re-checks before it commits.
+    policy_recheck: Option<PolicyRecheck>,
     presentation: PermissionApprovalRequest,
     execution_kind: ApprovalExecutionKind,
     response: oneshot::Sender<ApprovalResolution>,
@@ -275,7 +315,7 @@ impl PermissionCoordinator {
             pending_map
                 .iter()
                 .filter(|(_, pending)| {
-                    pending.policy_epoch.is_some()
+                    pending.policy_recheck.is_some()
                         && pending.view.execution_owner.as_ref() == Some(owner)
                 })
                 .map(|(id, pending)| (id.clone(), pending.token, pending.authority.clone()))
@@ -323,10 +363,10 @@ impl PermissionCoordinator {
         tokio::spawn(async move {
             for pending in decided {
                 let resolution = if resolution == ApprovalResolution::AllowOnce
-                    && let Some(policy_epoch) = &pending.policy_epoch
+                    && let Some(recheck) = &pending.policy_recheck
                     && store.write().map_or(true, |mut store| {
                         store
-                            .commit_approval(policy_epoch, &[], || {
+                            .commit_approval(|store| recheck.admits(store), &[], || {
                                 require_tui_test(
                                     pending.requires_tui_test,
                                     pending.directory_policy.as_deref(),
@@ -686,8 +726,8 @@ impl PermissionCoordinator {
                 .any(invokes_tui_test)
         });
         require_tui_test(requires_tui_test, directory_policy.as_deref())?;
-        let (mut evaluation, precheck_notice, policy_epoch) = (async {
-            let (workspace, evaluation, policy_epoch) = {
+        let (mut evaluation, precheck_notice) = (async {
+            let (workspace, evaluation) = {
                 let mut store = self
                     .store
                     .write()
@@ -711,7 +751,7 @@ impl PermissionCoordinator {
                     }
                     evaluation
                 };
-                (workspace, evaluation, store.revocation_epoch())
+                (workspace, evaluation)
             };
             // Only an approval the user will answer runs the preflight; Allow and Deny modes
             // decide Ask without it.
@@ -729,7 +769,7 @@ impl PermissionCoordinator {
                     }
                 }
             }
-            Ok::<_, anyhow::Error>((evaluation, precheck_notice, policy_epoch))
+            Ok::<_, anyhow::Error>((evaluation, precheck_notice))
         })
         .await?;
         require_tui_test(requires_tui_test, directory_policy.as_deref())?;
@@ -950,6 +990,11 @@ impl PermissionCoordinator {
             }
         }
         view.execution_owner = execution_owner;
+        let policy_recheck = PolicyRecheck {
+            request: request.clone(),
+            directory_policy: directory_policy.clone(),
+            requires_tui_test,
+        };
         self.wait_for_approval(
             view,
             evaluation.pending_target_list,
@@ -961,7 +1006,7 @@ impl PermissionCoordinator {
                 requires_tui_test,
                 authority,
                 kind: execution_kind,
-                policy_epoch: Some(policy_epoch),
+                policy_recheck: Some(policy_recheck),
             },
         )
         .await
@@ -1027,7 +1072,7 @@ impl PermissionCoordinator {
                 requires_tui_test: false,
                 authority: None,
                 kind: ApprovalExecutionKind::Managed,
-                policy_epoch: None,
+                policy_recheck: None,
             },
         )
         .await
@@ -1048,7 +1093,7 @@ impl PermissionCoordinator {
             requires_tui_test,
             authority,
             kind: execution_kind,
-            policy_epoch,
+            policy_recheck,
         } = execution;
         if let Some(sink) = event_sink {
             view.exchange_id = sink
@@ -1111,7 +1156,7 @@ impl PermissionCoordinator {
                 PendingApproval {
                     token,
                     view,
-                    policy_epoch,
+                    policy_recheck,
                     presentation: presentation.clone(),
                     execution_kind,
                     response: sender,
@@ -1316,13 +1361,13 @@ impl PermissionCoordinator {
                 (pending, resolution, rule_list, directory_list, selected)
             };
             let persisted = (|| -> Result<()> {
-                if let Some(policy_epoch) = &pending.policy_epoch
+                if let Some(recheck) = &pending.policy_recheck
                     && (resolution == ApprovalResolution::AllowOnce || !rule_list.is_empty())
                 {
                     self.store
                         .write()
                         .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
-                        .commit_approval(policy_epoch, &rule_list, || {
+                        .commit_approval(|store| recheck.admits(store), &rule_list, || {
                             if resolution == ApprovalResolution::AllowOnce {
                                 require_tui_test(
                                     pending.requires_tui_test,
@@ -3027,7 +3072,6 @@ mod test {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("permissions.json");
         let coordinator = PermissionCoordinator::load(&path, directory.path())?;
-        let original = coordinator.store().read().unwrap().revocation_epoch();
         let mut other = PermissionStore::load(&path, directory.path())?;
         other.set_rule_list(&[(
             CATEGORY_BASH.into(),
@@ -3046,10 +3090,6 @@ mod test {
                 .authorize(ApprovalMode::Deny, request, None, None)
                 .await?,
             ApprovalResolution::AllowOnce
-        );
-        assert_eq!(
-            coordinator.store().read().unwrap().revocation_epoch(),
-            original
         );
         Ok(())
     }
@@ -3231,7 +3271,7 @@ mod test {
             )
             .await;
 
-        assert!(answer.unwrap_err().to_string().contains("policy changed"));
+        assert!(answer.unwrap_err().to_string().contains("now denies"));
         assert!(waiting.await?.is_err());
         assert!(coordinator.pending_list()?.is_empty());
         assert_eq!(
@@ -3243,6 +3283,63 @@ mod test {
                 .document
                 .permission[CATEGORY_MCP]
                 .get("fixture/ping"),
+            Some(&PermissionDecision::Deny)
+        );
+        Ok(())
+    }
+
+    /// A rule another writer saves while an approval waits does not revoke that approval unless
+    /// the rule denies the request itself.
+    #[tokio::test]
+    async fn unrelated_rule_change_keeps_a_pending_approval_answerable() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("permissions.json");
+        let coordinator = PermissionCoordinator::load(&path, directory.path())?;
+        let (sink, mut stream) = crate::provider::events::channel(scope());
+        let waiting = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move {
+                coordinator
+                    .authorize_scoped(
+                        ApprovalMode::Ask,
+                        mcp_approval_request(),
+                        None,
+                        Some(&sink),
+                        Some(Arc::new(ApprovalAuthority::default())),
+                        ApprovalExecutionKind::Managed,
+                    )
+                    .await
+            }
+        });
+        let view = approval(stream.recv().await?.context("approval stream closed")?);
+        let mut other = PermissionStore::load(&path, directory.path())?;
+        other.set_rule_list(&[(
+            CATEGORY_BASH.into(),
+            "git checkout".into(),
+            PermissionDecision::Deny,
+        )])?;
+
+        coordinator
+            .resolve(
+                &view.id,
+                &[ApprovalAnswer {
+                    item_id: view.item_list[0].id.clone(),
+                    choice_id: "allow_once".into(),
+                }],
+                None,
+            )
+            .await?;
+
+        assert_eq!(waiting.await??, ApprovalResolution::AllowOnce);
+        assert_eq!(
+            coordinator
+                .store()
+                .read()
+                .unwrap()
+                .compiled()
+                .document
+                .permission[CATEGORY_BASH]
+                .get("git checkout"),
             Some(&PermissionDecision::Deny)
         );
         Ok(())

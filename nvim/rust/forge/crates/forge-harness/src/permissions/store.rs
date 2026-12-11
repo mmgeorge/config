@@ -8,31 +8,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Owns the durable permission document and its compiled evaluator.
+/// Owns one workspace runtime's view of the shared permission document and its compiled
+/// evaluator.
+///
+/// Every host and session reads the same document, so the store holds no authority of its own:
+/// callers evaluate a request against the rules current at that moment, and a commit that depends
+/// on a decision re-evaluates that request under the writer lock.
 #[derive(Debug)]
 pub struct PermissionStore {
     path: PathBuf,
     workspace: PathBuf,
     source: String,
     compiled: Arc<CompiledPermissionDocument>,
-    revocation_epoch: PermissionRevocationEpoch,
 }
 
-/// Changes whenever a policy edit can revoke a captured callback's authority.
-#[derive(Clone, Debug)]
-pub(crate) struct PermissionRevocationEpoch(Arc<()>);
-
-impl PartialEq for PermissionRevocationEpoch {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for PermissionRevocationEpoch {}
-
-enum PermissionEdit {
-    Replacement,
-    ApprovedAllow,
+/// One saved rule whose decision differs between two documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RuleChange {
+    /// Rule category, such as `bash` or `edit`.
+    pub(crate) category: String,
+    /// Rule pattern within the category.
+    pub(crate) pattern: String,
+    /// Decision before the change, absent for an added rule.
+    pub(crate) before: Option<PermissionDecision>,
+    /// Decision after the change, absent for a removed rule.
+    pub(crate) after: Option<PermissionDecision>,
 }
 
 impl PermissionStore {
@@ -61,7 +61,6 @@ impl PermissionStore {
             workspace,
             source,
             compiled,
-            revocation_epoch: PermissionRevocationEpoch(Arc::new(())),
         })
     }
 
@@ -79,7 +78,7 @@ impl PermissionStore {
         let document = parse_permission_document(source)?;
         let _writer = permission_writer_lock(&self.path)?;
         let disk = read_disk_document(&self.path)?;
-        self.commit(document, disk, PermissionEdit::Replacement)
+        self.commit(document, disk)
     }
 
     /// Refresh the evaluator before deciding whether a request needs approval.
@@ -92,16 +91,19 @@ impl PermissionStore {
         Ok(())
     }
 
-    /// Adopt the shared rules without revoking callbacks for additions that only grant access.
+    /// Refresh from disk and return the evaluator for the rules current now.
+    pub(crate) fn refreshed(&mut self) -> Result<Arc<CompiledPermissionDocument>> {
+        self.refresh()?;
+        Ok(self.compiled())
+    }
+
+    /// Adopt the shared rules and record which rules another writer changed.
     fn observe(&mut self, document: PermissionDocument) -> Result<()> {
         if self.compiled.document != document {
             let source = serialize_permission_document(&document)?;
-            let epoch = if preserves_approval_policy(&self.compiled.document, &document) {
-                self.revocation_epoch.clone()
-            } else {
-                PermissionRevocationEpoch(Arc::new(()))
-            };
-            self.install(document, source, epoch);
+            let changes = rule_changes(&self.compiled.document, &document);
+            log_rule_changes(&self.path, &self.workspace, "observed", &changes);
+            self.install(document, source);
         }
         Ok(())
     }
@@ -111,7 +113,6 @@ impl PermissionStore {
         &mut self,
         document: PermissionDocument,
         disk: Option<PermissionDocument>,
-        edit: PermissionEdit,
     ) -> Result<()> {
         let source = serialize_permission_document(&document)?;
         let disk_matches = disk.as_ref() == Some(&document)
@@ -119,28 +120,28 @@ impl PermissionStore {
         if !disk_matches {
             atomic_write(&self.path, &source)?;
         }
-        let epoch = match edit {
-            PermissionEdit::ApprovedAllow => self.revocation_epoch.clone(),
-            PermissionEdit::Replacement => PermissionRevocationEpoch(Arc::new(())),
-        };
-        self.install(document, source, epoch);
+        let changes = rule_changes(&self.compiled.document, &document);
+        log_rule_changes(&self.path, &self.workspace, "saved", &changes);
+        self.install(document, source);
         Ok(())
     }
 
-    /// Commit an approval only while its original policy still admits the decision.
+    /// Commit an approval only while the current rules still admit it.
+    ///
+    /// `admit` runs after the document on disk is adopted under the writer lock, so it sees
+    /// every other writer's change. It re-evaluates the approved request and fails when that
+    /// request is now denied; rule changes that do not affect the request leave the approval
+    /// valid.
     pub(crate) fn commit_approval(
         &mut self,
-        expected: &PermissionRevocationEpoch,
+        admit: impl FnOnce(&Self) -> Result<()>,
         rules: &[(String, String, PermissionDecision)],
         save_directory_grants: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let _writer = permission_writer_lock(&self.path)?;
         let disk = read_disk_document(&self.path)?.context("permission policy was removed")?;
         self.observe(disk.clone())?;
-        anyhow::ensure!(
-            self.revocation_epoch == *expected,
-            "permission policy changed after approval was requested"
-        );
+        admit(self)?;
         save_directory_grants()?;
         if rules.iter().all(|(category, pattern, decision)| {
             disk.permission
@@ -150,22 +151,13 @@ impl PermissionStore {
         }) {
             return Ok(());
         }
-        let edit = if rules
-            .iter()
-            .all(|(_, _, decision)| *decision == PermissionDecision::Allow)
-        {
-            PermissionEdit::ApprovedAllow
-        } else {
-            PermissionEdit::Replacement
-        };
-        self.commit_rules(rules, edit, Some(disk))
+        self.commit_rules(rules, Some(disk))
     }
 
     /// Apply the selected rule edits to the document read under the writer lock.
     fn commit_rules(
         &mut self,
         rules: &[(String, String, PermissionDecision)],
-        edit: PermissionEdit,
         disk: Option<PermissionDocument>,
     ) -> Result<()> {
         let mut document = disk
@@ -174,16 +166,11 @@ impl PermissionStore {
         for (category, pattern, decision) in rules {
             set_permission_rule(&mut document, category, pattern, *decision)?;
         }
-        self.commit(document, disk, edit)
+        self.commit(document, disk)
     }
 
     /// Update the in-memory policy without rewriting the document read from disk.
-    fn install(
-        &mut self,
-        document: PermissionDocument,
-        source: String,
-        epoch: PermissionRevocationEpoch,
-    ) {
+    fn install(&mut self, document: PermissionDocument, source: String) {
         if source == self.source {
             return;
         }
@@ -192,11 +179,6 @@ impl PermissionStore {
             &self.workspace,
         ));
         self.source = source;
-        self.revocation_epoch = epoch;
-    }
-
-    pub(crate) fn revocation_epoch(&self) -> PermissionRevocationEpoch {
-        self.revocation_epoch.clone()
     }
 
     /// Apply explicit rule edits to the current document without replacing other rules.
@@ -206,7 +188,7 @@ impl PermissionStore {
     ) -> Result<()> {
         let _writer = permission_writer_lock(&self.path)?;
         let disk = read_disk_document(&self.path)?;
-        self.commit_rules(rule_list, PermissionEdit::Replacement, disk)
+        self.commit_rules(rule_list, disk)
     }
 
     pub fn compiled(&self) -> Arc<CompiledPermissionDocument> {
@@ -248,27 +230,68 @@ impl PermissionStore {
     }
 }
 
-/// Verify that another writer only added allows or replaced asks with allows.
-fn preserves_approval_policy(previous: &PermissionDocument, current: &PermissionDocument) -> bool {
-    previous.permission.iter().all(|(category, rules)| {
-        rules.iter().all(|(pattern, decision)| {
-            let observed = current
-                .permission
-                .get(category)
-                .and_then(|rules| rules.get(pattern));
-            observed == Some(decision)
-                || (*decision == PermissionDecision::Ask
-                    && observed == Some(&PermissionDecision::Allow))
+/// List every rule whose decision differs between two documents, in category and pattern order.
+pub(crate) fn rule_changes(
+    previous: &PermissionDocument,
+    current: &PermissionDocument,
+) -> Vec<RuleChange> {
+    let decision = |document: &PermissionDocument, category: &str, pattern: &str| {
+        document
+            .permission
+            .get(category)
+            .and_then(|rules| rules.get(pattern))
+            .copied()
+    };
+    let keys: std::collections::BTreeSet<(&String, &String)> = previous
+        .permission
+        .iter()
+        .chain(current.permission.iter())
+        .flat_map(|(category, rules)| rules.keys().map(move |pattern| (category, pattern)))
+        .collect();
+    keys.into_iter()
+        .filter_map(|(category, pattern)| {
+            let before = decision(previous, category, pattern);
+            let after = decision(current, category, pattern);
+            (before != after).then(|| RuleChange {
+                category: category.clone(),
+                pattern: pattern.clone(),
+                before,
+                after,
+            })
         })
-    }) && current.permission.iter().all(|(category, rules)| {
-        rules.iter().all(|(pattern, decision)| {
-            *decision == PermissionDecision::Allow
-                || previous
-                    .permission
-                    .get(category)
-                    .is_some_and(|rules| rules.contains_key(pattern))
+        .collect()
+}
+
+/// Record changed rules in the host log.
+///
+/// One store serves every session of a workspace runtime, so the event names the document and
+/// workspace rather than a session.
+fn log_rule_changes(path: &Path, workspace: &Path, source: &str, changes: &[RuleChange]) {
+    if changes.is_empty() {
+        return;
+    }
+    let summary = changes
+        .iter()
+        .map(|change| {
+            let label = |decision: Option<PermissionDecision>| match decision {
+                Some(PermissionDecision::Allow) => "allow",
+                Some(PermissionDecision::Ask) => "ask",
+                Some(PermissionDecision::Deny) => "deny",
+                None => "none",
+            };
+            format!(
+                "{}:{} {}->{}",
+                change.category,
+                change.pattern,
+                label(change.before),
+                label(change.after)
+            )
         })
-    })
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(target: "forge::harness", event_name = "permission.rules_changed",
+        path = %path.display(), workspace = %workspace.display(), source,
+        count = changes.len(), changes = %summary);
 }
 
 /// Serialize read-merge-write cycles across every host that shares the permission document.
@@ -349,6 +372,25 @@ mod tests {
             .copied()
     }
 
+    fn admit_all(_: &PermissionStore) -> Result<()> {
+        Ok(())
+    }
+
+    /// Admit only while the adopted rules do not deny `fixture/ping`, as an approval re-check would.
+    fn refuse_denied_ping(store: &PermissionStore) -> Result<()> {
+        anyhow::ensure!(
+            store
+                .compiled()
+                .document
+                .permission
+                .get(CATEGORY_MCP)
+                .and_then(|rules| rules.get("fixture/ping"))
+                != Some(&PermissionDecision::Deny),
+            "the saved permission policy now denies this request"
+        );
+        Ok(())
+    }
+
     /// Two hosts sharing one document keep each other's grants instead of saving private snapshots.
     #[test]
     fn grants_from_two_hosts_merge_into_the_shared_document() -> Result<()> {
@@ -357,14 +399,13 @@ mod tests {
         let mut first_host = PermissionStore::load(&path, directory.path())?;
         let mut second_host = PermissionStore::load(&path, directory.path())?;
 
-        let pending_epoch = second_host.revocation_epoch();
         first_host.commit_approval(
-            &first_host.revocation_epoch(),
+            admit_all,
             &[rule(CATEGORY_TOOL, "first", PermissionDecision::Allow)],
             || Ok(()),
         )?;
         second_host.commit_approval(
-            &second_host.revocation_epoch(),
+            admit_all,
             &[rule(CATEGORY_TOOL, "second", PermissionDecision::Allow)],
             || Ok(()),
         )?;
@@ -381,7 +422,7 @@ mod tests {
             second_host.compiled().document.permission[CATEGORY_TOOL].get("first"),
             Some(&PermissionDecision::Allow)
         );
-        second_host.commit_approval(&pending_epoch, &[], || Ok(()))?;
+        second_host.commit_approval(admit_all, &[], || Ok(()))?;
         Ok(())
     }
 
@@ -397,10 +438,8 @@ mod tests {
             "fixture/ping",
             PermissionDecision::Deny,
         )])?;
-        let epoch_before_grant = second_host.revocation_epoch();
-
         let result = second_host.commit_approval(
-            &epoch_before_grant,
+            refuse_denied_ping,
             &[rule(
                 CATEGORY_MCP,
                 "fixture/ping",
@@ -409,7 +448,7 @@ mod tests {
             || panic!("stale approval cannot grant a directory"),
         );
 
-        assert!(result.unwrap_err().to_string().contains("policy changed"));
+        assert!(result.unwrap_err().to_string().contains("now denies"));
         assert_eq!(
             disk_rule(&path, CATEGORY_MCP, "fixture/ping"),
             Some(PermissionDecision::Deny)
@@ -418,25 +457,65 @@ mod tests {
             second_host.compiled().document.permission[CATEGORY_MCP].get("fixture/ping"),
             Some(&PermissionDecision::Deny)
         );
-        assert!(second_host.revocation_epoch() != epoch_before_grant);
         Ok(())
     }
 
-    /// A grant that only extends the enforced policy keeps captured callbacks valid.
+    /// An admission check that passes lets an approval commit even though another host changed
+    /// an unrelated rule since the request was evaluated.
     #[test]
-    fn an_uncontended_grant_keeps_the_revocation_epoch() -> Result<()> {
+    fn an_unrelated_change_from_another_host_keeps_an_approval() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("permissions.json");
-        let mut store = PermissionStore::load(&path, directory.path())?;
-        let epoch_before_grant = store.revocation_epoch();
+        let mut first_host = PermissionStore::load(&path, directory.path())?;
+        let mut second_host = PermissionStore::load(&path, directory.path())?;
+        first_host.set_rule_list(&[rule(CATEGORY_TOOL, "other", PermissionDecision::Deny)])?;
 
-        store.commit_approval(
-            &epoch_before_grant,
-            &[rule(CATEGORY_TOOL, "probe", PermissionDecision::Allow)],
+        second_host.commit_approval(
+            refuse_denied_ping,
+            &[rule(CATEGORY_MCP, "fixture/ping", PermissionDecision::Allow)],
             || Ok(()),
         )?;
 
-        assert!(store.revocation_epoch() == epoch_before_grant);
+        assert_eq!(
+            disk_rule(&path, CATEGORY_MCP, "fixture/ping"),
+            Some(PermissionDecision::Allow)
+        );
+        assert_eq!(
+            disk_rule(&path, CATEGORY_TOOL, "other"),
+            Some(PermissionDecision::Deny)
+        );
+        Ok(())
+    }
+
+    /// Rule changes list additions, removals, and changed decisions, and ignore rules that kept
+    /// their decision.
+    #[test]
+    fn rule_changes_list_only_differing_rules() -> Result<()> {
+        let previous = parse_permission_document(
+            r#"{"permission":{"bash":{"keep":"allow","drop":"allow"},"mcp":{"flip":"ask"}}}"#,
+        )?;
+        let current = parse_permission_document(
+            r#"{"permission":{"bash":{"keep":"allow"},"mcp":{"flip":"deny"},"tool":{"new":"deny"}}}"#,
+        )?;
+        let change = |category: &str, pattern: &str, before, after| RuleChange {
+            category: category.into(),
+            pattern: pattern.into(),
+            before,
+            after,
+        };
+        assert_eq!(
+            rule_changes(&previous, &current),
+            vec![
+                change("bash", "drop", Some(PermissionDecision::Allow), None),
+                change(
+                    "mcp",
+                    "flip",
+                    Some(PermissionDecision::Ask),
+                    Some(PermissionDecision::Deny)
+                ),
+                change("tool", "new", None, Some(PermissionDecision::Deny)),
+            ]
+        );
         Ok(())
     }
 
@@ -450,7 +529,7 @@ mod tests {
 
         let failure = store
             .commit_approval(
-                &store.revocation_epoch(),
+                admit_all,
                 &[rule(CATEGORY_TOOL, "probe", PermissionDecision::Allow)],
                 || Ok(()),
             )

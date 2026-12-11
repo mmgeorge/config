@@ -3,36 +3,6 @@ use std::sync::Arc;
 
 use crate::task::{SessionTaskController, TaskPermit};
 
-/// Retain a callback's captured evaluator and its revocation authority.
-#[derive(Clone)]
-pub(crate) struct PermissionAuthoritySnapshot {
-    store: Arc<std::sync::RwLock<crate::permissions::store::PermissionStore>>,
-    compiled: Arc<crate::permissions::matcher::CompiledPermissionDocument>,
-    epoch: crate::permissions::store::PermissionRevocationEpoch,
-}
-
-impl PermissionAuthoritySnapshot {
-    /// Read saved rules and capture their evaluator and revocation epoch together.
-    pub(crate) fn load(
-        store: &Arc<std::sync::RwLock<crate::permissions::store::PermissionStore>>,
-    ) -> Result<Self> {
-        let mut current = store
-            .write()
-            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?;
-        current.refresh()?;
-        Ok(Self {
-            store: store.clone(),
-            compiled: current.compiled(),
-            epoch: current.revocation_epoch(),
-        })
-    }
-
-    /// Get the evaluator captured with the callback authority.
-    pub(crate) fn compiled(&self) -> Arc<crate::permissions::matcher::CompiledPermissionDocument> {
-        self.compiled.clone()
-    }
-}
-
 /// Share only owner-confirmed revision advancement within one immutable invocation.
 #[derive(Debug)]
 pub(crate) struct TaskAuthorityProgress {
@@ -65,6 +35,10 @@ impl TaskAuthorityProgress {
 }
 
 /// Preserves the task contract that admitted a provider callback across asynchronous waits.
+///
+/// Task authority fences task generation, permit, and terminal sealing only. Permission rules
+/// are evaluated per request by the approval coordinator, so a rule change, from this session or
+/// any other writer of the shared document, never revokes a task commit.
 #[derive(Clone)]
 pub(crate) struct TaskAuthority {
     controller: Option<Arc<SessionTaskController>>,
@@ -72,24 +46,9 @@ pub(crate) struct TaskAuthority {
     progress: Option<Arc<TaskAuthorityProgress>>,
     admission: Option<Arc<std::sync::Mutex<MutationAdmission>>>,
     generation: Option<u64>,
-    permission_snapshot: Option<PermissionAuthoritySnapshot>,
-    permission_required: bool,
 }
 
 impl TaskAuthority {
-    /// Bind a new provider approval to current rules while retaining its original task and seal.
-    pub(crate) fn for_permission_request(mut self) -> Result<Self> {
-        if let Some(snapshot) = &self.permission_snapshot {
-            self.permission_snapshot = Some(PermissionAuthoritySnapshot::load(&snapshot.store)?);
-        } else {
-            ensure!(
-                !self.permission_required,
-                "permission authority was not captured"
-            );
-        }
-        Ok(self)
-    }
-
     /// Admit new work only while this invocation has no terminal request.
     pub(crate) fn admit_mutation(&self) -> Result<()> {
         if let Some(admission) = &self.admission {
@@ -146,8 +105,6 @@ impl TaskAuthority {
                 .as_ref()
                 .map(|progress| progress.admission.clone()),
             generation: context.task_generation,
-            permission_snapshot: context.permission_snapshot.clone(),
-            permission_required: context.permission_required,
         })
     }
 
@@ -191,24 +148,6 @@ impl TaskAuthority {
             .generation
             .context("task callback generation was not captured")?;
         controller.with_callback_authority(generation, Some(&next), || {
-            if self.permission_required && self.permission_snapshot.is_none() {
-                anyhow::bail!("permission authority was not captured");
-            }
-            let permission = self
-                .permission_snapshot
-                .as_ref()
-                .map(|snapshot| -> Result<_> {
-                    let guard = snapshot
-                        .store
-                        .read()
-                        .map_err(|_| anyhow::anyhow!("permission authority lock poisoned"))?;
-                    ensure!(
-                        guard.revocation_epoch() == snapshot.epoch,
-                        "permission authority changed before task advancement"
-                    );
-                    Ok(guard)
-                })
-                .transpose()?;
             let mut current = progress
                 .current
                 .lock()
@@ -218,7 +157,6 @@ impl TaskAuthority {
                 "task authority advancement lost its invocation"
             );
             *current = next.clone();
-            drop(permission);
             Ok(())
         })
     }
@@ -228,7 +166,7 @@ impl TaskAuthority {
         self.commit(|| Ok(()))
     }
 
-    /// Commit typed provider control under the same atomic task and permission authority.
+    /// Commit typed provider control under the same atomic task authority.
     pub(crate) fn commit_control<T>(
         &self,
         commit: impl FnOnce() -> std::result::Result<T, crate::provider::ProviderError>,
@@ -263,38 +201,14 @@ impl TaskAuthority {
 
     /// Fence a new permission request by its task alone.
     ///
-    /// The request is evaluated against the current permission policy, so a rule saved earlier
-    /// in the turn, such as an exact denial of another command, must not reject it. The captured
-    /// permission epoch still fences commits that relied on the earlier policy.
+    /// The approval coordinator evaluates the request against the rules current when it arrives.
     pub(crate) fn validate_task_for_new_request(&self) -> Result<()> {
         self.with_task_gate(|| Ok(()))
     }
 
     /// Validate under the shared task gate and perform only a short synchronous commit.
     pub(crate) fn commit<T>(&self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.with_task_gate(|| {
-            if self.permission_required && self.permission_snapshot.is_none() {
-                anyhow::bail!("permission authority was not captured");
-            }
-            let permission = self
-                .permission_snapshot
-                .as_ref()
-                .map(|snapshot| -> Result<_> {
-                    let guard = snapshot
-                        .store
-                        .read()
-                        .map_err(|_| anyhow::anyhow!("permission authority lock poisoned"))?;
-                    anyhow::ensure!(
-                        guard.revocation_epoch() == snapshot.epoch,
-                        "permission authority changed before callback"
-                    );
-                    Ok(guard)
-                })
-                .transpose()?;
-            let result = commit();
-            drop(permission);
-            result
-        })
+        self.with_task_gate(commit)
     }
 }
 
@@ -343,45 +257,36 @@ mod test {
         Ok(())
     }
 
+    /// A saved rule change between admission and commit, including a new denial, leaves the task
+    /// commit to run.
     #[test]
-    fn policy_replacement_revokes_captured_callback_before_mutation() -> Result<()> {
+    fn a_rule_change_does_not_revoke_a_task_commit() -> Result<()> {
         let (root, _store, controller) = SessionTaskController::test_goal();
         let task = controller.current()?.unwrap();
-        let permissions = Arc::new(std::sync::RwLock::new(
-            crate::permissions::store::PermissionStore::load(
-                root.path().join("permissions.json"),
-                root.path(),
-            )?,
-        ));
-        let captured = PermissionAuthoritySnapshot::load(&permissions)?;
+        let mut permissions = crate::permissions::store::PermissionStore::load(
+            root.path().join("permissions.json"),
+            root.path(),
+        )?;
         let mut context = super::super::ControlTurnContext::inactive(
             crate::provider::PromptMode::GoalContinuation,
         );
         context.task_controller = Some(controller.clone());
         context.task_permit = Some(task.permit());
         context.task_generation = Some(controller.callback_snapshot()?.0);
-        context.permission_snapshot = Some(captured);
         context.permission_required = true;
         let authority = TaskAuthority::capture(&context).unwrap();
         authority.validate_scope()?;
-        permissions.write().unwrap().set_rule_list(&[(
+        permissions.set_rule_list(&[(
             "read".into(),
             "private/**".into(),
             crate::permissions::document::PermissionDecision::Deny,
         )])?;
         let mut mutated = false;
-        assert!(
-            authority
-                .commit(|| {
-                    mutated = true;
-                    Ok(())
-                })
-                .is_err()
-        );
-        assert!(
-            !mutated,
-            "old policy authority committed after policy replacement"
-        );
+        authority.commit(|| {
+            mutated = true;
+            Ok(())
+        })?;
+        assert!(mutated, "a rule change revoked a task commit");
         Ok(())
     }
 }

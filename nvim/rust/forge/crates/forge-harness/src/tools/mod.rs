@@ -28,7 +28,7 @@ pub(crate) use toolsets::{
     CHECK_DEFINITION_EDIT, list as toolsets, unavailable_reason as unavailable_tool_reason,
 };
 
-pub(crate) use authority::{PermissionAuthoritySnapshot, TaskAuthority, TaskAuthorityProgress};
+pub(crate) use authority::{TaskAuthority, TaskAuthorityProgress};
 pub use error::{ToolError, ToolResult};
 pub(crate) use executor::ControlToolExecutor;
 pub(crate) use failure::{

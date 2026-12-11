@@ -1001,7 +1001,7 @@ source.
 | `:ForgePermissions` | None | Edit the Harness permissions document |
 
 Saved rules apply to the next turn and to new provider approval requests in the current turn.
-A restrictive edit can invalidate a pending approval or a host tool that captured the earlier rules.
+A saved denial rejects a pending approval only when it denies that approval's own request; other rule changes leave pending approvals and running tools alone.
 
 Use `:tc` or `:tabclose` to close the Harness tab. The session keeps running
 and retains its unsent composer draft for when you reopen it. Harness has no
