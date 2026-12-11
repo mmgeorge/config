@@ -77,7 +77,6 @@ M.empty_diff_rows = {}
 ---@field ready boolean
 ---@field unsubscribe? fun()
 ---@field switching_provider? boolean
----@field provider_usage? ForgeProviderUsageReading
 ---@field provider_usage_panel? ForgeProviderUsagePanel
 ---@field switch_notice? string Status text while a provider switch or reconnect replaces this view's host.
 ---@field pending_switch? table A switch of this view's panes to another session, prepared out of sight.

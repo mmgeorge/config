@@ -60,10 +60,6 @@ local M = {}
 ---@field available_count integer
 ---@field expiries (integer|userdata)[]?
 
----@class ForgeProviderUsageReading
----@field matches fun(): boolean
----@field value ForgeProviderUsage?
-
 ---@class ForgeProviderUsagePanel
 ---@field close fun()
 
@@ -82,8 +78,6 @@ local status_label = {
   disabled = "Disabled",
   unlimited = "Unlimited",
 }
-
-local short_window_labels = { ["5-hour"] = "5h", Weekly = "7d" }
 
 local function duration(seconds)
   local minutes = math.floor(seconds / 60)
@@ -538,56 +532,8 @@ local function session_rows(spend, token_status, reading, provider_status, now, 
   return rows
 end
 
----@param state ForgeHarnessPresentationState
----@return ForgeProviderUsageReading?
-local function current_reading(state)
-  local reading = state.provider_usage
-  if reading and reading.matches() then return reading end
-  state.provider_usage = nil
-end
-
----@param state ForgeHarnessPresentationState
----@return { text: string, group: string }[]
-function M.winbar(state)
-  local reading = current_reading(state)
-  local report = reading and reading.value
-  if not report then return {} end
-  local now = os.time()
-  local summary = {}
-  local has_active_group = false
-  for _, group in ipairs(report.groups) do
-    has_active_group = has_active_group or group.active
-  end
-  for _, group in ipairs(report.groups) do
-    if group.active or not group.label or not has_active_group then
-      for _, window in ipairs(ordered_windows(group, state.session and state.session.provider)) do
-        local label = short_window_labels[window.label] or window.label
-        if group.label and #report.groups > 1 and not has_active_group then
-          label = group.label .. " " .. label
-        end
-        local reset = window.resets_at
-        if not reset or reset > now then
-          if blocked(window) then
-            summary[#summary + 1] = label .. " " .. status_label[window.status]
-              .. (reset and (" " .. duration(reset - now)) or "")
-          elseif window.remaining_fraction then
-            summary[#summary + 1] = ("%s %.0f%%"):format(label, window.remaining_fraction * 100)
-          end
-        end
-      end
-    end
-  end
-  if report.earned_resets and report.earned_resets.available_count > 0 then
-    local count = report.earned_resets.available_count
-    summary[#summary + 1] = ("%d %s available"):format(count, count == 1 and "reset" or "resets")
-  end
-  if #summary == 0 then return {} end
-  return { { text = table.concat(summary, " · "), group = "ForgeStatusHint" } }
-end
-
 ---@class ForgeUsageLiveBinding
 ---@field state ForgeHarnessPresentationState
----@field refresh_winbar fun()
 
 ---@param target { id: string, provider: string, provider_label?: string }
 ---@param host table
@@ -619,7 +565,8 @@ local function open_usage(target, host, valid, live, saved)
     if timer then timer:stop() timer:close() timer = nil end
   end
 
-  local reading = state and current_reading(state)
+  ---@type ForgeProviderUsage?
+  local reading
   local loading = "Refreshing usage…"
   local status = live and matches() and loading or nil
   local spend
@@ -671,7 +618,7 @@ local function open_usage(target, host, valid, live, saved)
     if copilot_billing then request_breakdown("overview") end
   end
   local function contents()
-    local report = reading and reading.value
+    local report = reading
     local subtitle = provider_name .. (report and report.plan and (" · " .. report.plan) or "")
     local now = os.time()
     local rows = {
@@ -742,27 +689,23 @@ local function open_usage(target, host, valid, live, saved)
     else
       redraw()
     end
-    live.refresh_winbar()
   end))
   client.request({ session_id = id, method = "session.active.provider.usage.get" }, function(result, failure)
     if not current() then return end
     if failure then
-      status = (reading and reading.value and "Stale reading · " or "") .. "Refresh failed · " .. failure:gsub("%s+", " ")
+      status = "Refresh failed · " .. failure:gsub("%s+", " ")
     else
-      reading = { matches = matches, value = type(result) == "table" and result or nil }
-      state.provider_usage = reading
+      reading = type(result) == "table" and result or nil
       status = nil
     end
     redraw()
-    live.refresh_winbar()
   end)
   return panel
 end
 
 ---@param state ForgeHarnessPresentationState
 ---@param host table
----@param refresh_winbar fun()
-function M.open(state, host, refresh_winbar)
+function M.open(state, host)
   local target = state.session
   if not target then return end
   local id, provider, epoch = target.id, target.provider, state.runtime_epoch
@@ -770,7 +713,7 @@ function M.open(state, host, refresh_winbar)
     return state.session ~= nil and state.session.id == id and state.session.provider == provider
       and state.runtime_epoch == epoch
       and not state.switching_provider and not state.initial_snapshot_pending and not state.host_error
-  end, { state = state, refresh_winbar = refresh_winbar })
+  end, { state = state })
 end
 
 ---@param view ForgeSavedTranscriptView

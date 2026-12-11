@@ -6904,11 +6904,8 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   end
   eq(buffer.text(panel_buf):lower():find("unavailable", 1, true), nil)
   local winbar = vim.wo[state.transcript_win].winbar
-  eq(winbar:find("5h 73%%", 1, true) ~= nil, true)
-  eq(winbar:find("7d 61%%", 1, true) ~= nil, true)
-  eq(winbar:find("3 resets available", 1, true) ~= nil, true)
-  eq(winbar:find("84%%", 1, true), nil)
-  eq(winbar:find("Credits", 1, true), nil)
+  eq(winbar:find("73%", 1, true), nil)
+  eq(winbar:find("resets available", 1, true), nil)
   local namespace = vim.api.nvim_get_namespaces().ForgePicker
   local tabs = assert(buffer.find_row(panel_buf, "[Overview]"))
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(panel_buf, namespace, 0, -1, { details = true })) do
@@ -7295,10 +7292,7 @@ T["usage_ignores_late_reply_after_session_switch"] = function()
     groups = { { windows = { { label = "Weekly", remaining_fraction = 0.87 } } } },
   })
   requests[2].callback({ total = {} })
-  eq(state.provider_usage, nil)
-  eq(other.provider_usage, nil)
   eq(vim.api.nvim_win_is_valid(panel_win), false)
-  eq(vim.wo[state.transcript_win].winbar:find("87%%", 1, true), nil)
 end
 
 -- requires-forge-host

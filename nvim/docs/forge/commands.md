@@ -1189,8 +1189,7 @@ nonzero spend. Copilot shows **Credits** in thousands with two decimal places.
 Positive amounts that round to zero display as `<0.01` in that unit.
 Earned resets are grouped by local expiry date. Use the picker’s scroll keys
 (Page Up and Page Down by default) when the content exceeds the window height.
-The transcript winbar summarizes quota windows and available earned resets after a reading. Open
-`/usage` again to refresh it. Press Escape to close the picker. The bottom border
+Account limits appear only in the picker. Open `/usage` again to refresh them. Press Escape to close the picker. The bottom border
 shows the configured help shortcut, which defaults to `?`.
 
 Enter `/health` to compare median turn timings for the models used in this

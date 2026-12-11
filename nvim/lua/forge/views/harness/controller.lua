@@ -460,7 +460,6 @@ local function write_winbar(state)
   tabline.refresh()
   local policy = active_session and state.capability and state.capability.native_compact and active_session.auto_compaction
   local right_status = context_status.segment(active_session and active_session.context_usage, policy or nil) or {}
-  local usage = provider_usage.winbar(state)
   local speed = active_session and state.presentation and state.presentation.exchange_speed
   if speed then
     if #right_status > 0 then table.insert(right_status, 1, keymaps.winbar_separator) end
@@ -483,22 +482,9 @@ local function write_winbar(state)
   if state.transcript_win then window[state.transcript_win] = true end
   for attached in pairs(state.presentation and state.presentation.views or {}) do window[attached] = true end
   local status = status_text()
-  local with_usage
-  local usage_width
-  if #usage > 0 then
-    with_usage = vim.list_extend({}, right_status)
-    if #with_usage > 0 then with_usage[#with_usage + 1] = keymaps.winbar_separator end
-    vim.list_extend(with_usage, usage)
-    usage_width = 7
-    for _, segments in ipairs({ status, with_usage }) do
-      for _, segment in ipairs(segments) do usage_width = usage_width + vim.fn.strdisplaywidth(segment.text) end
-    end
-  end
   for attached in pairs(window) do
-    local show_usage = usage_width and vim.api.nvim_win_is_valid(attached)
-      and usage_width <= vim.api.nvim_win_get_width(attached)
     keymaps.apply_view_winbar(attached, "", "harness", state.command_set, status,
-      { diff_view = state.presentation and state.presentation.diff_view }, show_usage and with_usage or right_status)
+      { diff_view = state.presentation and state.presentation.diff_view }, right_status)
   end
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     vim.wo[state.composer_win].winbar = ""
@@ -2624,7 +2610,7 @@ local function dispatch_slash_command(state, parsed)
   end
   if text == "/usage" then
     set_composer_text(state.composer_buf, "")
-    provider_usage.open(state, picker_host(state), function() M.with_state(state, function() write_winbar(state) end) end)
+    provider_usage.open(state, picker_host(state))
     return
   end
   if text == "/health" then
