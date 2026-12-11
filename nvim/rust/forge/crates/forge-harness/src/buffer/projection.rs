@@ -608,7 +608,7 @@ struct TimelineRenderer<'profile> {
     activity_tail: Option<String>,
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     leading_separator: bool,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
     expansion: &'profile HashMap<String, bool>,
     tool_limit: &'profile HashMap<String, usize>,
 }
@@ -819,7 +819,7 @@ pub fn project<'source>(
         ProjectionOptions {
             excerpts: &Default::default(),
             leading_separator,
-            show_token_usage: true,
+            heading_display: HeadingDisplay::default(),
             render_status: true,
         },
         expansion,
@@ -1162,7 +1162,7 @@ fn timing_exchanges<'source>(entry: &'source TimelineEntry, result: &mut Vec<&'s
 pub(super) struct TimingProjection<'a> {
     pub width: &'a WidthProfile,
     pub now_ms: i64,
-    pub show_token_usage: bool,
+    pub heading_display: HeadingDisplay,
 }
 
 /// Refresh only running tool rows and the headings whose clocks can advance.
@@ -1171,7 +1171,7 @@ pub(super) fn timing_blocks<'projection>(
     TimingProjection {
         width,
         now_ms,
-        show_token_usage,
+        heading_display,
     }: TimingProjection<'_>,
     document: &forge_buffer::document::BufferDocument,
     nodes: &super::nodes::NodeMap,
@@ -1186,7 +1186,7 @@ pub(super) fn timing_blocks<'projection>(
             && heading.clock_elapsed(&frame.clock, now_ms).is_some()
             && let Some(previous) = document.block(&BlockId(format!("{}:summary", frame.id)))
         {
-            blocks.push(heading.refresh_frame(frame, previous, width, now_ms, show_token_usage)?);
+            blocks.push(heading.refresh_frame(frame, previous, width, now_ms, heading_display)?);
         }
 
         let mut groups = BTreeSet::new();
@@ -1607,7 +1607,7 @@ pub(super) fn tool_append_blocks(
         activity_tail: None,
         syntax: HashMap::new(),
         leading_separator: false,
-        show_token_usage: true,
+        heading_display: HeadingDisplay::default(),
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
     };
@@ -1674,7 +1674,7 @@ pub(super) fn first_tool_group(
     previous: &BufferBlock,
     width: &WidthProfile,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
     display: &mut crate::buffer::identity::DisplayRegistry,
 ) -> Result<Option<ProjectedToolGroup>> {
     let mut profile = heading_width(width, previous);
@@ -1707,7 +1707,7 @@ pub(super) fn first_tool_group(
         activity_tail: None,
         syntax: HashMap::new(),
         leading_separator: false,
-        show_token_usage,
+        heading_display,
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
     };
@@ -1851,7 +1851,7 @@ pub(crate) fn retained_checklist_blocks(
         activity_tail: None,
         syntax: HashMap::new(),
         leading_separator: false,
-        show_token_usage: true,
+        heading_display: HeadingDisplay::default(),
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
     };
@@ -1951,7 +1951,7 @@ fn render_message(
         activity_tail: None,
         syntax: HashMap::new(),
         leading_separator: false,
-        show_token_usage: true,
+        heading_display: HeadingDisplay::default(),
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
     };
@@ -1984,7 +1984,7 @@ fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Resul
 pub(super) struct ProjectionOptions<'a> {
     pub excerpts: &'a super::source_excerpt::ExcerptCache,
     pub leading_separator: bool,
-    pub show_token_usage: bool,
+    pub heading_display: HeadingDisplay,
     pub render_status: bool,
 }
 
@@ -2016,7 +2016,7 @@ pub(super) fn project_with_options(
         activity_tail: None,
         syntax: HashMap::new(),
         leading_separator: options.leading_separator,
-        show_token_usage: options.show_token_usage,
+        heading_display: options.heading_display,
         expansion,
         tool_limit,
     };
@@ -3063,7 +3063,7 @@ impl<'profile> TimelineRenderer<'profile> {
             ExchangeHeadingFrame::for_section(section, &id),
             self.now_ms,
             self.content_width(),
-            self.show_token_usage,
+            self.heading_display,
         )?;
         self.exchange_headings.insert(id.to_string(), facts);
         self.push(heading)?;
@@ -5058,6 +5058,7 @@ pub(crate) fn retained_agent_result_label(
         heading,
         tool_count_label(tools, tool_ms),
         tokens,
+        None,
         files,
         None,
     )
@@ -5300,6 +5301,38 @@ pub(crate) struct SettledHeadingMeasurements {
     pub(crate) output_tokens: Option<u64>,
     /// Estimated model-active duration across the exchange.
     pub(crate) estimated_model_active_ms: u64,
+    /// Context size before the exchange's first started turn.
+    pub(crate) context_before: Option<u64>,
+    /// Context size after the exchange's last started turn.
+    pub(crate) context_after: Option<u64>,
+}
+
+/// Which optional metric sections an exchange heading shows.
+///
+/// Both flags are global display settings. The default shows token usage and hides context
+/// growth, matching the defaults of `show_token_usage` and `show_context_growth`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HeadingDisplay {
+    pub(crate) token_usage: bool,
+    pub(crate) context_growth: bool,
+}
+
+impl Default for HeadingDisplay {
+    fn default() -> Self {
+        Self {
+            token_usage: true,
+            context_growth: false,
+        }
+    }
+}
+
+/// Format `ctx before → after` when both context sizes are known.
+fn context_growth_label(before: Option<u64>, after: Option<u64>) -> Option<String> {
+    Some(format!(
+        "ctx {} → {}",
+        token_display(before?),
+        token_display(after?)
+    ))
 }
 
 /// Render the Thought heading from the facts committed with an exchange.
@@ -5308,7 +5341,7 @@ pub(crate) fn settled_exchange_heading(
     id: BlockId,
     state: ExchangeState,
     measurements: &SettledHeadingMeasurements,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<BufferBlock> {
     let outcome = crate::exchange::ExchangeOutcome::try_from(state).ok();
     let label = exchange_lifecycle_label(state, outcome).unwrap_or(if outcome.is_some() {
@@ -5322,7 +5355,8 @@ pub(crate) fn settled_exchange_heading(
         summary.push_str(&super::duration::elapsed_label(elapsed_ms / 1000));
     }
     let tools = tool_count_label(measurements.tools, measurements.tool_duration_ms);
-    let tokens = show_token_usage
+    let tokens = heading_display
+        .token_usage
         .then(|| {
             let speed = response_speed(
                 measurements.output_tokens,
@@ -5331,7 +5365,11 @@ pub(crate) fn settled_exchange_heading(
             response_token_label(&measurements.usage, speed)
         })
         .flatten();
-    let summary = format_exchange_metrics(summary, tools, tokens, None, None);
+    let context = heading_display
+        .context_growth
+        .then(|| context_growth_label(measurements.context_before, measurements.context_after))
+        .flatten();
+    let summary = format_exchange_metrics(summary, tools, tokens, context, None, None);
     activity_heading_block(width.into(), id, &summary, outcome.is_some())
 }
 
@@ -5399,9 +5437,9 @@ impl ExchangeHeading {
         frame: ExchangeHeadingFrame<'_>,
         now_ms: i64,
         width: LayoutWidth<'_>,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<BufferBlock> {
-        render_exchange_activity_heading(self, frame, now_ms, width, show_token_usage)
+        render_exchange_activity_heading(self, frame, now_ms, width, heading_display)
     }
 
     /// Refresh this heading using its section clock and cached facts.
@@ -5411,14 +5449,14 @@ impl ExchangeHeading {
         previous: &BufferBlock,
         width: &WidthProfile,
         now_ms: i64,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<BufferBlock> {
         self.refresh_frame(
             ExchangeHeadingFrame::for_section(section, &section.id()),
             previous,
             width,
             now_ms,
-            show_token_usage,
+            heading_display,
         )
     }
 
@@ -5442,10 +5480,10 @@ impl ExchangeHeading {
         previous: &BufferBlock,
         width: &WidthProfile,
         now_ms: i64,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<BufferBlock> {
         self.changes = crate::exchange::ProviderChangeIndex::workspace_stats(section);
-        self.refresh(section, previous, width, now_ms, show_token_usage)
+        self.refresh(section, previous, width, now_ms, heading_display)
     }
 
     /// Change the activity label while retaining the presentation's heading facts.
@@ -5455,10 +5493,10 @@ impl ExchangeHeading {
         previous: &BufferBlock,
         width: &WidthProfile,
         now_ms: i64,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<BufferBlock> {
         (self.activity, self.compaction) = exchange_activity_kind(section);
-        self.refresh(section, previous, width, now_ms, show_token_usage)
+        self.refresh(section, previous, width, now_ms, heading_display)
     }
 
     pub(super) fn refresh_after_pause(
@@ -5467,7 +5505,7 @@ impl ExchangeHeading {
         previous: &BufferBlock,
         width: &WidthProfile,
         now_ms: i64,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<Option<BufferBlock>> {
         if self.clock_sensitive_fold || exchange.tool_counter.running != 0 {
             return Ok(None);
@@ -5477,7 +5515,7 @@ impl ExchangeHeading {
             previous,
             width,
             now_ms,
-            show_token_usage,
+            heading_display,
         )
         .map(Some)
     }
@@ -5488,13 +5526,13 @@ impl ExchangeHeading {
         previous: &BufferBlock,
         width: &WidthProfile,
         now_ms: i64,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<BufferBlock> {
         let mut block = self.render(
             frame,
             now_ms,
             heading_width(width, previous),
-            show_token_usage,
+            heading_display,
         )?;
         let decoration = std::mem::take(&mut block.metadata.decoration);
         block.metadata = previous.metadata.clone();
@@ -5600,13 +5638,13 @@ fn exchange_activity_heading(
     interaction: &Exchange,
     now_ms: i64,
     width: &WidthProfile,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<BufferBlock> {
     ExchangeHeading::new(interaction).render(
         ExchangeHeadingFrame::for_section(ConversationSection::whole(interaction), &interaction.id),
         now_ms,
         width.into(),
-        show_token_usage,
+        heading_display,
     )
 }
 
@@ -5615,7 +5653,7 @@ fn render_exchange_activity_heading(
     frame: ExchangeHeadingFrame<'_>,
     now_ms: i64,
     width: LayoutWidth<'_>,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<BufferBlock> {
     let duration = facts.compaction.map_or_else(
         || frame.clock.elapsed(now_ms),
@@ -5653,10 +5691,22 @@ fn render_exchange_activity_heading(
             .tool_duration_index()
             .elapsed(frame.clock.instant(now_ms)),
     );
-    let tokens = show_token_usage
+    let tokens = heading_display
+        .token_usage
         .then(|| exchange_token_label(frame.exchange))
         .flatten();
-    let summary = format_exchange_metrics(summary, tools, tokens, None, frame.finalization_error);
+    let context = heading_display
+        .context_growth
+        .then(|| exchange_context_label(frame.exchange))
+        .flatten();
+    let summary = format_exchange_metrics(
+        summary,
+        tools,
+        tokens,
+        context,
+        None,
+        frame.finalization_error,
+    );
     let id = BlockId(format!("{}:summary", frame.id));
     let mut block = activity_heading_block(width, id, &summary, frame.finished)?;
     if !count_spans.is_empty() {
@@ -5769,7 +5819,13 @@ fn agent_metrics_summary(
         let noun = if files == 1 { "file" } else { "files" };
         format!("{files} {noun} changed")
     });
-    exchange_metrics_summary(interaction, now_ms, summary, file_label, true)
+    exchange_metrics_summary(
+        interaction,
+        now_ms,
+        summary,
+        file_label,
+        HeadingDisplay::default(),
+    )
 }
 
 fn exchange_metrics_summary(
@@ -5777,10 +5833,15 @@ fn exchange_metrics_summary(
     now_ms: i64,
     summary: String,
     trailing_files: Option<String>,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> String {
-    let tokens = if show_token_usage {
+    let tokens = if heading_display.token_usage {
         exchange_token_label(interaction)
+    } else {
+        None
+    };
+    let context = if heading_display.context_growth {
+        exchange_context_label(interaction)
     } else {
         None
     };
@@ -5788,21 +5849,31 @@ fn exchange_metrics_summary(
         summary,
         exchange_tool_label(interaction, now_ms),
         tokens,
+        context,
         trailing_files,
         interaction.finalization_error.as_deref(),
     )
 }
 
+fn exchange_context_label(interaction: &Exchange) -> Option<String> {
+    let context = &interaction.metrics.context;
+    context_growth_label(context.before, context.after)
+}
+
+/// Join the heading sections in display order; the context section follows tokens and
+/// precedes trailing files.
 fn format_exchange_metrics(
     summary: String,
     tools: Option<String>,
     tokens: Option<String>,
+    context: Option<String>,
     trailing_files: Option<String>,
     finalization_error: Option<&str>,
 ) -> String {
     let mut sections = vec![summary];
     sections.extend(tools);
     sections.extend(tokens);
+    sections.extend(context);
     sections.extend(trailing_files);
     let mut summary = sections.join(" │ ");
     if let Some(error) = finalization_error {
@@ -5934,13 +6005,19 @@ fn instruction_display_path(path: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use super::project_at;
+    use super::{
+        HeadingDisplay, SettledHeadingMeasurements, ToolTally, project_at,
+        settled_exchange_heading,
+    };
 
-    use forge_buffer::width::WidthProfile;
+    use forge_buffer::{identity::BlockId, width::WidthProfile};
     use serde_json::json;
     use std::collections::HashMap;
 
-    use crate::{exchange::Exchange, timeline::TimelineEntry};
+    use crate::{
+        exchange::{Exchange, ExchangeState},
+        timeline::TimelineEntry,
+    };
 
     fn project_exchange_at(
         exchange: &Exchange,
@@ -5953,7 +6030,7 @@ pub(crate) mod tests {
             super::ProjectionOptions {
                 excerpts: &Default::default(),
                 leading_separator: false,
-                show_token_usage: true,
+                heading_display: HeadingDisplay::default(),
                 render_status: true,
             },
             &HashMap::new(),
@@ -6084,7 +6161,7 @@ pub(crate) mod tests {
             )?;
         }
         let width = WidthProfile::default();
-        let heading = super::exchange_activity_heading(&exchange, 2, &width, true)?;
+        let heading = super::exchange_activity_heading(&exchange, 2, &width, HeadingDisplay::default())?;
         assert!(
             heading
                 .text
@@ -6097,7 +6174,7 @@ pub(crate) mod tests {
                 columns,
                 ..WidthProfile::default()
             };
-            let heading = super::exchange_activity_heading(&exchange, 10_000, &width, true)?;
+            let heading = super::exchange_activity_heading(&exchange, 10_000, &width, HeadingDisplay::default())?;
             for (capture, text) in [("ForgeAddRange", "+2"), ("ForgeDeleteRange", "-1")] {
                 let count: String = heading
                     .metadata
@@ -6113,6 +6190,66 @@ pub(crate) mod tests {
                 assert_eq!(count, text, "width {columns}");
             }
         }
+        Ok(())
+    }
+
+    /// The context section follows the tokens section only when enabled and both values are known.
+    #[test]
+    fn exchange_heading_shows_context_growth_only_when_enabled_and_known() -> anyhow::Result<()> {
+        use crate::exchange::context_growth::TurnContext;
+        let width = WidthProfile::default();
+        let shown = HeadingDisplay {
+            token_usage: true,
+            context_growth: true,
+        };
+        let row = |exchange: &Exchange, display| -> anyhow::Result<String> {
+            let heading = super::exchange_activity_heading(exchange, 2, &width, display)?;
+            Ok(heading.text.row(0).unwrap().to_owned())
+        };
+        let mut exchange = crate::storage::test::running_exchange("context-growth");
+        exchange.metrics.context.apply("1", TurnContext {
+            before: Some(42_100),
+            after: Some(58_700),
+            compacted: Some(0),
+        });
+        assert!(row(&exchange, shown)?.contains("ctx 42.1k → 58.7k"));
+        assert!(!row(&exchange, HeadingDisplay::default())?.contains("ctx"));
+
+        let mut missing = crate::storage::test::running_exchange("context-missing");
+        missing.metrics.context.apply("1", TurnContext {
+            before: None,
+            after: Some(58_700),
+            compacted: None,
+        });
+        assert!(!row(&missing, shown)?.contains("ctx"));
+
+        let measurements = SettledHeadingMeasurements {
+            elapsed_ms: Some(1_000),
+            tools: ToolTally::default(),
+            tool_duration_ms: None,
+            usage: Default::default(),
+            output_tokens: None,
+            estimated_model_active_ms: 0,
+            context_before: Some(42_100),
+            context_after: Some(58_700),
+        };
+        let settled = |measurements: &SettledHeadingMeasurements, display| {
+            settled_exchange_heading(
+                &width,
+                BlockId("saved:summary".into()),
+                ExchangeState::Complete,
+                measurements,
+                display,
+            )
+            .map(|block| block.text.row(0).unwrap().to_owned())
+        };
+        assert!(settled(&measurements, shown)?.contains("ctx 42.1k → 58.7k"));
+        assert!(!settled(&measurements, HeadingDisplay::default())?.contains("ctx"));
+        let unknown = SettledHeadingMeasurements {
+            context_after: None,
+            ..measurements
+        };
+        assert!(!settled(&unknown, shown)?.contains("ctx"));
         Ok(())
     }
 
@@ -6862,7 +6999,10 @@ pub(crate) mod tests {
             )?
             .transcript;
         for enabled in [false, true] {
-            presentation.set_show_token_usage(enabled)?;
+            presentation.set_heading_display(HeadingDisplay {
+                token_usage: enabled,
+                ..HeadingDisplay::default()
+            })?;
             let synced = presentation.sync(&document, replica.revision)?;
             if let Some(snapshot) = synced.snapshot {
                 replica = snapshot;

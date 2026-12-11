@@ -22,6 +22,11 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
     let outcome = ExchangeOutcome::try_from(exchange.state())?;
     let mut summary = record::CompletedExchangeSummary::new(id, outcome);
     summary.measure(exchange)?;
+    super::context_growth::write_resident(connection, exchange)?;
+    let context = &exchange.metrics.context;
+    summary.context_before = context.before;
+    summary.context_after = context.after;
+    summary.context_compacted = context.compacted();
     let (tokens, duration) = exchange.model_throughput_measurement();
     summary.response_token_output_count = tokens;
     summary.estimated_model_active_ms = duration;

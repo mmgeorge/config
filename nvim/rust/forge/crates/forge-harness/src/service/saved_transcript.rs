@@ -67,14 +67,14 @@ pub(super) async fn respond(
                 &session_id,
                 session.provider.as_str(),
             )?;
-            let show_token_usage = settings.desired.show_token_usage.unwrap_or(true);
+            let heading_display = settings.desired.heading_display();
             match RuntimeMethod::decode(&request.method)? {
                 RuntimeMethod::SessionTranscriptGet => {
                     let params: TranscriptRequest = serde_json::from_value(request.params)?;
                     let focus = params.focus.as_ref()
                         .map(|focus| (focus.exchange_id.as_str(), focus.stream_id.as_str()));
                     let (snapshot, target, focus_block) =
-                        store.saved_transcript(&session_id, &params.width, show_token_usage, focus)?;
+                        store.saved_transcript(&session_id, &params.width, heading_display, focus)?;
                     Ok(Response::success(
                         request.id,
                         TranscriptResponse {
@@ -94,7 +94,7 @@ pub(super) async fn respond(
                     let detail = store.saved_transcript_detail(
                         &session_id,
                         &params.width,
-                        show_token_usage,
+                        heading_display,
                         params.target,
                     )?;
                     Ok(Response::success(request.id, detail)?)

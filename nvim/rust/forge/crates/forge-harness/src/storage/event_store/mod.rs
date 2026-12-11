@@ -12,6 +12,7 @@ pub(super) use artifact::checkpoint_identity;
 mod compaction;
 pub(super) mod configuration;
 mod content;
+mod context_growth;
 /// Read a continued chat's source lineage into a `<handoff>` and decide whether it is still owed.
 mod continuation;
 mod delegation;

@@ -4,11 +4,10 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 const APPLICATION_ID: i64 = 0x464f5247;
 /// SQLite revision within the current state directory.
-pub(crate) const REVISION: u32 = 115;
-const PREVIOUS_REVISION: u32 = 114;
+pub(crate) const REVISION: u32 = 116;
+const PREVIOUS_REVISION: u32 = 115;
 const SCHEMA: &str = include_str!("schema.sql");
-const PREVIOUS_SCHEMA: &str = include_str!("schema_v114.sql");
-const SESSION_TABLE: &str = "CREATE TABLE \"session\"";
+const PREVIOUS_SCHEMA: &str = include_str!("schema_v115.sql");
 
 /// Identify the supported migration without touching the database.
 pub(in crate::storage) fn migration_needed(connection: &Connection) -> Result<bool> {
@@ -16,38 +15,29 @@ pub(in crate::storage) fn migration_needed(connection: &Connection) -> Result<bo
     Ok(application == APPLICATION_ID && revision == i64::from(PREVIOUS_REVISION))
 }
 
-/// Replace the session constraint under the exclusive state lease.
+/// Rebuild every table whose definition changed since the previous revision, under the
+/// exclusive state lease.
+///
+/// A rebuilt table keeps every retained row: the copy names the previous revision's columns,
+/// and a column the current revision adds takes its declared default. Revision 116 adds the
+/// nullable context measurements to `turn` and `exchange_summary`.
 pub(in crate::storage) fn migrate(connection: &mut Connection) -> Result<()> {
     if !migration_needed(connection)? {
         return validate_current(connection);
     }
 
-    // Dropping the old table must not cascade through referencing tables.
+    // Dropping an old table must not cascade through referencing tables.
     // This connection is dedicated to migration and closes before runtime admission.
     connection.pragma_update(None, "foreign_keys", "OFF")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     validate(&transaction, PREVIOUS_REVISION)?;
-    let indexes = {
-        let mut statement = transaction.prepare(
-            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'session' AND sql IS NOT NULL",
-        )?;
-        statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let (definition, _) = SCHEMA
-        .strip_prefix(SESSION_TABLE)
-        .and_then(|schema| schema.split_once(";\n"))
-        .context("missing current session table definition")?;
-    transaction.execute_batch(&format!(
-        "CREATE TABLE session_migration{definition};
-         INSERT INTO session_migration SELECT * FROM session;
-         DROP TABLE session;
-         ALTER TABLE session_migration RENAME TO session;"
-    ))?;
-    for index in indexes {
-        transaction.execute_batch(&index)?;
+    let previous = canonical_objects(PREVIOUS_REVISION)?;
+    let current = canonical_objects(REVISION)?;
+    for ((kind, table), definition) in current {
+        if kind != "table" || previous.get(&(kind.clone(), table.clone())) == Some(definition) {
+            continue;
+        }
+        rebuild_table(&transaction, table, definition)?;
     }
     validate_objects(&transaction, REVISION)?;
     let mut statement = transaction.prepare("PRAGMA foreign_key_check")?;
@@ -125,32 +115,69 @@ pub(super) fn validate(connection: &Connection, version: u32) -> Result<()> {
     validate_objects(connection, version)
 }
 
-/// Compare SQL definitions rather than accepting a matching marker alone.
-fn validate_objects(connection: &Connection, version: u32) -> Result<()> {
+/// Compile the canonical schema objects of a supported revision once per process.
+fn canonical_objects(version: u32) -> Result<&'static SchemaObjects> {
     static CURRENT_SCHEMA: OnceLock<SchemaObjects> = OnceLock::new();
     static PREVIOUS_OBJECTS: OnceLock<SchemaObjects> = OnceLock::new();
-    let expected = match version {
-        REVISION => &CURRENT_SCHEMA,
-        PREVIOUS_REVISION => &PREVIOUS_OBJECTS,
+    let (objects, schema) = match version {
+        REVISION => (&CURRENT_SCHEMA, SCHEMA),
+        PREVIOUS_REVISION => (&PREVIOUS_OBJECTS, PREVIOUS_SCHEMA),
         _ => anyhow::bail!("no canonical history schema for revision {version}"),
     };
-    let expected = expected.get_or_init(|| {
+    Ok(objects.get_or_init(|| {
         #[expect(
             clippy::disallowed_methods,
             reason = "compile the canonical DDL without opening user state"
         )]
         let reference = Connection::open_in_memory().expect("open in-memory schema reference");
-        if version == PREVIOUS_REVISION {
-            reference
-                .execute_batch(PREVIOUS_SCHEMA)
-                .expect("compile revision 114");
-        } else {
-            reference
-                .execute_batch(SCHEMA)
-                .expect("compile current Harness schema");
-        }
+        reference
+            .execute_batch(schema)
+            .expect("compile canonical Harness schema");
         schema_objects(&reference).expect("read compiled Harness schema")
-    });
+    }))
+}
+
+/// Replace one table with its current definition, copying the columns both revisions share.
+///
+/// SQLite records the renamed table as `CREATE TABLE "name"`, so the current schema spells
+/// every rebuilt table that way and a fresh database compiles to the same definition.
+fn rebuild_table(transaction: &Connection, table: &str, definition: &str) -> Result<()> {
+    let prefix = format!("CREATE TABLE \"{table}\"");
+    let body = definition
+        .strip_prefix(&prefix)
+        .with_context(|| format!("current {table} definition must start with {prefix}"))?;
+    let indexes = {
+        let mut statement = transaction.prepare(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL",
+        )?;
+        statement
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let columns = {
+        let mut statement = transaction.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        statement
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .map(|name| name.map(|name| format!("\"{name}\"")))
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join(", ")
+    };
+    let staging = format!("{table}_migration");
+    transaction.execute_batch(&format!(
+        "CREATE TABLE \"{staging}\"{body};
+         INSERT INTO \"{staging}\" ({columns}) SELECT {columns} FROM \"{table}\";
+         DROP TABLE \"{table}\";
+         ALTER TABLE \"{staging}\" RENAME TO \"{table}\";"
+    ))?;
+    for index in indexes {
+        transaction.execute_batch(&index)?;
+    }
+    Ok(())
+}
+
+/// Compare SQL definitions rather than accepting a matching marker alone.
+fn validate_objects(connection: &Connection, version: u32) -> Result<()> {
+    let expected = canonical_objects(version)?;
     let actual = schema_objects(connection)?;
     let remediation = if version == REVISION {
         " Clear this state version with ForgeHistoryClear"

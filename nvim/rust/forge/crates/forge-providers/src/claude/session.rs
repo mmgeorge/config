@@ -12,8 +12,8 @@ use super::transport::{FrameHandler, TransportFailure};
 use super::wire::content::{ContentBlock, ToolResultBlock, ToolUseBlock, Usage, UserContent};
 use super::wire::control::{CanUseTool, InboundControl, InboundControlRequest, PermissionDecision};
 use super::wire::stdout::{
-    AssistantFrame, CommandLifecycleFrame, CommandState, ResultFrame, StdoutFrame, StreamDelta,
-    StreamEvent, SystemFrame, UserFrame,
+    AssistantFrame, CommandLifecycleFrame, CommandState, CompactBoundaryFrame, CompactMetadata,
+    ResultFrame, StatusFrame, StdoutFrame, StreamDelta, StreamEvent, SystemFrame, UserFrame,
 };
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, PermissionSubject};
@@ -206,6 +206,8 @@ pub(crate) struct ClaudeSessionState {
     retained: RwLock<Option<ActiveTurn>>,
     callback_work: Arc<RwLock<()>>,
     operation: Mutex<Option<ActiveOperation>>,
+    /// The compaction the CLI runs on its own, which no Forge operation owns.
+    native_compaction: Mutex<Option<Compaction>>,
     capabilities: RwLock<Option<(ProviderEventSink, capability::CapabilityManifest)>>,
     host_tools: std::sync::Mutex<Vec<control::ControlToolDefinition>>,
     decoder: Mutex<TurnDecoder>,
@@ -236,6 +238,7 @@ impl ClaudeSessionState {
             retained: RwLock::new(None),
             callback_work: Arc::new(RwLock::new(())),
             operation: Mutex::new(None),
+            native_compaction: Mutex::new(None),
             capabilities: RwLock::new(None),
             host_tools: std::sync::Mutex::new(Vec::new()),
             decoder: Mutex::new(TurnDecoder::default()),
@@ -921,6 +924,134 @@ impl ClaudeSessionState {
         *self.operation.lock().await = None;
     }
 
+    // ----- Native compaction ---------------------------------------------------------------
+
+    /// Get the thread, and the active turn when one runs, that owns a CLI-started compaction.
+    ///
+    /// The CLI compacts mid-turn when the context fills, or between turns, where the retained
+    /// turn names the thread.
+    async fn compaction_owner(&self) -> Option<(ThreadId, Option<TurnId>)> {
+        if let Some(active) = self.active.read().await.as_ref() {
+            return Some((
+                active.address.thread_id.clone(),
+                Some(active.address.turn_id.clone()),
+            ));
+        }
+        self.retained
+            .read()
+            .await
+            .as_ref()
+            .map(|retained| (retained.address.thread_id.clone(), None))
+    }
+
+    /// Publish a CLI-started compaction on its owner.
+    async fn publish_native_compaction(&self, compaction: Compaction) -> Result<(), ProviderError> {
+        let Some((thread_id, turn_id)) = self.compaction_owner().await else {
+            return Ok(());
+        };
+        self.publish(AdapterActivity::Thread {
+            thread_id,
+            event: ThreadEvent::CompactionUpdated {
+                turn_id,
+                compaction: Box::new(compaction),
+            },
+        })
+        .await
+    }
+
+    /// Start a record for a compaction the CLI began without a Forge `/compact`.
+    fn start_native_compaction(&self, thread_id: &ThreadId, frame_uuid: Option<&str>) -> Compaction {
+        Compaction {
+            id: match frame_uuid {
+                Some(uuid) => format!("claude-compaction-{uuid}"),
+                None => format!("claude-compaction-{}", now_ms()),
+            },
+            thread_id: thread_id.as_str().into(),
+            state: CompactionState::Running,
+            manual: false,
+            started_at_ms: Some(now_ms()),
+            completed_at_ms: None,
+            result: compaction::CompactionResult::default(),
+        }
+    }
+
+    /// Report the CLI's compaction status when no Forge operation owns it.
+    async fn native_compaction_status(&self, status: StatusFrame) -> Result<(), ProviderError> {
+        let Some((thread_id, _)) = self.compaction_owner().await else {
+            return Ok(());
+        };
+        let update = {
+            let mut native = self.native_compaction.lock().await;
+            if status.status.as_deref() == Some("compacting") {
+                if native
+                    .as_ref()
+                    .is_some_and(|record| record.state == CompactionState::Running)
+                {
+                    return Ok(());
+                }
+                let record = self.start_native_compaction(&thread_id, status.uuid.as_deref());
+                *native = Some(record.clone());
+                record
+            } else {
+                let Some(record) = native.as_mut() else {
+                    return Ok(());
+                };
+                if record.state != CompactionState::Running
+                    || !apply_compaction_status(record, &status)
+                {
+                    return Ok(());
+                }
+                record.clone()
+            }
+        };
+        self.publish_native_compaction(update).await
+    }
+
+    /// Fill the CLI-started compaction from its boundary, starting it when no status preceded.
+    async fn native_compaction_boundary(
+        &self,
+        boundary: CompactBoundaryFrame,
+    ) -> Result<(), ProviderError> {
+        let Some((thread_id, _)) = self.compaction_owner().await else {
+            return Ok(());
+        };
+        let update = {
+            let mut native = self.native_compaction.lock().await;
+            if native
+                .as_ref()
+                .is_none_or(|record| record.state != CompactionState::Running)
+            {
+                *native = Some(self.start_native_compaction(&thread_id, Some(&boundary.uuid)));
+            }
+            let record = native.as_mut().expect("native compaction was just started");
+            let metadata = &boundary.compact_metadata;
+            apply_compact_metadata(record, metadata);
+            // Storage requires both context readings or neither.
+            if let (Some(before), Some(after)) = (metadata.pre_tokens, metadata.post_tokens) {
+                record.result.context_tokens_before = Some(before);
+                record.result.context_tokens_after = Some(after);
+            }
+            record.clone()
+        };
+        self.publish_native_compaction(update).await
+    }
+
+    /// Keep the CLI's compaction summary on the running CLI-started compaction.
+    async fn native_compaction_summary(&self, text: String) -> Result<(), ProviderError> {
+        let update = {
+            let mut native = self.native_compaction.lock().await;
+            let Some(record) = native
+                .as_mut()
+                .filter(|record| record.state == CompactionState::Running)
+            else {
+                return Ok(());
+            };
+            record.result.summary_content = Some(text);
+            record.clone()
+        };
+        self.publish_native_compaction(update).await
+    }
+
     // ----- Catalog and capabilities -------------------------------------------------------
 
     /// Install the binding publisher independently of any foreground invocation.
@@ -1313,12 +1444,17 @@ impl ClaudeSessionState {
         let received_at = std::time::Instant::now();
         let blocks = match frame.message.content {
             UserContent::Text(text) => {
-                if !text.starts_with("<local-command")
-                    && let Some(operation) = self.operation.lock().await.as_mut()
-                    && operation.compaction.state == CompactionState::Running
-                {
-                    // The first message in the new context is the CLI's compaction summary.
-                    operation.compaction.result.summary_content = Some(text);
+                if !text.starts_with("<local-command") {
+                    let mut operation = self.operation.lock().await;
+                    if let Some(operation) = operation.as_mut() {
+                        if operation.compaction.state == CompactionState::Running {
+                            // The first message in the new context is the CLI's compaction summary.
+                            operation.compaction.result.summary_content = Some(text);
+                        }
+                        return Ok(());
+                    }
+                    drop(operation);
+                    self.native_compaction_summary(text).await?;
                 }
                 return Ok(());
             }
@@ -1382,33 +1518,10 @@ impl ClaudeSessionState {
             SystemFrame::Status(status) => {
                 let mut operation = self.operation.lock().await;
                 let Some(operation) = operation.as_mut() else {
-                    return Ok(());
+                    drop(operation);
+                    return self.native_compaction_status(status).await;
                 };
-                let update = match (status.status.as_deref(), status.compact_result.as_deref()) {
-                    (Some("compacting"), _) => true,
-                    (_, Some("success")) => {
-                        operation.compaction.state = CompactionState::Completed;
-                        operation.compaction.completed_at_ms = Some(now_ms());
-                        true
-                    }
-                    (_, Some(_)) => {
-                        operation.compaction.state = CompactionState::Failed;
-                        operation.compaction.completed_at_ms = Some(now_ms());
-                        operation.compaction.result.error = Some(
-                            ProviderFailure::new(
-                                ProviderOperation::ThreadCompact,
-                                ProviderFailureKind::Unknown,
-                            )
-                            .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
-                        );
-                        operation.compaction.result.provider_explanation = status
-                            .compact_error
-                            .as_deref()
-                            .and_then(compaction_explanation);
-                        true
-                    }
-                    _ => false,
-                };
+                let update = apply_compaction_status(&mut operation.compaction, &status);
                 if update {
                     let event = AdapterActivity::Thread {
                         thread_id: operation.sink.scope().thread_id().clone(),
@@ -1420,19 +1533,15 @@ impl ClaudeSessionState {
             }
             SystemFrame::CompactBoundary(boundary) => {
                 let mut operation = self.operation.lock().await;
-                if let Some(operation) = operation.as_mut() {
-                    let metadata = boundary.compact_metadata;
-                    let result = &mut operation.compaction.result;
-                    result.pre_compaction_tokens = metadata.pre_tokens;
-                    result.post_compaction_tokens = metadata.post_tokens;
-                    result.context_tokens_before = metadata.pre_tokens;
-                    result.context_tokens_after = metadata.post_tokens;
-                    result.tokens_removed = metadata
-                        .pre_tokens
-                        .zip(metadata.post_tokens)
-                        .and_then(|(before, after)| before.checked_sub(after));
-                    operation.compaction.manual = metadata.trigger.as_deref() != Some("auto");
-                }
+                let Some(operation) = operation.as_mut() else {
+                    drop(operation);
+                    return self.native_compaction_boundary(boundary).await;
+                };
+                let metadata = &boundary.compact_metadata;
+                apply_compact_metadata(&mut operation.compaction, metadata);
+                let result = &mut operation.compaction.result;
+                result.context_tokens_before = metadata.pre_tokens;
+                result.context_tokens_after = metadata.post_tokens;
                 Ok(())
             }
             SystemFrame::TaskStarted(task) if task.is_backgrounded == Some(true) => {
@@ -2328,6 +2437,47 @@ fn todo_checklist(input: &Value, address: &TurnAddress) -> Option<ProviderCheckl
         replace_entries: true,
         entry_list,
     })
+}
+
+/// Apply a compaction `status` frame to a record, reporting whether the record changed.
+fn apply_compaction_status(compaction: &mut Compaction, status: &StatusFrame) -> bool {
+    match (status.status.as_deref(), status.compact_result.as_deref()) {
+        (Some("compacting"), _) => true,
+        (_, Some("success")) => {
+            compaction.state = CompactionState::Completed;
+            compaction.completed_at_ms = Some(now_ms());
+            true
+        }
+        (_, Some(_)) => {
+            compaction.state = CompactionState::Failed;
+            compaction.completed_at_ms = Some(now_ms());
+            compaction.result.error = Some(
+                ProviderFailure::new(
+                    ProviderOperation::ThreadCompact,
+                    ProviderFailureKind::Unknown,
+                )
+                .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
+            );
+            compaction.result.provider_explanation = status
+                .compact_error
+                .as_deref()
+                .and_then(compaction_explanation);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Record a `compact_boundary`'s token accounting and trigger on a compaction.
+fn apply_compact_metadata(compaction: &mut Compaction, metadata: &CompactMetadata) {
+    let result = &mut compaction.result;
+    result.pre_compaction_tokens = metadata.pre_tokens;
+    result.post_compaction_tokens = metadata.post_tokens;
+    result.tokens_removed = metadata
+        .pre_tokens
+        .zip(metadata.post_tokens)
+        .and_then(|(before, after)| before.checked_sub(after));
+    compaction.manual = metadata.trigger.as_deref() != Some("auto");
 }
 
 /// Keep the CLI's words about a compaction as display text.

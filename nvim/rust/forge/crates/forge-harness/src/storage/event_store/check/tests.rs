@@ -298,7 +298,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             &exchange.id,
             &width,
             &folds,
-            true,
+            crate::buffer::projection::HeadingDisplay::default(),
             Some(&live),
         )?
         .context("missing expanded resident check summary")?;

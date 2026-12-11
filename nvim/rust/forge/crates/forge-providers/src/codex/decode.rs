@@ -336,7 +336,19 @@ pub fn context_usage(params: &Value) -> Option<ContextUsage> {
             .or_else(|| token_usage.get("model_context_window"))
             .and_then(Value::as_u64)?;
         // Codex keeps a fixed instruction and tool baseline inside every model window.
-        return ContextUsage::with_reserved(used, size, CODEX_RESERVED_CONTEXT_TOKENS);
+        let usage = ContextUsage::with_reserved(used, size, CODEX_RESERVED_CONTEXT_TOKENS)?;
+        // After compacting, Codex reports its estimate of the new history with no request
+        // behind it: zero input and output beside a positive total.
+        let count = |field: &str, wire: &str| {
+            token_usage
+                .pointer(&format!("/last/{field}"))
+                .or_else(|| token_usage.pointer(&format!("/last/{wire}")))
+                .and_then(Value::as_u64)
+        };
+        let estimated = used > 0
+            && count("inputTokens", "input_tokens") == Some(0)
+            && count("outputTokens", "output_tokens") == Some(0);
+        return Some(if estimated { usage.estimate() } else { usage });
     }
     let update = params.get("update").unwrap_or(params);
     let used = update.get("used").and_then(Value::as_u64)?;
@@ -1004,6 +1016,22 @@ pub fn first_text(value: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Codex reports its post-compaction estimate with no request behind it.
+    #[test]
+    fn post_compaction_estimate_is_marked_estimated() {
+        let report = |input: u64, output: u64, total: u64| {
+            serde_json::json!({"threadId": "t", "tokenUsage": {
+                "last": {"totalTokens": total, "inputTokens": input, "outputTokens": output},
+                "modelContextWindow": 475_000,
+            }})
+        };
+        let estimate = super::context_usage(&report(0, 0, 45_307)).unwrap();
+        assert!(estimate.estimated);
+        assert_eq!(estimate.used, 45_307);
+        let measured = super::context_usage(&report(34_009, 172, 34_181)).unwrap();
+        assert!(!measured.estimated);
+    }
 
     /// Match the installed app-server schema rather than an MCP response envelope.
     #[test]

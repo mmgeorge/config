@@ -36,6 +36,7 @@ impl SessionConfigurationPatch {
             session_tools,
             status_thoughts: _,
             show_token_usage: _,
+            show_context_growth: _,
             show_transcript_guides: _,
             plan_executor_enabled,
             plan_executor_model,
@@ -120,6 +121,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             session_tools,
             status_thoughts,
             show_token_usage,
+            show_context_growth,
             show_transcript_guides,
             plan_executor_enabled,
             plan_executor_model,
@@ -148,6 +150,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && session_tools.is_none()
             && status_thoughts.is_none()
             && show_token_usage.is_none()
+            && show_context_growth.is_none()
             && show_transcript_guides.is_none()
             && plan_executor_enabled.is_none()
             && plan_executor_model.is_none()
@@ -405,6 +408,11 @@ struct SettingsFields {
         skip_serializing_if = "Option::is_none"
     )]
     show_token_usage: Option<bool>,
+    #[serde(
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    show_context_growth: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"

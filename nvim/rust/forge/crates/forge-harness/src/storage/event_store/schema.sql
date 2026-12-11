@@ -89,7 +89,7 @@ CREATE TABLE exchange (
     CHECK(opening_kind <> 3 OR opening_task_title IS NOT NULL)
 );
 
-CREATE TABLE turn (
+CREATE TABLE "turn" (
     id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     exchange_id INTEGER NOT NULL REFERENCES exchange(id),
     native_turn_id TEXT,
@@ -127,12 +127,15 @@ CREATE TABLE turn (
     failure_json TEXT,
     resolved_model_json TEXT,
     diagnostics_json TEXT NOT NULL DEFAULT '[]',
+    context_before INTEGER CHECK(context_before IS NULL OR (typeof(context_before) = 'integer' AND context_before >= 0)),
+    context_after INTEGER CHECK(context_after IS NULL OR (typeof(context_after) = 'integer' AND context_after >= 0)),
+    context_compacted INTEGER CHECK(context_compacted IS NULL OR (typeof(context_compacted) = 'integer' AND context_compacted >= 0)),
     UNIQUE(exchange_id, id),
     CHECK(state NOT IN (2, 3, 4) OR finished_at_ms IS NOT NULL),
     CHECK((native_completed_at_ms IS NULL) = (native_completion_digest IS NULL))
 );
 
-CREATE TABLE exchange_summary (
+CREATE TABLE "exchange_summary" (
     exchange_id INTEGER NOT NULL PRIMARY KEY REFERENCES exchange(id) ON DELETE CASCADE,
     estimated_model_active_ms INTEGER NOT NULL DEFAULT 0 CHECK(typeof(estimated_model_active_ms) = 'integer' AND estimated_model_active_ms >= 0),
     native_model_active_ms INTEGER CHECK(native_model_active_ms IS NULL OR (typeof(native_model_active_ms) = 'integer' AND native_model_active_ms >= 0)),
@@ -176,6 +179,9 @@ CREATE TABLE exchange_summary (
     checklist_completed_count INTEGER NOT NULL CHECK(typeof(checklist_completed_count) = 'integer' AND checklist_completed_count >= 0),
     checklist_superseded_count INTEGER NOT NULL CHECK(typeof(checklist_superseded_count) = 'integer' AND checklist_superseded_count >= 0),
     timeline_has_notices INTEGER NOT NULL CHECK(timeline_has_notices IN (0, 1)),
+    context_before INTEGER CHECK(context_before IS NULL OR (typeof(context_before) = 'integer' AND context_before >= 0)),
+    context_after INTEGER CHECK(context_after IS NULL OR (typeof(context_after) = 'integer' AND context_after >= 0)),
+    context_compacted INTEGER CHECK(context_compacted IS NULL OR (typeof(context_compacted) = 'integer' AND context_compacted >= 0)),
     FOREIGN KEY(exchange_id, checklist_id) REFERENCES checklist(exchange_id, id),
     CHECK((response_stream_id IS NULL) = (response_text_end_byte IS NULL) AND
           (response_stream_id IS NULL) = (response_at_ms IS NULL))

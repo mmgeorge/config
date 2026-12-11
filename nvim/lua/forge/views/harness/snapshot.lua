@@ -101,6 +101,7 @@ function HarnessSnapshot.apply(state, result)
   state.session_tools = result.session_tools ~= false
   state.status_thoughts = result.status_thoughts == true
   state.show_token_usage = result.show_token_usage ~= false
+  state.show_context_growth = result.show_context_growth == true
   state.show_transcript_guides = result.show_transcript_guides ~= false
   local buffer = state.transcript_buf
   if buffer and vim.api.nvim_buf_is_valid(buffer)

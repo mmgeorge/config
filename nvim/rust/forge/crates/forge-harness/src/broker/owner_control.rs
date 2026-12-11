@@ -132,7 +132,10 @@ impl HarnessBroker {
                 .presentation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-            presentation.set_show_token_usage(snapshot.show_token_usage.unwrap_or(true))?;
+            presentation.set_heading_display(crate::buffer::projection::HeadingDisplay {
+                token_usage: snapshot.show_token_usage.unwrap_or(true),
+                context_growth: snapshot.show_context_growth.unwrap_or(false),
+            })?;
             presentation.set_status_thoughts(
                 self.observer
                     .status_thoughts

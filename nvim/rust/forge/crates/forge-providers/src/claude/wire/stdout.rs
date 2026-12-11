@@ -525,6 +525,9 @@ pub(crate) struct StatusFrame {
     /// compact."; the CLI omits it in some sessions.
     #[serde(default)]
     pub compact_error: Option<String>,
+    /// The frame's identity, which names a compaction the CLI started on its own.
+    #[serde(default)]
+    pub uuid: Option<String>,
 }
 
 /// The boundary a completed compaction leaves in the transcript.

@@ -6,7 +6,7 @@ pub(in crate::storage::event_store::projection) fn unfinished_preview(
     connection: &Connection,
     session_id: &str,
     width: &WidthProfile,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
     owned: bool,
 ) -> Result<Option<(DisplayOrder, ProjectedEntry)>> {
     let Some(exchange) = unfinished_exchange(connection, session_id, None, owned)? else {
@@ -14,7 +14,7 @@ pub(in crate::storage::event_store::projection) fn unfinished_preview(
     };
     Ok(Some((
         exchange.display_order(),
-        render_exchange(connection, width, &exchange, show_token_usage)?,
+        render_exchange(connection, width, &exchange, heading_display)?,
     )))
 }
 
@@ -97,6 +97,8 @@ pub(super) fn unfinished_exchange(
             usage: TokenUsage::default(),
             output_tokens: None,
             estimated_model_active_ms: 0,
+            context_before: None,
+            context_after: None,
         },
         checklist_id: row.get(5)?,
     };

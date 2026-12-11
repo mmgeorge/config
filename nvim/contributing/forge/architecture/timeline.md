@@ -834,6 +834,14 @@ when the session opens and reprojects open history when its configuration change
 Live clock refreshes use the same preference. Usage collection continues with
 the section hidden.
 
+The saved `show_context_growth` preference, which defaults to off, adds
+`ctx {before} → {after}` after the token section and before the trailing file
+tally. `HeadingDisplay` carries both preferences through live and saved heading
+projection. Live exchanges read `exchange.metrics.context`; saved headings read
+`context_before` and `context_after` from the `exchange_summary` row, so
+reopening history reads nothing from `session_event`. The section is omitted
+unless both values are known, and compacted tokens never appear in it.
+
 ## Transcript window and pickers
 
 `ExchangeOpening::User` and `InputIntent::User` carry `UserInputContent`.

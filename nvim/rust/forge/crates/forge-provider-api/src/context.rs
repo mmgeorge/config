@@ -7,6 +7,12 @@ pub struct ContextUsage {
     pub used: u64,
     pub size: u64,
     pub reserved: u64,
+    /// Whether the provider estimated `used` instead of measuring a model request.
+    ///
+    /// Codex reports such an estimate right after compacting. It counts differently from a
+    /// measured request, so context growth skips it while the context meter still shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 impl ContextUsage {
@@ -22,7 +28,14 @@ impl ContextUsage {
             used,
             size,
             reserved,
+            estimated: false,
         })
+    }
+
+    /// Mark this report as the provider's estimate rather than a measured request.
+    pub fn estimate(mut self) -> Self {
+        self.estimated = true;
+        self
     }
 }
 

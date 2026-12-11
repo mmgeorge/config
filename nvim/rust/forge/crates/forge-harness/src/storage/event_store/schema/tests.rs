@@ -9,7 +9,7 @@ fn legacy_history(root: &Path) -> Result<Connection> {
     let lease = state::StateLease::open(root)?;
     #[expect(
         clippy::disallowed_methods,
-        reason = "construct revision 114 before opening the current store"
+        reason = "construct revision 115 before opening the current store"
     )]
     let connection = Connection::open(state::database(root))?;
     connection.execute_batch(PREVIOUS_SCHEMA)?;
@@ -24,30 +24,61 @@ fn legacy_history(root: &Path) -> Result<Connection> {
          INSERT INTO thread VALUES ('discussion', 'status', 'work/base', '{}', 'opening');
          INSERT INTO plan (id, session_id, title, state, draft_revision)
          VALUES ('plan', 'origin', 'Saved plan', 0, 7);
-         CREATE INDEX local_session_name ON session(name);",
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms)
+         VALUES (1, 'origin', 3, 1, 0, 5);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, input_tokens)
+         VALUES (1, 1, 'mock', 2, 2, 4, 1234);
+         INSERT INTO exchange_summary (exchange_id, thinking_has_detail, tool_count, tool_success_count,
+             tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
+             check_definition_count, check_definition_passed_count, check_case_count,
+             check_case_passed_count, checklist_item_count, checklist_completed_count,
+             checklist_superseded_count, timeline_has_notices, token_input_count)
+         VALUES (1, 0, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1234);
+         UPDATE session SET auto_compaction_attempt_turn_id = 1 WHERE id = 'origin';
+         CREATE INDEX local_session_name ON session(name);
+         CREATE INDEX local_turn_provider ON turn(provider);",
     )?;
     drop(lease);
     Ok(connection)
 }
 
-/// Read application-owned rows and their relationships across the rebuilt table.
-fn retained_history(connection: &Connection) -> Result<(String, String, i64, String, String, i64)> {
+/// Application-owned rows and relationships that span the rebuilt tables.
+type RetainedHistory = (String, String, i64, String, String, i64, i64, i64, i64);
+
+/// Read application-owned rows and their relationships across the rebuilt tables.
+fn retained_history(connection: &Connection) -> Result<RetainedHistory> {
     Ok(connection.query_row(
-        "SELECT origin.name, child.id, child.created_at_ms, plan.id, thread.opening_input_id, fork.state
+        "SELECT origin.name, child.id, child.created_at_ms, plan.id, thread.opening_input_id, fork.state,
+                turn.input_tokens, saved.tool_count, origin.auto_compaction_attempt_turn_id
          FROM session AS child
          JOIN session AS origin ON origin.id = child.parent_id
          JOIN plan ON plan.session_id = origin.id
          JOIN thread ON thread.fork_session_id = child.id
          JOIN fork ON fork.session_id = child.id
+         JOIN exchange ON exchange.session_id = origin.id
+         JOIN turn ON turn.exchange_id = exchange.id
+         JOIN exchange_summary AS saved ON saved.exchange_id = exchange.id
          WHERE child.id = 'discussion' AND plan.draft_revision = 7",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            ))
+        },
     )?)
 }
 
-/// Preserve the history graph, reject compatibility downgrades, and relax only inline parents.
+/// Preserve the history graph, reject compatibility downgrades, and add empty context columns.
 #[test]
-fn writable_startup_migrates_revision_114_in_place() -> Result<()> {
+fn writable_startup_migrates_revision_115_in_place() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     preferences::host_set(root, "migration-fixture", &"preserved")?;
@@ -66,7 +97,7 @@ fn writable_startup_migrates_revision_114_in_place() -> Result<()> {
         old_objects.keys().collect::<Vec<_>>()
     );
     for (object, definition) in old_objects {
-        if object.1 != "session" {
+        if object.1 != "turn" && object.1 != "exchange_summary" {
             assert_eq!(new_objects.get(&object), Some(&definition), "{object:?}");
         }
     }
@@ -77,12 +108,14 @@ fn writable_startup_migrates_revision_114_in_place() -> Result<()> {
             .count(),
         29
     );
-    let insert = "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
-                  VALUES ('new', 'work', 'New discussion', ?1, 'mock', '{}', 0, 4, 4)";
-    for restricted in [1, 4, 5] {
-        assert!(current.execute(insert, [restricted]).is_err());
+    for table in ["turn", "exchange_summary"] {
+        let context: (Option<i64>, Option<i64>, Option<i64>) = current.query_row(
+            &format!("SELECT context_before, context_after, context_compacted FROM {table}"),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(context, (None, None, None), "{table}");
     }
-    assert_eq!(current.execute(insert, [6])?, 1);
     drop(current);
     let current = HistoryConnection::read_only(root)?;
     assert!(validate(&current, PREVIOUS_REVISION).is_err());
@@ -99,7 +132,7 @@ fn writable_startup_migrates_revision_114_in_place() -> Result<()> {
 
 /// Reject an upgrade while the old host owns the state version, without touching history.
 #[test]
-fn writable_startup_requires_an_idle_revision_114_lease() -> Result<()> {
+fn writable_startup_requires_an_idle_revision_115_lease() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let legacy = legacy_history(root)?;
@@ -143,7 +176,7 @@ fn failed_migration_keeps_revision_schema_and_content() -> Result<()> {
         .context("invalid foreign key survived migration")?;
     let message = crate::storage::error_message(&error.into());
     assert!(
-        message.starts_with("Forge history migration failed (114 to 115): foreign key violation"),
+        message.starts_with("Forge history migration failed (115 to 116): foreign key violation"),
         "{message}"
     );
     assert!(message.contains("No history was cleared."), "{message}");
@@ -278,6 +311,11 @@ fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() 
         ),
         (
             "ALTER TABLE exchange_summary DROP COLUMN native_model_active_ms",
+            "exchange_summary",
+        ),
+        ("ALTER TABLE turn DROP COLUMN context_compacted", "turn"),
+        (
+            "ALTER TABLE exchange_summary DROP COLUMN context_after",
             "exchange_summary",
         ),
     ] {

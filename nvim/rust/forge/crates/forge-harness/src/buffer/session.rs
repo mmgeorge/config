@@ -25,7 +25,7 @@ use crate::timeline::{
 use super::document::{TranscriptChange, TranscriptDocument, TranscriptEntry};
 use super::output::OutputDocument;
 use super::projection::{
-    ProjectedEntry, ProjectionOptions, ProjectionSource, ResponseTail, TranscriptAction,
+    HeadingDisplay, ProjectedEntry, ProjectionOptions, ProjectionSource, ResponseTail, TranscriptAction,
     project_with_options,
 };
 
@@ -46,7 +46,7 @@ pub struct SessionPresentation {
     batch_section_refresh: bool,
     pending_input: Option<staging::PendingInputRows>,
     steering_availability: Option<SteeringAvailability>,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
     /// Supplies one presentation time to elapsed labels and the activity refresh cadence.
     clock: Arc<dyn crate::broker::Clock>,
     /// The instant at which a running elapsed label next shows a new value, measured at each
@@ -309,7 +309,7 @@ impl OpenPresentation {
         session_id: &str,
         node: &str,
         expanded: bool,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<bool> {
         use forge_buffer::node::NodeKind;
 
@@ -361,7 +361,7 @@ impl OpenPresentation {
             &owner,
             width,
             &choices,
-            show_token_usage,
+            heading_display,
             Some(&self.check_runs),
         )?
         else {
@@ -550,7 +550,7 @@ impl OpenPresentation {
         store: &SqliteStore,
         session_id: &str,
         id: &str,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<bool> {
         let Some(history) = self.history.as_mut() else {
             return Ok(false);
@@ -562,14 +562,14 @@ impl OpenPresentation {
             .cloned()
             .unwrap_or_else(|| self.sections.expanded_folds(id));
         let indexed = if expanded.is_empty() {
-            store.indexed_transcript_summary_with_usage(session_id, id, width, show_token_usage)?
+            store.indexed_transcript_summary_with_usage(session_id, id, width, heading_display)?
         } else {
             store.indexed_transcript_expansion_with_checks(
                 session_id,
                 id,
                 width,
                 &expanded,
-                show_token_usage,
+                heading_display,
                 Some(&self.check_runs),
             )?
         };
@@ -595,7 +595,7 @@ impl OpenPresentation {
         &mut self,
         store: &SqliteStore,
         exchange: &Exchange,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<bool> {
         let Some(history) = self.history.as_mut() else {
             return Ok(false);
@@ -615,7 +615,7 @@ impl OpenPresentation {
             self.sections.keep_expansions(&indexed);
             history.expanded.insert(exchange.id.clone(), indexed);
         }
-        self.refresh_indexed_exchange(store, &exchange.session_id, &exchange.id, show_token_usage)
+        self.refresh_indexed_exchange(store, &exchange.session_id, &exchange.id, heading_display)
     }
 
     fn remove_indexed_entry(&mut self, id: &str) -> Result<bool> {
@@ -660,7 +660,7 @@ impl OpenPresentation {
         &mut self,
         session_id: &str,
         timeline: &TimelineStream,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<()> {
         let Some(history) = &mut self.history else {
             return Ok(());
@@ -673,19 +673,19 @@ impl OpenPresentation {
             .unwrap_or(&self.last_width)
             .clone();
         let Some(mut page) =
-            store.indexed_transcript_summaries_with_usage(session_id, &width, show_token_usage)?
+            store.indexed_transcript_summaries_with_usage(session_id, &width, heading_display)?
         else {
             return Ok(());
         };
         exclude_live_exchanges(timeline, &mut page);
-        self.install_indexed_scope(&store, session_id, page, &width, show_token_usage)
+        self.install_indexed_scope(&store, session_id, page, &width, heading_display)
     }
 
     fn open_saved_agent_scope(
         &mut self,
         session_id: &str,
         exchange_id: &str,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<()> {
         let already_selected = self.saved_agent_session() == Some(session_id)
             && self
@@ -710,7 +710,7 @@ impl OpenPresentation {
             .unwrap_or(&self.last_width)
             .clone();
         let page = store
-            .indexed_transcript_summaries_with_usage(session_id, &width, show_token_usage)?
+            .indexed_transcript_summaries_with_usage(session_id, &width, heading_display)?
             .context("saved child history is unavailable")?;
         ensure!(
             page.entries
@@ -718,7 +718,7 @@ impl OpenPresentation {
                 .any(|entry| entry.entry.id == exchange_id),
             "the selected child exchange is unavailable"
         );
-        self.install_indexed_scope(&store, session_id, page, &width, show_token_usage)
+        self.install_indexed_scope(&store, session_id, page, &width, heading_display)
     }
 
     fn install_indexed_scope(
@@ -727,7 +727,7 @@ impl OpenPresentation {
         session_id: &str,
         mut page: DocumentPage,
         width: &WidthProfile,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<()> {
         let history = self.history.as_ref().context("saved history is not open")?;
         let expanded = history.expanded.clone();
@@ -739,7 +739,7 @@ impl OpenPresentation {
                     id,
                     width,
                     folds,
-                    show_token_usage,
+                    heading_display,
                     Some(&self.check_runs),
                 )?
             {
@@ -765,13 +765,13 @@ impl OpenPresentation {
         store: &SqliteStore,
         session_id: &str,
         timeline: &TimelineStream,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<()> {
         let history = self.history.as_ref().context("saved history is not open")?;
         let width = self.transcript.views.profile().unwrap_or(&self.last_width);
         let mut entries = store.read_snapshot(|| {
             let mut page = store
-                .indexed_transcript_summaries_with_usage(session_id, width, show_token_usage)?
+                .indexed_transcript_summaries_with_usage(session_id, width, heading_display)?
                 .context("saved history is unavailable")?;
             exclude_live_exchanges(timeline, &mut page);
             for entry in &mut page.entries {
@@ -781,7 +781,7 @@ impl OpenPresentation {
                         &entry.entry.id,
                         width,
                         folds,
-                        show_token_usage,
+                        heading_display,
                         Some(&self.check_runs),
                     )?
                 {
@@ -1048,7 +1048,7 @@ impl SessionPresentation {
                         &self.session_id,
                         &request.node,
                         expanded,
-                        self.show_token_usage,
+                        self.heading_display,
                     )?;
                 }
                 if !expanded {
@@ -1124,7 +1124,7 @@ impl SessionPresentation {
                         &self.timeline,
                         self.timeline.revision(),
                         now_ms,
-                        self.show_token_usage,
+                        self.heading_display,
                     )?;
                 }
                 open.sections.register(view.clone());
@@ -1150,7 +1150,7 @@ impl SessionPresentation {
                 }
                 match (run_id.as_deref(), exchange_id.as_deref()) {
                     (Some(run_id), Some(exchange_id)) => {
-                        open.open_saved_agent_scope(run_id, exchange_id, self.show_token_usage)?;
+                        open.open_saved_agent_scope(run_id, exchange_id, self.heading_display)?;
                     }
                     (Some(run_id), None) => {
                         ensure!(!run_id.is_empty(), "invalid agent identity");
@@ -1165,7 +1165,7 @@ impl SessionPresentation {
                     (None, None) if open.agent_scope.is_some() => open.restore_indexed_scope(
                         &self.session_id,
                         &self.timeline,
-                        self.show_token_usage,
+                        self.heading_display,
                     )?,
                     (None, None) => {}
                 }
@@ -1177,7 +1177,7 @@ impl SessionPresentation {
                     &self.timeline,
                     self.timeline.revision(),
                     now_ms,
-                    self.show_token_usage,
+                    self.heading_display,
                 ) {
                     open.agent_scope = previous;
                     open.saved_agent_scope = previous_saved;
@@ -1276,7 +1276,7 @@ impl SessionPresentation {
                         &self.timeline,
                         self.timeline.revision(),
                         now_ms,
-                        self.show_token_usage,
+                        self.heading_display,
                     )?;
                 }
                 Ok(json!({"updated":true}))
@@ -1292,7 +1292,7 @@ impl SessionPresentation {
                         &self.timeline,
                         self.timeline.revision(),
                         now_ms,
-                        self.show_token_usage,
+                        self.heading_display,
                     )?;
                 }
                 Ok(json!({"closed":true}))
@@ -1314,7 +1314,7 @@ impl SessionPresentation {
             batch_section_refresh: false,
             pending_input: None,
             steering_availability: None,
-            show_token_usage: true,
+            heading_display: HeadingDisplay::default(),
             clock,
             activity_due_ms: None,
         }
@@ -1440,7 +1440,7 @@ impl SessionPresentation {
             .as_mut()
             .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
         {
-            open.refresh_indexed_exchange(store, &self.session_id, id, self.show_token_usage)?
+            open.refresh_indexed_exchange(store, &self.session_id, id, self.heading_display)?
         } else {
             false
         };
@@ -1548,7 +1548,7 @@ impl SessionPresentation {
             for exchange in self.timeline.root_exchanges() {
                 if !current.contains(exchange.id.as_str())
                     && store.has_exchange_summary(&self.session_id, &exchange.id)?
-                    && open.adopt_indexed_exchange(store, exchange, self.show_token_usage)?
+                    && open.adopt_indexed_exchange(store, exchange, self.heading_display)?
                 {
                     settled.insert(exchange.id.clone());
                     document_changed = true;
@@ -1611,9 +1611,9 @@ impl SessionPresentation {
         Ok(patch)
     }
 
-    /// Reproject open history with the selected token-usage visibility.
-    pub(crate) fn set_show_token_usage(&mut self, enabled: bool) -> Result<()> {
-        if self.show_token_usage != enabled {
+    /// Reproject open history with the selected heading metric visibility.
+    pub(crate) fn set_heading_display(&mut self, enabled: HeadingDisplay) -> Result<()> {
+        if self.heading_display != enabled {
             if let Some(open) = self.open.as_mut() {
                 if let Some(history) = open.scoped_saved_history() {
                     let session_id = open
@@ -1631,7 +1631,7 @@ impl SessionPresentation {
                     enabled,
                 )?;
             }
-            self.show_token_usage = enabled;
+            self.heading_display = enabled;
         }
         Ok(())
     }
@@ -1706,7 +1706,7 @@ impl SessionPresentation {
             .as_mut()
             .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
         {
-            open.refresh_indexed_exchange(store, &self.session_id, id, self.show_token_usage)?
+            open.refresh_indexed_exchange(store, &self.session_id, id, self.heading_display)?
         } else {
             false
         };
@@ -1842,7 +1842,7 @@ impl SessionPresentation {
                         store,
                         &self.session_id,
                         id,
-                        self.show_token_usage,
+                        self.heading_display,
                     )?;
                 } else if matches!(self.timeline.entry(id),
                     Some(TimelineEntry::Exchange { exchange, .. }) if exchange.is_finished())
@@ -1879,7 +1879,7 @@ impl SessionPresentation {
                     store,
                     &self.session_id,
                     id,
-                    self.show_token_usage,
+                    self.heading_display,
                 )?;
             }
         }
@@ -2490,7 +2490,7 @@ impl SessionPresentation {
             store.indexed_transcript_summaries_with_usage(
                 &self.session_id,
                 &width,
-                self.show_token_usage,
+                self.heading_display,
             )?
         } else {
             None
@@ -2521,7 +2521,7 @@ impl SessionPresentation {
                     &self.timeline,
                     self.timeline.revision(),
                     now_ms,
-                    self.show_token_usage,
+                    self.heading_display,
                 )?;
                 flush_open_document(open, &self.timeline, &self.session_id, now_ms)?;
             }
@@ -2596,7 +2596,7 @@ impl SessionPresentation {
                 ProjectionOptions {
                     excerpts: &Default::default(),
                     leading_separator: visible_entry,
-                    show_token_usage: self.show_token_usage,
+                    heading_display: self.heading_display,
                     render_status: true,
                 },
                 &HashMap::new(),
@@ -2743,7 +2743,7 @@ impl SessionPresentation {
             store,
             &self.session_id,
             &self.timeline,
-            self.show_token_usage,
+            self.heading_display,
         )?;
         self.sync(document, revision)
     }
@@ -2759,7 +2759,7 @@ impl SessionPresentation {
                 store,
                 &self.session_id,
                 &self.timeline,
-                self.show_token_usage,
+                self.heading_display,
             )?;
             changed = previous != open.transcript.document.revision();
         }
@@ -2791,7 +2791,7 @@ impl SessionPresentation {
                 open,
                 self.timeline.ticking_entries(),
                 now_ms,
-                self.show_token_usage,
+                self.heading_display,
             )?;
         }
         self.activity_due_ms = activity_label_due(open, self.timeline.ticking_entries(), now_ms);
@@ -3368,7 +3368,7 @@ impl SessionPresentation {
                 &self.timeline,
                 self.timeline.revision(),
                 now_ms,
-                self.show_token_usage,
+                self.heading_display,
             )
         } else if open.agent_scope.is_some() {
             if patch.operation.iter().all(|operation| {
@@ -3435,7 +3435,7 @@ impl SessionPresentation {
                     filtered.iter().copied(),
                     unsettled.as_deref(),
                     now_ms,
-                    self.show_token_usage,
+                    self.heading_display,
                 )
             } else {
                 reflow(
@@ -3443,7 +3443,7 @@ impl SessionPresentation {
                     &self.timeline,
                     self.timeline.revision(),
                     now_ms,
-                    self.show_token_usage,
+                    self.heading_display,
                 )
             }
         } else {
@@ -3456,7 +3456,7 @@ impl SessionPresentation {
                 }),
                 unsettled.as_deref(),
                 now_ms,
-                self.show_token_usage,
+                self.heading_display,
             )
         };
         if let Err(error) = applied.and_then(|()| {
@@ -3685,7 +3685,7 @@ fn refresh_activity<'source>(
     open: &mut OpenPresentation,
     source: impl IntoIterator<Item = &'source TimelineEntry>,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<()> {
     let width = open
         .transcript
@@ -3711,7 +3711,7 @@ fn refresh_activity<'source>(
             super::projection::TimingProjection {
                 width: &width,
                 now_ms,
-                show_token_usage,
+                heading_display,
             },
             &open.transcript.document,
             &open.sections.nodes,
@@ -4254,7 +4254,7 @@ fn reflow(
     timeline: &TimelineStream,
     timeline_revision: u64,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<()> {
     let source = match open.agent_scope.as_deref() {
         None => timeline
@@ -4329,7 +4329,7 @@ fn reflow(
             ProjectionOptions {
                 excerpts: &open.excerpts,
                 leading_separator: visible_entry,
-                show_token_usage,
+                heading_display,
                 render_status: !open.batch_section_refresh,
             },
             &open.sections.nodes.choice,
@@ -4436,7 +4436,7 @@ fn apply_projection<'operation>(
     operations: impl Iterator<Item = &'operation TimelineOperation> + Clone,
     unsettled: Option<&[String]>,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<()> {
     let width = open
         .transcript
@@ -4539,7 +4539,7 @@ fn apply_projection<'operation>(
                     previous,
                     &width,
                     now_ms,
-                    show_token_usage,
+                    heading_display,
                 )?;
                 changed.push(TranscriptChange::Block {
                     block: Box::new(block),
@@ -4570,7 +4570,7 @@ fn apply_projection<'operation>(
                 call,
                 &width,
                 now_ms,
-                show_token_usage,
+                heading_display,
             )? {
                 changed.extend(changes);
                 continue;
@@ -4582,7 +4582,7 @@ fn apply_projection<'operation>(
                 call,
                 &width,
                 now_ms,
-                show_token_usage,
+                heading_display,
             )? {
                 changed.extend(blocks.map(|block| TranscriptChange::Block {
                     block: Box::new(block),
@@ -4597,7 +4597,7 @@ fn apply_projection<'operation>(
                     call,
                     &width,
                     now_ms,
-                    show_token_usage,
+                    heading_display,
                 )?
             {
                 changed.extend(changes);
@@ -4610,7 +4610,7 @@ fn apply_projection<'operation>(
                 call,
                 &width,
                 now_ms,
-                show_token_usage,
+                heading_display,
             )? {
                 changed.extend(changes);
                 continue;
@@ -4623,7 +4623,7 @@ fn apply_projection<'operation>(
                     call,
                     &width,
                     now_ms,
-                    show_token_usage,
+                    heading_display,
                 )?
             {
                 changed.push(change);
@@ -4649,7 +4649,7 @@ fn apply_projection<'operation>(
                 previous,
                 &width,
                 now_ms,
-                show_token_usage,
+                heading_display,
             )?;
             changed.push(TranscriptChange::Block {
                 block: Box::new(block),
@@ -4668,7 +4668,7 @@ fn apply_projection<'operation>(
                         exchange.id
                     )))
             && let Some(block) =
-                heading.refresh_after_pause(exchange, previous, &width, now_ms, show_token_usage)?
+                heading.refresh_after_pause(exchange, previous, &width, now_ms, heading_display)?
         {
             changed.push(TranscriptChange::Block {
                 block: Box::new(block),
@@ -4791,7 +4791,7 @@ fn apply_projection<'operation>(
                                 .history
                                 .as_ref()
                                 .is_some_and(|history| !history.entries.is_empty()),
-                    show_token_usage,
+                    heading_display,
                     render_status: !open.batch_section_refresh,
                 },
                 &open.sections.nodes.choice,
@@ -6302,7 +6302,7 @@ fn update_file_change(
     call: &crate::turn::ToolAddress,
     width: &WidthProfile,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<Option<Vec<TranscriptChange>>> {
     use crate::turn::ToolState;
     use forge_buffer::{identity::BlockId, node::NodeKind};
@@ -6433,9 +6433,9 @@ fn update_file_change(
         change.push(TranscriptChange::Block {
             block: Box::new(settled),
         });
-        heading.refresh_file_change(section, summary, width, now_ms, show_token_usage)?
+        heading.refresh_file_change(section, summary, width, now_ms, heading_display)?
     } else {
-        heading.refresh(section, summary, width, now_ms, show_token_usage)?
+        heading.refresh(section, summary, width, now_ms, heading_display)?
     };
     entry.target.extend(tree.action.keys().cloned());
     open.action.extend(tree.action);
@@ -6465,7 +6465,7 @@ fn refresh_tool_lifecycle(
     call: &crate::turn::ToolAddress,
     width: &WidthProfile,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<Option<[forge_buffer::block::BufferBlock; 3]>> {
     use super::transcript::{ToolHeading, TranscriptRenderer};
     use crate::turn::ToolState;
@@ -6553,7 +6553,7 @@ fn refresh_tool_lifecycle(
     }
     TranscriptRenderer::resolve_marker(&mut tool)?;
     let group = group.refresh(previous_group, width, instant)?;
-    let summary = summary.refresh(section, previous_summary, width, now_ms, show_token_usage)?;
+    let summary = summary.refresh(section, previous_summary, width, now_ms, heading_display)?;
     output.heading(after, instant);
     Ok(Some([tool, group, summary]))
 }
@@ -6566,7 +6566,7 @@ fn append_visible_tool(
     call: &crate::turn::ToolAddress,
     width: &WidthProfile,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<Option<[TranscriptChange; 3]>> {
     use forge_buffer::identity::BlockId;
     use forge_buffer::node::NodeKind;
@@ -6708,7 +6708,7 @@ fn append_visible_tool(
     group_heading.append(tool.tool);
     let instant = section.tool_clock().instant(now_ms);
     let group = group_heading.refresh(group, width, instant)?;
-    let summary = exchange_heading.refresh(section, summary, width, now_ms, show_token_usage)?;
+    let summary = exchange_heading.refresh(section, summary, width, now_ms, heading_display)?;
     projected.output.own(owner);
     open.sections
         .nodes
@@ -6748,7 +6748,7 @@ fn begin_commentary_tool_group(
     call: &crate::turn::ToolAddress,
     width: &WidthProfile,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<Option<[TranscriptChange; 2]>> {
     use crate::turn::{ToolState, TurnState};
     use forge_buffer::{block::TextPosition, identity::BlockId, node::NodeKind};
@@ -6862,14 +6862,14 @@ fn begin_commentary_tool_group(
         previous,
         width,
         now_ms,
-        show_token_usage,
+        heading_display,
         &mut open.display,
     )?
     else {
         return Ok(None);
     };
     exchange_heading.attach_live_tool();
-    let heading = exchange_heading.refresh(section, heading, width, now_ms, show_token_usage)?;
+    let heading = exchange_heading.refresh(section, heading, width, now_ms, heading_display)?;
     if let Some(tail) = &mut entry.checklist_tail
         && tail.section_id == section_id.as_ref()
         && tail.after == anchor
@@ -6910,7 +6910,7 @@ fn begin_visible_tool_group(
     call: &crate::turn::ToolAddress,
     width: &WidthProfile,
     now_ms: i64,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<Option<TranscriptChange>> {
     use forge_buffer::{identity::BlockId, node::NodeKind};
 
@@ -6974,7 +6974,7 @@ fn begin_visible_tool_group(
         &previous,
         width,
         now_ms,
-        show_token_usage,
+        heading_display,
         &mut open.display,
     )?
     else {
@@ -8078,7 +8078,7 @@ mod tests {
                 ProjectionOptions {
                     excerpts: &Default::default(),
                     leading_separator: false,
-                    show_token_usage: true,
+                    heading_display: HeadingDisplay::default(),
                     render_status: true,
                 },
                 &HashMap::new(),
@@ -8295,7 +8295,7 @@ mod tests {
                 ProjectionOptions {
                     excerpts: &Default::default(),
                     leading_separator: false,
-                    show_token_usage: true,
+                    heading_display: HeadingDisplay::default(),
                     render_status: true,
                 },
                 &HashMap::new(),
@@ -8502,7 +8502,7 @@ mod tests {
                 ProjectionOptions {
                     excerpts: &Default::default(),
                     leading_separator: false,
-                    show_token_usage: true,
+                    heading_display: HeadingDisplay::default(),
                     render_status: true,
                 },
                 &HashMap::new(),
@@ -8832,7 +8832,7 @@ mod tests {
             ProjectionOptions {
                 excerpts: &Default::default(),
                 leading_separator: false,
-                show_token_usage: true,
+                heading_display: HeadingDisplay::default(),
                 render_status: true,
             },
             &HashMap::new(),
@@ -9182,7 +9182,7 @@ mod tests {
                 ProjectionOptions {
                     excerpts: &Default::default(),
                     leading_separator: false,
-                    show_token_usage: true,
+                    heading_display: HeadingDisplay::default(),
                     render_status: true,
                 },
                 &HashMap::new(),
@@ -9360,7 +9360,7 @@ mod tests {
                 ProjectionOptions {
                     excerpts: &Default::default(),
                     leading_separator: false,
-                    show_token_usage: true,
+                    heading_display: HeadingDisplay::default(),
                     render_status: true,
                 },
                 &HashMap::new(),
@@ -9697,7 +9697,7 @@ mod tests {
                 ProjectionOptions {
                     excerpts: &Default::default(),
                     leading_separator: false,
-                    show_token_usage: true,
+                    heading_display: HeadingDisplay::default(),
                     render_status: true,
                 },
                 &HashMap::new(),
@@ -11037,7 +11037,7 @@ mod tests {
             ProjectionOptions {
                 excerpts: &Default::default(),
                 leading_separator: false,
-                show_token_usage: true,
+                heading_display: HeadingDisplay::default(),
                 render_status: true,
             },
             &open.sections.nodes.choice,

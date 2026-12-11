@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::buffer::{projection::ProjectedEntry, sections, session::preview_snapshot};
+use crate::buffer::{projection::{HeadingDisplay, ProjectedEntry}, sections, session::preview_snapshot};
 use crate::storage::SqliteStore;
 
 use super::super::{activity, check::record as check, exchange::ExchangeOwner, notice, question::display as question};
@@ -69,11 +69,11 @@ impl SqliteStore {
         &self,
         session_id: &str,
         width: &WidthProfile,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
         focus: Option<(&str, &str)>,
     ) -> Result<(BufferSnapshot, Vec<SavedTranscriptTarget>, Option<BlockId>)> {
         self.read_snapshot(|| {
-            let page = self.collapsed_document(session_id, width, show_token_usage, HistoryView::Recorded)?;
+            let page = self.collapsed_document(session_id, width, heading_display, HistoryView::Recorded)?;
             let mut target = Vec::new();
             for entry in &page.entries {
                 target.extend(entry_targets(&self.connection, session_id, entry, None)?);
@@ -102,11 +102,11 @@ impl SqliteStore {
         &self,
         session_id: &str,
         width: &WidthProfile,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
         target: SavedTranscriptTarget,
     ) -> Result<SavedTranscriptDetail> {
         self.read_snapshot(|| self.read_saved_transcript_detail(
-            display::DisplayView { session_id, width, show_token_usage }, target,
+            display::DisplayView { session_id, width, heading_display }, target,
         ))
     }
 

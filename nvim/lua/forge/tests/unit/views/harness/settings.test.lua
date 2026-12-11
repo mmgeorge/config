@@ -123,6 +123,7 @@ T["settings"] = function()
       state.session = result
       if params.status_thoughts ~= nil then state.status_thoughts = params.status_thoughts end
       if params.show_token_usage ~= nil then state.show_token_usage = params.show_token_usage end
+      if params.show_context_growth ~= nil then state.show_context_growth = params.show_context_growth end
       if params.show_transcript_guides ~= nil then state.show_transcript_guides = params.show_transcript_guides end
       if params.check_timing then state.check_timing = params.check_timing end
       if params.automatic_checks ~= nil then state.automatic_checks = params.automatic_checks end
@@ -322,6 +323,13 @@ T["settings"] = function()
   eq(find("token-usage").fields[1].value, false)
   key("token-usage", "<CR>")
   eq(state.show_token_usage, true)
+  eq(find("context-growth").section, "Display")
+  eq(find("context-growth").fields[1].value, false)
+  key("context-growth", "<CR>")
+  eq(state.show_context_growth, true)
+  eq(find("context-growth").fields[1].value, true)
+  key("context-growth", "<CR>")
+  eq(state.show_context_growth, false)
   eq(find("transcript-guides").section, "Display")
   eq(find("transcript-guides").fields[1].value, true)
   key("transcript-guides", "<CR>")
@@ -494,7 +502,7 @@ T["settings"] = function()
   eq(find("main-provider").section, "Main model")
   assert(not pcall(find, "provider") and not pcall(find, "provider-setup"), "System kept provider rows")
   local system_rows = vim.tbl_map(function(row) return row.id end, picker._state_for_test().spec.page_list[5].option_list)
-  eq(system_rows, { "status-thoughts", "token-usage", "transcript-guides", "logging" })
+  eq(system_rows, { "status-thoughts", "token-usage", "context-growth", "transcript-guides", "logging" })
   -- The Background provider is a saved preference of its own; changing it leaves the chat alone.
   eq(find("commit-provider").section, "Commit model")
   commit_preferences.models.fixture_alpha.thinking = "high"

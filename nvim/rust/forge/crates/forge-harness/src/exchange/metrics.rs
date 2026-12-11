@@ -46,6 +46,10 @@ pub struct ExchangeMetrics {
     /// Published overlap-adjusted duration used by a hydrated settled exchange.
     #[serde(skip)]
     pub(crate) saved_model_active_ms: u64,
+    /// Context measured by this exchange's running turns, for the live heading. A settled
+    /// exchange shows its saved summary instead.
+    #[serde(skip)]
+    pub(crate) context: super::context_growth::ExchangeContext,
     tool: BTreeSet<String>,
     blocker: BTreeSet<String>,
     reports: Vec<UsageSample>,
@@ -1067,6 +1071,7 @@ impl Default for ExchangeMetrics {
             reported_response_ms: None,
             user_wait_resume: false,
             saved_model_active_ms: 0,
+            context: Default::default(),
             tool: BTreeSet::new(),
             blocker: BTreeSet::new(),
             reports: Vec::new(),

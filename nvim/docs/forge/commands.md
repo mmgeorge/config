@@ -1171,6 +1171,13 @@ input, cached share, output, and throughput from those headings. The setting
 defaults to on. Changes from the timeline apply there immediately, and Forge
 uses the saved choice when opening a session.
 
+Turn **Context growth** on under **System** → **Display** in `/config` to add
+`ctx before → after` to every exchange heading, after the token section. It
+shows the context size when the exchange's first turn started and after its last
+turn, such as `ctx 42.1k → 58.7k`. The section is absent until both values are
+known, and compacted tokens never appear in it. The setting is global and
+defaults to off, independent of **Token usage**.
+
 Enter `/usage` to inspect token usage and the active provider's account limits,
 even during a turn. The picker occupies 30% of the host area's height, including
 its borders. **Overview** opens on account quotas, balances, and reset
@@ -1795,7 +1802,7 @@ Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
-**System** contains Thoughts under Display and Logging under Debug.
+**System** contains Thoughts, Token usage, Context growth, and Transcript guides under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default and records major IPC and provider lifecycle operations plus
 warnings and errors. It also records rate-limited slow UI and queue-edit diagnostics

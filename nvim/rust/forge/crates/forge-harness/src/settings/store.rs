@@ -113,6 +113,9 @@ pub struct PortableSettings {
     /// Shows token counts and throughput in Thinking and Thought headings, enabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_token_usage: Option<bool>,
+    /// Shows `ctx before → after` context growth in exchange headings, disabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_context_growth: Option<bool>,
     /// Shows top-level transcript gutter guides, enabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_transcript_guides: Option<bool>,
@@ -128,6 +131,14 @@ impl PortableSettings {
     /// Keep legacy settings readable without scheduling completion checks.
     pub fn automatic_checks_enabled(&self) -> bool {
         false
+    }
+
+    /// Resolve the exchange heading sections these settings select, applying each default.
+    pub(crate) fn heading_display(&self) -> crate::buffer::projection::HeadingDisplay {
+        crate::buffer::projection::HeadingDisplay {
+            token_usage: self.show_token_usage.unwrap_or(true),
+            context_growth: self.show_context_growth.unwrap_or(false),
+        }
     }
 
     /// Merge explicit choices and named resource selections, preserving inherited values.
@@ -176,6 +187,9 @@ impl PortableSettings {
         }
         if overriding.show_token_usage.is_some() {
             self.show_token_usage = overriding.show_token_usage;
+        }
+        if overriding.show_context_growth.is_some() {
+            self.show_context_growth = overriding.show_context_growth;
         }
         if overriding.show_transcript_guides.is_some() {
             self.show_transcript_guides = overriding.show_transcript_guides;

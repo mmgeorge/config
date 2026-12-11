@@ -1001,6 +1001,7 @@ impl BrokerObserver {
             session_tools: settings.session_tools.unwrap_or(true),
             status_thoughts,
             show_token_usage: settings.show_token_usage,
+            show_context_growth: settings.show_context_growth,
             show_transcript_guides: settings.show_transcript_guides.unwrap_or(true),
             check_editing: self.check_editing.load(Ordering::Acquire),
             tui_test: settings.tui_test.unwrap_or(false),

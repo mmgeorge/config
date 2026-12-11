@@ -3935,6 +3935,68 @@ async fn manual_compaction_reports_the_host_operation_identity() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+/// Compaction the CLI starts on its own mid-turn is reported on the running turn.
+///
+/// The adapter once dropped these frames unless a Forge `/compact` was active, so Harness never
+/// learned the context had been replaced.
+#[tokio::test]
+async fn automatic_compaction_is_reported_on_the_running_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = scripted_peer(vec![|uuids| {
+        let system = |fields: Value| {
+            let mut frame = json!({"type": "system", "uuid": uuid::Uuid::new_v4().to_string()});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            frame
+        };
+        let mut frames = vec![
+            lifecycle(&uuids[0], "queued"),
+            lifecycle(&uuids[0], "started"),
+        ];
+        frames.extend(text_message("msg-1", &["working"]));
+        frames.extend([
+            system(json!({"subtype": "status", "status": "compacting"})),
+            system(json!({"subtype": "compact_boundary", "compact_metadata":
+                {"trigger": "auto", "pre_tokens": 972171, "post_tokens": 17495}})),
+            system(json!({"subtype": "status", "status": null, "compact_result": "success"})),
+            lifecycle(&uuids[0], "completed"),
+            result_success(),
+        ]);
+        frames
+    }]);
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    let scope = start_prompt(&provider, &opened.binding.id, "turn-1").await;
+    let (events, _) = until_completed(&mut opened.events).await;
+
+    let updates: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            forge_provider_api::ProviderEvent::Thread {
+                event:
+                    forge_provider_api::ThreadEvent::CompactionUpdated {
+                        turn_id,
+                        compaction,
+                    },
+                ..
+            } => Some((turn_id.clone(), compaction.clone())),
+            _ => None,
+        })
+        .collect();
+    let (turn_id, last) = updates.last().expect("the compaction was reported");
+    assert_eq!(turn_id.as_ref(), Some(&scope.turn_id));
+    assert_eq!(last.state, forge_provider_api::CompactionState::Completed);
+    assert!(!last.manual);
+    assert_eq!(last.result.pre_compaction_tokens, Some(972171));
+    assert_eq!(last.result.post_compaction_tokens, Some(17495));
+    assert_eq!(last.result.context_tokens_before, Some(972171));
+    assert_eq!(last.result.context_tokens_after, Some(17495));
+    assert_eq!(last.result.tokens_removed, Some(972171 - 17495));
+    assert!(updates.iter().all(|(_, update)| update.id == last.id));
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A `/compact` the CLI declines keeps the CLI's own words as the explanation.
 ///
 /// With too little conversation the CLI answers "Not enough messages to compact." through a

@@ -58,6 +58,7 @@ local configuration_field_description = {
   ["session-tools"] = "Allow the assistant to search and read session history.",
   ["status-thoughts"] = "Show model thoughts in the status display.",
   ["token-usage"] = "Show input, cached input, output, and speed in Thinking and Thought headings.",
+  ["context-growth"] = "Show the context size before and after each exchange in Thinking and Thought headings.",
   ["transcript-guides"] = "Show gutter guides beside top-level transcript entries.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
@@ -429,6 +430,7 @@ function M.open(state, host, resume_state, defaults)
     active.access = state.access_preference or active.access
     active.status_thoughts = state.status_thoughts == true
     active.show_token_usage = state.show_token_usage ~= false
+    active.show_context_growth = state.show_context_growth == true
     active.show_transcript_guides = state.show_transcript_guides ~= false
     local configuration_revision = 0
     local cli = active.provider_label or active.provider
@@ -477,6 +479,7 @@ function M.open(state, host, resume_state, defaults)
         active.access = state.access_preference or active.access
         active.status_thoughts = state.status_thoughts == true
         active.show_token_usage = state.show_token_usage ~= false
+        active.show_context_growth = state.show_context_growth == true
         active.show_transcript_guides = state.show_transcript_guides ~= false
         -- The response can precede the session publication, so state.session may still hold an
         -- older value. An applied configuration committed exactly the requested fields; access
@@ -648,6 +651,8 @@ function M.open(state, host, resume_state, defaults)
         configure({ status_thoughts = active.status_thoughts ~= true })
       elseif id == "token-usage" then
         configure({ show_token_usage = not active.show_token_usage })
+      elseif id == "context-growth" then
+        configure({ show_context_growth = not active.show_context_growth })
       elseif id == "transcript-guides" then
         configure({ show_transcript_guides = not active.show_transcript_guides })
       elseif id == "logging" then
@@ -930,6 +935,9 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("system", "token-usage", "Display", "Token usage", {
               field("token-usage", "toggle", active.show_token_usage ~= false, "Enabled"),
+            }),
+            row("system", "context-growth", "Display", "Context growth", {
+              field("context-growth", "toggle", active.show_context_growth == true, "Enabled"),
             }),
             row("system", "transcript-guides", "Display", "Transcript guides", {
               field("transcript-guides", "toggle", active.show_transcript_guides ~= false, "Enabled"),

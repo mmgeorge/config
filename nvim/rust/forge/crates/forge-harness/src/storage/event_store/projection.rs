@@ -7,7 +7,7 @@ use forge_buffer::width::WidthProfile;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::buffer::projection::ProjectedEntry;
+use crate::buffer::projection::{HeadingDisplay, ProjectedEntry};
 
 use crate::buffer::transcript::TranscriptRenderer;
 use crate::storage::SqliteStore;
@@ -172,7 +172,7 @@ impl SqliteStore {
         session_id: &str,
         width: &WidthProfile,
     ) -> Result<Option<DocumentPage>> {
-        self.indexed_transcript_summaries_with_usage(session_id, width, true)
+        self.indexed_transcript_summaries_with_usage(session_id, width, HeadingDisplay::default())
     }
 
     /// Read collapsed local rows with the session's token display preference.
@@ -180,10 +180,10 @@ impl SqliteStore {
         &self,
         session_id: &str,
         width: &WidthProfile,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<Option<DocumentPage>> {
         self.read_snapshot(|| {
-            self.collapsed_document(session_id, width, show_token_usage, HistoryView::Transcript)
+            self.collapsed_document(session_id, width, heading_display, HistoryView::Transcript)
                 .map(Some)
         })
     }
@@ -215,7 +215,12 @@ impl SqliteStore {
         exchange_id: &str,
         width: &WidthProfile,
     ) -> Result<Option<ProjectedEntry>> {
-        self.indexed_transcript_summary_with_usage(session_id, exchange_id, width, true)
+        self.indexed_transcript_summary_with_usage(
+            session_id,
+            exchange_id,
+            width,
+            HeadingDisplay::default(),
+        )
     }
 
     /// Read a saved exchange using the same token display preference as the live transcript.
@@ -224,7 +229,7 @@ impl SqliteStore {
         session_id: &str,
         exchange_id: &str,
         width: &WidthProfile,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<Option<ProjectedEntry>> {
         let exchange_id = exchange_id
             .parse::<i64>()
@@ -235,7 +240,7 @@ impl SqliteStore {
                 session_id,
                 exchange_id,
                 width,
-                show_token_usage,
+                heading_display,
             )? {
                 if display::has_preceding_entry(&self.connection, session_id, position)? {
                     prepend_exchange_separator(width, &mut entry)?;
@@ -255,7 +260,13 @@ impl SqliteStore {
         width: &WidthProfile,
         expanded: &HashSet<FoldId>,
     ) -> Result<Option<ProjectedEntry>> {
-        self.indexed_transcript_expansion_with_usage(session_id, exchange_id, width, expanded, true)
+        self.indexed_transcript_expansion_with_usage(
+            session_id,
+            exchange_id,
+            width,
+            expanded,
+            HeadingDisplay::default(),
+        )
     }
 
     /// Materialize a selected saved scope with the current token display preference.
@@ -266,14 +277,14 @@ impl SqliteStore {
         exchange_id: &str,
         width: &WidthProfile,
         expanded: &HashSet<FoldId>,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<Option<ProjectedEntry>> {
         self.indexed_transcript_expansion_with_checks(
             session_id,
             exchange_id,
             width,
             expanded,
-            show_token_usage,
+            heading_display,
             None,
         )
     }
@@ -285,7 +296,7 @@ impl SqliteStore {
         exchange_id: &str,
         width: &WidthProfile,
         expanded: &HashSet<FoldId>,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
         checks: Option<&crate::checks::ResidentCheckRuns>,
     ) -> Result<Option<ProjectedEntry>> {
         let exchange_id = exchange_id
@@ -301,7 +312,7 @@ impl SqliteStore {
                 display::DisplayView {
                     session_id,
                     width,
-                    show_token_usage,
+                    heading_display,
                 },
                 exchange_id,
                 expanded,
@@ -357,7 +368,7 @@ impl SqliteStore {
         limit: usize,
         width: &WidthProfile,
     ) -> Result<Option<DocumentPage>> {
-        let mut page = self.indexed_session_preview_with_usage(session_id, width, true)?;
+        let mut page = self.indexed_session_preview_with_usage(session_id, width, HeadingDisplay::default())?;
         let end = cursor.unwrap_or(page.entries.len()).min(page.entries.len());
         let start = end.saturating_sub(limit);
         page.entries = page.entries.drain(start..end).collect();
@@ -369,11 +380,11 @@ impl SqliteStore {
         &self,
         session_id: &str,
         width: &WidthProfile,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
         view: HistoryView,
     ) -> Result<DocumentPage> {
         let mut local =
-            display::collapsed_exchanges(&self.connection, session_id, width, show_token_usage)?
+            display::collapsed_exchanges(&self.connection, session_id, width, heading_display)?
                 .into_iter()
                 .map(|(position, entry)| (position, entry, true))
                 .collect::<Vec<_>>();
@@ -397,7 +408,7 @@ impl SqliteStore {
                 &self.connection,
                 session_id,
                 width,
-                show_token_usage,
+                heading_display,
                 recorded,
             )?
         {
@@ -439,14 +450,14 @@ impl SqliteStore {
         &self,
         session_id: &str,
         width: &WidthProfile,
-        show_token_usage: bool,
+        heading_display: HeadingDisplay,
     ) -> Result<DocumentPage> {
         let owned = self.session_owner_live(session_id)?;
         self.read_snapshot(|| {
             self.collapsed_document(
                 session_id,
                 width,
-                show_token_usage,
+                heading_display,
                 HistoryView::Preview { owned },
             )
         })

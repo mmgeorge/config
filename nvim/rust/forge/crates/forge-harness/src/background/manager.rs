@@ -980,18 +980,14 @@ impl BackgroundManager {
                         view,
                         width,
                     } => {
-                        presentation.set_show_token_usage(
-                            snapshot.desired.show_token_usage.unwrap_or(true),
-                        )?;
+                        presentation.set_heading_display(snapshot.desired.heading_display())?;
                         let reader = crate::storage::HistoryReader::current(&query.data_root)?;
                         serde_json::to_value(
                             presentation.open_with_history(&reader, document, view, width)?,
                         )?
                     }
                     PresentationRequest::Sync { document, revision } => {
-                        presentation.set_show_token_usage(
-                            snapshot.desired.show_token_usage.unwrap_or(true),
-                        )?;
+                        presentation.set_heading_display(snapshot.desired.heading_display())?;
                         let reader = crate::storage::HistoryReader::current(&query.data_root)?;
                         serde_json::to_value(
                             presentation.sync_with_history(&reader, &document, revision)?,

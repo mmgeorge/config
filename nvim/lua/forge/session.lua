@@ -116,6 +116,7 @@ M.empty_diff_rows = {}
 ---@field stop_request_id? string Active Stop request awaiting acknowledgement.
 ---@field status_thoughts? boolean
 ---@field show_token_usage? boolean
+---@field show_context_growth? boolean
 ---@field show_transcript_guides? boolean
 ---@field subagent_tools? boolean
 ---@field subagent_limit? integer

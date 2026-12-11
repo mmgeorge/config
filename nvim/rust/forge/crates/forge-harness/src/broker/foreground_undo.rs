@@ -185,6 +185,8 @@ impl HarnessBroker {
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
         self.context_usage_fresh = false;
+        // The rewound conversation no longer has the context the last turn measured.
+        self.context_growth.invalidate();
         // The session's first exchange named it; with no exchange left current, neither is that name.
         if let Some(first) = exchanges.first()
             && !self.store.has_current_root_exchange(&self.session.id)?

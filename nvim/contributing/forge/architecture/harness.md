@@ -493,7 +493,7 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 ## Durable storage
 
-History lives in `state/v114/state.sqlite3` at SQLite schema revision 115. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
+History lives in `state/v114/state.sqlite3` at SQLite schema revision 116. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
 
 The resident session and exchange supply the previous state, addresses, and stream offsets for normal streaming, live projection, turn settlement, Stop, and ordinary close. The writer commits prepared keyed changes before the owner publishes them. Cold attach and detached settlement read owning rows. Saved display readers address local rows and their content ranges directly. A historical action that changes execution or history validates its authority through the owning workflow.
 
@@ -507,7 +507,7 @@ A Subagent uses its immediate parent as its spawning session and opens its own t
 
 Harness separates persistent settings from disposable execution state beneath `stdpath("data")/forge/harness/`. `storage::state::VERSION` selects `state/vN/` for history, captured objects, plans, checkpoints, traces, check artifacts, and private provider runtimes. A bump requires explicit user approval because the new host starts with fresh state and cannot open older sessions or plans. During pre-alpha, prefer a bump over a migration for a fundamental change to storage or recovery. Ignore retired preferences and display markers while retaining the surrounding work.
 
-The history schema revision is independent of the directory version. The first writable open upgrades revision 114 to 115 under the exclusive state lease, before restoring owners or admitting work. It rebuilds only `session`, preserving rows and indexes, and validates the resulting schema and foreign keys before publishing the revision in the same transaction. The host keeps admission closed until it has the shared runtime lease. A live owner prevents the upgrade. A failed migration rolls back and reports the cause without clearing history. Read-only opens never migrate, and a build refuses newer revisions without writing to them.
+The history schema revision is independent of the directory version. The first writable open upgrades revision 115 to 116 under the exclusive state lease, before restoring owners or admitting work. It rebuilds each table whose canonical definition differs between the two revisions, which for 116 are `turn` and `exchange_summary`. The rebuild copies the columns both revisions share, so the added context columns start empty, recreates the table's indexes, and validates the resulting schema and foreign keys before publishing the revision in the same transaction. The host keeps admission closed until it has the shared runtime lease. A live owner prevents the upgrade. A failed migration rolls back and reports the cause without clearing history. Read-only opens never migrate, and a build refuses newer revisions without writing to them.
 
 The session encoder borrows the active session inside its versioned envelope.
 Reads validate the format before decoding the owned session and checking its
@@ -550,6 +550,33 @@ accepted reports and per-turn totals together. Historical usage views read
 those totals. An addressed correction for a settled exchange reconstructs the
 accounting from the saved reports and updates the affected turns and summary
 in one transaction.
+
+### Context growth
+
+Each root turn saves `context_before`, `context_after`, and `context_compacted`,
+so its growth is `context_after - context_before + context_compacted`. The
+broker's `ContextGrowth` tracker applies the running turn's observations and
+saves all three after each one, refreshing the exchange summary in the same
+transaction.
+
+- **Before:** the preceding retained turn's `context_after`. It is absent when
+  that turn measured nothing or when a compaction outside any turn ran after the
+  turn started, because the earlier measurement no longer describes the context.
+- **After:** the last measured request in the turn. A compaction the provider
+  places in the turn clears it until the next measurement, so a turn that ends
+  mid-compaction has no `context_after`.
+- **Compacted:** a drop between consecutive measurements counts as removed
+  tokens, never as negative growth. Across a compaction, the removal runs from the
+  provider's pre-compaction count, or else the last measurement, to the first
+  measurement afterward. An unknown starting count leaves it absent.
+
+Codex's post-compaction `tokenUsage` carries zero input and output beside an
+estimated total. The adapter marks it `estimated`, and the tracker skips it while
+the context meter still shows it. The exchange summary takes its first started
+turn's `context_before`, its last started turn's `context_after`, and the sum of
+`context_compacted`, which is absent when any turn's is. Measurements never fall
+back to an older reading, so growth analytics select rows where all three are
+present.
 
 The history schema stores ordered turn rows with native addresses and timing
 under the exchange. Native start updates its admitted row and commits any

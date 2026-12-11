@@ -216,6 +216,9 @@ pub struct BrokerSnapshot {
     /// Explicit visibility of the exchange token-usage section, enabled when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_token_usage: Option<bool>,
+    /// Explicit visibility of the exchange context-growth section, disabled when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_context_growth: Option<bool>,
     /// Effective visibility of top-level transcript gutter guides.
     pub show_transcript_guides: bool,
     pub check_editing: bool,
@@ -313,7 +316,7 @@ impl SessionPreviewRequest {
             .indexed_session_preview_with_usage(
                 session_id,
                 &self.width,
-                settings.desired.show_token_usage.unwrap_or(true),
+                settings.desired.heading_display(),
             )?
             .entries;
         self.trace_phase(request_id, "project_history", started);
@@ -2653,6 +2656,8 @@ pub struct HarnessBroker {
     pub(crate) question_events: Option<crate::exchange::QuestionEvents>,
     pub(crate) task_controller: Arc<crate::task::SessionTaskController>,
     context_usage_fresh: bool,
+    /// Measures the context each root turn adds while it reports context.
+    context_growth: crate::exchange::context_growth::ContextGrowth,
     automatic_compaction_source: Option<crate::storage::AutomaticCompactionSource>,
     latest_standalone_compaction: Option<compaction::StandaloneCompaction>,
     resident_owned_compaction: Option<compaction::ResidentOwnedCompaction>,
@@ -3235,7 +3240,7 @@ impl HarnessBroker {
                 Arc::clone(&clock),
             )))
         });
-        let show_token_usage = shared.desired.show_token_usage.unwrap_or(true);
+        let heading_display = shared.desired.heading_display();
         let check_runner = crate::checks::CheckSupervisor::open(
             crate::checks::CheckSupervisorContext {
                 session_id: session.id.clone(),
@@ -3324,6 +3329,7 @@ impl HarnessBroker {
             )?),
             submission_store,
             context_usage_fresh: false,
+            context_growth: Default::default(),
             automatic_compaction_source: store.indexed_automatic_compaction_source(&session.id)?,
             latest_standalone_compaction: None,
             resident_owned_compaction: None,
@@ -3407,7 +3413,7 @@ impl HarnessBroker {
                 .presentation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-            presentation.set_show_token_usage(show_token_usage)?;
+            presentation.set_heading_display(heading_display)?;
             if presentation.revision() == 0 {
                 presentation.initialize(initial_timeline)?;
             } else {
@@ -9557,14 +9563,66 @@ impl HarnessBroker {
                     Ok(AppliedProviderEvent::None)
                 }
                 ProviderEvent::Thread {
-                    event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
+                    event:
+                        forge_provider_api::ThreadEvent::CompactionUpdated {
+                            turn_id: Some(turn_id),
+                            compaction,
+                        },
                     ..
-                } => Ok(
-                    match self.apply_compaction_observation(runtime, interaction, observation)? {
-                        Some(patch) => AppliedProviderEvent::Timeline(patch),
-                        None => AppliedProviderEvent::None,
-                    },
-                ),
+                } if compaction.state != crate::provider::CompactionState::Failed => {
+                    // Only a compaction the provider placed in a turn changes that turn's
+                    // measurements; a compaction outside turns resets the next turn's start.
+                    self.observe_turn_context(
+                        interaction,
+                        Some(turn_id),
+                        crate::exchange::context_growth::ContextObservation::Compacted {
+                            pre: compaction.result.pre_compaction_tokens,
+                        },
+                    );
+                    Ok(
+                        match self.apply_compaction_observation(
+                            runtime,
+                            interaction,
+                            observation,
+                        )? {
+                            Some(patch) => AppliedProviderEvent::Timeline(patch),
+                            None => AppliedProviderEvent::None,
+                        },
+                    )
+                }
+                ProviderEvent::Thread {
+                    event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
+                    ..
+                } => {
+                    if compaction.state != crate::provider::CompactionState::Failed {
+                        let running = interaction
+                            .turn
+                            .last()
+                            .is_some_and(|turn| turn.state() == crate::turn::TurnState::Running);
+                        if running {
+                            // Copilot reports compaction without a turn while one runs.
+                            self.observe_turn_context(
+                                interaction,
+                                None,
+                                crate::exchange::context_growth::ContextObservation::Compacted {
+                                    pre: compaction.result.pre_compaction_tokens,
+                                },
+                            );
+                        } else {
+                            self.context_growth.invalidate();
+                        }
+                    }
+                    Ok(
+                        match self.apply_compaction_observation(
+                            runtime,
+                            interaction,
+                            observation,
+                        )? {
+                            Some(patch) => AppliedProviderEvent::Timeline(patch),
+                            None => AppliedProviderEvent::None,
+                        },
+                    )
+                }
                 ProviderEvent::Thread {
                     thread_id,
                     event: forge_provider_api::ThreadEvent::ContextUsage(usage),
@@ -9578,6 +9636,15 @@ impl HarnessBroker {
                         return Ok(AppliedProviderEvent::None);
                     }
                     let context_usage = crate::session::ContextUsage::from_report(usage);
+                    if !usage.estimated {
+                        self.observe_turn_context(
+                            interaction,
+                            None,
+                            crate::exchange::context_growth::ContextObservation::Measured(
+                                usage.used,
+                            ),
+                        );
+                    }
                     let applied =
                         self.apply_exchange_content(runtime, interaction, observation, None, &[])?;
                     self.record_context_usage(context_usage)?;
@@ -13223,6 +13290,11 @@ impl HarnessBroker {
                 } => {
                     let address = observed_compaction_address(&observation);
                     let (_, compaction) = into_compaction_observation(observation);
+                    // A compaction while no exchange runs changes the context the next turn
+                    // starts from without a measurement.
+                    if compaction.state != crate::provider::CompactionState::Failed {
+                        self.context_growth.invalidate();
+                    }
                     let owns_resident_attempt = self.owns_resident_compaction(&compaction);
                     let committed =
                         self.retain_external_compaction(compaction, address.as_ref(), now_ms)?;
@@ -13532,7 +13604,53 @@ impl HarnessBroker {
         Ok(())
     }
 
+    /// Apply one context observation to the exchange's running root turn.
+    ///
+    /// `turn_id` names the turn a provider attributed the observation to; an observation for
+    /// another turn, or one that arrives while no turn runs, changes no turn's measurements.
+    /// The resident exchange keeps the result, and its close transaction saves it, so this
+    /// observation path reads and writes no history.
+    fn observe_turn_context(
+        &mut self,
+        interaction: &mut Exchange,
+        turn_id: Option<&forge_provider_api::TurnId>,
+        observation: crate::exchange::context_growth::ContextObservation,
+    ) {
+        let Some((position, turn)) = interaction
+            .turn
+            .iter()
+            .enumerate()
+            .last()
+            .filter(|(_, turn)| turn.state() == crate::turn::TurnState::Running)
+        else {
+            return;
+        };
+        let address = turn.provider();
+        if turn_id.is_some_and(|turn_id| *turn_id != address.turn_id) {
+            return;
+        }
+        let tracked = crate::exchange::context_growth::ContextTurn {
+            exchange_id: interaction.id.clone(),
+            turn_id: address.turn_id.as_str().to_owned(),
+        };
+        let predecessor = position
+            .checked_sub(1)
+            .map(|previous| interaction.turn[previous].provider().turn_id.as_str());
+        let context = self
+            .context_growth
+            .observe(tracked.clone(), predecessor, observation);
+        interaction
+            .metrics
+            .context
+            .apply(&tracked.turn_id, context);
+    }
+
     fn record_context_usage(&mut self, usage: Option<crate::session::ContextUsage>) -> Result<()> {
+        // Clearing the meter means the context changed without a measurement, such as a model
+        // change or a rewind, so the next turn cannot start from the last one.
+        if usage.is_none() {
+            self.context_growth.invalidate();
+        }
         self.observer
             .record_context_usage(&self.session.id, usage.as_ref())?;
         self.session.context_usage = usage;

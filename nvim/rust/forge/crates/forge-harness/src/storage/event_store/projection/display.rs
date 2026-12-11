@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::buffer::identity::DisplayRegistry;
 use crate::buffer::projection::{
-    self, ProjectedEntry, ProjectionSource, SettledCheckHeading, SettledHeadingMeasurements,
+    self, HeadingDisplay, ProjectedEntry, ProjectionSource, SettledCheckHeading, SettledHeadingMeasurements,
     ToolTally, TranscriptAction, retained_checklist_label, retained_row_action,
     retained_saved_question_action, settled_exchange_heading,
 };
@@ -211,7 +211,7 @@ pub(super) struct DisplayView<'viewer> {
     /// Presentation profile for the active document.
     pub(super) width: &'viewer WidthProfile,
     /// Effective token display preference.
-    pub(super) show_token_usage: bool,
+    pub(super) heading_display: HeadingDisplay,
 }
 
 struct OrderedThoughtRow<'question> {
@@ -346,7 +346,7 @@ pub(super) fn collapsed_exchanges(
     connection: &Connection,
     session_id: &str,
     width: &WidthProfile,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
     let sql = format!(
         "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
@@ -391,7 +391,7 @@ pub(super) fn collapsed_exchanges(
                 connection,
                 width,
                 exchange,
-                show_token_usage,
+                heading_display,
                 ExpandedSections::default(),
                 TextRead::Batch(&prefixes),
                 session_id,
@@ -473,12 +473,12 @@ pub(super) fn collapsed_exchange(
     session_id: &str,
     exchange_id: i64,
     width: &WidthProfile,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<Option<(DisplayOrder, ProjectedEntry)>> {
     let Some(exchange) = saved_exchange(connection, session_id, exchange_id)? else {
         return Ok(None);
     };
-    let entry = render_exchange(connection, width, &exchange, show_token_usage)?;
+    let entry = render_exchange(connection, width, &exchange, heading_display)?;
     Ok(Some((exchange.display_order(), entry)))
 }
 
@@ -614,7 +614,7 @@ pub(super) fn expanded_saved_exchange(
     let DisplayView {
         session_id,
         width,
-        show_token_usage,
+        heading_display,
     } = view;
     let mut exchange = saved_exchange(connection, session_id, exchange_id)?;
     if detail_scope.is_some() && exchange.is_none() {
@@ -636,7 +636,7 @@ pub(super) fn expanded_saved_exchange(
         connection,
         width,
         &exchange,
-        show_token_usage,
+        heading_display,
         sections,
         if detail_scope.is_some() { TextRead::AddressOnly } else { TextRead::Preview },
         session_id,
@@ -663,7 +663,7 @@ fn render_expanded_sections(
     let DisplayView {
         session_id: viewing_session_id,
         width,
-        show_token_usage,
+        heading_display,
     } = *view;
     let exchange_id = exchange.id();
     let key = exchange_id.to_string();
@@ -699,7 +699,7 @@ fn render_expanded_sections(
             width,
             &key,
             &agents,
-            show_token_usage,
+            heading_display,
         )?);
     }
     let questions = render_question_groups(connection, width, exchange, folds)?;
@@ -1337,13 +1337,13 @@ pub(in crate::storage::event_store) fn render_exchange(
     connection: &Connection,
     width: &WidthProfile,
     exchange: &SavedExchange,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<ProjectedEntry> {
     render_exchange_with_sections(
         connection,
         width,
         exchange,
-        show_token_usage,
+        heading_display,
         ExpandedSections::default(),
         TextRead::Preview,
         &exchange.session_id,
@@ -1354,7 +1354,7 @@ fn render_exchange_with_sections(
     connection: &Connection,
     width: &WidthProfile,
     exchange: &SavedExchange,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
     mut sections: ExpandedSections,
     text_read: TextRead<'_>,
     viewing_session_id: &str,
@@ -1368,7 +1368,7 @@ fn render_exchange_with_sections(
         width,
         exchange,
         &id,
-        show_token_usage,
+        heading_display,
         sections.thought.take(),
     )?]);
     if let Some(questions) = sections.questions.take() {
@@ -1670,7 +1670,7 @@ fn render_agent_results(
     width: &WidthProfile,
     exchange_id: &str,
     agents: &[SavedAgentResult],
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
 ) -> Result<ProjectedEntry> {
     let renderer = TranscriptRenderer::new(width)?;
     let mut rows = Vec::new();
@@ -1688,7 +1688,7 @@ fn render_agent_results(
                 total: usize::try_from(agent.tool_count)?,
             },
             agent.tool_duration_ms,
-            show_token_usage.then_some(&agent.usage),
+            heading_display.token_usage.then_some(&agent.usage),
             agent.output_tokens,
             agent.estimated_model_active_ms,
             agent.provider_changed_file_count,
@@ -1889,7 +1889,7 @@ fn render_thought(
     width: &WidthProfile,
     exchange: &SavedExchange,
     exchange_id: &str,
-    show_token_usage: bool,
+    heading_display: HeadingDisplay,
     detail: Option<Vec<ProjectedEntry>>,
 ) -> Result<ProjectedEntry> {
     let id = BlockId(format!("{exchange_id}:summary"));
@@ -1912,13 +1912,15 @@ fn render_thought(
                 },
                 output_tokens: summary.response_token_output_count,
                 estimated_model_active_ms: summary.estimated_model_active_ms,
+                context_before: summary.context_before,
+                context_after: summary.context_after,
             };
             (summary.exchange_outcome.state(), &closed_measurements)
         }
         DisplaySummary::Open(summary) => (summary.state, &summary.measurements),
     };
     let mut heading =
-        settled_exchange_heading(width, id.clone(), state, measurements, show_token_usage)?;
+        settled_exchange_heading(width, id.clone(), state, measurements, heading_display)?;
     heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
     let mut entry = ProjectedEntry::retained_block(heading, width, false)?;
     if exchange.has_thought() {

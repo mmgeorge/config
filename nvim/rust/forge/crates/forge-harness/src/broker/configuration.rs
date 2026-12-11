@@ -737,6 +737,7 @@ impl HarnessBroker {
                 .context("recovered configuration session is missing")?;
             self.observer.record_context_usage(&self.session.id, None)?;
             self.context_usage_fresh = false;
+            self.context_growth.invalidate();
             self.permission_coordinator
                 .configure_timeout(&self.session.id, self.session.approval_timeout)?;
             let snapshot = crate::settings::SettingsStore::read_only(&self.data_root)?.get(
@@ -1508,6 +1509,10 @@ impl HarnessBroker {
             }
             if let Some(enabled) = candidate.params["show_token_usage"].as_bool() {
                 portable.show_token_usage = Some(enabled);
+                changed = true;
+            }
+            if let Some(enabled) = candidate.params["show_context_growth"].as_bool() {
+                portable.show_context_growth = Some(enabled);
                 changed = true;
             }
             if let Some(enabled) = candidate.params["show_transcript_guides"].as_bool() {

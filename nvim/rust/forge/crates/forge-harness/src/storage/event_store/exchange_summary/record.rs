@@ -96,6 +96,13 @@ pub(in crate::storage::event_store) struct CompletedExchangeSummary {
     pub(in crate::storage::event_store) checklist_superseded_count: u64,
 
     pub(in crate::storage::event_store) timeline_has_notices: bool,
+
+    /// Context before the exchange's first measured turn.
+    pub(in crate::storage::event_store) context_before: Option<u64>,
+    /// Context after the exchange's last measured turn.
+    pub(in crate::storage::event_store) context_after: Option<u64>,
+    /// Tokens compaction removed across the measured turns; absent when any turn's is unknown.
+    pub(in crate::storage::event_store) context_compacted: Option<u64>,
 }
 
 impl CompletedExchangeSummary {
@@ -151,6 +158,9 @@ impl CompletedExchangeSummary {
             checklist_completed_count: 0,
             checklist_superseded_count: 0,
             timeline_has_notices: false,
+            context_before: None,
+            context_after: None,
+            context_compacted: None,
         }
     }
 
@@ -251,6 +261,9 @@ impl CompletedExchangeSummary {
             checklist_completed_count: row.get("checklist_completed_count")?,
             checklist_superseded_count: row.get("checklist_superseded_count")?,
             timeline_has_notices: row.get("timeline_has_notices")?,
+            context_before: row.get("context_before")?,
+            context_after: row.get("context_after")?,
+            context_compacted: row.get("context_compacted")?,
         })
     }
 
@@ -319,7 +332,10 @@ impl CompletedExchangeSummary {
                 checklist_item_count,
                 checklist_completed_count,
                 checklist_superseded_count,
-                timeline_has_notices
+                timeline_has_notices,
+                context_before,
+                context_after,
+                context_compacted
              ) VALUES (
                 :exchange_id,
                 :exchange_elapsed_ms,
@@ -363,7 +379,10 @@ impl CompletedExchangeSummary {
                 :checklist_item_count,
                 :checklist_completed_count,
                 :checklist_superseded_count,
-                :timeline_has_notices
+                :timeline_has_notices,
+                :context_before,
+                :context_after,
+                :context_compacted
              )",
             named_params! {
                 ":exchange_id": self.exchange_id,
@@ -409,6 +428,9 @@ impl CompletedExchangeSummary {
                 ":checklist_completed_count": self.checklist_completed_count,
                 ":checklist_superseded_count": self.checklist_superseded_count,
                 ":timeline_has_notices": self.timeline_has_notices,
+                ":context_before": self.context_before,
+                ":context_after": self.context_after,
+                ":context_compacted": self.context_compacted,
             },
         )?;
         Ok(())

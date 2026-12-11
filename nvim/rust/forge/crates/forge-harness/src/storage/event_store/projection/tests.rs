@@ -9,7 +9,16 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::super::activity;
 use super::display::body_page;
-use crate::buffer::projection::TranscriptAction;
+use crate::buffer::projection::{HeadingDisplay, TranscriptAction};
+
+const SHOWN: HeadingDisplay = HeadingDisplay {
+    token_usage: true,
+    context_growth: false,
+};
+const HIDDEN: HeadingDisplay = HeadingDisplay {
+    token_usage: false,
+    context_growth: false,
+};
 
 #[test]
 fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<()> {
@@ -118,9 +127,9 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     let width = WidthProfile::default();
 
     let page = store
-        .indexed_transcript_summaries_with_usage("session", &width, true)?
+        .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
         .context("missing saved transcript")?;
-    let preview = store.indexed_session_preview_with_usage("session", &width, true)?;
+    let preview = store.indexed_session_preview_with_usage("session", &width, SHOWN)?;
     assert_eq!(page.entries.len(), preview.entries.len());
     assert_eq!(
         page.entries
@@ -173,7 +182,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     assert_eq!(thought.metadata.fold[0].id, FoldId("1:exchange".into()));
     assert!(thought.metadata.fold[0].closed);
     let without_tokens = store
-        .indexed_transcript_summary_with_usage("session", "1", &width, false)?
+        .indexed_transcript_summary_with_usage("session", "1", &width, HIDDEN)?
         .context("visible exchange missing")?;
     let heading = without_tokens
         .entry
@@ -189,12 +198,12 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     assert!(!heading.contains("tps"));
     assert!(
         store
-            .indexed_transcript_summary_with_usage("session", "3", &width, true)?
+            .indexed_transcript_summary_with_usage("session", "3", &width, SHOWN)?
             .is_none()
     );
     assert!(
         store
-            .indexed_transcript_summary_with_usage("session", "4", &width, true)?
+            .indexed_transcript_summary_with_usage("session", "4", &width, SHOWN)?
             .is_none()
     );
 
@@ -205,7 +214,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         FoldId("1:agents".into()),
     ]);
     let expanded = store
-        .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, true)?
+        .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, SHOWN)?
         .context("missing expanded save")?;
     assert!(
         expanded.entry.block.iter().any(|block| block
@@ -313,14 +322,14 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
             .any(|action| matches!(action, TranscriptAction::Tool { .. }))
     );
 
-    let (saved, target, _) = store.saved_transcript("session", &width, true, None)?;
+    let (saved, target, _) = store.saved_transcript("session", &width, SHOWN,None)?;
     let target = serde_json::to_value(target)?;
     let target = target.as_array().context("saved target list is missing")?;
     let thought = target.iter().find(|target| target["block_id"] == "1:summary")
         .context("saved Thought target is missing")?;
     let read_detail = |target: &serde_json::Value| -> Result<serde_json::Value> {
         let detail = store.saved_transcript_detail(
-            "session", &width, true, serde_json::from_value(target.clone())?,
+            "session", &width, SHOWN,serde_json::from_value(target.clone())?,
         )?;
         Ok(serde_json::to_value(detail)?)
     };
@@ -345,10 +354,10 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         _ => Authorization::Allow,
     }))?;
     for (stream, block) in [("opening", "1:prompt"), ("answer", "1:response")] {
-        let (_, _, focus) = store.saved_transcript("session", &width, true, Some(("1", stream)))?;
+        let (_, _, focus) = store.saved_transcript("session", &width, SHOWN,Some(("1", stream)))?;
         assert_eq!(focus, Some(BlockId(block.into())));
     }
-    assert!(store.saved_transcript("session", &width, true, Some(("2", "answer"))).is_err());
+    assert!(store.saved_transcript("session", &width, SHOWN,Some(("2", "answer"))).is_err());
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
     connection.execute(
@@ -357,7 +366,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
          VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
         [],
     )?;
-    let (running, _, _) = store.saved_transcript("session", &width, true, None)?;
+    let (running, _, _) = store.saved_transcript("session", &width, SHOWN,None)?;
     assert_eq!(running.block.iter().filter(|block| block.id.0 == "12:prompt").count(), 1);
     let running_heading = running.block.iter().find(|block| block.id.0 == "12:summary")
         .context("recorded running heading is missing")?;
@@ -378,7 +387,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
          WHERE exchange_id = 1;",
     )?;
     let revised = store
-        .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, true)?
+        .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, SHOWN)?
         .context("missing revised exchange")?;
     let revised_rows = revised
         .entry
@@ -398,17 +407,17 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         [],
     )?;
     assert_eq!(read_detail(thought)?["status"], "missing");
-    assert!(store.saved_transcript("fork", &width, true, None)?.0.block.is_empty());
-    let fork = store.indexed_session_preview_with_usage("fork", &width, true)?;
+    assert!(store.saved_transcript("fork", &width, SHOWN,None)?.0.block.is_empty());
+    let fork = store.indexed_session_preview_with_usage("fork", &width, SHOWN)?;
     assert!(fork.entries.is_empty());
     assert!(
         store
-            .indexed_transcript_summary_with_usage("fork", "1", &width, true)?
+            .indexed_transcript_summary_with_usage("fork", "1", &width, SHOWN)?
             .is_none()
     );
     assert!(
         store
-            .indexed_transcript_expansion_with_usage("fork", "1", &width, &folds, true)?
+            .indexed_transcript_expansion_with_usage("fork", "1", &width, &folds, SHOWN)?
             .is_none()
     );
     assert!(
@@ -460,14 +469,14 @@ fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Res
     )?;
 
     let width = WidthProfile::default();
-    let (_, targets, _) = store.saved_transcript("session", &width, true, None)?;
+    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN,None)?;
     let targets = serde_json::to_value(targets)?;
     let target = targets.as_array().context("missing saved targets")?
         .iter().find(|target| target["block_id"] == "notice:1")
         .context("missing paged notice target")?;
     let read = |target: &serde_json::Value| -> Result<serde_json::Value> {
         Ok(serde_json::to_value(store.saved_transcript_detail(
-            "session", &width, true, serde_json::from_value(target.clone())?,
+            "session", &width, SHOWN,serde_json::from_value(target.clone())?,
         )?)?)
     };
     let first = read(target)?;

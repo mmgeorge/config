@@ -9,6 +9,7 @@ pub(crate) mod command;
 mod compaction;
 mod configuration;
 mod content;
+pub(crate) mod context_growth;
 mod deliverable;
 mod failure;
 pub(crate) use failure::storage_failure;
