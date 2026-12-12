@@ -347,6 +347,8 @@ pub enum ProviderFeature {
     NativeFork,
     /// Forking from an immutable provider checkpoint.
     CheckpointFork,
+    /// Read the binding's current todo list.
+    Todos,
     /// Binding-owned terminal inventory.
     BackgroundTerminals,
     /// Independent terminal termination.

@@ -110,31 +110,25 @@ mod tests {
             turn_id: address.turn_id.clone(),
             event,
         };
-        let start = exchange
-            .observe_provider_evidence(
-                &scope,
+        let start = crate::exchange::fixture::start(&mut exchange, &scope,
                 &evidence(TurnEvent::Started(
                     forge_provider_api::turn::TurnStarted::new(10),
-                )),
-                10,
-                Vec::new(),
-            )?
-            .turn_start
+                )))?
             .context("admitted native start")?;
         assert!(store.save_native_turn_start(&exchange, &start, &[])?);
         let model = ResolvedModel {
             model_id: ModelId::new("model-a")?,
             observed_at_ms: 15,
         };
-        let edit = exchange
+        let crate::exchange::ExchangeChange::Metadata(edit) = exchange
             .observe_provider_evidence(
                 &scope,
                 &evidence(TurnEvent::ModelResolved(model.clone())),
                 15,
                 Vec::new(),
-            )?
-            .turn_metadata
-            .context("accepted model")?;
+            )? else {
+            anyhow::bail!("accepted model");
+        };
         store
             .connection()
             .authorizer(Some(|context: AuthContext<'_>| {

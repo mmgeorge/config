@@ -422,25 +422,22 @@ async fn usage_exchange(
         .await?;
     let address = crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, now_ms)?;
     let scope = address.scope.clone();
-    let started = TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(now_ms));
-    let usage = report_list.iter().cloned().map(TurnEvent::Usage);
+    let started = forge_provider_api::turn::TurnStarted::new(now_ms);
+    exchange.edit(&scope)?.apply_start(&address, &started, None, |record, start| {
+        Ok((broker.store.save_native_turn_start(record, start, &[])?, false))
+    })?;
     let event_scope = address.scope.clone().into();
-    for event in std::iter::once(started).chain(usage) {
-        let observation = exchange.observe_provider_evidence(
+    for report in report_list {
+        exchange.observe_provider_evidence(
             &event_scope,
             &ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
-                event,
+                event: TurnEvent::Usage(report.clone()),
             },
             now_ms,
             Vec::new(),
         )?;
-        {
-            if let Some(start) = &observation.turn_start {
-                assert!(broker.store.save_native_turn_start(&exchange, start, &[])?);
-            }
-        }
     }
     {
         let receipt = crate::provider::test_support::completed_turn(

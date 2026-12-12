@@ -12,8 +12,8 @@ pub(crate) struct InputReadiness {
 
 impl InputReadiness {
     /// Get the facts that hold a queued message back from starting a turn of its own.
-    pub(crate) fn turn_offer_gates(&self) -> crate::exchange::TurnOfferGates {
-        crate::exchange::TurnOfferGates {
+    pub(crate) fn turn_offer_gates(&self) -> crate::input::TurnOfferGates {
+        crate::input::TurnOfferGates {
             checks_running: self.checks_running,
             has_approval: self.has_approval,
             has_elicitation: self.has_elicitation,
@@ -268,7 +268,7 @@ impl BrokerObserver {
             return Ok(status);
         };
         let gates = readiness.turn_offer_gates();
-        let task_successor = crate::exchange::task_successor_pending(
+        let task_successor = crate::input::task_successor_pending(
             task,
             &input,
             &self.questions,
@@ -276,8 +276,8 @@ impl BrokerObserver {
             |turn| self.admission.task_source_complete(turn),
         )?;
         let activity = match task_successor {
-            Some(crate::exchange::TaskSuccessor::Turn) => WorkflowActivity::HandingOff,
-            None if crate::exchange::successor_turn_pending(input, &self.questions, gates)? => {
+            Some(crate::input::TaskSuccessor::Turn) => WorkflowActivity::HandingOff,
+            None if crate::input::successor_turn_pending(input, &self.questions, gates)? => {
                 WorkflowActivity::HandingOff
             }
             None => return Ok(status),

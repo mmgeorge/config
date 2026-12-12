@@ -1,11 +1,20 @@
 //! Own manual and automatic compaction outside the broker lock.
 use super::*;
+use crate::provider::{Compaction, CompactionState, ThreadOwner, TurnAddress};
 
 /// Retain why compaction was requested and the automatic turn that authorized it.
 #[derive(Clone, Debug)]
 pub(crate) enum CompactionProvenance {
     Manual,
     Automatic { turn_id: String },
+}
+
+/// Select the accounting owner without changing the provider address used for persistence.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum CompactionTarget {
+    Running(TurnAddress),
+    BetweenTurns,
+    OtherOwner,
 }
 
 /// Keep the latest standalone root compaction while it can affect live status.
@@ -763,6 +772,90 @@ pub(crate) enum CompactionEvidenceError {
     },
 }
 
+/// Commit a resident update before changing context so collisions leave the current turn intact.
+pub(super) fn retain_root_compaction(
+    broker: &mut HarnessBroker,
+    exchange: &mut Exchange,
+    compaction: &Compaction,
+    now_ms: i64,
+    address: Option<&TurnAddress>,
+    root: &ThreadOwner,
+) -> Result<crate::exchange::ExchangeChange> {
+    let target = compaction_target(Some(exchange), address, compaction, root);
+    let origin = address.filter(|address| address.scope.exchange_id.as_str() == exchange.id);
+    let position = broker.retain_live_exchange_compaction(exchange, compaction, now_ms, origin)?;
+    let context = ingest::thread::accepted_compaction(
+        exchange, &mut broker.context_growth, compaction, target,
+    );
+    Ok(crate::exchange::ExchangeChange::Compaction { position, context })
+}
+
+/// Classify a native observation after excluding operations owned by another resident.
+pub(super) fn compaction_target(
+    current: Option<&Exchange>,
+    address: Option<&TurnAddress>,
+    compaction: &Compaction,
+    root: &ThreadOwner,
+) -> CompactionTarget {
+    if compaction.thread_id != root.thread_id().as_str()
+        || compaction.manual
+        || matches!(compaction.state, CompactionState::Failed | CompactionState::Unconfirmed)
+    {
+        return CompactionTarget::OtherOwner;
+    }
+    let Some(exchange) = current else {
+        return if address.is_none() {
+            CompactionTarget::BetweenTurns
+        } else {
+            CompactionTarget::OtherOwner
+        };
+    };
+    if exchange.session_id != root.session_id().as_str()
+        || exchange.agent_id != root.agent_id().as_str()
+        || exchange.collection.is_some()
+        || exchange.cancellation_requested
+        || exchange.is_finished()
+    {
+        return CompactionTarget::OtherOwner;
+    }
+    let previous = exchange.compactions().find(|item| {
+        item.thread_id == compaction.thread_id && item.id == compaction.id
+    });
+    if previous.is_some_and(|item| item.manual || item.state != CompactionState::Running) {
+        return CompactionTarget::OtherOwner;
+    }
+    let Some(turn) = exchange.turn.last().filter(|turn| turn.state() == crate::turn::TurnState::Running) else {
+        return if address.is_none() && previous.is_none() {
+            CompactionTarget::BetweenTurns
+        } else {
+            CompactionTarget::OtherOwner
+        };
+    };
+    let running = turn.provider();
+    if running.thread_id.as_str() != compaction.thread_id
+        || address.is_some_and(|origin| origin != running)
+        || (address.is_none() && previous.and_then(|item| item.started_at_ms)
+            .is_some_and(|start| start < turn.started_at_ms()))
+    {
+        return CompactionTarget::OtherOwner;
+    }
+    CompactionTarget::Running(running.clone())
+}
+
+/// Fill the display count without fabricating a provider pre-compaction measurement.
+pub(super) fn fill_context_before(
+    compaction: &mut Compaction,
+    root: &ThreadOwner,
+    measured: Option<u64>,
+) {
+    if compaction.state == CompactionState::Running
+        && compaction.thread_id == root.thread_id().as_str()
+        && compaction.result.context_tokens_before.is_none()
+    {
+        compaction.result.context_tokens_before = measured;
+    }
+}
+
 /// Settle only the identified conversation and preserve every normalized compaction result field.
 pub(super) fn apply_compaction_evidence(
     target: &mut crate::provider::Compaction,
@@ -841,6 +934,8 @@ impl HarnessBroker {
         if compaction.state != crate::provider::CompactionState::Completed {
             return Ok(());
         }
+        // Manual and automatic jobs commit outside the active turn, even without a new meter.
+        self.context_growth.invalidate();
         let Some(used) = compaction.result.context_tokens_after else {
             return Ok(());
         };
@@ -869,6 +964,152 @@ impl HarnessBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange::RunningTurn;
+    use crate::exchange::metrics::context::{ContextObservation, ContextTurn};
+
+    fn progress(root: &ThreadOwner) -> Compaction {
+        Compaction {
+            id: "compact".into(),
+            thread_id: root.thread_id().to_string(),
+            state: CompactionState::Running,
+            manual: false,
+            started_at_ms: Some(50),
+            completed_at_ms: None,
+            result: Default::default(),
+        }
+    }
+
+    fn measure_successor(broker: &mut HarnessBroker, exchange: &str, used: u64) -> Option<u64> {
+        broker.context_growth.observe(
+            ContextTurn { exchange_id: exchange.into(), turn_id: exchange.into() },
+            None,
+            ContextObservation::Measured(used),
+        ).before
+    }
+
+    #[tokio::test]
+    async fn idle_compaction_invalidates_carry_only_for_a_new_accepted_root_operation() -> Result<()> {
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let root = ThreadOwner::root(&broker.session.id);
+        let mut update = progress(&root);
+        assert_eq!(measure_successor(&mut broker, "first", 700), None);
+        let mut failed = update.clone();
+        failed.id = "failed".into();
+        failed.state = CompactionState::Failed;
+        broker.retain_external_compaction(failed, None, 50)?;
+        assert_eq!(measure_successor(&mut broker, "second", 800), Some(700));
+        broker.retain_external_compaction(update.clone(), None, 51)?;
+        assert_eq!(measure_successor(&mut broker, "third", 100), None);
+        update.state = CompactionState::Completed;
+        broker.retain_external_compaction(update, None, 52)?;
+        assert_eq!(measure_successor(&mut broker, "fourth", 150), Some(100));
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_respects_the_original_address_and_operation_owner() -> Result<()> {
+        let mut exchange = crate::storage::test::running_exchange("1");
+        let root = ThreadOwner::root(&exchange.session_id);
+        let address = crate::turn::test_support::address(&exchange, "current");
+        exchange.start_turn(address.clone(), 40)?;
+        let prior = crate::turn::test_support::address(&exchange, "prior");
+        let mut update = progress(&root);
+        let target = |address, update: &Compaction| {
+            compaction_target(Some(&exchange), address, update, &root)
+        };
+        assert_eq!(target(None, &update), CompactionTarget::Running(address.clone()));
+        assert_eq!(target(Some(&address), &update), CompactionTarget::Running(address.clone()));
+        assert_eq!(compaction_target(None, None, &update, &root), CompactionTarget::BetweenTurns);
+        update.state = CompactionState::Completed;
+        assert_eq!(target(Some(&prior), &update), CompactionTarget::OtherOwner);
+        assert_eq!(compaction_target(None, Some(&prior), &update, &root), CompactionTarget::OtherOwner);
+        update.manual = true;
+        assert_eq!(target(None, &update), CompactionTarget::OtherOwner);
+        let mut child = progress(&ThreadOwner::root("child"));
+        fill_context_before(&mut child, &root, Some(900));
+        assert_eq!(child.result.context_tokens_before, None);
+        assert_eq!(target(None, &child), CompactionTarget::OtherOwner);
+        assert_eq!(compaction_target(None, None, &child, &root), CompactionTarget::OtherOwner);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compaction_accounts_only_after_commit_and_keeps_one_resident_row() -> Result<()> {
+        use crate::storage::test::{fixture_connection, next_indexed_turn_address, seed_event_turn_request};
+        use forge_provider_api::{TurnEvent, turn::TurnStarted};
+
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let root = ThreadOwner::root(&broker.session.id);
+        let mut exchange = crate::storage::test::running_exchange("foreground");
+        exchange.session_id.clone_from(&broker.session.id);
+        exchange.agent_id = HarnessSession::primary_agent_id(&broker.session.id);
+        broker.store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        let address = next_indexed_turn_address(&broker.store, &exchange)?;
+        seed_event_turn_request(&broker.store, &address.scope, 39)?;
+        let start = crate::exchange::fixture::start(
+            &mut exchange, &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(40)),
+            },
+        )?.context("missing turn start")?;
+        assert!(broker.store.save_native_turn_start(&exchange, &start, &[])?);
+        broker.context_growth.observe(
+            ContextTurn { exchange_id: "prior".into(), turn_id: "prior".into() },
+            None, ContextObservation::Measured(500),
+        );
+        let measure = |exchange: &mut Exchange, broker: &mut HarnessBroker, used| {
+            RunningTurn::current(exchange, &address.scope, &address.thread_id).unwrap()
+                .observe_context(&mut broker.context_growth, ContextObservation::Measured(used))
+        };
+        assert!(measure(&mut exchange, &mut broker, 800).is_some());
+        let mut update = progress(&root);
+        fill_context_before(&mut update, &root, Some(900));
+        assert_eq!(update.result.context_tokens_before, Some(900));
+        assert_eq!(update.result.pre_compaction_tokens, None);
+
+        fixture_connection(&broker.store).execute_batch(
+            "CREATE TEMP TRIGGER refuse_compaction BEFORE INSERT ON compaction
+             BEGIN SELECT RAISE(ABORT,'rejected compaction'); END;",
+        )?;
+        let error = retain_root_compaction(&mut broker, &mut exchange, &update, 50, None, &root)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("rejected compaction"));
+        assert_eq!(exchange.compactions().count(), 0);
+        assert_eq!(exchange.context_endpoints(), (Some(500), Some(800)));
+        fixture_connection(&broker.store).execute_batch("DROP TRIGGER refuse_compaction")?;
+
+        let mut failed = update.clone();
+        failed.id = "failed".into();
+        failed.state = CompactionState::Failed;
+        retain_root_compaction(&mut broker, &mut exchange, &failed, 50, None, &root)?;
+        assert_eq!(exchange.compactions().next().unwrap().state, CompactionState::Failed);
+        assert_eq!(exchange.context_endpoints(), (Some(500), Some(800)));
+        retain_root_compaction(&mut broker, &mut exchange, &update, 51, None, &root)?;
+        assert_eq!(exchange.context_endpoints(), (Some(500), None));
+        update.result.pre_compaction_tokens = Some(850);
+        retain_root_compaction(&mut broker, &mut exchange, &update, 52, Some(&address), &root)?;
+        update.state = CompactionState::Completed;
+        retain_root_compaction(&mut broker, &mut exchange, &update, 53, None, &root)?;
+        assert_eq!(exchange.compactions().filter(|row| row.id == update.id).count(), 1);
+        let estimate = forge_provider_api::context::ContextUsage::reported(90, 4000).unwrap().estimate();
+        broker.record_context_usage(ContextUsage::from_report(&estimate))?;
+        assert_eq!(broker.session.context_usage.as_ref().unwrap().used, 90);
+        assert_eq!(exchange.context_endpoints(), (Some(500), None));
+        assert!(measure(&mut exchange, &mut broker, 100).is_some());
+        assert_eq!(exchange.context_endpoints(), (Some(500), Some(100)));
+        assert_eq!(exchange.metrics.context.compacted(), Some(750));
+        retain_root_compaction(&mut broker, &mut exchange, &update, 54, None, &root)?;
+        assert_eq!(exchange.context_endpoints(), (Some(500), Some(100)));
+        Ok(())
+    }
 
     /// Preserve capabilities and reported context, and never convert missing completion into success.
     #[tokio::test]
@@ -887,6 +1128,7 @@ mod tests {
         broker.session.native_compact = true;
         broker.session.provider_session_id = Some("context-conversation".into());
         broker.session.context_usage = ContextUsage::reported(900, 4000);
+        assert_eq!(measure_successor(&mut broker, "before-manual", 900), None);
         let capability = serde_json::to_value(&broker.capability)?;
         let resolved_model = broker.session.resolved_model.clone();
         let document = DocumentId("live-compaction".into());
@@ -938,6 +1180,7 @@ mod tests {
         assert!(broker.session.native_compact);
         assert_eq!(broker.session.resolved_model, resolved_model);
         assert_eq!(broker.session.context_usage.as_ref().unwrap().used, 100);
+        assert_eq!(measure_successor(&mut broker, "after-manual", 100), None);
         {
             let live = broker.presentation.lock().unwrap().snapshot(&document)?;
             let compacted = |snapshot: &forge_buffer::patch::BufferSnapshot| {

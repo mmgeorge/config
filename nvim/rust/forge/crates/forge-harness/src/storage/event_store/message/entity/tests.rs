@@ -151,7 +151,7 @@ fn resident_response_uses_the_last_nonempty_uninterrupted_answer() -> Result<()>
                 })),
             ),
         ] {
-            let accepted = exchange
+            let accepted = crate::exchange::fixture::message(exchange
                 .observe_provider_evidence(
                     &address.scope.clone().into(),
                     &ProviderEvent::Item {
@@ -162,9 +162,7 @@ fn resident_response_uses_the_last_nonempty_uninterrupted_answer() -> Result<()>
                     },
                     at,
                     Vec::new(),
-                )?
-                .message
-                .context("response fixture observation was not accepted")?;
+                )?).context("response fixture observation was not accepted")?;
             crate::storage::event_store::commit_message(&transaction, &exchange, at, &accepted)?;
         }
     }

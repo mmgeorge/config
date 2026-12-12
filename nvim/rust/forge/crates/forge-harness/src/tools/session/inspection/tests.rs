@@ -273,24 +273,16 @@ fn running_exchange_reports_only_completed_commentary() -> Result<()> {
         };
         crate::storage::test::seed_event_turn_request(&store, &address.scope, 1)?;
         let scope = address.scope.clone().into();
-        let start = running
-            .observe_provider_evidence(
-                &scope,
+        let start = crate::exchange::fixture::start(&mut running, &scope,
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
                     event: TurnEvent::Started(TurnStarted::new(2)),
-                },
-                2,
-                Vec::new(),
-            )?
-            .turn_start
+                })?
             .context("missing native start")?;
         assert!(store.save_native_turn_start(&running, &start, &[])?);
-        let commentary = running
-            .observe_provider_evidence(&scope, event, 3, Vec::new())?
-            .message
-            .context("missing commentary source")?;
+        let commentary = crate::exchange::fixture::message(running
+            .observe_provider_evidence(&scope, event, 3, Vec::new())?).context("missing commentary source")?;
         assert!(store.save_addressed_item_admission(&running, Some(&commentary), None)?);
         running
             .turn_by_address(&address)
@@ -317,7 +309,7 @@ fn running_exchange_reports_only_completed_commentary() -> Result<()> {
     };
     let observed =
         running.observe_provider_evidence(&address.scope.clone().into(), &event, 4, Vec::new())?;
-    assert!(store.save_addressed_message_lifecycle(&running, observed.message.as_ref())?);
+    assert!(store.save_addressed_message_lifecycle(&running, crate::exchange::fixture::message(observed).as_ref())?);
     assert_eq!(
         commentary(&running.id)?,
         [json!({"kind":"commentary","turn_id":turn_id,"text":"Reading the build log"})]
@@ -509,9 +501,7 @@ fn start_inspection_turn(
         turn_id: address.turn_id.clone(),
         event: TurnEvent::Started(TurnStarted::new(at)),
     };
-    let start = source
-        .observe_provider_evidence(&address.scope.clone().into(), &event, at, Vec::new())?
-        .turn_start
+    let start = crate::exchange::fixture::start(source, &address.scope.clone().into(), &event)?
         .context("missing native inspection turn start")?;
     assert!(store.save_native_turn_start(source, &start, &[])?);
     Ok(())
@@ -656,7 +646,7 @@ fn record_indexed_inspection_turn(
         at,
         Vec::new(),
     )?;
-    assert!(store.save_addressed_item_admission(source, None, admitted.tool_lifecycle.as_ref())?);
+    assert!(store.save_addressed_item_admission(source, None, crate::exchange::fixture::lifecycle(admitted).as_ref())?);
     let output = source.observe_provider_evidence(
         &scope,
         &event(ItemEvent::Tool {
@@ -665,7 +655,7 @@ fn record_indexed_inspection_turn(
         at,
         Vec::new(),
     )?;
-    assert!(output.tool_output.is_some());
+    assert!(matches!(output, crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))));
 
     let response =
         test_support::message(address, "answer", Some(AgentMessageRole::Response), reply);
@@ -676,7 +666,7 @@ fn record_indexed_inspection_turn(
         unreachable!("fixture response is native");
     };
     let admitted = source.observe_provider_evidence(&scope, &response, at + 1, Vec::new())?;
-    assert!(store.save_addressed_item_admission(source, admitted.message.as_ref(), None)?);
+    assert!(store.save_addressed_item_admission(source, crate::exchange::fixture::message(admitted).as_ref(), None)?);
     let completed = test_support::message_completed(address, "answer", reply);
     let HarnessEvent::Native {
         event: completed, ..
@@ -685,7 +675,7 @@ fn record_indexed_inspection_turn(
         unreachable!("fixture completion is native");
     };
     let completed = source.observe_provider_evidence(&scope, &completed, at + 1, Vec::new())?;
-    assert!(store.save_addressed_message_lifecycle(source, completed.message.as_ref())?);
+    assert!(store.save_addressed_message_lifecycle(source, crate::exchange::fixture::message(completed).as_ref())?);
 
     let result = TurnResult::new(
         TurnOutcome::Completed {

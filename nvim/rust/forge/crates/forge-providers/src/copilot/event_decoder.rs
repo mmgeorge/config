@@ -96,7 +96,7 @@ pub struct CopilotEventDecoder {
     tool: HashMap<(String, String), NativeTool>,
     pending_input: HashMap<(String, String), String>,
     observed: HashMap<String, Value>,
-    pending_checklist: Option<forge_provider_api::ProviderChecklistUpdate>,
+    pending_todos: bool,
     settlement: Option<TurnOutcome>,
     pending_model: HashMap<String, String>,
     callbacks: Option<std::sync::Arc<dyn super::provider::NativeCallbackRouter>>,
@@ -119,7 +119,7 @@ impl CopilotEventDecoder {
             tool: HashMap::new(),
             pending_input: HashMap::new(),
             observed: HashMap::new(),
-            pending_checklist: None,
+            pending_todos: false,
             settlement: None,
             pending_model: HashMap::new(),
             callbacks: None,
@@ -466,14 +466,8 @@ impl CopilotEventDecoder {
                         sink.send_wait(read).await?;
                     }
                 }
-                if event.agent_id.is_none()
-                    && let Some(update) = self.pending_checklist.take()
-                {
-                    sink.send_wait(turn_activity(
-                        self.address(&thread)?,
-                        TurnMetadataEvent::ChecklistUpdated(update),
-                    ))
-                    .await?;
+                if event.agent_id.is_none() && std::mem::take(&mut self.pending_todos) {
+                    self.todos_changed(sink).await?;
                 }
             }
             "assistant.turn_end" => {
@@ -1212,29 +1206,15 @@ impl CopilotEventDecoder {
         Ok(())
     }
 
-    pub async fn publish_task_snapshot(
+    /// Coalesce early notifications until the root turn can address the read.
+    pub async fn todos_changed(
         &mut self,
-        data: Value,
-        scope_id: String,
-        _output: &mut impl TurnProgress,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        let Some(update) = super::decode::checklist_update(&data, scope_id) else {
-            return Ok(());
-        };
-        if let Some(address) = self
-            .root_thread
-            .as_deref()
-            .and_then(|thread| self.turn.get(thread))
-            .map(|turn| turn.address.clone())
-        {
-            sink.send_wait(turn_activity(
-                address,
-                TurnMetadataEvent::ChecklistUpdated(update),
-            ))
-            .await?;
+        if let Some(address) = self.root_address() {
+            sink.send_wait(turn_activity(address, TurnMetadataEvent::TodosChanged)).await?;
         } else {
-            self.pending_checklist = Some(update);
+            self.pending_todos = true;
         }
         Ok(())
     }
@@ -1458,7 +1438,7 @@ enum UnmappedDisposition {
 
 /// Classify Copilot SDK 1.0.26 notifications that the main decoder dispatch does not map.
 ///
-/// The prompt driver owns idle, abort, checklist, and turn-boundary evidence; the terminal
+/// The prompt driver owns idle, abort, todo changes, and turn-boundary evidence; the terminal
 /// observer owns background inventory; the SDK handle and turn evidence own input ancestry; the
 /// retraction request owns history truncation; and the permission callback owns permission
 /// requests. Unknown and interaction-bearing types such as `session.warning`,

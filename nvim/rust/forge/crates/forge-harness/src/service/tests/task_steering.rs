@@ -346,6 +346,10 @@ async fn goal_set_during_a_turn_commits_without_stopping_it() -> Result<()> {
     })
     .await
     .context("the provider never accepted the task notice")??;
+    assert!(
+        super::super::cancellation::capture_steering_interrupt(&fixture.controller)?.is_none(),
+        "a task notice cannot authorize a user steering interrupt"
+    );
     assert_eq!(task.status(), crate::task::TaskStatus::Running);
     assert_eq!(
         task.entry.as_ref().map(|entry| entry.delivery),

@@ -337,9 +337,7 @@ pub(crate) fn activity(
                 TurnEvent::ModelResolved(model) => TurnMetadataEvent::ModelResolved(model),
                 TurnEvent::Usage(usage) => TurnMetadataEvent::Usage(usage),
                 TurnEvent::InstructionRead(read) => TurnMetadataEvent::InstructionRead(read),
-                TurnEvent::ChecklistUpdated(checklist) => {
-                    TurnMetadataEvent::ChecklistUpdated(checklist)
-                }
+                TurnEvent::TodosChanged => TurnMetadataEvent::TodosChanged,
                 TurnEvent::Started(_) | TurnEvent::Completed(_) => {
                     return Err(super::ProviderError::Observation(
                         forge_provider_api::ObservationFailure::Protocol,

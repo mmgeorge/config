@@ -103,23 +103,17 @@ mod tests {
             deny_selects(&store)?;
             record(&mut exchange, &mut store, &first)?;
             allow_selects(&store)?;
-            let start = exchange
-                .observe_provider_evidence(
-                    &scope,
+            let start = crate::exchange::fixture::start(&mut exchange, &scope,
                     &forge_provider_api::ProviderEvent::Turn {
                         thread_id: address.thread_id.clone(),
                         turn_id: address.turn_id.clone(),
                         event: forge_provider_api::TurnEvent::Started(
                             forge_provider_api::turn::TurnStarted::new(30),
                         ),
-                    },
-                    30,
-                    Vec::new(),
-                )?
-                .turn_start
+                    })?
                 .context("fixture turn did not start")?;
             assert!(store.save_native_turn_start(&exchange, &start, &[])?);
-            let tool = exchange
+            let tool = crate::exchange::fixture::lifecycle(exchange
                 .observe_provider_evidence(
                     &scope,
                     &forge_provider_api::ProviderEvent::Item {
@@ -132,9 +126,7 @@ mod tests {
                     },
                     40,
                     Vec::new(),
-                )?
-                .tool_lifecycle
-                .context("fixture tool did not start")?;
+                )?).context("fixture tool did not start")?;
             assert!(store.save_addressed_item_admission(&exchange, None, Some(&tool))?);
         }
         record(&mut exchange, &mut store, &last)?;

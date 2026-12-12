@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{
     exchange::{
-        ChecklistAttribution, CommittedBackgroundTool, Exchange, ToolClock, ToolLifecycleUpdate,
+        CommittedBackgroundTool, Exchange, ToolClock, ToolLifecycleUpdate,
     },
     provider::ScopeOwner,
     storage::{
@@ -82,7 +82,6 @@ impl SqliteStore {
         exchange: &Exchange,
         call: &ToolAddress,
         observed_at_ms: i64,
-        checklist: Option<&ChecklistAttribution>,
     ) -> Result<()> {
         let (_, tool, execution) = exchange
             .tool_history_record(call)
@@ -92,10 +91,7 @@ impl SqliteStore {
             turn,
             item_id: call.item_id.as_str(),
         };
-        let mut runtime = Snapshot::new(tool, execution);
-        if let Some(attribution) = checklist {
-            runtime.tool.checklist_item_id = Some(attribution.target.clone());
-        }
+        let runtime = Snapshot::new(tool, execution);
         let kind = match tool.kind.as_str() {
             "command" => ToolKind::CommandExecution,
             "file_change" => ToolKind::FileChange,
@@ -151,9 +147,6 @@ impl SqliteStore {
                             cause: None,
                         },
                     )?;
-                }
-                if let Some(attribution) = checklist {
-                    super::super::checklist::attribute(transaction, turn, attribution)?;
                 }
                 remove_confirmed_inputs(
                     transaction,

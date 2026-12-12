@@ -135,10 +135,10 @@ impl PortableSettings {
 
     /// Resolve the exchange heading sections these settings select, applying each default.
     pub(crate) fn heading_display(&self) -> crate::buffer::projection::HeadingDisplay {
-        crate::buffer::projection::HeadingDisplay {
-            token_usage: self.show_token_usage.unwrap_or(true),
-            context_growth: self.show_context_growth.unwrap_or(false),
-        }
+        crate::buffer::projection::HeadingDisplay::from_settings(
+            self.show_token_usage,
+            self.show_context_growth,
+        )
     }
 
     /// Merge explicit choices and named resource selections, preserving inherited values.

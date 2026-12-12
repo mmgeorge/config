@@ -1,8 +1,6 @@
 use crate::error::now_ms;
 use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
-use forge_provider_api::checklist::{
-    ChecklistStatus, ProviderChecklistEntry, ProviderChecklistUpdate,
-};
+use forge_provider_api::{Todo, TodoStatus};
 use github_copilot_sdk::SessionEvent;
 use serde_json::Value;
 
@@ -131,46 +129,20 @@ pub fn provider_change_set(data: &Value) -> ProviderChangeSet {
     ProviderChangeSet::from(file)
 }
 
-pub fn checklist_update(data: &Value, scope_id: String) -> Option<ProviderChecklistUpdate> {
-    let entry = data
-        .get("todos")
-        .or_else(|| data.get("items"))
-        .or_else(|| data.get("plan"))
-        .or_else(|| data.get("rows"))
-        .and_then(Value::as_array)?;
-    let entry_list = entry
-        .iter()
-        .enumerate()
-        .filter_map(|(provider_ordinal, value)| {
-            let content = string_field(value, &["title", "content", "description"])?;
-            let status = match string_field(value, &["status"])
-                .unwrap_or_else(|| "pending".into())
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "in_progress" | "inprogress" | "active" => ChecklistStatus::InProgress,
-                "completed" | "complete" | "done" => ChecklistStatus::Completed,
-                _ => ChecklistStatus::Pending,
+/// Decode the entire ordered list or reject the snapshot if any row is malformed.
+pub(super) fn todos(rows: Vec<github_copilot_sdk::rpc::PlanSqlTodosRow>) -> Option<Vec<Todo>> {
+    rows.into_iter()
+        .map(|row| {
+            let text = row.title.or(row.description).filter(|text| !text.trim().is_empty())?;
+            let status = match row.status?.to_ascii_lowercase().as_str() {
+                "pending" => TodoStatus::Pending,
+                "in_progress" | "inprogress" | "active" => TodoStatus::InProgress,
+                "completed" | "complete" | "done" => TodoStatus::Completed,
+                _ => return None,
             };
-            Some(ProviderChecklistEntry {
-                provider_id: string_field(value, &["id"]),
-                content,
-                priority: string_field(value, &["priority"]),
-                status,
-                provider_ordinal,
-            })
+            Some(Todo { text, status })
         })
-        .collect::<Vec<_>>();
-    Some(ProviderChecklistUpdate {
-        scope_id,
-        name: string_field(data, &["name", "title"]),
-        complete: !entry_list.is_empty()
-            && entry_list
-                .iter()
-                .all(|entry| entry.status == ChecklistStatus::Completed),
-        replace_entries: true,
-        entry_list,
-    })
+        .collect()
 }
 
 pub fn string_field(value: &Value, fields: &[&str]) -> Option<String> {
@@ -217,6 +189,25 @@ pub fn denial_reason(data: &Value) -> Option<&'static str> {
 mod tests {
     use serde_json::json;
 
+    /// Keep duplicate titles in order and distinguish empty results from broken rows.
+    #[test]
+    fn todos_require_complete_ordered_rows() {
+        use forge_provider_api::{Todo, TodoStatus};
+        let decode = |rows| super::todos(serde_json::from_value(rows).unwrap());
+        let rows = json!([
+            {"id":"a","title":"Repeat","status":"completed"},
+            {"id":"b","title":"Repeat","status":"in_progress"},
+            {"id":"c","title":"Next","status":"pending"}
+        ]);
+        assert_eq!(decode(rows.clone()), Some(vec![
+            Todo { text: "Repeat".into(), status: TodoStatus::Completed },
+            Todo { text: "Repeat".into(), status: TodoStatus::InProgress },
+            Todo { text: "Next".into(), status: TodoStatus::Pending },
+        ]));
+        assert_eq!(decode(json!([])), Some(Vec::new()));
+        assert_eq!(decode(json!([rows[0], {}])), None);
+        assert_eq!(decode(json!([{"title":"Next","status":"invalid"}])), None);
+    }
     /// Record the completion payloads Copilot runtime 1.0.103 reports for rejected shell calls.
     ///
     /// A rejection with feedback arrives as code `denied` and one without feedback as

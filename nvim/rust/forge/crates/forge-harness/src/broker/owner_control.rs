@@ -1,5 +1,6 @@
 //! Prepare lifecycle decisions applied only by the session exchange owner.
 
+use super::execution::cancellation;
 use super::*;
 use crate::exchange::command::CancellationOutcome;
 
@@ -132,10 +133,10 @@ impl HarnessBroker {
                 .presentation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-            presentation.set_heading_display(crate::buffer::projection::HeadingDisplay {
-                token_usage: snapshot.show_token_usage.unwrap_or(true),
-                context_growth: snapshot.show_context_growth.unwrap_or(false),
-            })?;
+            presentation.set_heading_display(crate::buffer::projection::HeadingDisplay::from_settings(
+                snapshot.show_token_usage,
+                snapshot.show_context_growth,
+            ))?;
             presentation.set_status_thoughts(
                 self.observer
                     .status_thoughts
@@ -334,14 +335,7 @@ impl HarnessBroker {
         let Some(mut exchange) = self.owner_live_exchange(target.as_str())? else {
             return Ok((None, events));
         };
-        // Completed child-admission records can follow an active root exchange.
-        // They do not transfer its continuation authority; a newer pending or
-        // active exchange still prevents resuming this exact selection.
-        anyhow::ensure!(
-            self.owner_current_exchange()?
-                .is_some_and(|current| current.id == exchange.id),
-            "selected cancellation exchange changed"
-        );
+        cancellation::validate_target(self.owner_current_exchange()?.as_ref(), &exchange)?;
         self.retire_stopped_questions(Some(&exchange.id))?;
         exchange.set_awaiting_input(false);
         match exchange.state() {
@@ -383,27 +377,16 @@ impl HarnessBroker {
         }
     }
 
-    /// Observe outstanding input before interrupting the selected invocation.
+    /// Drain session evidence once and recheck the driver's resident turn at acquisition.
     pub(crate) fn pending_restart_steering(
         &mut self,
         scope: &crate::provider::InvocationScope,
+        exchange: &Exchange,
+        queue: &crate::input::SessionInputQueue,
         inputs: &[crate::exchange::command::InputId],
     ) -> Result<(bool, Vec<SessionEvent>)> {
         let events = self.drain_session_events()?;
-        let pending = self
-            .presentation
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-            .live_exchange(scope.exchange_id.as_str())
-            .is_some_and(|exchange| {
-                exchange
-                    .turn
-                    .last()
-                    .is_some_and(|turn| &turn.provider().scope == scope)
-                    && exchange
-                        .awaiting_inputs()
-                        .any(|row| inputs.iter().any(|id| id.as_str() == row.id))
-            });
+        let pending = cancellation::pending_steering(exchange, scope, &queue.snapshot()?, inputs);
         Ok((pending, events))
     }
 
@@ -421,15 +404,7 @@ impl HarnessBroker {
             .as_mut()
             .and_then(|runtime| runtime.waiting.as_deref_mut())
             .context("missing interrupted exchange")?;
-        anyhow::ensure!(
-            parked.id == scope.exchange_id.as_str()
-                && parked.is_waiting()
-                && parked
-                    .turn
-                    .last()
-                    .is_some_and(|turn| &turn.provider().scope == scope),
-            "interrupted invocation no longer owns continuation"
-        );
+        cancellation::validate_restart(parked, scope)?;
         let source_start = parked.source_node_count();
         let update = queue.transfer_restart_steering(operation.as_str(), parked, inputs)?;
         if let Some(error) = &update.error {

@@ -692,17 +692,31 @@ async fn steering_interrupt_carries_input_admitted_during_collection() -> Result
 
 #[tokio::test]
 async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Result<()> {
-    steering_interrupt_checks_steer_consumption(false).await
+    steering_interrupt_checks_steer_consumption(EchoTiming::DuringCollection).await
 }
 
 /// Leave the successor running when the previous turn already consumed the steer.
 #[tokio::test]
 async fn steering_interrupt_is_noop_after_echo_and_successor_start() -> Result<()> {
-    steering_interrupt_checks_steer_consumption(true).await
+    steering_interrupt_checks_steer_consumption(EchoTiming::BeforeSuccessor).await
 }
 
-/// Drive a late echo either during cancellation or before a different exchange starts.
-async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Result<()> {
+/// An echo can consume the selection while the original turn is still running.
+#[tokio::test]
+async fn steering_interrupt_is_noop_after_echo_on_the_same_turn() -> Result<()> {
+    steering_interrupt_checks_steer_consumption(EchoTiming::BeforeInterrupt).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EchoTiming {
+    BeforeInterrupt,
+    DuringCollection,
+    BeforeSuccessor,
+}
+
+/// Deliver the selected echo on either side of the owner's interrupt decision.
+async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Result<()> {
+    let turn_changes = timing == EchoTiming::BeforeSuccessor;
     use crate::exchange::command::{
         CancellationOutcome, Command, CommandId, CommandOutcome, CommandRequest, InputControl,
     };
@@ -742,7 +756,7 @@ async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Resu
                 let _ = started.send(request.clone());
                 let mut input = request.input_coverage();
                 let outcome = if turn == 0 {
-                    if turn_changes {
+                    if timing != EchoTiming::DuringCollection {
                         finish.notified().await;
                     } else {
                         let _ = cancelled.wait_for(|cancelled| *cancelled).await;
@@ -764,7 +778,20 @@ async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Resu
                     })?)
                     .await?;
                     input.extend(received);
-                    if turn_changes {
+                    if timing == EchoTiming::BeforeInterrupt {
+                        tokio::select! {
+                            _ = finish.notified() => {
+                                input.extend(std::mem::take(&mut *covered.lock().unwrap()));
+                                TurnOutcome::Completed {
+                                    stop_reason: TurnCompletionReason::Normal,
+                                }
+                            },
+                            _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                                interrupted.notify_one();
+                                TurnOutcome::Interrupted
+                            }
+                        }
+                    } else if turn_changes {
                         TurnOutcome::Completed {
                             stop_reason: TurnCompletionReason::Normal,
                         }
@@ -860,6 +887,50 @@ async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Resu
     }
     let captured = super::super::cancellation::capture_steering_interrupt(&controller)?
         .context("pending steer was not captured")?;
+    if timing == EchoTiming::BeforeInterrupt {
+        use crate::buffer::session::PresentationRequest;
+        use forge_buffer::identity::{DocumentId, ViewId};
+
+        let document = DocumentId("consumption".into());
+        for _ in 0..2 {
+            let opened = service.document(
+                Some(session.clone()),
+                PresentationRequest::Open {
+                    document: document.clone(),
+                    view: ViewId("consumption-view".into()),
+                    width: Default::default(),
+                },
+                &sink,
+            ).await?;
+            assert_eq!(opened["can_interrupt_steering"], true);
+            let selected = super::super::cancellation::capture_steering_interrupt(&controller)?
+                .context("reconnected document lost the steer")?;
+            assert_eq!(selected.steering, captured.steering);
+            service.document(
+                Some(session.clone()),
+                PresentationRequest::Close { document: document.clone() },
+                &sink,
+            ).await?;
+        }
+        finish_opening.notify_one();
+        while super::super::cancellation::capture_steering_interrupt(&controller)?.is_some() {
+            tokio::task::yield_now().await;
+        }
+        // A fresh action can interrupt this steer, but the captured action cannot.
+        submit_input(&service, &controller, &session, 3, "later-steer", "More context", &sink).await?;
+        while !controller
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .live_exchange(opening.scope.exchange_id.as_str())
+            .is_some_and(|exchange| exchange.awaiting_inputs().any(|row| row.id == "later-steer"))
+        {
+            tokio::task::yield_now().await;
+        }
+        let later = super::super::cancellation::capture_steering_interrupt(&controller)?
+            .context("missing newly accepted steer")?;
+        assert_eq!(later.steering.iter().map(|id| id.as_str()).collect::<Vec<_>>(), ["later-steer"]);
+    }
     if turn_changes {
         controller
             .coordinator
@@ -889,12 +960,15 @@ async fn steering_interrupt_checks_steer_consumption(turn_changes: bool) -> Resu
         response = &mut interrupt => Some(response?.outcome),
     };
     drop(control);
-    if turn_changes {
+    if timing != EchoTiming::DuringCollection {
         assert!(matches!(
             outcome,
             Some(CommandOutcome::Cancelled(CancellationOutcome::NoWork))
         ));
         finish_opening.notify_one();
+        if !turn_changes {
+            settle_exchanges(&controller, &session, 1).await?;
+        }
     } else {
         assert!(outcome.is_none(), "interrupt never reached the provider");
         assert!(matches!(

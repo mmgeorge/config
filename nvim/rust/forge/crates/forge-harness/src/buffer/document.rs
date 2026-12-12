@@ -50,12 +50,6 @@ pub enum TranscriptChange {
         parent: Vec<BlockId>,
         block: Vec<BufferBlock>,
     },
-    Checklist {
-        owner: String,
-        heading: BlockId,
-        removed: usize,
-        block: Vec<BufferBlock>,
-    },
     ToolBody {
         owner: String,
         node: forge_buffer::identity::FoldId,
@@ -132,7 +126,6 @@ enum TrackingChange {
     ActivateActivity(ActivityActivation),
     PromoteActivityMessage(ActivityPromotion),
     ReplaceFoldLeaf(FoldLeafReplacement),
-    Checklist(ChecklistChange),
     Body(BodyChange),
     Entry {
         owner: String,
@@ -172,14 +165,6 @@ pub(super) struct FoldLeafReplacement {
     pub block: Vec<BlockId>,
 }
 
-/// Identifies one changed checklist subtree in the canonical document.
-pub(super) struct ChecklistChange {
-    pub owner: String,
-    pub heading: BlockId,
-    pub removed: Vec<BlockId>,
-    pub block: Vec<BlockId>,
-}
-
 pub struct TranscriptDocument {
     session_id: String,
     timeline_revision: u64,
@@ -194,7 +179,6 @@ pub struct TranscriptDocument {
     pub(super) activated_activity: Vec<ActivityActivation>,
     pub(super) promoted_activity: Vec<ActivityPromotion>,
     pub(super) replaced_fold_leaf: Vec<FoldLeafReplacement>,
-    pub(super) checklist_dirty: Vec<ChecklistChange>,
     pub(super) body_dirty: Vec<BodyChange>,
     pub(super) entry_order: EntryOrderChange,
     block_owner: HashMap<BlockId, String>,
@@ -239,7 +223,6 @@ impl TranscriptDocument {
             activated_activity: Vec::new(),
             promoted_activity: Vec::new(),
             replaced_fold_leaf: Vec::new(),
-            checklist_dirty: Vec::new(),
             body_dirty: Vec::new(),
             entry_order: EntryOrderChange::Scope,
             document: BufferDocument::new(document_id, block)?,
@@ -265,7 +248,6 @@ impl TranscriptDocument {
             .iter()
             .map(|change| &change.owner)
             .chain(self.replaced_fold_leaf.iter().map(|change| &change.owner))
-            .chain(self.checklist_dirty.iter().map(|change| &change.owner))
             .chain(self.activated_activity.iter().map(|change| &change.owner))
             .chain(self.appended_fold_child.iter().map(|change| &change.owner))
             .chain(self.appended.iter().map(|(owner, _)| owner))
@@ -292,32 +274,6 @@ impl TranscriptDocument {
             .and_then(|index| self.entry_range(index).ok())
             .zip(self.document.block_index(block))
             .is_some_and(|(range, block)| range.end.checked_sub(1) == Some(block))
-    }
-
-    /// Resolve the retained checklist's extent in this document's current fold state.
-    pub(super) fn checklist_extent(
-        &self,
-        owner: &str,
-        heading: &BlockId,
-    ) -> Option<(usize, BlockId)> {
-        let root = self.document.block(heading)?;
-        let node = root
-            .metadata
-            .node
-            .as_ref()
-            .filter(|node| node.parent.is_none())?;
-        let last = root
-            .metadata
-            .fold
-            .iter()
-            .find(|fold| fold.id == node.id)
-            .map_or(heading, |fold| &fold.end.block);
-        if self.block_owner(heading) != Some(owner) || self.block_owner(last) != Some(owner) {
-            return None;
-        }
-        let start = self.document.block_index(heading)?;
-        let end = self.document.block_index(last)?;
-        Some((end.checked_sub(start)?.checked_add(1)?, last.clone()))
     }
 
     /// Find the first entry after a new owner, keeping chronological appends constant time.
@@ -409,24 +365,6 @@ impl TranscriptDocument {
                 parent: parent.clone(),
                 block: block.iter().map(|block| block.id.clone()).collect(),
             }),
-            TranscriptChange::Checklist {
-                owner,
-                heading,
-                removed,
-                block,
-            } => {
-                let range = self.checklist_range(owner, heading, *removed)?;
-                TrackingChange::Checklist(ChecklistChange {
-                    owner: owner.clone(),
-                    heading: heading.clone(),
-                    removed: self
-                        .document
-                        .blocks(self.document.revision(), range)?
-                        .map(|block| block.id.clone())
-                        .collect(),
-                    block: block.iter().map(|block| block.id.clone()).collect(),
-                })
-            }
             TranscriptChange::ToolBody {
                 owner,
                 node,
@@ -495,15 +433,6 @@ impl TranscriptDocument {
                     self.block_owner.insert(block.clone(), change.owner.clone());
                 }
                 self.replaced_fold_leaf.push(change);
-            }
-            TrackingChange::Checklist(change) => {
-                for block in &change.removed {
-                    self.block_owner.remove(block);
-                }
-                for block in &change.block {
-                    self.block_owner.insert(block.clone(), change.owner.clone());
-                }
-                self.checklist_dirty.push(change);
             }
             TrackingChange::Body(change) => {
                 for id in &change.removed {
@@ -968,25 +897,6 @@ impl TranscriptDocument {
                 parent,
                 block,
             } => self.replace_fold_leaf(&owner, &anchor, &parent, block),
-            TranscriptChange::Checklist {
-                owner,
-                heading,
-                removed,
-                block,
-            } => {
-                ensure!(
-                    block.first().is_none_or(|block| block.id == heading),
-                    "provider checklist changed its heading identity"
-                );
-                let range = self.checklist_range(&owner, &heading, removed)?;
-                let index = self
-                    .entry_position(&owner)
-                    .expect("checked checklist owner");
-                let added = block.len();
-                let patch = self.document.edit(range, block)?;
-                self.entry[index].blocks = self.entry[index].blocks - removed + added;
-                Ok(patch)
-            }
             TranscriptChange::AppendBlock { owner, block } => {
                 let index = self
                     .entry_position(&owner)
@@ -1292,33 +1202,6 @@ impl TranscriptDocument {
         ])?;
         self.entry[owner_index].blocks += usize::from(old.is_none());
         Ok(patch)
-    }
-
-    fn checklist_range(
-        &self,
-        owner: &str,
-        heading: &BlockId,
-        count: usize,
-    ) -> Result<Range<usize>> {
-        let index = self
-            .entry_position(owner)
-            .context("provider checklist owner is missing")?;
-        let entry = self.entry_range(index)?;
-        if count == 0 {
-            return Ok(entry.end..entry.end);
-        }
-        let start = self
-            .document
-            .block_index(heading)
-            .context("provider checklist heading is missing")?;
-        let end = start
-            .checked_add(count)
-            .context("provider checklist range overflow")?;
-        ensure!(
-            start > entry.start && end <= entry.end,
-            "provider checklist exceeds its section"
-        );
-        Ok(start..end)
     }
 
     /// Extend only the selected enclosing folds when appending a sibling branch.

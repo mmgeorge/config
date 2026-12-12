@@ -63,7 +63,7 @@ impl PlanProgressJob {
             execution
                 .progress
                 .warning
-                .push(execution::CHECKPOINT_WARNING.into());
+                .push(plan_execution::CHECKPOINT_WARNING.into());
         }
         Ok(PlanProgressResult {
             session_id,
@@ -83,7 +83,7 @@ impl HarnessBroker {
         &self,
         _interaction: &Exchange,
     ) -> Result<Option<PlanProgressJob>> {
-        let Some(execution::ExecutionCapture { permit, record }) = self.capture_execution()? else {
+        let Some(plan_execution::ExecutionCapture { permit, record }) = self.capture_execution()? else {
             return Ok(None);
         };
         Ok(Some(PlanProgressJob {

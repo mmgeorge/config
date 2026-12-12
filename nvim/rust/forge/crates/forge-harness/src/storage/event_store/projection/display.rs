@@ -15,8 +15,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::buffer::identity::DisplayRegistry;
 use crate::buffer::projection::{
-    self, HeadingDisplay, ProjectedEntry, ProjectionSource, SettledCheckHeading, SettledHeadingMeasurements,
-    ToolTally, TranscriptAction, retained_checklist_label, retained_row_action,
+    self, HeadingDisplay, ProjectedEntry, ProjectionSource, SettledCheckHeading, HeadingMeasurements,
+    ToolTally, TranscriptAction, retained_row_action,
     retained_saved_question_action, settled_exchange_heading,
 };
 use crate::buffer::transcript::TranscriptRenderer;
@@ -28,7 +28,6 @@ use super::super::{
     activity::{self, Activity, DisplayKind, DisplayOrder},
     artifact::record::ArtifactId,
     check::record as saved_check,
-    checklist::record::{self as saved_checklist, ChecklistDisplay},
     checkpoint::IndexedCheckpointDiff,
     exchange::ExchangeOwner,
     exchange_summary::record::CompletedExchangeSummary,
@@ -152,9 +151,7 @@ pub(in crate::storage::event_store) struct OpenExchangeSummary {
     /// Whether the visible prefix contains Thought detail.
     pub(in crate::storage::event_store) thinking_has_detail: bool,
     /// Display measurements through the selected turn.
-    pub(in crate::storage::event_store) measurements: SettledHeadingMeasurements,
-    /// Checklist version selected at the turn boundary.
-    pub(in crate::storage::event_store) checklist_id: Option<i64>,
+    pub(in crate::storage::event_store) measurements: HeadingMeasurements,
 }
 
 /// Pin a visible response in a partial exchange at a turn boundary.
@@ -189,7 +186,6 @@ pub(super) struct SavedAgentResult {
 struct ExpandedSections {
     thought: Option<Vec<ProjectedEntry>>,
     checks: Option<ProjectedEntry>,
-    checklist: Option<ProjectedEntry>,
     agents: Option<ProjectedEntry>,
     questions: Option<Vec<ProjectedEntry>>,
     notice_patches: HashMap<i64, Vec<ProjectedEntry>>,
@@ -254,13 +250,6 @@ impl SavedExchange {
         match &self.summary {
             DisplaySummary::Closed(summary) => summary.thinking_has_detail,
             DisplaySummary::Open(summary) => summary.thinking_has_detail,
-        }
-    }
-
-    fn checklist_id(&self) -> Option<i64> {
-        match &self.summary {
-            DisplaySummary::Closed(summary) => summary.checklist_id,
-            DisplaySummary::Open(summary) => summary.checklist_id,
         }
     }
 
@@ -864,13 +853,6 @@ fn render_expanded_sections(
             )?);
         }
     }
-    if folds.contains(&FoldId(format!("{key}:provider-checklist")))
-        && let Some(checklist_id) = exchange.checklist_id()
-    {
-        let checklist = saved_checklist::read(connection, exchange_id, checklist_id)?
-            .context("saved Checklist is missing")?;
-        sections.checklist = render_checklist(width, &key, &checklist)?;
-    }
     Ok(sections)
 }
 
@@ -1008,45 +990,6 @@ fn render_question_groups<'source>(
             ))
         })
         .collect()
-}
-
-fn render_checklist(
-    width: &WidthProfile,
-    exchange_id: &str,
-    checklist: &ChecklistDisplay,
-) -> Result<Option<ProjectedEntry>> {
-    use crate::exchange::{ChecklistItem, ChecklistSnapshot};
-    use forge_provider_api::ChecklistStatus;
-    let (current, superseded) = checklist
-        .items
-        .iter()
-        .enumerate()
-        .map(|(ordinal, item)| ChecklistItem {
-            id: item.id.clone(),
-            provider_id: None,
-            title: item.title.clone(),
-            priority: None,
-            status: item.state,
-            provider_ordinal: ordinal,
-            attributed: false,
-        })
-        .partition(|item| item.status != ChecklistStatus::Superseded);
-    let snapshot = ChecklistSnapshot {
-        scope_id: exchange_id.into(),
-        name: checklist.name.clone(),
-        revision: u64::try_from(checklist.id)?,
-        complete: false,
-        current,
-        superseded,
-    };
-    let mut blocks =
-        projection::retained_checklist_blocks(&snapshot, exchange_id, true, 0, width)?.into_iter();
-    let Some(heading) = blocks.next() else {
-        return Ok(None);
-    };
-    let mut entry = ProjectedEntry::retained_block(heading, width, false)?;
-    entry.entry.block.extend(blocks);
-    Ok(Some(entry))
 }
 
 /// Read a deferred body through its visible saved row and pinned content references.
@@ -1480,19 +1423,6 @@ fn render_exchange_with_sections(
             exchange.has_agents,
             &mut sections,
         )?);
-    } else if let Some(checklist) = sections.checklist.take() {
-        entry.retain_rows([checklist]);
-    } else if let Some(checklist_id) = exchange.checklist_id()
-        && let Some(heading) = open_checklist_heading(connection, exchange.id(), checklist_id)?
-    {
-        entry.retain_rows([render_group(
-            width,
-            &renderer,
-            &id,
-            "provider-checklist",
-            &heading,
-            true,
-        )?]);
     }
     let response = exchange.response_body()?;
     let mut notice_patches = sections.notice_patches;
@@ -1619,31 +1549,6 @@ fn message_block_id(stream_id: &str, other_id: impl FnOnce() -> String) -> Block
     )
 }
 
-fn open_checklist_heading(
-    connection: &Connection,
-    exchange_id: i64,
-    checklist_id: i64,
-) -> Result<Option<String>> {
-    let checklist = saved_checklist::read(connection, exchange_id, checklist_id)?
-        .context("open exchange has no saved Checklist version")?;
-    let completed = checklist
-        .items
-        .iter()
-        .filter(|item| item.state == crate::provider::ChecklistStatus::Completed)
-        .count();
-    let superseded = checklist
-        .items
-        .iter()
-        .filter(|item| item.state == crate::provider::ChecklistStatus::Superseded)
-        .count();
-    Ok(retained_checklist_label(
-        checklist.items.len() - superseded,
-        completed,
-        superseded,
-        checklist.name.as_deref(),
-    ))
-}
-
 fn render_expanded_notice(
     width: &WidthProfile,
     renderer: &TranscriptRenderer<'_>,
@@ -1751,25 +1656,6 @@ fn render_sections(
         }
         rows.push(group);
     }
-    if let Some(checklist) = sections.checklist.take() {
-        rows.push(checklist);
-    } else if summary.checklist_id.is_some()
-        && let Some(heading) = retained_checklist_label(
-            usize::try_from(summary.checklist_item_count)?,
-            usize::try_from(summary.checklist_completed_count)?,
-            usize::try_from(summary.checklist_superseded_count)?,
-            summary.checklist_name.as_deref(),
-        )
-    {
-        rows.push(render_group(
-            width,
-            renderer,
-            exchange_id,
-            "provider-checklist",
-            &heading,
-            true,
-        )?);
-    }
     Ok(rows)
 }
 
@@ -1830,24 +1716,33 @@ fn render_agent_results(
     let renderer = TranscriptRenderer::new(width)?;
     let mut rows = Vec::new();
     for agent in agents {
-        let label = projection::retained_agent_result_label(
-            agent.state,
-            agent.elapsed_ms,
-            &agent.name,
-            &agent.profile,
-            &agent.model_id,
-            agent.service_tier,
-            ToolTally {
+        let measurements = HeadingMeasurements {
+            elapsed_ms: agent.elapsed_ms,
+            tools: ToolTally {
                 successful: usize::try_from(agent.tool_success_count)?,
                 denied: usize::try_from(agent.tool_denial_count)?,
                 total: usize::try_from(agent.tool_count)?,
             },
-            agent.tool_duration_ms,
-            heading_display.token_usage.then_some(&agent.usage),
-            agent.output_tokens,
-            agent.estimated_model_active_ms,
-            agent.provider_changed_file_count,
+            tool_duration_ms: agent.tool_duration_ms,
+            usage: agent.usage.clone(),
+            output_tokens: agent.output_tokens,
+            estimated_model_active_ms: agent.estimated_model_active_ms,
+            context_before: None,
+            context_after: None,
+        };
+        let mut prefix = projection::agent_result_prefix(agent.state, measurements.elapsed_ms);
+        let name = if agent.name.is_empty() { &agent.profile } else { &agent.name };
+        prefix.push_str(&format!(" · {name} · {}", agent.model_id));
+        match agent.service_tier {
+            ServiceTier::Standard => {}
+            ServiceTier::Fast => prefix.push_str(" · Fast"),
+            ServiceTier::Ultrafast => prefix.push_str(" · Ultrafast"),
+        }
+        let files = agent.provider_changed_file_count.map_or(
+            projection::HeadingFiles::None,
+            |changed| projection::HeadingFiles::Agent { changed },
         );
+        let label = projection::compose_heading(prefix, &measurements, files, heading_display, None).text;
         let id = BlockId(format!("{exchange_id}:agents:{}", agent.exchange_id));
         let mut block = renderer.literal(id, &label, 2)?;
         block.metadata.transcript_exchange = Some(exchange_id.to_owned());
@@ -2052,7 +1947,7 @@ fn render_thought(
     let closed_measurements;
     let (state, measurements) = match &exchange.summary {
         DisplaySummary::Closed(summary) => {
-            closed_measurements = SettledHeadingMeasurements {
+            closed_measurements = HeadingMeasurements {
                 elapsed_ms: summary.exchange_elapsed_ms,
                 tools: ToolTally {
                     successful: usize::try_from(summary.tool_success_count)?,

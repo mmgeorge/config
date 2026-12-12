@@ -155,9 +155,7 @@ mod tests {
             turn_id: address.turn_id.clone(),
             event: TurnEvent::Started(TurnStarted::new(now_ms)),
         };
-        exchange
-            .observe_provider_evidence(&address.scope.into(), &event, now_ms, Vec::new())?
-            .turn_start
+        crate::exchange::fixture::start(exchange, &address.scope.into(), &event)?
             .context("admitted native start")
     }
 

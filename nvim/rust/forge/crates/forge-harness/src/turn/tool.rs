@@ -53,7 +53,6 @@ pub struct ToolCall {
     pub started_active_ms: Option<u64>,
     /// Exchange tool-clock reading at the first terminal observation.
     pub completed_active_ms: Option<u64>,
-    pub checklist_item_id: Option<String>,
     pub id: String,
     pub kind: String,
     pub title: String,
@@ -75,7 +74,6 @@ struct ToolCallWire {
     started_active_ms: Option<u64>,
     #[serde(default)]
     completed_active_ms: Option<u64>,
-    checklist_item_id: Option<String>,
     id: String,
     kind: String,
     title: String,
@@ -97,7 +95,6 @@ impl TryFrom<ToolCallWire> for ToolCall {
             completed_at_ms,
             started_active_ms,
             completed_active_ms,
-            checklist_item_id,
             id,
             kind,
             title,
@@ -126,7 +123,6 @@ impl TryFrom<ToolCallWire> for ToolCall {
             completed_at_ms,
             started_active_ms,
             completed_active_ms,
-            checklist_item_id,
             id,
             kind,
             title,
@@ -166,7 +162,6 @@ impl ToolCall {
             completed_at_ms,
             started_active_ms: None,
             completed_active_ms: None,
-            checklist_item_id: None,
             id,
             kind,
             title,
@@ -186,7 +181,6 @@ impl ToolCall {
             completed_at_ms: self.completed_at_ms,
             started_active_ms: self.started_active_ms,
             completed_active_ms: self.completed_active_ms,
-            checklist_item_id: None,
             id: self.id.clone(),
             kind: self.kind.clone(),
             title: self.title.clone(),
@@ -521,13 +515,15 @@ pub(crate) struct ToolFinishUndo {
     outcome: Option<ToolOutcome>,
 }
 
-/// Keep the prior fields changed by a staged checklist tool event.
+/// Keep the prior fields changed by a staged tool event.
 #[derive(Debug)]
-pub(crate) struct ChecklistToolEventUndo(ChecklistToolEventFields);
+pub(crate) struct ToolEventUndo(ToolEventFields);
 
 #[derive(Debug)]
-enum ChecklistToolEventFields {
+enum ToolEventFields {
     Output(super::ToolOutputText),
+    Append(super::output::OutputAppendUndo),
+    Completion(Box<(ToolCall, ToolExecution)>),
     Started {
         wall_ms: Option<i64>,
         active_ms: Option<u64>,
@@ -551,7 +547,6 @@ pub(crate) struct ToolTurnFinish {
     pub input: ToolOutputText,
     pub changes: ProviderChangeSet,
     pub descriptor: Arc<ToolDescriptor>,
-    pub checklist_item_id: Option<String>,
 }
 
 impl ToolTurnFinish {
@@ -593,7 +588,6 @@ impl ToolTurnFinish {
             input: execution.input.clone(),
             changes: tool.change.clone(),
             descriptor: Arc::clone(&execution.descriptor),
-            checklist_item_id: tool.checklist_item_id.clone(),
         })
     }
 
@@ -681,11 +675,6 @@ impl TryFrom<ToolExecutionWire> for ToolExecution {
 }
 
 impl ToolStore {
-    /// Restore the original stream after a rejected output write.
-    pub(crate) fn restore_output(&mut self, item: &ItemId, output: ToolOutputText) {
-        self.item.get_mut(item).expect("staged tool output").output = output;
-    }
-
     /// Reconstruct one saved tool group from its committed projection and execution facts.
     pub(crate) fn from_saved(tool: ToolCall, execution: ToolExecution) -> anyhow::Result<Self> {
         let item_id = execution.item_id.clone();
@@ -697,45 +686,62 @@ impl ToolStore {
     }
 
     /// Retain the previous stream or execution fields that this event can change.
-    pub(crate) fn stage_checklist_event(
+    pub(crate) fn stage_event(
         &self,
         item: &ItemId,
         event: &ItemEvent,
-    ) -> Option<ChecklistToolEventUndo> {
-        let ItemEvent::Tool { event } = event else {
-            return None;
-        };
+    ) -> Option<ToolEventUndo> {
         let tool = self.get_item(item)?;
+        let event = match event {
+            ItemEvent::Completed(_) => {
+                return Some(ToolEventUndo(ToolEventFields::Completion(
+                    Box::new((tool.clone(), self.execution[item].clone())),
+                )));
+            }
+            ItemEvent::Tool { event } => event,
+            ItemEvent::Started(_) | ItemEvent::Message { .. } => return None,
+        };
         let previous = match event {
-            ToolItemEvent::Output(_) => ChecklistToolEventFields::Output(tool.output.clone()),
-            ToolItemEvent::ExecutionStarted => ChecklistToolEventFields::Started {
+            ToolItemEvent::Output(TextUpdate::Append(_)) => {
+                ToolEventFields::Append(tool.output.stage_append())
+            }
+            ToolItemEvent::Output(TextUpdate::Replace(_)) => {
+                ToolEventFields::Output(tool.output.clone())
+            }
+            ToolItemEvent::ExecutionStarted => ToolEventFields::Started {
                 wall_ms: tool.started_at_ms,
                 active_ms: tool.started_active_ms,
             },
             ToolItemEvent::Backgrounded => {
-                ChecklistToolEventFields::Lifetime(self.execution[item].lifetime)
+                ToolEventFields::Lifetime(self.execution[item].lifetime)
             }
             ToolItemEvent::DescriptorUpdated(_)
             | ToolItemEvent::TitleChanged(_)
             | ToolItemEvent::Input(_)
             | ToolItemEvent::Changes(_) => return None,
         };
-        Some(ChecklistToolEventUndo(previous))
+        Some(ToolEventUndo(previous))
     }
 
     /// Restore the staged fields without touching an unrelated tool or output prefix.
-    pub(crate) fn restore_checklist_event(&mut self, item: &ItemId, undo: ChecklistToolEventUndo) {
-        let tool = self.item.get_mut(item).expect("staged checklist tool");
+    pub(crate) fn restore_event(&mut self, item: &ItemId, undo: ToolEventUndo) {
+        let tool = self.item.get_mut(item).expect("staged tool");
         match undo.0 {
-            ChecklistToolEventFields::Output(output) => tool.output = output,
-            ChecklistToolEventFields::Started { wall_ms, active_ms } => {
+            ToolEventFields::Output(output) => tool.output = output,
+            ToolEventFields::Append(previous) => tool.output.restore_append(previous),
+            ToolEventFields::Completion(previous) => {
+                let (projection, execution) = *previous;
+                *tool = projection;
+                *self.execution.get_mut(item).expect("staged tool execution") = execution;
+            }
+            ToolEventFields::Started { wall_ms, active_ms } => {
                 tool.started_at_ms = wall_ms;
                 tool.started_active_ms = active_ms;
             }
-            ChecklistToolEventFields::Lifetime(lifetime) => {
+            ToolEventFields::Lifetime(lifetime) => {
                 self.execution
                     .get_mut(item)
-                    .expect("staged checklist execution")
+                    .expect("staged execution")
                     .lifetime = lifetime;
             }
         }
@@ -790,7 +796,6 @@ impl ToolStore {
             }
             ToolMetadataChange::Changes(_) => tool.change.clone_from(&source.change),
         }
-        tool.checklist_item_id.clone_from(&source.checklist_item_id);
     }
 
     /// Restore the prior fields after an addressed metadata write was rejected.
@@ -844,7 +849,6 @@ impl ToolStore {
         let execution = self.execution.get_mut(item).expect("projected execution");
         let next = &source.item[item];
         let evidence = &source.execution[item];
-        tool.checklist_item_id.clone_from(&next.checklist_item_id);
         match lifecycle {
             ToolLifecycle::Admitted => unreachable!("admissions install a new record"),
             ToolLifecycle::ExecutionStarted => {
@@ -948,17 +952,7 @@ impl ToolStore {
             .expect("staged tool execution")
             .outcome = undo.outcome;
     }
-    /// Attribute a call once without moving historical ownership.
-    pub(crate) fn attribute(&mut self, id: &ItemId, checklist_item_id: &str) -> bool {
-        let Some(tool) = self.item.get_mut(id) else {
-            return false;
-        };
-        if tool.checklist_item_id.is_some() {
-            return false;
-        }
-        tool.checklist_item_id = Some(checklist_item_id.to_owned());
-        true
-    }
+
 
     /// Apply one typed item event atomically under its original turn and immutable item type.
     pub(crate) fn record_item(
@@ -999,7 +993,6 @@ impl ToolStore {
                     completed_at_ms: None,
                     started_active_ms: None,
                     completed_active_ms: None,
-                    checklist_item_id: None,
                     id: item_id.to_string(),
                     kind: kind.label().into(),
                     title: descriptor.title.clone(),

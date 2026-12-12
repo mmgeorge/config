@@ -5,7 +5,7 @@ pub mod agent;
 pub mod approval;
 pub mod catalog;
 pub mod change;
-pub mod checklist;
+mod todo;
 pub mod compaction;
 pub mod context;
 pub mod control;
@@ -50,7 +50,7 @@ pub use agent::{
 pub use capability::{CapabilityManifest, CapabilityRestriction};
 pub use catalog::{McpQuery, QueryContext, WorkspaceContext};
 pub use change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
-pub use checklist::{ChecklistStatus, ProviderChecklistEntry, ProviderChecklistUpdate};
+pub use todo::{Todo, TodoStatus};
 pub use compaction::{Compaction, CompactionState};
 pub use diagnostic::{SanitizedMessage, SanitizedMessageError};
 pub use error::{

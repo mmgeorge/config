@@ -246,25 +246,7 @@ pub async fn run(
     let super::intake::TurnContext {
         decoder, output, ..
     } = &mut *active_context;
-    let initial_task_snapshot = session
-        .rpc()
-        .plan()
-        .read_sql_todos_with_dependencies()
-        .trace_request("session.plan.readSqlTodosWithDependencies")
-        .await
-        .map_err(|error| {
-            super::error::sdk_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport, &error)
-        })?;
-    let initial_task_data = serde_json::to_value(initial_task_snapshot).unwrap_or(Value::Null);
-    if initial_task_data
-        .get("rows")
-        .and_then(Value::as_array)
-        .is_some_and(|row_list| !row_list.is_empty())
-    {
-        decoder
-            .publish_task_snapshot(initial_task_data, "copilot-root".into(), output, sink)
-            .await?;
-    }
+    decoder.todos_changed(sink).await?;
     let provider_text = user_text(session, &options.input).await?;
     let provider_text = with_attachment_context(provider_text, &options.attachments.attachments);
     let mut recovered = Vec::new();
@@ -443,22 +425,7 @@ pub async fn run(
                         continue;
                     }
                     if provider_event.event_type == "session.todos_changed" {
-                        let task_snapshot = session
-                            .rpc()
-                            .plan()
-                            .read_sql_todos_with_dependencies()
-                            .trace_request("session.plan.readSqlTodosWithDependencies")
-                            .await
-                            .map_err(|error| super::error::sdk_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport, &error))?;
-                        decoder.publish_task_snapshot(
-                            serde_json::to_value(task_snapshot).unwrap_or(Value::Null),
-                            provider_event
-                                .agent_id
-                                .clone()
-                                .unwrap_or_else(|| "copilot-root".into()),
-                            output,
-                            sink,
-                        ).await?;
+                        decoder.todos_changed(sink).await?;
                         continue;
                     }
                     if provider_event.agent_id.is_none() && provider_event.event_type == "assistant.turn_start" {

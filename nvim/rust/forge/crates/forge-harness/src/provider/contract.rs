@@ -203,10 +203,6 @@ impl SubmissionInvocation {
     }
 }
 
-pub use forge_provider_api::checklist::{
-    ChecklistStatus, ProviderChecklistEntry, ProviderChecklistUpdate,
-};
-
 pub use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 
 /// Collected provider events and their completion metadata for non-streaming callers.

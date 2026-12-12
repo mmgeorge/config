@@ -352,7 +352,7 @@ pub(super) fn pending_continuation(
     input: &crate::input::InputSnapshot,
 ) -> anyhow::Result<Option<InputMessage>> {
     if services.tasks.current()?.is_some()
-        || super::input_readiness::questions_block_task_work(input, &services.questions)?
+        || crate::input::questions_block_task_work(input, &services.questions)?
     {
         return Ok(None);
     }

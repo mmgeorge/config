@@ -24,9 +24,8 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
     summary.measure(exchange)?;
     super::context_growth::write_resident(connection, exchange)?;
     let context = &exchange.metrics.context;
-    summary.context_before = context.before;
-    summary.context_after = context.after;
-    summary.context_compacted = context.compacted();
+    (summary.context_before, summary.context_after) = exchange.context_endpoints();
+    summary.context_compacted = context.compacted().filter(|_| context.turns().count() == exchange.turn.len());
     let (tokens, duration) = exchange.model_throughput_measurement();
     summary.response_token_output_count = tokens;
     summary.estimated_model_active_ms = duration;
@@ -117,20 +116,6 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
         ) = group.definitions;
         (summary.check_case_passed_count, summary.check_case_count) = group.cases;
     }
-    if let Some(checklist) = exchange.checklist.as_ref() {
-        let current = &checklist.current;
-        summary.checklist_item_count = current.len().try_into()?;
-        summary.checklist_completed_count = current
-            .iter()
-            .filter(|item| item.status == forge_provider_api::ChecklistStatus::Completed)
-            .count()
-            .try_into()?;
-        summary.checklist_superseded_count = checklist.superseded.len().try_into()?;
-        if !current.is_empty() {
-            summary.checklist_id = Some(id);
-            summary.checklist_name = checklist.heading_name().map(str::to_owned);
-        }
-    }
     summary.write_row(connection)
 }
 
@@ -167,9 +152,7 @@ pub(super) fn apply_sections(
         [summary.exchange_id],
         |row| row.get(0),
     )?;
-    super::check::record::apply_summary(connection, summary)?;
-    apply_checklist(connection, summary)?;
-    Ok(())
+    super::check::record::apply_summary(connection, summary)
 }
 
 /// Determine whether the exchange has a saved Thought body.
@@ -189,42 +172,6 @@ pub(super) fn has_thought_detail(
         params![exchange_id, selected_response],
         |row| row.get(0),
     )?)
-}
-
-fn apply_checklist(
-    connection: &Connection,
-    summary: &mut record::CompletedExchangeSummary,
-) -> Result<()> {
-    use forge_provider_api::ChecklistStatus;
-
-    summary.checklist_id = None;
-    summary.checklist_name = None;
-    summary.checklist_item_count = 0;
-    summary.checklist_completed_count = 0;
-    summary.checklist_superseded_count = 0;
-    let exchange_id = summary.exchange_id;
-    let Some(version_id) = super::checklist::record::latest_id(connection, exchange_id)? else {
-        return Ok(());
-    };
-    let version = super::checklist::record::read(connection, exchange_id, version_id)?
-        .context("latest checklist version is missing")?;
-    for item in version.items {
-        match item.state {
-            ChecklistStatus::Pending | ChecklistStatus::InProgress => {
-                summary.checklist_item_count += 1
-            }
-            ChecklistStatus::Completed => {
-                summary.checklist_item_count += 1;
-                summary.checklist_completed_count += 1;
-            }
-            ChecklistStatus::Superseded => summary.checklist_superseded_count += 1,
-        }
-    }
-    if summary.checklist_item_count > 0 {
-        summary.checklist_id = Some(version_id);
-        summary.checklist_name = version.name;
-    }
-    Ok(())
 }
 
 /// Refresh collapsed facts from the saved owner rows while preserving the close boundary.

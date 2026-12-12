@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 const APPLICATION_ID: i64 = 0x464f5247;
 /// SQLite revision within the current state directory.
-pub(crate) const REVISION: u32 = 117;
+pub(crate) const REVISION: u32 = 118;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// Initialize the current history schema and enable WAL for writers.

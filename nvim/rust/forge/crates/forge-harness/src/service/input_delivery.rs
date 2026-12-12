@@ -27,7 +27,7 @@ impl SessionController {
 
     /// Keep automatic work behind both the required gate and committed answers awaiting delivery.
     pub(super) fn questions_block_work(&self) -> Result<bool> {
-        crate::exchange::questions_block_task_work(
+        crate::input::questions_block_task_work(
             &self.coordinator.submissions.snapshot()?,
             &self.questions,
         )
@@ -246,22 +246,22 @@ impl SessionController {
         let steering_available = self.coordinator.execution.available_permits() == 0
             && (self.parent_input.is_active() || snapshot.native_steer && native_active);
         let policy = if steering_available || snapshot.checks_running {
-            crate::exchange::InputQueuePolicy::AllowSteering
+            crate::input::InputQueuePolicy::AllowSteering
         } else {
-            crate::exchange::InputQueuePolicy::Ordered
+            crate::input::InputQueuePolicy::Ordered
         };
         if matches!(
-            crate::exchange::select_pending_input(
+            crate::input::select_pending_input(
                 self.coordinator.submissions.snapshot()?,
                 &self.questions,
                 policy,
             )?,
-            crate::exchange::PendingInput::Empty
+            crate::input::PendingInput::Empty
         ) {
             drop(control);
             if matches!(
                 self.exchange_owner.input_ready(sink.clone()).await?,
-                crate::exchange::InputReadiness::Started
+                crate::input::InputReadiness::Started
             ) {
                 return Ok(InputProgress::Started);
             }
@@ -270,9 +270,9 @@ impl SessionController {
         drop(control);
         let readiness = self.exchange_owner.input_ready(sink.clone()).await?;
         Ok(match readiness {
-            crate::exchange::InputReadiness::Started => InputProgress::Started,
-            crate::exchange::InputReadiness::WaitExecution => InputProgress::WaitExecution,
-            crate::exchange::InputReadiness::Waiting => InputProgress::Waiting,
+            crate::input::InputReadiness::Started => InputProgress::Started,
+            crate::input::InputReadiness::WaitExecution => InputProgress::WaitExecution,
+            crate::input::InputReadiness::Waiting => InputProgress::Waiting,
         })
     }
 

@@ -76,12 +76,6 @@ pub enum TimelineOperation {
     },
 }
 
-#[derive(Clone)]
-struct ChecklistAttributionProjection {
-    turn_id: String,
-    checklist_item_id: String,
-}
-
 /// The accepted byte append consumed by the host's transcript projection.
 #[derive(Debug)]
 pub struct MessageAppendProjection(pub(crate) std::sync::Arc<crate::exchange::MessageAppend>);
@@ -103,9 +97,6 @@ pub struct EntryPublication {
     /// The steering rows whose native receipt changed staging or transcript visibility.
     #[serde(skip)]
     pub(crate) consumed_inputs: Option<ConsumedInputPublication>,
-    /// Limit host transcript rendering to the standalone provider checklist.
-    #[serde(skip)]
-    pub(crate) checklist_only: bool,
 }
 
 #[derive(Debug)]
@@ -168,7 +159,6 @@ impl From<&TimelineEntry> for EntryPublication {
             accepted_input: None,
             adopted_inputs: Vec::new(),
             consumed_inputs: None,
-            checklist_only: false,
         }
     }
 }
@@ -1094,154 +1084,6 @@ impl TimelineStream {
         }))
     }
 
-    /// Apply the next checklist revision to its retained exchange and original turn.
-    pub(crate) fn update_exchange_checklist(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        address: &crate::provider::TurnAddress,
-        previous_revision: Option<u64>,
-        tool: Option<&crate::exchange::ToolLifecycleUpdate>,
-        root_status: Option<(&crate::session::state_machine::SessionPhase, bool)>,
-    ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
-            return Ok(None);
-        };
-        let status = match (owner.slot, root_status) {
-            (ExchangeSlot::Root, Some((phase, thoughts))) => {
-                let Some(index) = self.live_status_index(thoughts) else {
-                    return Ok(None);
-                };
-                Some((index, phase))
-            }
-            (ExchangeSlot::Managed(_), None) => None,
-            _ => return Ok(None),
-        };
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &source.id) else {
-            return Ok(None);
-        };
-        if exchange.session_id != source.session_id
-            || exchange.agent_id != source.agent_id
-            || exchange.clock != source.clock
-            || !exchange.has_turn(address)
-            || exchange
-                .checklist
-                .as_ref()
-                .map(|snapshot| snapshot.revision)
-                != previous_revision
-        {
-            return Ok(None);
-        }
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        if let Some(tool) = tool
-            && !exchange.project_tool_lifecycle(source, tool)?
-        {
-            return Ok(None);
-        }
-        let visible = !crate::exchange::ChecklistSnapshot::same_presentation(
-            exchange.checklist.as_ref(),
-            source.checklist.as_ref(),
-        );
-        exchange.checklist.clone_from(&source.checklist);
-        exchange
-            .metrics
-            .observe_elapsed(source.metrics.observed_elapsed_ms);
-        Ok(Some(self.publish_checklist_entry(
-            index, &source.id, tool, visible, status,
-        )))
-    }
-
-    /// Apply a historical checklist to its retained running turn without refreshing session status.
-    pub(crate) fn update_retained_checklist(
-        &mut self,
-        address: &crate::provider::TurnAddress,
-        edit: crate::storage::CommittedChecklist,
-    ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(&edit.exchange_id) else {
-            return Ok(None);
-        };
-        if !matches!(owner.slot, ExchangeSlot::Root | ExchangeSlot::Managed(_)) {
-            return Ok(None);
-        }
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &edit.exchange_id)
-        else {
-            return Ok(None);
-        };
-        if exchange
-            .checklist
-            .as_ref()
-            .map(|snapshot| snapshot.revision)
-            != edit.previous_revision
-            || !exchange.turn_by_address(address).is_some_and(|turn| {
-                turn.id() == edit.turn_id && turn.state() == crate::turn::TurnState::Running
-            })
-        {
-            return Ok(None);
-        }
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        let visible = !crate::exchange::ChecklistSnapshot::same_presentation(
-            exchange.checklist.as_ref(),
-            Some(&edit.snapshot),
-        );
-        exchange.checklist = Some(edit.snapshot);
-        exchange.metrics.observe_elapsed(edit.elapsed_ms);
-        Ok(Some(self.publish_checklist_entry(
-            index,
-            &edit.exchange_id,
-            None,
-            visible,
-            None,
-        )))
-    }
-
-    fn publish_checklist_entry(
-        &mut self,
-        index: usize,
-        exchange_id: &str,
-        tool: Option<&crate::exchange::ToolLifecycleUpdate>,
-        visible: bool,
-        status: Option<(usize, &crate::session::state_machine::SessionPhase)>,
-    ) -> TimelinePatch {
-        self.value_list[index] = Value::Null;
-        let base_revision = self.revision;
-        let mut operation = Vec::new();
-        if visible {
-            let mut entry = self.entry_change(index);
-            entry.changed_exchange = Some(exchange_id.to_owned());
-            entry.checklist_only = tool.is_none();
-            operation.push(TimelineOperation::Replace { index, entry });
-        } else if let Some(tool) = tool
-            && !matches!(tool.lifecycle, crate::turn::ToolLifecycle::Backgrounded)
-        {
-            // Attribution changes checklist retention only. Publish the visible tool at its address.
-            operation.push(TimelineOperation::ToolLifecycle {
-                index,
-                entry: self.entry_change(index),
-                exchange_id: exchange_id.to_owned(),
-                call: tool.call.clone(),
-            });
-        }
-        if let Some((status_index, status)) = status {
-            self.update_live_status(status_index, status, &mut operation);
-        }
-        if !operation.is_empty() {
-            self.revision += 1;
-        }
-        TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-        }
-    }
-
     /// Apply metadata to the retained native turn and refresh its diagnostic rows when needed.
     pub(crate) fn update_turn_metadata(
         &mut self,
@@ -1437,6 +1279,26 @@ impl TimelineStream {
         elapsed_ms: u64,
         mutation: crate::exchange::UsageMutation,
     ) -> Result<Option<TimelinePatch>> {
+        self.update_measurement(exchange_id, turn_count, |exchange| {
+            exchange.project_usage(mutation, elapsed_ms)
+        })
+    }
+
+    pub(crate) fn update_exchange_context(
+        &mut self,
+        change: &crate::exchange::metrics::context::ContextChange,
+    ) -> Result<Option<TimelinePatch>> {
+        self.update_measurement(change.address.scope.exchange_id.as_str(), change.turn_count, |exchange| {
+            exchange.project_context(change)
+        })
+    }
+
+    fn update_measurement(
+        &mut self,
+        exchange_id: &str,
+        turn_count: usize,
+        apply: impl FnOnce(&mut crate::exchange::Exchange) -> bool,
+    ) -> Result<Option<TimelinePatch>> {
         let Some(owner) = self.exchange_owner.get(exchange_id) else {
             if let Some(exchange) = self
                 .latest_completed
@@ -1444,7 +1306,7 @@ impl TimelineStream {
                 .filter(|exchange| exchange.id == exchange_id)
                 && exchange.turn.len() == turn_count
             {
-                exchange.project_usage(mutation, elapsed_ms);
+                apply(exchange);
             }
             return Ok(None);
         };
@@ -1460,10 +1322,10 @@ impl TimelineStream {
             "timeline revision exhausted"
         );
         let heading = |exchange: &crate::exchange::Exchange| {
-            (exchange.usage(), exchange.model_throughput_measurement())
+            (exchange.usage(), exchange.model_throughput_measurement(), exchange.context_endpoints())
         };
         let previous = heading(exchange);
-        if !exchange.project_usage(mutation, elapsed_ms) {
+        if !apply(exchange) {
             return Ok(None);
         }
         let changed = previous != heading(exchange);
@@ -2060,6 +1922,17 @@ impl TimelineStream {
         status: &crate::session::state_machine::SessionPhase,
         status_thoughts: bool,
     ) -> Result<Option<TimelinePatch>> {
+        self.update_exchange_compaction_with_context(source, position, status, status_thoughts, None)
+    }
+
+    pub(crate) fn update_exchange_compaction_with_context(
+        &mut self,
+        source: &crate::exchange::Exchange,
+        position: usize,
+        status: &crate::session::state_machine::SessionPhase,
+        status_thoughts: bool,
+        context: Option<&crate::exchange::metrics::context::ContextChange>,
+    ) -> Result<Option<TimelinePatch>> {
         let Some(owner) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
@@ -2074,11 +1947,18 @@ impl TimelineStream {
             self.revision < forge_buffer::MAX_COUNTER,
             "timeline revision exhausted"
         );
+        if context.is_some_and(|change| !change.matches(exchange)) {
+            return Ok(None);
+        }
         let Some(changed) = exchange.project_compaction(source, position)? else {
             return Ok(None);
         };
+        let before = exchange.context_endpoints();
+        if let Some(change) = context {
+            exchange.project_context(change);
+        }
         let mut operation = Vec::new();
-        if changed {
+        if changed || before != exchange.context_endpoints() {
             self.publish_entry_change(index, &mut operation);
         }
         self.update_live_status(status_index, status, &mut operation);
@@ -2354,7 +2234,6 @@ impl TimelineStream {
         &mut self,
         source: &crate::exchange::Exchange,
         update: &crate::exchange::ToolMetadataUpdate,
-        checklist: bool,
     ) -> Result<Option<TimelinePatch>> {
         let Some(owner) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
@@ -2368,19 +2247,8 @@ impl TimelineStream {
             self.revision < forge_buffer::MAX_COUNTER,
             "timeline revision exhausted"
         );
-        let attribution = if checklist {
-            Self::certify_checklist_attribution(exchange, source, &update.call)?
-        } else {
-            None
-        };
-        if checklist && attribution.is_none() {
-            return Ok(None);
-        }
         if !exchange.project_tool_metadata(source, update) {
             return Ok(None);
-        }
-        if let Some(attribution) = attribution {
-            Self::apply_checklist_attribution(exchange, source, &update.call, attribution);
         }
         let base_revision = self.revision;
         let mut operation = Vec::new();
@@ -2506,23 +2374,6 @@ impl TimelineStream {
             tool.output.clone(),
             Some((replacement, source.metrics.observed_elapsed_ms)),
         )
-    }
-
-    /// Replace one live tool output and retain a checklist attribution committed with it.
-    pub(crate) fn replace_live_tool_output_with_checklist(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        replacement: &crate::exchange::ToolOutputReplacement,
-    ) -> Result<Option<TimelinePatch>> {
-        let call = replacement.call.clone();
-        let Some(attribution) = self.certify_live_checklist_attribution(source, &call)? else {
-            return Ok(None);
-        };
-        let patch = self.replace_live_tool_output(source, replacement)?;
-        if patch.is_some() {
-            self.apply_live_checklist_attribution(source, &call, attribution);
-        }
-        Ok(patch)
     }
 
     fn replace_owned_tool_output(
@@ -2772,120 +2623,6 @@ impl TimelineStream {
             output.delta,
             Some(exchange.metrics.observed_elapsed_ms),
         )
-    }
-
-    /// Append one live tool output and retain a checklist attribution committed with it.
-    pub(crate) fn append_tool_output_with_checklist(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        output: crate::exchange::ToolOutputAppend,
-    ) -> Result<Option<TimelinePatch>> {
-        let call = output.call.clone();
-        let Some(attribution) = self.certify_live_checklist_attribution(source, &call)? else {
-            return Ok(None);
-        };
-        let patch = self.append_tool_output(source, output)?;
-        if patch.is_some() {
-            self.apply_live_checklist_attribution(source, &call, attribution);
-        }
-        Ok(patch)
-    }
-
-    fn certify_live_checklist_attribution(
-        &self,
-        source: &crate::exchange::Exchange,
-        call: &crate::turn::ToolAddress,
-    ) -> Result<Option<ChecklistAttributionProjection>> {
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
-            return Ok(None);
-        };
-        let Some(exchange) = self.projected_exchange(owner.entry, &source.id) else {
-            return Ok(None);
-        };
-        Self::certify_checklist_attribution(exchange, source, call)
-    }
-
-    fn certify_checklist_attribution(
-        target: &crate::exchange::Exchange,
-        source: &crate::exchange::Exchange,
-        call: &crate::turn::ToolAddress,
-    ) -> Result<Option<ChecklistAttributionProjection>> {
-        let (source_turn, source_tool, _) = source
-            .tool_history_record(call)
-            .context("attributed source tool is missing")?;
-        let checklist_item_id = source_tool
-            .checklist_item_id
-            .as_deref()
-            .context("attributed source tool has no checklist item")?;
-        let source_turn_state = source
-            .turn_by_address(&call.turn)
-            .context("attributed source turn is missing")?;
-        ensure!(
-            source_turn_state.id() == source_turn
-                && source_turn_state.state() == crate::turn::TurnState::Running,
-            "attributed source tool is not in its running turn"
-        );
-        let Some(target_turn) = target.turn_by_address(&call.turn) else {
-            anyhow::bail!("attributed projected turn is missing");
-        };
-        let target_turn_id = target_turn.id().to_owned();
-        ensure!(
-            target_turn_id == source_turn && target_turn.state() == crate::turn::TurnState::Running,
-            "attributed projected turn does not match its running source"
-        );
-        let target_tool = target
-            .tool(&target_turn_id, &call.item_id)
-            .context("attributed projected tool is missing")?;
-        ensure!(
-            target_tool
-                .checklist_item_id
-                .as_deref()
-                .is_none_or(|item| item == checklist_item_id),
-            "attributed projected tool belongs to another checklist item"
-        );
-        ensure!(
-            crate::exchange::ChecklistSnapshot::same_presentation(
-                target.checklist.as_ref(),
-                source.checklist.as_ref(),
-            ),
-            "attributed checklist presentation drifted before output projection"
-        );
-        Ok(Some(ChecklistAttributionProjection {
-            turn_id: target_turn_id,
-            checklist_item_id: checklist_item_id.to_owned(),
-        }))
-    }
-
-    fn apply_live_checklist_attribution(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        call: &crate::turn::ToolAddress,
-        attribution: ChecklistAttributionProjection,
-    ) {
-        let owner = self
-            .exchange_owner
-            .get(&source.id)
-            .expect("certified exchange owner");
-        let exchange = owner
-            .exchange_mut(&mut self.entry_list[owner.entry], &source.id)
-            .expect("certified projected exchange");
-        Self::apply_checklist_attribution(exchange, source, call, attribution);
-    }
-
-    fn apply_checklist_attribution(
-        exchange: &mut crate::exchange::Exchange,
-        source: &crate::exchange::Exchange,
-        call: &crate::turn::ToolAddress,
-        attribution: ChecklistAttributionProjection,
-    ) {
-        exchange
-            .attribute_tool(
-                &attribution.turn_id,
-                &call.item_id,
-                &attribution.checklist_item_id,
-            )
-            .expect("certified projected checklist attribution");
-        exchange.checklist.clone_from(&source.checklist);
     }
 
     /// Extend only the addressed tool in the original timeline owner.
@@ -4588,7 +4325,10 @@ mod test {
         );
         let observed = source.observe_provider_evidence(&scope, &event, 50, Vec::new())?;
         stream
-            .update_message(&source, &observed.message.unwrap())?
+            .update_message(&source, &match observed {
+                    crate::exchange::ExchangeChange::Message(message) => message.update,
+                    _ => panic!("expected accepted message"),
+                })?
             .unwrap();
         assert_eq!(
             stream.recent_response_exchanges(None),
@@ -5111,8 +4851,11 @@ mod test {
             unreachable!("native user fixture");
         };
         let observed = source.observe_provider_evidence(&scope, &event, 35, Vec::new())?;
-        let update = observed.message.context("accepted native user item")?;
-        let edit = observed.native_input.context("accepted steering move")?;
+        let crate::exchange::ExchangeChange::Message(message) = observed else {
+            anyhow::bail!("expected native user item")
+        };
+        let update = message.update;
+        let edit = message.input.context("accepted steering move")?.edit;
         let patch = stream
             .update_root_native_input(&source, &update, &edit, &SessionPhase::Idle, false)?
             .context("compatible steering edit")?;
@@ -5141,131 +4884,6 @@ mod test {
             crate::codec::to_value(&source)?,
             crate::codec::to_value(target)?
         );
-        Ok(())
-    }
-
-    #[test]
-    fn checklist_publication_checks_revision_and_keeps_the_retained_exchange() -> anyhow::Result<()>
-    {
-        use crate::session::state_machine::SessionPhase;
-        use anyhow::Context;
-
-        let mut source = crate::storage::test::running_exchange("retained-checklist");
-        let mut projected = crate::storage::test::running_exchange(&source.id);
-        let address = crate::turn::test_support::address(&source, "turn");
-        source.start_turn(address.clone(), 30)?;
-        projected.start_turn(address.clone(), 30)?;
-        let retained = projected.id.as_ptr();
-        let mut stream = TimelineStream::new(source.session_id.clone());
-        stream.initialize(vec![
-            TimelineEntry::Exchange {
-                id: projected.id.clone(),
-                created_at_ms: projected.created_at_ms,
-                exchange: Box::new(projected),
-                agent_by_id: Default::default(),
-            },
-            TimelineEntry::Status {
-                id: format!("{}:status", source.session_id),
-                created_at_ms: 0,
-                status: SessionPhase::Idle,
-                status_thoughts: false,
-                agents: Vec::new(),
-                checks: None,
-            },
-        ])?;
-        source.checklist = Some(crate::exchange::ChecklistSnapshot {
-            revision: 1,
-            scope_id: "step".into(),
-            ..Default::default()
-        });
-        source.metrics.observe_elapsed(25);
-        let status = Some((&SessionPhase::Idle, false));
-        assert!(
-            stream
-                .update_exchange_checklist(&source, &address, Some(0), None, status)?
-                .is_none()
-        );
-        let patch = stream
-            .update_exchange_checklist(&source, &address, None, None, status)?
-            .context("empty checklist receipt")?;
-        assert!(patch.is_empty());
-        let checklist = source.checklist.as_mut().unwrap();
-        checklist.revision = 2;
-        checklist.current.push(crate::exchange::ChecklistItem {
-            id: "step".into(),
-            provider_id: None,
-            title: "First step".into(),
-            priority: None,
-            status: crate::provider::ChecklistStatus::Pending,
-            provider_ordinal: 0,
-            attributed: false,
-        });
-        let patch = stream
-            .update_exchange_checklist(&source, &address, Some(1), None, status)?
-            .context("visible checklist patch")?;
-        assert!(matches!(
-            patch.operation.as_slice(),
-            [TimelineOperation::Replace { index: 0, .. }]
-        ));
-        let checklist = source.checklist.as_mut().unwrap();
-        checklist.revision = 3;
-        checklist.current[0].attributed = true;
-        let update = stream
-            .update_exchange_checklist(&source, &address, Some(2), None, status)?
-            .context("attribution-only checklist receipt")?;
-        assert!(update.is_empty());
-        assert_eq!(update.revision, patch.revision);
-
-        let item_id = forge_provider_api::ItemId::new("checklist-tool")?;
-        let started = forge_provider_api::ItemEvent::Started(
-            forge_provider_api::ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
-                name: "exec".into(),
-                title: "Run a checklist step".into(),
-                semantics: Default::default(),
-                arguments: forge_provider_api::InspectableArguments::new(serde_json::Value::Null),
-            }),
-        );
-        let lifecycle = source
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
-                &forge_provider_api::ProviderEvent::Item {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    item_id: item_id.clone(),
-                    event: started,
-                },
-                40,
-                Vec::new(),
-            )?
-            .tool_lifecycle
-            .context("tool admission")?;
-        let turn_id = source
-            .turn
-            .last()
-            .context("running checklist turn")?
-            .id()
-            .to_owned();
-        assert!(source.attribute_tool(&turn_id, &item_id, "step")?);
-        let patch = stream
-            .update_exchange_checklist(&source, &address, Some(3), Some(&lifecycle), status)?
-            .context("compound tool attribution")?;
-        assert!(
-            matches!(patch.operation.as_slice(), [TimelineOperation::ToolLifecycle { call, .. }] if call == &lifecycle.call)
-        );
-
-        let target = stream
-            .projected_exchange(0, &source.id)
-            .context("retained checklist exchange")?;
-        assert_eq!(target.id.as_ptr(), retained);
-        assert_eq!(target.checklist, source.checklist);
-        assert_eq!(
-            target.metrics.observed_elapsed_ms,
-            source.metrics.observed_elapsed_ms
-        );
-        let (_, tool, _) = target
-            .tool_history_record(&lifecycle.call)
-            .context("retained attributed tool")?;
-        assert_eq!(tool.checklist_item_id.as_deref(), Some("step"));
         Ok(())
     }
 
@@ -6384,10 +6002,10 @@ mod test {
         let crate::provider::events::HarnessEvent::Native { scope, event, .. } = completion else {
             unreachable!("completion is native evidence");
         };
-        let terminal = exchange
-            .observe_provider_evidence(&scope, &event, 52, Vec::new())?
-            .terminal_turn
-            .expect("accepted native terminal receipt");
+        let crate::exchange::ExchangeChange::Terminal(terminal) = exchange
+            .observe_provider_evidence(&scope, &event, 52, Vec::new())? else {
+                anyhow::bail!("expected native terminal receipt")
+            };
         let original_revision = stream.revision;
 
         let patch = stream
@@ -6518,9 +6136,9 @@ mod test {
                 unreachable!("completion is native evidence");
             };
             let observed = source.observe_provider_evidence(&scope, &event, 52, Vec::new())?;
-            let terminal = observed
-                .terminal_turn
-                .expect("accepted native terminal receipt");
+            let crate::exchange::ExchangeChange::Terminal(terminal) = observed else {
+                anyhow::bail!("expected native terminal receipt")
+            };
             assert_eq!(terminal.tool_finishes.len(), 1);
             assert_eq!(
                 terminal.tool_finishes[0].call.item_id.as_str(),
@@ -6616,7 +6234,7 @@ mod test {
         ])?;
         let item_id = ItemId::new("active")?;
         let update = |source: &mut Exchange, event| {
-            source
+            match source
                 .observe_provider_evidence(
                     &address.scope.clone().into(),
                     &ProviderEvent::Item {
@@ -6628,12 +6246,14 @@ mod test {
                     50,
                     Vec::new(),
                 )?
-                .tool_metadata
-                .context("accepted tool metadata")
+            {
+                crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Metadata(edit)) => Ok(edit),
+                _ => anyhow::bail!("expected accepted tool metadata"),
+            }
         };
         let title = update(&mut source, ToolItemEvent::TitleChanged("after".into()))?;
         let patch = stream
-            .update_tool_metadata(&source, &title, false)?
+            .update_tool_metadata(&source, &title)?
             .context("tool title patch")?;
         assert!(matches!(
             patch.operation.first(),
@@ -6641,7 +6261,7 @@ mod test {
         ));
         assert!(
             stream
-                .update_tool_metadata(&source, &title, false)?
+                .update_tool_metadata(&source, &title)?
                 .is_none()
         );
         let input = update(
@@ -6649,7 +6269,7 @@ mod test {
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append("λ".into()))),
         )?;
         let staged = stream
-            .update_tool_metadata(&source, &input, false)?
+            .update_tool_metadata(&source, &input)?
             .context("input-only evidence")?;
         assert!(staged.operation.is_empty());
         assert_eq!(staged.revision, patch.revision);
@@ -6720,36 +6340,6 @@ mod test {
             })),
         ];
         for (index, event) in steps.into_iter().enumerate() {
-            if index == 2 {
-                source.checklist = Some(crate::exchange::ChecklistSnapshot {
-                    revision: 1,
-                    scope_id: "tool-output".into(),
-                    current: vec![crate::exchange::ChecklistItem {
-                        id: "step".into(),
-                        provider_id: Some("step".into()),
-                        title: "Run verification".into(),
-                        priority: None,
-                        status: crate::provider::ChecklistStatus::InProgress,
-                        provider_ordinal: 0,
-                        attributed: false,
-                    }],
-                    ..Default::default()
-                });
-                let phase = SessionPhase::resolve_status(None, None, Some(&source));
-                stream
-                    .update_exchange_checklist(&source, &address, None, None, Some((&phase, true)))?
-                    .expect("checklist baseline applies");
-                let checklist = source.checklist.as_mut().expect("source checklist");
-                checklist.revision = 2;
-                checklist.current[0].attributed = true;
-                let turn_id = source
-                    .turn
-                    .last()
-                    .expect("running tool turn")
-                    .id()
-                    .to_owned();
-                assert!(source.attribute_tool(&turn_id, &item, "step")?);
-            }
             let native = ProviderEvent::Item {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
@@ -6758,19 +6348,21 @@ mod test {
             };
             let observed =
                 source.observe_provider_evidence(&scope, &native, 50 + index as i64, Vec::new())?;
-            let patch = if let Some(output) = observed.tool_output {
+            let patch = if let crate::exchange::ExchangeChange::Tool(
+                crate::exchange::ToolEdit::Append(output),
+            ) = observed {
                 let stale = crate::exchange::ToolOutputAppend {
                     call: output.call.clone(),
                     turn_id: output.turn_id.clone(),
                     offset: 0,
                     delta: "stale".into(),
                 };
-                let patch = stream.append_tool_output_with_checklist(&source, output)?;
+                let patch = stream.append_tool_output(&source, output)?;
                 if index == 2 {
                     let revision = stream.revision;
                     assert!(
                         stream
-                            .append_tool_output_with_checklist(&source, stale)?
+                            .append_tool_output(&source, stale)?
                             .is_none()
                     );
                     assert_eq!(stream.revision, revision);
@@ -6779,7 +6371,10 @@ mod test {
             } else {
                 stream.update_tool_lifecycle(
                     &source,
-                    &observed.tool_lifecycle.expect("committed tool transition"),
+                    &match observed {
+                        crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Lifecycle(edit)) => edit,
+                        _ => panic!("expected tool lifecycle"),
+                    },
                 )?
             }
             .expect("tool applies to existing root entry");
@@ -6806,10 +6401,6 @@ mod test {
                 source.tool_counter.completed
             );
             assert_eq!(projected.tool_counter.running, source.tool_counter.running);
-            if index == 2 {
-                assert_eq!(projected.checklist, source.checklist);
-                assert_eq!(tool.checklist_item_id.as_deref(), Some("step"));
-            }
             let elapsed = [None, Some(0), Some(1), Some(2), Some(3)][index];
             assert_eq!(source.tool_duration(50 + index as i64), elapsed);
             assert_eq!(projected.tool_duration(50 + index as i64), elapsed);
@@ -6860,7 +6451,10 @@ mod test {
             };
             let observation = live.observe_provider_evidence(&scope, &event, 1, Vec::new())?;
             let patch = stream
-                .update_message(&live, &observation.message.expect("committed message"))?
+                .update_message(&live, &match observation {
+                    crate::exchange::ExchangeChange::Message(message) => message.update,
+                    _ => panic!("expected accepted message"),
+                })?
                 .expect("message projects in place");
             let projected = stream.projected_exchange(0, &live.id).expect("exchange");
             assert_eq!(
@@ -7027,11 +6621,13 @@ mod test {
             event: MessageItemEvent::Delta(" and its admission queue".into()),
         });
         let observation = live.observe_provider_evidence(&scope, &delta, 62, Vec::new())?;
-        assert!(observation.changed);
         let patch = stream
             .update_message(
                 &live,
-                &observation.message.expect("accepted reasoning append"),
+                &match observation {
+                    crate::exchange::ExchangeChange::Message(message) => message.update,
+                    _ => panic!("expected accepted message"),
+                },
             )?
             .expect("child message publishes a patch");
         let status = patch
@@ -7063,7 +6659,10 @@ mod test {
         let patch = stream
             .update_message(
                 &live,
-                &observation.message.expect("accepted reasoning completion"),
+                &match observation {
+                    crate::exchange::ExchangeChange::Message(message) => message.update,
+                    _ => panic!("expected accepted message"),
+                },
             )?
             .expect("child completion publishes a patch");
         assert_eq!(patch.base_revision + 1, patch.revision);

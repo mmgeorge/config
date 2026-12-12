@@ -10,7 +10,7 @@ pub(crate) struct RollbackEffect {
     objects: crate::storage::objects::ObjectStore,
     repositories: Arc<forge_git::store::RepositoryStore>,
     work: RollbackWork,
-    rewind: Option<foreground_undo::ConversationRewind>,
+    rewind: Option<execution::undo::ConversationRewind>,
     /// Keeps a file restore's incomplete journal from reading as interrupted until it commits.
     restore_claim: Option<RunningRestoreClaim>,
 }
@@ -34,7 +34,7 @@ enum RollbackWork {
 pub(crate) struct RollbackEffectResult {
     prepared: Option<RestorePreview>,
     journal: Option<RestoreJournal>,
-    rewind: Option<foreground_undo::ConversationRewind>,
+    rewind: Option<execution::undo::ConversationRewind>,
     authority: Option<crate::exchange::rollback::RestoreRevision>,
     failure: Option<RollbackFailure>,
     restore_claim: Option<RunningRestoreClaim>,
@@ -351,7 +351,7 @@ impl HarnessBroker {
     fn rollback_preview_rewind(
         &mut self,
         preview: &RestorePreview,
-    ) -> std::result::Result<Option<foreground_undo::ConversationRewind>, RollbackFailure> {
+    ) -> std::result::Result<Option<execution::undo::ConversationRewind>, RollbackFailure> {
         if !crate::workspace::same(&preview.workspace, &self.session.workspace) {
             return Err(RollbackFailure::StaleAuthority);
         }

@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::command::{Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError};
 use super::driver::*;
 use super::input_delivery::{InputDeliveryOffer, SteeringDeliveryOffer};
-use super::input_readiness::{InputOfferError, InputReadiness};
+use crate::input::{InputOfferError, InputReadiness};
 #[cfg(test)]
 use super::input_receipts::{InputReceiptError, InputReceiptFact};
 use super::journal::{CommandJournal, CommandJournalError, CommandRecord};

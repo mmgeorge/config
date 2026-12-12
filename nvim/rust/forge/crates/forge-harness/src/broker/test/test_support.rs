@@ -322,19 +322,13 @@ pub(crate) async fn save_host_interrupted_exchange(
         exchange.check_owner = Some(check_owner);
         let address =
             crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, 50).unwrap();
-        let start = exchange
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
+        let start = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id,
                     turn_id: address.turn_id,
                     event: TurnEvent::Started(TurnStarted::new(60)),
-                },
-                60,
-                Vec::new(),
-            )
+                })
             .unwrap()
-            .turn_start
             .unwrap();
         assert!(
             broker
@@ -551,17 +545,10 @@ impl HarnessBroker {
             .load_exchange(task_id)?
             .context("fixture child exchange was not started")?;
         exchange.resume(now)?;
-        let checklist = exchange
-            .checklist
-            .as_ref()
-            .cloned()
-            .map(crate::exchange::ChecklistTracker::from_snapshot)
-            .unwrap_or_default();
         self.child_exchange_runtime_by_agent.insert(
             agent.id.clone(),
             super::super::ChildExchangeRuntime {
                 exchange,
-                checklist,
                 pending: crate::storage::writer::HistoryWriter::for_root(&self.data_root)?
                     .attach_pending(&agent.id, Arc::new(tokio::sync::Notify::new()))?,
                 pending_offer: Some((scope.clone(), attached.into())),

@@ -47,7 +47,7 @@ async fn submit_warns_about_missing_attachment_and_keeps_available_input() -> Re
 async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
     let root = tempfile::tempdir()?;
     let controller = receipt_test_controller(root.path()).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
+    let (first, unread) = forge_protocol::outbound::channel();
     let submit = |request, operation| Request {
         id: request,
         method: "session.active.input.apply".into(),
@@ -59,10 +59,25 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
         .input_request(
             submit(1, "first-send"),
             RuntimeMethod::SessionInputApply,
+            &first,
+        )
+        .await?;
+    drop(unread);
+    let initial = controller.coordinator.submissions.snapshot()?;
+    let revision = initial.messages[0].revision;
+    // Retry the committed operation after its original caller has disconnected.
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    controller
+        .input_request(
+            submit(5, "first-send"),
+            RuntimeMethod::SessionInputApply,
             &sink,
         )
         .await?;
-    let revision = controller.coordinator.submissions.snapshot()?.messages[0].revision;
+    let replayed = controller.coordinator.submissions.snapshot()?;
+    assert_eq!(replayed.revision, initial.revision);
+    assert_eq!(replayed.messages.len(), 1);
+    assert_eq!(replayed.messages[0].revision, revision);
     let remove = |request, operation| Request {
         id: request,
         method: "session.active.input.apply".into(),
@@ -728,9 +743,9 @@ async fn input_readiness_owns_steering_burst_without_waiting_for_acknowledgments
         loop {
             let changed = controller.coordinator.submissions.changed.notified();
             match controller.exchange_owner.input_ready(sink.clone()).await? {
-                crate::exchange::InputReadiness::Started => return Ok::<(), anyhow::Error>(()),
-                crate::exchange::InputReadiness::Waiting => changed.await,
-                crate::exchange::InputReadiness::WaitExecution => {
+                crate::input::InputReadiness::Started => return Ok::<(), anyhow::Error>(()),
+                crate::input::InputReadiness::Waiting => changed.await,
+                crate::input::InputReadiness::WaitExecution => {
                     anyhow::bail!("second immediate input waited for native acknowledgment")
                 }
             }
@@ -1440,9 +1455,7 @@ fn retain_admitted_fixture_native_turn_start(
         turn_id: address.turn_id.clone(),
         event: TurnEvent::Started(TurnStarted::new(at)),
     };
-    let start = exchange
-        .observe_provider_evidence(&address.scope.clone().into(), &event, at, Vec::new())?
-        .turn_start
+    let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(), &event)?
         .context("fixture native turn start")?;
     assert!(store.save_native_turn_start(exchange, &start, &[])?);
     Ok(())
@@ -3066,7 +3079,7 @@ async fn prompt_continues_the_parent_while_a_child_is_active() -> Result<()> {
                 result = &mut turn => break result?,
                 result = fixture.controller.exchange_owner.input_ready(fixture.sink.clone()) => {
                     assert!(
-                        !matches!(result?, crate::exchange::InputReadiness::WaitExecution),
+                        !matches!(result?, crate::input::InputReadiness::WaitExecution),
                         "a finished parent turn must release execution while its child is active"
                     );
                 }

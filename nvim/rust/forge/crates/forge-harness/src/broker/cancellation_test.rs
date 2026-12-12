@@ -143,7 +143,7 @@ async fn prepared_foreground_collection_prevents_native_submission() -> Result<(
     let mut transaction = broker.construct_foreground_transaction(&mut staged, engine)?;
     assert!(staged.is_none());
     assert_eq!(
-        transaction.state.interaction.id.as_ptr(),
+        transaction.state.interaction.record().id.as_ptr(),
         exchange_id_storage
     );
     assert!(
@@ -250,7 +250,7 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         .owner(crate::provider::ThreadOwner::root(&broker.session.id))
         .await?;
     let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
-    transaction.state.interaction.cancellation_requested = true;
+    transaction.state.interaction.request_cancellation();
     transaction
         .state
         .interaction
@@ -259,7 +259,7 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
                 .store
                 .save_event_stopped_exchange(stopped, edits, &[], false)
         })?;
-    let exchange_id = transaction.state.interaction.id.clone();
+    let exchange_id = transaction.state.interaction.record().id.clone();
     let mut dispatch = TurnTransaction::Running {
         transaction: Box::new(transaction),
         admission,

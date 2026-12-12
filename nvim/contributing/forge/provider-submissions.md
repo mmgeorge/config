@@ -2,6 +2,31 @@
 
 Harness commits the admitted turn under its exchange before native dispatch. The session owner keeps the input and native attempt together in memory. Editor reconnects use that owner's current queue. A replacement owner loads any owed inputs by recipient session, and the composer can recall saved authored prompts and attachment paths.
 
+## Trace a submission
+
+Start in `forge-harness/src/service/input_delivery.rs` for input decoding and
+`service/command.rs` for submission to the owner. The command FIFO in
+`exchange/queue.rs` orders requests. The active command in
+`exchange/active_command.rs` can finish as soon as the owner commits a draft to
+`SessionInputQueue` in `input/queue.rs`. A retry with the same operation ID and
+intent observes the committed result even if the caller missed its reply.
+
+The status predictor and the driver both call `input/readiness.rs` to select
+work. A queue edit can invalidate that selection. The queue checks the ID and
+revision again when claiming the message. Follow the claim through
+`exchange/input_delivery.rs` to the native handoff and
+`exchange/input_receipts.rs` to acceptance.
+
+For Ctrl-I, `service/cancellation.rs` and the document use
+`input/steering.rs` to select unread user steers, then pending queue entries,
+then admitted prompts. Each ID appears once. At acquisition,
+`exchange/native_command.rs` asks the owner to drain session events and
+recheck the original IDs against a fresh queue snapshot.
+`broker/execution/cancellation.rs` requires the running invocation on the
+driver's resident exchange. A later steer cannot revive a consumed selection.
+An empty selection leaves the invocation running. Ordinary Stop commits in
+`exchange/driver/step.rs` and follows its own queue disposition.
+
 ## Handoff and Stop
 
 Provider adapters confirm the exact native handoff through `DispatchReporter`. Stop and handoff use the same admission boundary. A Stop that wins before handoff can retract the provisional opening and restore the draft. After handoff, Stop keeps the exchange and interrupts the exact native invocation. The user can explicitly resend a stopped prompt. An expired acknowledgement or a disconnected transport reports its concrete failure. The inability to observe acceptance does not establish that the provider left the input undispatched.

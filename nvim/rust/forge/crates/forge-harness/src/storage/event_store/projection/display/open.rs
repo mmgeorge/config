@@ -27,7 +27,6 @@ pub(super) fn unfinished_exchange(
     let sql = format!(
         "SELECT owner.id, owner.state,
                 owner.opening_text_end_byte, owner.observed_elapsed_ms, owner.opening_access_label,
-                (SELECT id FROM checklist WHERE exchange_id = owner.id),
                 owner.close_intent_json, coalesce(owner.close_cause = 'stopped', 0)
          FROM exchange AS owner {VISIBLE_OPENINGS}
          AND owner.closed_at_ms IS NULL AND owner.state IN (?2, ?3, ?4)
@@ -50,9 +49,9 @@ pub(super) fn unfinished_exchange(
     let (projected_state, elapsed_ms) = if recorded {
         (state, row.get(3)?)
     } else {
-        let intent: Option<String> = row.get(6)?;
+        let intent: Option<String> = row.get(5)?;
         let intent = intent.as_deref().map(serde_json::from_str).transpose()?;
-        let outcome = ExchangeCloseIntent::detached_outcome(intent, row.get(7)?);
+        let outcome = ExchangeCloseIntent::detached_outcome(intent, row.get(6)?);
         let elapsed_ms =
             super::super::super::recovery::detached_elapsed_ms(connection, exchange_id)?;
         (outcome.state(), Some(elapsed_ms))
@@ -86,7 +85,7 @@ pub(super) fn unfinished_exchange(
                 .map(|response| response.stream_id.as_str()),
         )?,
         response,
-        measurements: SettledHeadingMeasurements {
+        measurements: HeadingMeasurements {
             elapsed_ms,
             tools: ToolTally {
                 successful: usize::try_from(tools.0)?,
@@ -100,7 +99,6 @@ pub(super) fn unfinished_exchange(
             context_before: None,
             context_after: None,
         },
-        checklist_id: row.get(5)?,
     };
     let Some(mut exchange) = capture_open_exchange(connection, session_id, exchange_id, summary)?
     else {

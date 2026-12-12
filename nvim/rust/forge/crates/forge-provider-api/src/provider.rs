@@ -382,6 +382,17 @@ pub trait Provider: Send + Sync + 'static {
         Err(UnsupportedCapability(ProviderFeature::McpCatalog).into())
     }
 
+    /// Read ordered todos from an existing binding without starting a session.
+    async fn get_todos(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Vec<crate::Todo>, ProviderError> {
+        context.check_admission(ProviderOperation::GetTodos)?;
+        let _ = binding;
+        Err(UnsupportedCapability(ProviderFeature::Todos).into())
+    }
+
     /// Read shells owned by the exact binding independently of foreground execution.
     /// Normal settlement and cancellation leave surviving terminals listable. A missing binding
     /// rejects instead of implicitly opening or restarting a session; unsupported inventory is explicit.

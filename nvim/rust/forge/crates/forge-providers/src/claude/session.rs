@@ -1122,7 +1122,7 @@ impl ClaudeSessionState {
             event,
             AdapterActivity::Item { .. }
                 | AdapterActivity::Turn {
-                    event: TurnMetadataEvent::Usage(_) | TurnMetadataEvent::ChecklistUpdated(_),
+                    event: TurnMetadataEvent::Usage(_) | TurnMetadataEvent::TodosChanged,
                     ..
                 }
         ) {
@@ -1361,7 +1361,6 @@ impl ClaudeSessionState {
         }
         let message_id = frame.message.id.clone();
         let mut events = Vec::new();
-        let mut checklist = None;
         {
             let mut decoder = self.decoder.lock().await;
             if let Some(uuid) = &frame.uuid {
@@ -1408,9 +1407,6 @@ impl ClaudeSessionState {
                             &address,
                             Some(AgentMessageRole::Commentary),
                         ));
-                        if tool.name == "TodoWrite" {
-                            checklist = todo_checklist(&tool.input, &address);
-                        }
                         events.extend(start_tool(&mut decoder, &address, tool)?);
                     }
                     ContentBlock::RedactedThinking
@@ -1425,14 +1421,6 @@ impl ClaudeSessionState {
         }
         for event in events {
             self.emit(event).await?;
-        }
-        if let Some(checklist) = checklist {
-            self.emit(AdapterActivity::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnMetadataEvent::ChecklistUpdated(checklist),
-            })
-            .await?;
         }
         Ok(())
     }
@@ -2416,37 +2404,6 @@ fn file_changes(result: &Value) -> ProviderChangeSet {
     }])
 }
 
-/// Publish a `TodoWrite` call as the turn's checklist.
-fn todo_checklist(input: &Value, address: &TurnAddress) -> Option<ProviderChecklistUpdate> {
-    let todos = input["todos"].as_array()?;
-    let entry_list = todos
-        .iter()
-        .enumerate()
-        .map(|(provider_ordinal, todo)| {
-            let status = match todo["status"].as_str() {
-                Some("in_progress") => ChecklistStatus::InProgress,
-                Some("completed") => ChecklistStatus::Completed,
-                _ => ChecklistStatus::Pending,
-            };
-            ProviderChecklistEntry {
-                provider_id: None,
-                content: todo["content"].as_str().unwrap_or_default().to_owned(),
-                priority: None,
-                status,
-                provider_ordinal,
-            }
-        })
-        .collect::<Vec<_>>();
-    Some(ProviderChecklistUpdate {
-        scope_id: format!("claude:todo:{}", address.turn_id),
-        name: None,
-        complete: entry_list
-            .iter()
-            .all(|entry| entry.status == ChecklistStatus::Completed),
-        replace_entries: true,
-        entry_list,
-    })
-}
 
 /// Apply a compaction `status` frame to a record, reporting whether the record changed.
 fn apply_compaction_status(compaction: &mut Compaction, status: &StatusFrame) -> bool {

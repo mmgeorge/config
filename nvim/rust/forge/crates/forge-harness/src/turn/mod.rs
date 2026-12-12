@@ -10,7 +10,7 @@ pub use execution::{Turn, TurnOutcome, TurnState};
 pub use identity::ToolAddress;
 pub use output::ToolOutputText;
 pub(crate) use tool::ToolKind;
-pub(crate) use tool::{ChecklistToolEventUndo, ToolFinishUndo, ToolTurnFinish};
+pub(crate) use tool::{ToolEventUndo, ToolFinishUndo, ToolTurnFinish};
 pub use tool::{ToolCall, ToolExecution, ToolInstant, ToolState, ToolStore};
 pub(crate) use tool::{ToolLifecycle, ToolMetadataChange};
 

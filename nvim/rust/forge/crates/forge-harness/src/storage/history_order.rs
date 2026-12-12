@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
 #[cfg(test)]
 use serde_json::Value;
@@ -96,30 +96,6 @@ impl super::SqliteStore {
         message: Option<&crate::exchange::MessageUpdate>,
         tool: Option<&crate::exchange::ToolLifecycleUpdate>,
     ) -> Result<bool> {
-        self.save_item_admission(exchange, message, tool, None)
-    }
-
-    /// Commit a newly admitted tool and its first checklist attribution together.
-    pub(crate) fn save_checklist_tool_admission(
-        &mut self,
-        exchange: &Exchange,
-        tool: &crate::exchange::ToolLifecycleUpdate,
-        attribution: &crate::exchange::ChecklistAttribution,
-    ) -> Result<bool> {
-        ensure!(
-            tool.call == attribution.call,
-            "checklist attribution changed tool owner"
-        );
-        self.save_item_admission(exchange, None, Some(tool), Some(attribution))
-    }
-
-    fn save_item_admission(
-        &mut self,
-        exchange: &Exchange,
-        message: Option<&crate::exchange::MessageUpdate>,
-        tool: Option<&crate::exchange::ToolLifecycleUpdate>,
-        checklist: Option<&crate::exchange::ChecklistAttribution>,
-    ) -> Result<bool> {
         let (address, native) = match (message, tool) {
             (Some(update @ crate::exchange::MessageUpdate::Started(_)), None) => update.address(),
             (None, Some(update)) if !update.updates_existing_tool() => {
@@ -165,7 +141,7 @@ impl super::SqliteStore {
             return Err(failure.into());
         }
         let tool = tool.context("expected admitted tool")?;
-        self.event_admit_tool(exchange, &tool.call, tool.observed_at_ms, checklist)?;
+        self.event_admit_tool(exchange, &tool.call, tool.observed_at_ms)?;
         Ok(true)
     }
 }
@@ -202,9 +178,7 @@ mod tests {
                 turn_id: address.turn_id.clone(),
                 event: TurnEvent::Started(TurnStarted::new(10)),
             };
-            let start = exchange
-                .observe_provider_evidence(&scope, &event, 10, Vec::new())?
-                .turn_start
+            let start = crate::exchange::fixture::start(&mut exchange, &scope, &event)?
                 .context("missing addressed start")?;
             assert!(store.save_native_turn_start(&exchange, &start, &[])?);
             store.connection().execute_batch(
@@ -244,7 +218,7 @@ mod tests {
         )?;
         assert!(store.save_addressed_item_admission(
             &exchange,
-            comment_open.message.as_ref(),
+            crate::exchange::fixture::message(comment_open).as_ref(),
             None
         )?);
 
@@ -258,6 +232,7 @@ mod tests {
                 arguments: InspectableArguments::new(Value::Null),
             })),
         )?;
+        let tool_open = crate::exchange::fixture::lifecycle(tool_open);
         {
             // Admit the tool independently of output that already reached the owner.
             let initial = apply(
@@ -267,14 +242,14 @@ mod tests {
                     event: ToolItemEvent::Output(TextUpdate::Append("initial ".into())),
                 },
             )?;
-            assert!(initial.tool_output.is_some());
+            assert!(matches!(initial, crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))));
             store.connection().execute_batch(
                 "CREATE TRIGGER refuse_tool_owner BEFORE INSERT ON tool_call
                  BEGIN SELECT RAISE(ABORT,'tool admission unavailable'); END;",
             )?;
         }
         let error = store
-            .save_addressed_item_admission(&exchange, None, tool_open.tool_lifecycle.as_ref())
+            .save_addressed_item_admission(&exchange, None, tool_open.as_ref())
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("tool admission unavailable"),
@@ -298,7 +273,7 @@ mod tests {
         assert!(store.save_addressed_item_admission(
             &exchange,
             None,
-            tool_open.tool_lifecycle.as_ref()
+            tool_open.as_ref()
         )?);
 
         let response_open = apply(
@@ -308,7 +283,7 @@ mod tests {
         )?;
         assert!(store.save_addressed_item_admission(
             &exchange,
-            response_open.message.as_ref(),
+            crate::exchange::fixture::message(response_open).as_ref(),
             None
         )?);
         let append = apply(
@@ -318,7 +293,7 @@ mod tests {
                 event: MessageItemEvent::Delta(" λ".into()),
             },
         )?;
-        let Some(crate::exchange::MessageUpdate::Appended(_)) = append.message else {
+        let Some(crate::exchange::MessageUpdate::Appended(_)) = crate::exchange::fixture::message(append) else {
             anyhow::bail!("expected an accepted append");
         };
         let output = apply(
@@ -328,7 +303,7 @@ mod tests {
                 event: ToolItemEvent::Output(TextUpdate::Append("bytes".into())),
             },
         )?;
-        assert!(output.tool_output.is_some());
+        assert!(matches!(output, crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))));
         assert!(store.history_write_failure("session").is_none());
 
         let completed = apply(
@@ -341,7 +316,7 @@ mod tests {
                 },
             )),
         )?;
-        assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
+        assert!(store.save_addressed_message_lifecycle(&exchange, crate::exchange::fixture::message(completed).as_ref())?);
 
         let addressed = store
             .load_exchange_metadata(&exchange.id)?

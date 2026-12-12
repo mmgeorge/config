@@ -2750,7 +2750,7 @@ impl Driver {
             | TurnEvent::ModelResolved(_)
             | TurnEvent::Usage(_)
             | TurnEvent::InstructionRead(_)
-            | TurnEvent::ChecklistUpdated(_) => {
+            | TurnEvent::TodosChanged => {
                 if &scope.owner().thread_id() != thread_id
                     || scope.turn_id().ok().as_ref() != Some(turn_id)
                 {
@@ -4103,7 +4103,7 @@ impl Driver {
                     | TurnEvent::ModelResolved(_)
                     | TurnEvent::Usage(_)
                     | TurnEvent::InstructionRead(_)
-                    | TurnEvent::ChecklistUpdated(_) => Ok(()),
+                    | TurnEvent::TodosChanged => Ok(()),
                 };
                 if result.is_err() {
                     self.fail_observation(ObservationFailure::ownership_conflict());
@@ -4125,7 +4125,7 @@ impl Driver {
                 | TurnEvent::ModelResolved(_)
                 | TurnEvent::Usage(_)
                 | TurnEvent::InstructionRead(_)
-                | TurnEvent::ChecklistUpdated(_) => Ok(()),
+                | TurnEvent::TodosChanged => Ok(()),
             };
             if result.is_err() {
                 self.fail_observation(ObservationFailure::Protocol);
@@ -4163,7 +4163,7 @@ impl Driver {
                 TurnEvent::InstructionRead(_)
                 | TurnEvent::Error { .. }
                 | TurnEvent::Usage(_)
-                | TurnEvent::ChecklistUpdated(_) => {}
+                | TurnEvent::TodosChanged => {}
             }
         }
         // Accumulate retry-sensitive evidence while forwarding complete payloads to canonical reducers.

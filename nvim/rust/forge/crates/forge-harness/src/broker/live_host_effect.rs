@@ -56,6 +56,20 @@ pub(crate) struct LiveHostState {
 }
 
 impl LiveHostState {
+    /// Resolve the current callback from its committed evidence when the foreground fails.
+    pub(super) fn fail_observer(&mut self, trace: &crate::trace::TraceStore, session: &str) {
+        if let Some(reply) = self.reply.take() {
+            trace.record(session, "host_effect.lifecycle", json!({"scope":self.scope,"call_id":self.call_id,
+                "batch_revision":self.batch.revision,"stage":"replied",
+                "outcome":if self.committed { "committed_publication_pending" } else { "recovery_required" }}));
+            let _ = reply.send(if self.committed {
+                Ok(self.commit_result())
+            } else {
+                Err(ProviderError::MutationUnconfirmed)
+            });
+        }
+    }
+
     /// Get the reply for the committed callback.
     fn commit_result(&self) -> crate::provider::LiveHostCommit {
         self.approved_revision.map_or(
@@ -108,12 +122,11 @@ impl HarnessBroker {
                     kind: crate::provider::session_execution::HostEffectKind::FileChange,
                     ordinal: 0,
                 };
-                self.commit_host_file_change(
-                    &mut transaction.state.interaction,
+                transaction.state.interaction.commit_live_file_change(
+                    self,
                     change,
                     id,
-                    Some(&transaction.settlement),
-                    false,
+                    &transaction.settlement,
                 )?;
                 let patch = self.reconcile_timeline()?;
                 Ok((id, patch))
@@ -192,7 +205,7 @@ impl HarnessBroker {
             let permit = task.permit();
             let job = if let Some(submit) = completion.plan_submit.clone() {
                 ForegroundJob::LivePlanSubmission(Box::new(
-                    foreground_plan_effect::PlanSubmissionJob {
+                    execution::plan_effect::PlanSubmissionJob {
                         log: crate::plan::submission_trace::SubmissionLog::new(
                             self.trace.clone(),
                             &self.session.id,
@@ -216,11 +229,11 @@ impl HarnessBroker {
                     LiveHostRejection::MultipleMutations
                 );
                 let mutation = if let Some(edit) = completion.plan_edit.first() {
-                    foreground_plan_effect::PlanMutation::Edit(Box::new(edit.clone()))
+                    execution::plan_effect::PlanMutation::Edit(Box::new(edit.clone()))
                 } else {
-                    foreground_plan_effect::PlanMutation::Design(completion.design_patch[0].clone())
+                    execution::plan_effect::PlanMutation::Design(completion.design_patch[0].clone())
                 };
-                ForegroundJob::LivePlanMutation(Box::new(foreground_plan_effect::PlanMutationJob {
+                ForegroundJob::LivePlanMutation(Box::new(execution::plan_effect::PlanMutationJob {
                     store: self.plan_file.clone(),
                     session_id: self.session.id.clone(),
                     workspace: PathBuf::from(&self.session.workspace),
@@ -263,7 +276,7 @@ impl HarnessBroker {
     pub(super) fn complete_live_plan_submission(
         &mut self,
         dispatch: &mut TurnTransaction,
-        result: Result<foreground_plan_effect::PlanSubmissionResult>,
+        result: Result<execution::plan_effect::PlanSubmissionResult>,
     ) -> Result<ForegroundAction> {
         let (TurnTransaction::Running { transaction, .. }
         | TurnTransaction::Finalizing { transaction, .. }) = dispatch
@@ -293,8 +306,8 @@ impl HarnessBroker {
             .permit
             .clone()
             .context("live plan submission has no task authority")?;
-        let submission = self.commit_plan_submission(
-            &mut transaction.state.interaction,
+        let submission = transaction.state.interaction.commit_plan_submission(
+            self,
             &live.scope,
             live.plan
                 .as_mut()
@@ -327,7 +340,7 @@ impl HarnessBroker {
             let _ = authority.advance(task.permit());
         }
         self.trace_live_host(live, "committed", "plan_submission");
-        let interaction = &transaction.state.interaction;
+        let interaction = transaction.state.interaction.record();
         let patch = if let Some(projection) = submission.projection {
             let status = self.live_interaction_status(Some(interaction))?;
             self.presentation
@@ -361,7 +374,7 @@ impl HarnessBroker {
     pub(super) fn complete_live_plan_mutation(
         &mut self,
         dispatch: &mut TurnTransaction,
-        result: Result<foreground_plan_effect::PlanMutationResult>,
+        result: Result<execution::plan_effect::PlanMutationResult>,
     ) -> Result<ForegroundAction> {
         let (TurnTransaction::Running { transaction, .. }
         | TurnTransaction::Finalizing { transaction, .. }) = dispatch
@@ -452,54 +465,6 @@ impl HarnessBroker {
                 }
                 Err(error)
             }
-        }
-    }
-}
-
-impl TurnTransaction {
-    /// Release a callback observer on failure while retaining its mutation evidence for recovery.
-    pub(crate) fn fail_live_host_observer(
-        &mut self,
-        trace: &crate::trace::TraceStore,
-        session: &str,
-    ) {
-        let transaction = match self {
-            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => transaction,
-            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => return,
-        };
-        transaction.fail_live_host_observer(trace, session);
-    }
-}
-
-impl ForegroundTransaction {
-    /// Resolve callback waiters before collecting their native invocation, retaining durable effects.
-    pub(crate) fn fail_live_host_observer(
-        &mut self,
-        trace: &crate::trace::TraceStore,
-        session: &str,
-    ) {
-        if let Some(live) = self.live_host.as_mut()
-            && let Some(reply) = live.reply.take()
-        {
-            trace.record(session, "host_effect.lifecycle", json!({"scope":live.scope,"call_id":live.call_id,
-                "batch_revision":live.batch.revision,"stage":"replied",
-                "outcome":if live.committed { "committed_publication_pending" } else { "recovery_required" }}));
-            let _ = reply.send(if live.committed {
-                Ok(live.commit_result())
-            } else {
-                Err(ProviderError::MutationUnconfirmed)
-            });
-        }
-        self.live_host_receiver.close();
-        while let Ok(request) = self.live_host_receiver.try_recv() {
-            trace.record(
-                session,
-                "host_effect.lifecycle",
-                json!({"scope":request.scope,
-                "call_id":request.call_id,"batch_revision":request.batch.revision,
-                "stage":"rejected","outcome":"retired"}),
-            );
-            request.reject(ProviderError::Cancelled);
         }
     }
 }

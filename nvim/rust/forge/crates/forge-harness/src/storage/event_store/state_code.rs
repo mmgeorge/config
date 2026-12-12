@@ -1,6 +1,6 @@
 //! Stable integer codes for v108 lifecycle columns.
 
-use forge_provider_api::{ChecklistStatus, ServiceTier};
+use forge_provider_api::ServiceTier;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 
 use super::check::CheckRunState;
@@ -146,13 +146,6 @@ stored_state!(PlanState {
     Failed = 8,
 });
 
-stored_state!(ChecklistStatus {
-    Pending = 0,
-    InProgress = 1,
-    Completed = 2,
-    Superseded = 3,
-});
-
 stored_state!(HistoryDisposition {
     Current = 0,
     RolledBack = 1,
@@ -225,16 +218,6 @@ mod tests {
                 PlanState::Rejected,
                 PlanState::Cancelled,
                 PlanState::Failed,
-            ],
-        )?;
-        assert_codes(
-            &connection,
-            0,
-            [
-                ChecklistStatus::Pending,
-                ChecklistStatus::InProgress,
-                ChecklistStatus::Completed,
-                ChecklistStatus::Superseded,
             ],
         )?;
         assert_codes(

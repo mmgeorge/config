@@ -1,6 +1,6 @@
 //! Stage only the planning or exchange question explicitly captured by user input.
 
-use super::foreground_dispatch::{ClarificationContext, StagedInteraction};
+use super::execution::admission::{ClarificationContext, StagedInteraction};
 use super::*;
 use crate::exchange::command::InputSubmissionTarget;
 use crate::timeline::TimelineOwner;

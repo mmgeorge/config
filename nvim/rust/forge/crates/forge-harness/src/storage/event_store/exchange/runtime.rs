@@ -417,7 +417,6 @@ impl SqliteStore {
                 exchange.finalization_error,
             ],
         )?;
-        super::super::checklist::commit_checklist(connection, exchange)?;
         super::super::usage::commit_resident_usage(connection, exchange)?;
         super::super::exchange_summary::write_resident(connection, exchange)
     }
@@ -705,18 +704,12 @@ mod tests {
         store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         seed_event_turn_request(&store, &address.scope, 2)?;
-        let start = exchange
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
+        let start = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
                     event: TurnEvent::Started(TurnStarted::new(3)),
-                },
-                3,
-                Vec::new(),
-            )?
-            .turn_start
+                })?
             .context("provider start was not admitted")?;
         store.save_native_turn_start(&exchange, &start, &[])?;
 

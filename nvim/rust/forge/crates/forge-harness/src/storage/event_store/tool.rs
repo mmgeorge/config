@@ -182,8 +182,7 @@ impl ToolOwner<'_> {
             "UPDATE tool_call SET input_text = ?4, title = ?5, command_shell = ?6,
                execution_json = CASE WHEN execution_json IS NOT NULL
                    THEN json_set(execution_json, '$.execution.descriptor', json(?7),
-                                  '$.tool.title', ?5, '$.tool.command_shell', ?6,
-                                  '$.tool.checklist_item_id', ?8)
+                                  '$.tool.title', ?5, '$.tool.command_shell', ?6)
                    ELSE NULL END
              WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
             params![
@@ -194,7 +193,6 @@ impl ToolOwner<'_> {
                 edit.descriptor.title,
                 descriptor_shell(&edit.descriptor),
                 crate::codec::to_string(edit.descriptor.as_ref())?,
-                edit.checklist_item_id,
             ],
         )?;
         if !edit.changes.is_empty() {

@@ -1,4 +1,4 @@
-use super::{InputSnapshot, InputState, InputUpdate, SteeringTransfer};
+use super::{InputSnapshot, InputUpdate, SteeringTransfer};
 use crate::storage::{pending_messages::PendingMessage, writer::WriteScope};
 use anyhow::{Result, ensure};
 
@@ -35,26 +35,17 @@ impl InputJournal {
             && matches!(message.purpose, super::InputPurpose::User)
     }
 
-    /// Start with an empty editor queue and a fresh owner-specific revision.
-    pub(super) fn new_state() -> Result<InputState> {
+    /// Restore discussion inputs with a fresh revision for this owner.
+    pub(super) fn restore_snapshot(&self) -> Result<InputSnapshot> {
         let bytes = uuid::Uuid::new_v4();
         let owner_revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
-        Ok(InputState {
-            snapshot: InputSnapshot {
-                revision: owner_revision,
-                control_revision: owner_revision,
-                ..Default::default()
-            },
+        let store = crate::storage::HistoryReader::current(&self.root)?;
+        Ok(InputSnapshot {
+            revision: owner_revision,
+            control_revision: owner_revision,
+            messages: store.load_view_inputs(&self.session_id)?,
             ..Default::default()
         })
-    }
-
-    pub(super) fn restore_view_inputs(&self, state: &mut InputState) -> Result<()> {
-        let store = crate::storage::HistoryReader::current(&self.root)?;
-        let inputs = store.load_view_inputs(&self.session_id)?;
-        state.submitted.extend(inputs.iter().map(|message| message.id.clone()));
-        state.snapshot.messages = inputs;
-        Ok(())
     }
 
     /// Move ownership from the queue to the parked exchange without a crash window.

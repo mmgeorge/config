@@ -274,7 +274,7 @@ impl OwnershipRegistry {
                     TurnEvent::Started(_) if turn.completed => return Err(conflict()),
                     TurnEvent::Started(_)
                     | TurnEvent::Error { .. }
-                    | TurnEvent::ChecklistUpdated(_)
+                    | TurnEvent::TodosChanged
                     | TurnEvent::InstructionRead(_)
                     | TurnEvent::Usage(_)
                     | TurnEvent::ModelResolved(_) => {}

@@ -11,7 +11,7 @@ use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use super::active::{ActiveCommand, CommandEvent};
+use super::active_command::{ActiveCommand, CommandEvent};
 use super::command::InputControl;
 use super::command::{
     Command, CommandFailure, CommandId, CommandOutcome, CommandRequest, ConfigurationRejection,
@@ -24,7 +24,7 @@ use super::input_delivery::{
     InputDeliveryEvent, InputDeliveryOffer, InputDeliveryProgress, InputDeliveryRun,
     InputForegroundSource, RetainedInput, SteeringDeliveryOffer, SteeringDispatchTarget,
 };
-use super::input_readiness::{InputOfferError, InputReadiness};
+use crate::input::{InputOfferError, InputReadiness};
 #[cfg(test)]
 use super::input_receipts::InputReceiptError;
 use super::input_receipts::{InputReceiptFact, InputReceiptWake, InputReceipts};
@@ -646,7 +646,7 @@ impl ExchangeDriver {
             session,
             step,
         } = context;
-        use super::input_readiness::{InputQueuePolicy, PendingInput, select_pending_input};
+        use crate::input::{InputQueuePolicy, PendingInput, select_pending_input};
         // Preserve caller command ordering before acquiring an internal delivery lane.
         if work_pending
             || matches!(steering_admission, SteeringAdmission::Closed)
@@ -776,7 +776,7 @@ impl ExchangeDriver {
         // Install root or captured steering admission without lending permits to the readiness observer.
         match services.execution.clone().try_acquire_owned() {
             Ok(execution) => {
-                let gates = super::input_readiness::TurnOfferGates {
+                let gates = crate::input::TurnOfferGates {
                     checks_running,
                     ..ready.turn_offer_gates()
                 };

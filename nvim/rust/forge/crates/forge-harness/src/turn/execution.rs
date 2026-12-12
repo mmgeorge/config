@@ -180,7 +180,7 @@ pub struct Turn {
     #[serde(skip)]
     measured_duration_ms: Option<u128>,
     #[serde(skip)]
-    pub(crate) model_activity: Option<crate::exchange::model_activity::ModelActivity>,
+    pub(crate) model_activity: Option<crate::exchange::metrics::timing::ModelActivity>,
     /// Settled duration retained without the in-memory monotonic spans.
     #[serde(skip)]
     pub(crate) estimated_model_active_ms: u64,
@@ -1588,12 +1588,6 @@ mod tests {
         let completed = tool_end(ToolOutcome::Succeeded);
         turn.record_tool("tool", &completed, 12)?;
         turn.record_tool("tool", &completed, 12)?;
-        assert!(turn.attribute_tool("tool", "original-task")?);
-        assert!(!turn.attribute_tool("tool", "another-task")?);
-        assert_eq!(
-            turn.tools().next().unwrap().checklist_item_id.as_deref(),
-            Some("original-task")
-        );
         turn.finish(normal(), 20)?;
         turn.record_usage(
             TurnUsageReport::accounting(
@@ -1613,7 +1607,6 @@ mod tests {
         assert_eq!(turn.duration_ms(), Some(8));
         turn.finish(normal(), 90)?;
         assert_eq!(turn.completed_at_ms, Some(20));
-        assert!(turn.attribute_tool("tool", "late-task").is_err());
         assert!(
             turn.finish(
                 TurnOutcome::Failed {

@@ -663,14 +663,23 @@ impl ExchangeDriver {
                         "command_id":id.as_str(),"sequence":run.command.record.sequence,"event":event.name(),"update_step":step,"compaction_id":run.compaction_id().map(|id| id.as_str()),
                     }));
                 let mut progress = match self.input_receipts.observe_acceptance(services) {
-                    Ok(()) => run.update(
-                        event,
-                        foreground_status.clone(),
-                        foreground.as_ref().map(|turn| turn.id),
-                        &mut *broker.lock().await,
-                        services,
-                        !self.commands.storage_unavailable(),
-                    ),
+                    Ok(()) => {
+                        let mut broker = broker.lock().await;
+                        let running = foreground.as_ref().and_then(|turn| {
+                            if !matches!(turn.transaction, TurnTransaction::Running { .. }) {
+                                return None;
+                            }
+                            Some((turn.id, turn.transaction.resident_exchange()?))
+                        });
+                        run.update(
+                            event,
+                            foreground_status.clone(),
+                            running,
+                            &mut broker,
+                            services,
+                            !self.commands.storage_unavailable(),
+                        )
+                    }
                     Err(error) => {
                         match event {
                             crate::exchange::native_command::NativeCommandEvent::Transition(

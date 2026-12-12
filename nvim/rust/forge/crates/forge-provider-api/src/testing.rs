@@ -145,12 +145,12 @@ pub enum TestPromptStep {
     FileWrite { path: String, text: String },
     /// Report a successful native file read without launching a shell.
     FileRead { path: String },
-    /// Publish one complete native checklist replacement for the scripted turn.
-    Checklist {
-        update: crate::ProviderChecklistUpdate,
-    },
+    /// Replace the binding's todos and signal the scripted turn.
+    Todos { todos: Vec<crate::Todo> },
     /// Report independently observed native accounting for the current turn.
     Usage { report: crate::TurnUsageReport },
+    /// Report context at native thread scope, without inventing an invocation.
+    ContextUsage { report: crate::context::ContextUsage },
     /// Announce provider-initiated compaction within the scripted turn.
     CompactionStarted { id: String },
     /// Run one native subagent the provider delegates to on its own, as Copilot runs a built-in

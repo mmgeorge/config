@@ -214,18 +214,12 @@ mod tests {
         at: i64,
     ) -> Result<()> {
         super::super::test::seed_event_turn_request(store, &address.scope, at)?;
-        let start = exchange
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
+        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
                     event: TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(at)),
-                },
-                at,
-                Vec::new(),
-            )?
-            .turn_start
+                })?
             .context("missing usage owner start")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
@@ -451,10 +445,12 @@ mod tests {
                 turn_id: address.turn_id.clone(),
                 event: TurnEvent::Usage(report),
             };
-            exchange
-                .observe_provider_evidence(&scope, &event, 65, Vec::new())?
-                .usage
-                .context("usage accepted")
+            let crate::exchange::ExchangeChange::Usage(edit) =
+                exchange.observe_provider_evidence(&scope, &event, 65, Vec::new())?
+            else {
+                anyhow::bail!("usage was not accepted");
+            };
+            Ok(edit)
         };
         let id = UsageReportId::new("first")?;
         observe(

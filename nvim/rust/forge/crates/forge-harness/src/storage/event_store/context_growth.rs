@@ -36,7 +36,7 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exchange::context_growth::TurnContext;
+    use crate::exchange::metrics::context::TurnContext;
 
     #[test]
     fn resident_measurements_reach_their_turn_rows() -> Result<()> {

@@ -177,7 +177,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     )]
     let marker = Connection::open(&older_database)?;
     marker.pragma_update(None, "application_id", APPLICATION_ID)?;
-    marker.pragma_update(None, "user_version", older_version)?;
+    marker.pragma_update(None, "user_version", REVISION - 1)?;
     marker.execute_batch(
         "CREATE TABLE session (id TEXT PRIMARY KEY);
          INSERT INTO session VALUES ('retired-session');",
@@ -191,7 +191,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     preferences::host_set(root, "shared-setting", &"retained")?;
 
     let current = HistoryConnection::open_attaching(root, preferences::attach)?;
-    assert_eq!(state::database(root), root.join("state/v115/state.sqlite3"));
+    assert_eq!(state::database(root), root.join("state/v116/state.sqlite3"));
     let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, VERSION);
     let session_count: i64 =
@@ -250,7 +250,6 @@ fn current_schema_declares_exactly_the_entity_history_tables() -> Result<()> {
             "artifact_reference",
             "attachment",
             "check",
-            "checklist",
             "checkpoint",
             "command_receipt",
             "compaction",

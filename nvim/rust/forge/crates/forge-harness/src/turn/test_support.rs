@@ -248,10 +248,6 @@ impl TestTurn {
         Self { exchange }
     }
 
-    pub(crate) fn tools(&self) -> impl Iterator<Item = &ToolCall> {
-        self.exchange.tools().map(|(_, tool)| tool)
-    }
-
     /// Apply a native item fixture through the same reducer as production observations.
     pub(crate) fn record_tool(&mut self, id: &str, event: &ItemEvent, now_ms: i64) -> Result<()> {
         let address = self.exchange.turn[0].provider().clone();
@@ -298,12 +294,6 @@ impl TestTurn {
         self.exchange.turn[0].finish(outcome, now_ms)?;
         self.exchange.settle_tools(now_ms);
         Ok(())
-    }
-
-    pub(crate) fn attribute_tool(&mut self, id: &str, task: &str) -> Result<bool> {
-        let turn = self.exchange.turn[0].id().to_owned();
-        self.exchange
-            .attribute_tool(&turn, &forge_provider_api::ItemId::new(id)?, task)
     }
 
     pub(crate) fn into_exchange(self) -> Exchange {

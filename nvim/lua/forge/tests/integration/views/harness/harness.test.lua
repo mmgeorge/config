@@ -4751,14 +4751,14 @@ assert(#host.requests == request_count, "the editor removed an unsent prompt its
 errors:assert_none()
 end
 -- requires-forge-host
-T["provider_checklist"] = function()
--- Exercise provider checklists and startup binding reuse through a real host and mock provider.
+T["provider_todos"] = function()
+-- Exercise live provider todos and startup binding reuse through a real host and mock provider.
 local original_directory = vim.fn.getcwd()
-local fixture_evidence = dofile("nvim/lua/forge/tests/support/evidence_directory.lua")("harness-provider-checklist")
+local fixture_evidence = dofile("nvim/lua/forge/tests/support/evidence_directory.lua")("harness-provider-todos")
 local evidence = fixture_evidence.path
 local workspace, data = evidence .. "/workspace", evidence .. "/data"
 vim.fn.mkdir(data, "p")
-git_repository.create({ path = workspace, files = { ["README.md"] = { "Checklist fixture" } }, message = "Fixture baseline" })
+git_repository.create({ path = workspace, files = { ["README.md"] = { "Todo fixture" } }, message = "Fixture baseline" })
 local client = host.start({ data = data, config = data }).client
 local state = require("forge.session").harness
 local last_snapshot
@@ -4781,18 +4781,6 @@ local function request(method, params)
   assert(not completion.failure, tostring(completion.failure))
   if method == "session.active.state.get" then last_snapshot = completion.value end
   return completion.value
-end
-
----@param entries { content: string, status: "pending"|"in_progress"|"completed" }[]
----@return table
-local function checklist_step(entries)
-  local entry_list = {}
-  for ordinal, entry in ipairs(entries) do
-    entry_list[ordinal] = { provider_id = "entry-" .. ordinal, content = entry.content,
-      priority = vim.NIL, status = entry.status, provider_ordinal = ordinal - 1 }
-  end
-  return { kind = "checklist", update = { scope_id = "fixture-plan", name = "Fixture plan",
-    complete = false, replace_entries = true, entry_list = entry_list } }
 end
 
 ---@return string[]
@@ -4823,21 +4811,6 @@ local function prompt(steps, text)
   end, "scripted prompt did not settle: " .. text, { timeout_ms = 4000 })
 end
 
--- Finished exchanges show sections as headings; open one through the transcript's real mapping.
----@param heading string
-local function open_section(heading)
-  local window = vim.fn.bufwinid(state.transcript_buf)
-  assert(window ~= -1, "transcript window is not displayed")
-  local row
-  for index, line in ipairs(transcript()) do
-    if line:find(heading, 1, true) then row = index end
-  end
-  assert(row, "section heading is missing: " .. heading)
-  vim.api.nvim_set_current_win(window)
-  vim.api.nvim_win_set_cursor(window, { row, 0 })
-  keymap.invoke("<Tab>")
-end
-
 local success, failure = xpcall(function()
   vim.api.nvim_set_current_dir(workspace)
   require("forge").setup({ diff_logging = false, harness_logging = true, harness = { provider = "mock" } })
@@ -4851,33 +4824,59 @@ local success, failure = xpcall(function()
   end, "startup did not open the native conversation", { timeout_ms = 4000 })
   eq(request("session.exchange.list"), {}, { fail_reason = "startup admitted work before the first input" })
 
-  -- Each provider replacement updates the canonical checklist rather than appending stale rows.
-  prompt({
-    checklist_step({ { content = "Read the owner", status = "completed" }, { content = "Move the types", status = "in_progress" } }),
-    checklist_step({ { content = "Ship it", status = "in_progress" }, { content = "Verify it", status = "in_progress" },
-      { content = "Document it", status = "pending" } }),
-    checklist_step({ { content = "Ship it", status = "completed" }, { content = "Verify it", status = "in_progress" },
-      { content = "Document it", status = "pending" } }),
-  }, "Report the checklist.")
-  local first = request("session.active.state.get")
-  eq(first.session.provider_session_id, native_identity,
-    { fail_reason = "the first input replaced the startup conversation" })
-  local heading = "Provider-reported checklist · 1/3 completed · Fixture plan"
-  wait_until(function() return count(heading) > 0 end, "checklist heading did not render", { timeout_ms = 4000 })
-  open_section(heading)
-  wait_until(function() return count("[x] Ship it") > 0 end, "checklist rows did not open", { timeout_ms = 4000 })
-  for _, row in ipairs({ "[x] Ship it", "[>] Verify it · in progress", "[ ] Document it" }) do
-    assert(count(row) == 1, "missing checklist row " .. row .. "\n" .. table.concat(transcript(), "\n"))
+  local function status_text()
+    return buffer.text(state.presentation.status_view.buffer)
   end
-  assert(count("Read the owner") == 0 and count("[>] Ship it") == 0, "replacement kept a stale entry")
-
-  -- A later exchange without a checklist neither repeats nor fabricates progress.
+  local method = "session.active.provider.mock_response"
+  request(method, { operation = "script", script = { terminal = "completed", steps = {
+    { kind = "todos", todos = { { text = "Read the owner", status = "pending" } } },
+    { kind = "barrier", id = "first-list" },
+    { kind = "todos", todos = {
+      { text = "Ship it", status = "completed" },
+      { text = "Verify it", status = "in_progress" },
+      { text = "Document it", status = "pending" },
+    } },
+    { kind = "barrier", id = "second-list" },
+    { kind = "message", content = "response", text = "Finished the work." },
+  } } })
+  request("session.active.prompt.submit", { text = "Report progress." })
+  request(method, { operation = "wait", id = "first-list" })
+  wait_until(function() return status_text():find("○ Read the owner", 1, true) end, "missing initial todos")
+  request(method, { operation = "release", id = "first-list" })
+  request(method, { operation = "wait", id = "second-list" })
+  wait_until(function() return status_text():find("○ Document it", 1, true) end, "missing replacement todos")
+  local rows = status_text()
+  for _, row in ipairs({ "Todos", "✓ Ship it", "◐ Verify it", "○ Document it" }) do
+    assert(rows:find(row, 1, true), rows)
+    eq(count(row), 0)
+  end
+  eq(rows:find("Read the owner", 1, true), nil)
+  request(method, { operation = "release", id = "second-list" })
+  wait_until(function()
+    return count("Finished the work.") == 1 and not status_text():find("Verify it", 1, true)
+      and request("session.active.state.get").status.kind == "idle"
+  end, "todos survived settlement")
+  eq(request("session.active.state.get").session.provider_session_id, native_identity)
   local transcript_window = vim.fn.bufwinid(state.transcript_buf)
   assert(transcript_window ~= -1, "transcript window is not displayed")
+  -- Read the transcript directly so the input window's automatic follow is inactive.
+  vim.api.nvim_set_current_win(transcript_window)
   vim.api.nvim_win_set_cursor(transcript_window, { 1, 0 })
-  prompt({}, "Answer without a checklist.")
-  assert(count("Provider-reported checklist") == 1, "a checklist-free exchange fabricated a checklist section")
+  prompt({}, "Answer without todos.")
+  eq(count("Verify it"), 0)
   assert(vim.api.nvim_win_get_cursor(transcript_window)[1] == 1, "transcript refresh moved the cursor")
+  request(method, { operation = "script", script = { terminal = "completed", steps = {
+    { kind = "todos", todos = { { text = "Interrupt me", status = "in_progress" } } },
+    { kind = "barrier", id = "before-stop" },
+  } } })
+  request("session.active.prompt.submit", { text = "Stop during progress." })
+  request(method, { operation = "wait", id = "before-stop" })
+  wait_until(function() return status_text():find("Interrupt me", 1, true) end, "missing todos before Stop")
+  require("forge.views.harness.controller").cancel_turn()
+  wait_until(function()
+    return not state.stop_request_id and not status_text():find("Interrupt me", 1, true)
+  end, "todos survived Stop")
+  eq(count("Interrupt me"), 0)
   diagnostics:assert_none()
 end, debug.traceback)
 if not success then

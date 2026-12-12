@@ -1,9 +1,6 @@
 use anyhow::Result;
 use forge_provider_api::context::ContextUsage;
-use forge_provider_api::{
-    ChecklistStatus, ProviderChangeKind, ProviderChangeSet, ProviderChecklistEntry,
-    ProviderChecklistUpdate, ProviderFileChange,
-};
+use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 use serde_json::{Value, json};
 use std::{borrow::Cow, path::Path, time::Duration};
 
@@ -449,84 +446,6 @@ pub fn is_tool_lifecycle_event(method_lower: &str, params: &Value) -> bool {
                     || method_lower.contains("filechange"))
         }
     }
-}
-
-pub fn normalize_checklist_update(method: &str, params: &Value) -> Option<ProviderChecklistUpdate> {
-    let envelope = params.get("update").unwrap_or(params);
-    let entry_list = envelope
-        .get("plan")
-        .or_else(|| envelope.get("entries"))
-        .and_then(Value::as_array);
-    let replace_entries = entry_list.is_some();
-    let entry_list = entry_list
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(provider_ordinal, entry)| {
-            let content = entry
-                .get("step")
-                .or_else(|| entry.get("content"))
-                .and_then(Value::as_str)?;
-            let status = match entry
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "inprogress" | "in_progress" | "active" => ChecklistStatus::InProgress,
-                "completed" | "complete" | "done" => ChecklistStatus::Completed,
-                _ => ChecklistStatus::Pending,
-            };
-            Some(ProviderChecklistEntry {
-                provider_id: entry
-                    .get("id")
-                    .or_else(|| entry.get("taskId"))
-                    .or_else(|| entry.get("task_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                content: content.to_owned(),
-                priority: entry
-                    .get("priority")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                status,
-                provider_ordinal,
-            })
-        })
-        .collect::<Vec<_>>();
-    let method_lower = method.to_ascii_lowercase();
-    let completed = method_lower.ends_with("/completed")
-        || envelope
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|status| matches!(status, "completed" | "complete"));
-    if entry_list.is_empty() && !completed {
-        return None;
-    }
-    let scope_id = envelope
-        .get("turnId")
-        .or_else(|| envelope.get("turn_id"))
-        .or_else(|| envelope.get("threadId"))
-        .or_else(|| envelope.get("thread_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("plan")
-        .to_owned();
-    let name = envelope
-        .get("planName")
-        .or_else(|| envelope.get("plan_name"))
-        .or_else(|| envelope.get("name"))
-        .or_else(|| envelope.get("title"))
-        .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty())
-        .map(str::to_owned);
-    Some(ProviderChecklistUpdate {
-        scope_id,
-        name,
-        complete: completed,
-        replace_entries,
-        entry_list,
-    })
 }
 
 /// Decode one native item update while borrowing its argument and name fields.

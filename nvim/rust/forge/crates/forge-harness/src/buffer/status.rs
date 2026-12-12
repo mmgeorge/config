@@ -92,15 +92,24 @@ impl StatusProjection {
     }
 }
 
+pub(super) const STAGING_BLOCK: &str = "harness:staging";
+
+/// Independent status sections in visual order.
+#[derive(Default)]
+struct StatusSlots {
+    staging: Option<BufferBlock>,
+    todos: Option<BufferBlock>,
+    phase: Option<BufferBlock>,
+}
+
 /// Native status and action targets retired with their parent presentation.
 pub(super) struct StatusDocument {
     id: DocumentId,
     document: BufferDocument,
+    slots: StatusSlots,
     source: Option<String>,
     action: Option<(TargetId, TranscriptAction)>,
 }
-
-pub(super) const STAGING_BLOCK: &str = "harness:staging";
 
 impl StatusDocument {
     pub fn new(parent: &DocumentId) -> Result<Self> {
@@ -108,6 +117,7 @@ impl StatusDocument {
         Ok(Self {
             document: BufferDocument::new(id.clone(), Vec::new())?,
             id,
+            slots: StatusSlots::default(),
             source: None,
             action: None,
         })
@@ -140,50 +150,83 @@ impl StatusDocument {
         Ok(())
     }
 
+    /// Update only the input rows and their adjacent separator.
     pub fn set_staging(&mut self, staging: Option<BufferBlock>) -> Result<()> {
-        let total = self.document.block_count();
-        let prefix = if self.has_staging() { total.min(2) } else { 0 };
-        let mut replacement = Vec::new();
-        if let Some(staging) = staging {
-            ensure!(
-                staging.id.0 == STAGING_BLOCK,
-                "staging has the wrong block identity"
-            );
-            replacement.push(staging);
-            if total > prefix {
-                replacement.push(self.staging_gap()?);
-            }
-        }
-        self.document.edit(0..prefix, replacement)?;
-        Ok(())
-    }
-
-    fn set_phase(&mut self, phase: Option<BufferBlock>) -> Result<()> {
-        let start = usize::from(self.has_staging());
-        let mut replacement = Vec::new();
-        if let Some(phase) = phase {
-            if start != 0 {
-                replacement.push(self.staging_gap()?);
-            }
-            replacement.push(phase);
-        }
-        self.document
-            .edit(start..self.document.block_count(), replacement)?;
-        Ok(())
-    }
-
-    fn has_staging(&self) -> bool {
-        self.document
-            .block(&BlockId(STAGING_BLOCK.into()))
-            .is_some()
-    }
-
-    fn staging_gap(&self) -> Result<BufferBlock> {
-        Ok(BufferBlock {
-            id: BlockId(format!("{}:staging-gap", self.id.0)),
-            text: BufferText::from_rows([""])?,
-            metadata: Default::default(),
+        ensure!(
+            staging.as_ref().is_none_or(|block| block.id.0 == STAGING_BLOCK),
+            "staging has the wrong block identity"
+        );
+        self.compose(StatusSlots {
+            staging,
+            todos: self.slots.todos.clone(),
+            phase: self.slots.phase.clone(),
         })
+    }
+
+    /// Keep one physical row per todo so the spinner overlay keeps its byte offsets
+    /// when the editor wraps long rows at a narrow window width.
+    pub fn set_todos(&mut self, todos: &[forge_provider_api::Todo]) -> Result<()> {
+        use forge_provider_api::TodoStatus;
+
+        let block = if todos.is_empty() {
+            None
+        } else {
+            let mut rows = vec!["Todos".to_owned()];
+            let mut decoration = Vec::new();
+            for todo in todos {
+                let marker = match todo.status {
+                    TodoStatus::Pending => "○",
+                    TodoStatus::InProgress => {
+                        decoration.push(status_spinner(rows.len(), 0, "◐"));
+                        "◐"
+                    }
+                    TodoStatus::Completed => "✓",
+                };
+                rows.push(format!("{marker} {}", todo.text.replace(['\r', '\n'], " ")));
+            }
+            let mut block = BufferBlock {
+                id: BlockId("harness:todos".into()),
+                text: BufferText::from_rows(rows)?,
+                metadata: Default::default(),
+            };
+            block.metadata.decoration = decoration;
+            Some(block)
+        };
+        self.compose(StatusSlots {
+            staging: self.slots.staging.clone(),
+            todos: block,
+            phase: self.slots.phase.clone(),
+        })
+    }
+
+    /// Preserve input and todo rows across phase changes.
+    fn set_phase(&mut self, phase: Option<BufferBlock>) -> Result<()> {
+        self.compose(StatusSlots {
+            staging: self.slots.staging.clone(),
+            todos: self.slots.todos.clone(),
+            phase,
+        })
+    }
+
+    /// Commit occupied slots in order with one gap between neighboring blocks.
+    fn compose(&mut self, slots: StatusSlots) -> Result<()> {
+        let mut blocks = Vec::new();
+        let mut previous = None;
+        for (name, block) in [("staging", &slots.staging), ("todos", &slots.todos), ("phase", &slots.phase)] {
+            let Some(block) = block else { continue };
+            if let Some(previous) = previous {
+                blocks.push(BufferBlock {
+                    id: BlockId(format!("{}:{previous}-gap", self.id.0)),
+                    text: BufferText::from_rows([""])?,
+                    metadata: Default::default(),
+                });
+            }
+            blocks.push(block.clone());
+            previous = Some(name);
+        }
+        self.document.edit(0..self.document.block_count(), blocks)?;
+        self.slots = slots;
+        Ok(())
     }
 
     pub fn remove(&mut self, source: &str) -> Result<()> {
@@ -391,6 +434,18 @@ pub(super) struct RenderedStatus {
     pub block: Option<BufferBlock>,
     /// Action owned by the primary status line.
     pub action: Option<(TargetId, TranscriptAction)>,
+}
+
+/// Mark a running status glyph for the editor's animated overlay.
+fn status_spinner(row: usize, column: usize, marker: &str) -> Decoration {
+    Decoration {
+        range: TextRange {
+            start: TextPosition { row, column },
+            end: TextPosition { row, column: column + marker.len() },
+        },
+        capture: "ForgeTimelineStatusSpinner".into(),
+        priority: 110,
+    }
 }
 
 fn primary_text(status: &SessionPhase, now_ms: i64) -> String {
@@ -670,20 +725,7 @@ fn append_checks(
         if running_rows.contains(&source_row) {
             for (offset, row) in wrapped.iter().enumerate() {
                 if let Some(column) = row.find('⠋') {
-                    block.metadata.decoration.push(Decoration {
-                        range: TextRange {
-                            start: TextPosition {
-                                row: rendered_row + offset,
-                                column,
-                            },
-                            end: TextPosition {
-                                row: rendered_row + offset,
-                                column: column + "⠋".len(),
-                            },
-                        },
-                        capture: "ForgeTimelineStatusSpinner".into(),
-                        priority: 110,
-                    });
+                    block.metadata.decoration.push(status_spinner(rendered_row + offset, column, "⠋"));
                     break;
                 }
             }
@@ -768,20 +810,7 @@ fn append_agents(
             row.push_str(&format!(" · {tools}"));
         }
         let spinner = prefix.len();
-        block.metadata.decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition {
-                    row: rows.len(),
-                    column: spinner,
-                },
-                end: TextPosition {
-                    row: rows.len(),
-                    column: spinner + "⠋".len(),
-                },
-            },
-            capture: "ForgeTimelineStatusSpinner".into(),
-            priority: 110,
-        });
+        block.metadata.decoration.push(status_spinner(rows.len(), spinner, "⠋"));
         if let Some(summary) = &agent.reasoning_summary
             && let Some(thought) = MarkdownRenderer::styled_sentence(
                 BlockId(format!(
@@ -950,6 +979,74 @@ mod tests {
         },
     };
     use std::path::Path;
+
+    /// Exercise all eight combinations and keep phase actions through unrelated edits.
+    #[test]
+    fn status_slots_leave_one_gap_only_between_occupied_blocks() -> Result<()> {
+        use forge_provider_api::{Todo, TodoStatus};
+
+        let width = WidthProfile { columns: 5, ..WidthProfile::default() };
+        let mut status = StatusDocument::new(&DocumentId("slots".into()))?;
+        let mut todos = [
+            Todo { text: "Inspect long item".into(), status: TodoStatus::InProgress },
+            Todo { text: "Other".into(), status: TodoStatus::InProgress },
+        ];
+        let block = |id: &str| -> Result<_> {
+            Ok(Some(TranscriptRenderer::new(&width)?.literal(BlockId(id.into()), id, 0)?))
+        };
+        let ids = |status: &StatusDocument| status.snapshot().block.into_iter()
+            .map(|block| block.id.0).collect::<Vec<_>>();
+        let staging_gap = "slots:status:staging-gap";
+        let todo_gap = "slots:status:todos-gap";
+        assert!(ids(&status).is_empty());
+        let review = StatusView {
+            id: "phase",
+            status: &SessionPhase::AwaitingPlanReview { plan_id: "plan".into(), revision: 1 },
+            agents: &[],
+            status_thoughts: false,
+            checks: None,
+        }.render(&width, 0)?;
+        status.apply(StatusProjection::Replace { source: "phase".into(), rendered: Box::new(review) })?;
+        assert_eq!(ids(&status), ["phase"]);
+        status.set_staging(block(STAGING_BLOCK)?)?;
+        assert_eq!(ids(&status), [STAGING_BLOCK, staging_gap, "phase"]);
+        status.set_todos(&todos)?;
+        assert_eq!(ids(&status), [STAGING_BLOCK, staging_gap, "harness:todos", todo_gap, "phase"]);
+        let snapshot = status.snapshot();
+        let target = TargetId("phase:review-plan".into());
+        assert!(matches!(
+            status.action(&snapshot.document, snapshot.revision, &target)?,
+            TranscriptAction::Plan { plan_id, .. } if plan_id == "plan"
+        ));
+        let active = &snapshot.block[2];
+        assert_eq!(active.text.wire_rows(), ["Todos", "◐ Inspect long item", "◐ Other"]);
+        assert_eq!(active.metadata.decoration.len(), 2);
+        for (index, marker) in active.metadata.decoration.iter().enumerate() {
+            assert_eq!(marker.capture, "ForgeTimelineStatusSpinner");
+            assert_eq!(marker.range.start.row, index + 1);
+            assert_eq!(marker.range.start.column, 0);
+            assert_eq!(marker.range.end.column, "◐".len());
+        }
+        todos[0].status = TodoStatus::Completed;
+        todos[1].status = TodoStatus::Pending;
+        status.set_todos(&todos)?;
+        assert!(status.snapshot().block[2].metadata.decoration.is_empty());
+        status.clear()?;
+        assert!(status.action(status.id(), status.snapshot().revision, &target).is_err());
+        assert_eq!(ids(&status), [STAGING_BLOCK, staging_gap, "harness:todos"]);
+        status.set_todos(&[])?;
+        assert_eq!(ids(&status), [STAGING_BLOCK]);
+        status.set_staging(None)?;
+        status.set_todos(&todos)?;
+        assert_eq!(ids(&status), ["harness:todos"]);
+        status.set_phase(block("phase")?)?;
+        assert_eq!(ids(&status), ["harness:todos", todo_gap, "phase"]);
+        status.set_phase(block("next")?)?;
+        assert_eq!(ids(&status), ["harness:todos", todo_gap, "next"]);
+        status.set_todos(&[])?;
+        assert_eq!(ids(&status), ["next"]);
+        Ok(())
+    }
 
     #[test]
     fn file_selector_keeps_the_path_bullet_in_check_status() -> Result<()> {

@@ -2485,6 +2485,7 @@ impl CodexProvider {
                 | ProviderOperation::ModelList
                 | ProviderOperation::SkillList
                 | ProviderOperation::McpList
+                | ProviderOperation::GetTodos
                 | ProviderOperation::TerminalList => (
                     forge_provider_api::ProviderPhase::Observation,
                     forge_provider_api::FailureDisposition::Unchanged,
@@ -6503,6 +6504,7 @@ fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderE
             | ProviderOperation::ModelList
             | ProviderOperation::SkillList
             | ProviderOperation::McpList
+            | ProviderOperation::GetTodos
             | ProviderOperation::TerminalList
             | ProviderOperation::TerminalTerminate
             | ProviderOperation::TurnStart

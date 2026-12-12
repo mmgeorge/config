@@ -174,16 +174,10 @@ CREATE TABLE "exchange_summary" (
     check_definition_passed_count INTEGER NOT NULL CHECK(typeof(check_definition_passed_count) = 'integer' AND check_definition_passed_count >= 0),
     check_case_count INTEGER NOT NULL CHECK(typeof(check_case_count) = 'integer' AND check_case_count >= 0),
     check_case_passed_count INTEGER NOT NULL CHECK(typeof(check_case_passed_count) = 'integer' AND check_case_passed_count >= 0),
-    checklist_id INTEGER,
-    checklist_name TEXT,
-    checklist_item_count INTEGER NOT NULL CHECK(typeof(checklist_item_count) = 'integer' AND checklist_item_count >= 0),
-    checklist_completed_count INTEGER NOT NULL CHECK(typeof(checklist_completed_count) = 'integer' AND checklist_completed_count >= 0),
-    checklist_superseded_count INTEGER NOT NULL CHECK(typeof(checklist_superseded_count) = 'integer' AND checklist_superseded_count >= 0),
     timeline_has_notices INTEGER NOT NULL CHECK(timeline_has_notices IN (0, 1)),
     context_before INTEGER CHECK(context_before IS NULL OR (typeof(context_before) = 'integer' AND context_before >= 0)),
     context_after INTEGER CHECK(context_after IS NULL OR (typeof(context_after) = 'integer' AND context_after >= 0)),
     context_compacted INTEGER CHECK(context_compacted IS NULL OR (typeof(context_compacted) = 'integer' AND context_compacted >= 0)),
-    FOREIGN KEY(exchange_id, checklist_id) REFERENCES checklist(exchange_id, id),
     CHECK((response_stream_id IS NULL) = (response_text_end_byte IS NULL) AND
           (response_stream_id IS NULL) = (response_at_ms IS NULL))
 );
@@ -479,18 +473,6 @@ CREATE TABLE question_message (
     reply_to_id TEXT,
     PRIMARY KEY(question_id, id),
     FOREIGN KEY(question_id, reply_to_id) REFERENCES question_message(question_id, id)
-);
-
-CREATE TABLE checklist (
-    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-    exchange_id INTEGER NOT NULL UNIQUE REFERENCES exchange(id),
-    scope_id TEXT NOT NULL,
-    name TEXT,
-    revision INTEGER NOT NULL CHECK(revision >= 0),
-    complete INTEGER NOT NULL CHECK(complete IN (0, 1)),
-    items_json TEXT NOT NULL,
-    UNIQUE(exchange_id, id),
-    CHECK(id = exchange_id)
 );
 
 CREATE TABLE subagent (

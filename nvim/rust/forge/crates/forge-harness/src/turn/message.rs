@@ -160,7 +160,9 @@ impl Message {
                 None,
             ),
             ItemEvent::Completed(
-                ItemCompletion::AgentMessage(completed) | ItemCompletion::Reasoning(completed),
+                ItemCompletion::AgentMessage(completed)
+                | ItemCompletion::Reasoning(completed)
+                | ItemCompletion::UserMessage(completed),
             ) if self.state == MessageState::Streaming => (
                 None,
                 (self.text != completed.text.as_str()).then(|| self.text.clone()),

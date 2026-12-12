@@ -1,10 +1,49 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
-use crate::exchange::{Exchange, MessageUpdate};
+use crate::exchange::{Exchange, MessageChange, MessageUpdate};
+use crate::turn::{MessageKind, MessageState};
 
-use super::{SqliteStore, writer::WriteScope};
+use super::SqliteStore;
 
 impl SqliteStore {
+    /// Commit a correlated echo with its input, keeping ordinary stream deltas resident.
+    pub(crate) fn save_message(&mut self, source: &Exchange, edit: &MessageChange) -> Result<()> {
+        let update = &edit.update;
+        if update.append().is_some_and(|append| !append.may_change_input_ownership) {
+            return Ok(());
+        }
+        let (turn, item) = update.address();
+        let message = source.turn_by_address(turn)
+            .and_then(|owner| owner.provider_message(item))
+            .context("accepted message lost its original owner")?;
+        if message.submission_id().is_some() {
+            let placement = edit.input.as_ref().map(|input| &input.edit);
+            let empty = Default::default();
+            ensure!(
+                self.save_addressed_native_input(source, Some((update, placement.unwrap_or(&empty))))?,
+                "native message lost its submission receipt"
+            );
+            return Ok(());
+        }
+        if matches!(update, MessageUpdate::Appended(_))
+            || (!matches!(update, MessageUpdate::Started(_)) && message.state() == MessageState::Streaming)
+        {
+            return Ok(());
+        }
+        if let Some(failure) = self.history_write_failure(&source.session_id) {
+            return Err(failure.into());
+        }
+        if matches!(update, MessageUpdate::Started(_)) && message.kind() != MessageKind::User {
+            ensure!(
+                self.save_addressed_item_admission(source, Some(update), None)?,
+                "message admission lost its original owner"
+            );
+            return Ok(());
+        }
+        // A foreign echo can acquire its first visible row after its original message admission.
+        self.event_save_message(source, update)
+    }
+
     /// Commit lifecycle evidence for an admitted item whose turn header stays intact.
     pub(crate) fn save_addressed_message_lifecycle(
         &mut self,
@@ -31,14 +70,7 @@ impl SqliteStore {
             return Ok(true);
         }
 
-        let writer = self.connection.writer(&self.data_root)?;
-        let occurred_at_ms = crate::provider::retry::now_ms();
-        writer.commit_borrowed(
-            WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                super::event_store::commit_message(transaction, exchange, occurred_at_ms, update)
-            },
-        )?;
+        self.event_save_message(exchange, update)?;
         Ok(true)
     }
 }
@@ -69,20 +101,56 @@ mod tests {
         address: &TurnAddress,
     ) -> Result<()> {
         super::super::test::seed_event_turn_request(store, &address.scope, 9)?;
-        let start = exchange
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
+        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
                     event: TurnEvent::Started(TurnStarted::new(10)),
-                },
-                10,
-                Vec::new(),
-            )?
-            .turn_start
+                })?
             .context("missing message owner's native start")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
+        Ok(())
+    }
+
+    /// Persist an uncorrelated user item even when its first visible text arrives late.
+    #[test]
+    fn foreign_user_message_has_no_native_placement() -> Result<()> {
+        use crate::exchange::{ExchangeChange, MessageAddress};
+        use forge_provider_api::{ItemCompletion, MessageCompletion, MessageOutcome, UserMessageStart};
+
+        let root = tempfile::tempdir()?;
+        let mut store = SqliteStore::open(root.path())?;
+        let mut exchange = message_exchange(&mut store, "active")?;
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
+        start_message_turn(&mut store, &mut exchange, &address)?;
+        let owner = MessageAddress::new(address.clone(), ItemId::new("foreign")?);
+        let source_start = exchange.source_node_count();
+        for event in [
+            ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
+                text: String::new(),
+                submission_id: None,
+            })),
+            ItemEvent::Message { event: MessageItemEvent::Delta("foreign input".into()) },
+            ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
+                text: "foreign input".to_owned().into(),
+                outcome: MessageOutcome::Completed,
+            })),
+        ] {
+            let change = exchange.edit(&address.scope)?.apply_message(
+                &owner, &event, 12, Vec::new(), |source, edit| store.save_message(source, edit),
+            )?;
+            let ExchangeChange::Message(change) = change else {
+                anyhow::bail!("missing foreign user message")
+            };
+            assert!(change.input.is_none());
+        }
+        assert_eq!(exchange.source_node_count(), source_start + 1);
+        let body: String = store.connection().query_row(
+            "SELECT body FROM exchange_text WHERE native_item_id = 'foreign'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(body, "foreign input");
         Ok(())
     }
 
@@ -102,7 +170,7 @@ mod tests {
             item_id: item.clone(),
             event,
         };
-        let opened = exchange
+        let opened = crate::exchange::fixture::message(exchange
             .observe_provider_evidence(
                 &scope,
                 &event(ItemEvent::Started(ItemStart::AgentMessage(
@@ -113,9 +181,7 @@ mod tests {
                 ))),
                 10,
                 Vec::new(),
-            )?
-            .message
-            .context("missing message admission")?;
+            )?).context("missing message admission")?;
         {
             assert!(store.save_addressed_item_admission(&exchange, Some(&opened), None)?);
         }
@@ -127,7 +193,7 @@ mod tests {
             12,
             Vec::new(),
         )?;
-        let Some(crate::exchange::MessageUpdate::Appended(append)) = observation.message else {
+        let Some(crate::exchange::MessageUpdate::Appended(append)) = crate::exchange::fixture::message(observation) else {
             anyhow::bail!("expected an accepted append");
         };
         assert_eq!(append.offset, 2);
@@ -153,7 +219,7 @@ mod tests {
             Vec::new(),
         )?;
         {
-            assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
+            assert!(store.save_addressed_message_lifecycle(&exchange, crate::exchange::fixture::message(completed).as_ref())?);
         }
         let completion: (i64, i64) = store.connection().query_row(
             "SELECT state, text_end_byte FROM exchange_text WHERE native_item_id = ?1",
@@ -210,7 +276,7 @@ mod tests {
             {
                 assert!(store.save_addressed_item_admission(
                     &exchange,
-                    opened.message.as_ref(),
+                    crate::exchange::fixture::message(opened).as_ref(),
                     None
                 )?);
             }
@@ -223,7 +289,7 @@ mod tests {
             },
             12,
         )?;
-        let Some(MessageUpdate::Appended(_)) = appended.message else {
+        let Some(MessageUpdate::Appended(_)) = crate::exchange::fixture::message(appended) else {
             anyhow::bail!("expected an accepted append");
         };
         let classified = apply(
@@ -236,8 +302,9 @@ mod tests {
             },
             13,
         )?;
-        assert!(store.save_addressed_message_lifecycle(&exchange, classified.message.as_ref())?);
-        let replay = store.save_addressed_message_lifecycle(&exchange, classified.message.as_ref());
+        let classified = crate::exchange::fixture::message(classified);
+        assert!(store.save_addressed_message_lifecycle(&exchange, classified.as_ref())?);
+        let replay = store.save_addressed_message_lifecycle(&exchange, classified.as_ref());
         {
             assert!(replay?);
         }
@@ -264,7 +331,7 @@ mod tests {
             })),
             14,
         )?;
-        assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
+        assert!(store.save_addressed_message_lifecycle(&exchange, crate::exchange::fixture::message(completed).as_ref())?);
         let retained: (i64, i64, String) = store.connection().query_row(
             "SELECT state, display_at_ms, body
              FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",
@@ -296,7 +363,7 @@ mod tests {
         )?;
         assert!(
             store
-                .save_addressed_message_lifecycle(&exchange, current_completed.message.as_ref())?
+                .save_addressed_message_lifecycle(&exchange, crate::exchange::fixture::message(current_completed).as_ref())?
         );
         let current_state: i64 = store.connection().query_row(
             "SELECT state FROM exchange_text WHERE exchange_id = ?1 AND native_item_id = ?2",

@@ -81,6 +81,8 @@
       "Join-Path *": "allow",
       "Measure-Object": "allow",
       "Measure-Object *": "allow",
+      "Move-Item *": "allow",
+      "New-Item *": "allow",
       "Out-String": "allow",
       "Out-String *": "allow",
       "Remove-Item *": "allow",

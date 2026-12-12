@@ -511,7 +511,7 @@ impl TimelineRenderer<'_> {
         separate: bool,
         summary: Option<&str>,
     ) -> Result<()> {
-        ensure!(
+        anyhow::ensure!(
             run.state != crate::checks::CheckState::Running,
             "active checks belong to session status"
         );

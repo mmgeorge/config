@@ -143,7 +143,9 @@ fn replace(
         )?;
         set_origin(&mut rendered, offset);
         if last {
-            tail = rendered.message_tail.take().map(|tail| (part, tail));
+            tail = rendered.message_tail.take().map(|tail| {
+                (part, projection::RenderedTail::capture(&rendered.block, width, tail))
+            });
         }
         if !last || !update.stream.open_fence() {
             syntax.extend(rendered.syntax);
@@ -174,11 +176,6 @@ fn replace(
         open.syntax.insert(target, job);
     }
     entry.streams.insert(id.clone(), update.stream);
-    if let Some(checklist) = entry.checklist_tail.as_mut()
-        && checklist.after == anchor
-    {
-        checklist.after = blocks.last().expect("one active tail").id.clone();
-    }
     let stable_parent = parent.is_empty() || previous.text.row_count() == blocks[0].text.row_count();
     Ok(Some(if blocks.len() == 1 && stable_parent {
         TranscriptChange::Block {

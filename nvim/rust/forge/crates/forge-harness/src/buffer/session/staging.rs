@@ -11,10 +11,10 @@ use forge_buffer::width::WidthProfile;
 use super::tests::{StagedContent, StagedInput};
 use crate::buffer::status::{STAGING_BLOCK, StatusDocument};
 use crate::exchange::command::AdmittedPrompt;
-use crate::exchange::{Exchange, ExchangeInput, InputIntent};
+use crate::exchange::{Exchange, ExchangeInput};
 use crate::input::{
     InputDelivery, InputIntent as QueueIntent, InputMessage, InputPurpose, InputRoute,
-    InputSnapshot, UserInputContent,
+    InputSnapshot,
 };
 use crate::timeline::{
     TimelineEntry,
@@ -51,7 +51,6 @@ struct PresentedInput {
 struct WaitingInput {
     id: String,
     text: String,
-    awaiting_echo: bool,
 }
 
 struct StagingRow<'source> {
@@ -64,19 +63,8 @@ impl From<&ExchangeInput> for WaitingInput {
         Self {
             id: input.id.clone(),
             text: input.text.clone(),
-            awaiting_echo: awaits_steer_echo(input),
         }
     }
-}
-
-fn awaits_steer_echo(input: &ExchangeInput) -> bool {
-    input.is_awaiting_consumption()
-        && matches!(
-            &input.intent,
-            InputIntent::User {
-                content: UserInputContent::UserText { .. }
-            }
-        )
 }
 
 impl Staging {
@@ -96,12 +84,6 @@ impl Staging {
             staging.refresh_waiting(id, Some(exchange));
         }
         staging
-    }
-
-    pub(super) fn has_awaiting_steer(&self, exchange: &str) -> bool {
-        self.waiting_by_exchange
-            .get(exchange)
-            .is_some_and(|waiting| waiting.iter().any(|input| input.awaiting_echo))
     }
 
     /// Apply the final ownership of affected entries once, even when a move is remove-plus-insert.
@@ -365,7 +347,6 @@ impl Staging {
             && before.iter().zip(&next).all(|(before, after)| {
                 before.id == after.id
                     && before.text == after.text
-                    && before.awaiting_echo == awaits_steer_echo(after)
             })
         {
             return false;

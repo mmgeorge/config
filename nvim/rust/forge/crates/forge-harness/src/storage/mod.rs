@@ -18,9 +18,7 @@ pub(crate) use event_store::{
     render_resident_compaction,
 };
 pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
-mod history_checklist;
 mod history_checkpoint;
-pub(crate) use history_checklist::CommittedChecklist;
 mod history_compaction;
 pub(crate) use history_compaction::{
     AutomaticCompactionSource, ExistingCompactionOwner, RetainedCompaction,
@@ -1032,18 +1030,12 @@ pub(crate) mod test {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         seed_event_turn_request(store, &address.scope, now)?;
-        let start = exchange
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
+        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
                     event: TurnEvent::Started(TurnStarted::new(now)),
-                },
-                now,
-                Vec::new(),
-            )?
-            .turn_start
+                })?
             .context("checkpoint turn did not begin")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
@@ -1271,10 +1263,8 @@ pub(crate) mod test {
             let crate::provider::HarnessEvent::Native { scope, event, .. } = &message else {
                 unreachable!("fixture message is native");
             };
-            let observed = exchange
-                .observe_provider_evidence(scope, event, 31, Vec::new())?
-                .message
-                .context("opening message was not accepted")?;
+            let observed = crate::exchange::fixture::message(exchange
+                .observe_provider_evidence(scope, event, 31, Vec::new())?).context("opening message was not accepted")?;
             assert!(store.save_addressed_item_admission(&exchange, Some(&observed), None)?);
             let completed =
                 crate::turn::test_support::message_completed(&address, "prior", "durable text");
@@ -1283,7 +1273,7 @@ pub(crate) mod test {
             };
             let completion = exchange.observe_provider_evidence(scope, event, 31, Vec::new())?;
             assert!(
-                store.save_addressed_message_lifecycle(&exchange, completion.message.as_ref())?
+                store.save_addressed_message_lifecycle(&exchange, crate::exchange::fixture::message(completion).as_ref())?
             );
         }
         let mut checkpoint = CheckpointRecord {
@@ -1385,7 +1375,6 @@ pub(crate) mod test {
             node_list: Default::default(),
             metrics: crate::exchange::ExchangeMetrics::default(),
             comment: Vec::new(),
-            checklist: None,
             closed_input_consumption: Vec::new(),
 
             question: crate::exchange::ExchangeQuestion::None,

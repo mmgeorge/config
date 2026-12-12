@@ -3,7 +3,7 @@
 use super::*;
 use crate::exchange::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
-    CommandOutcome, CommandRequest, InputControl, InputId, StopForeground,
+    CommandOutcome, CommandRequest, InputControl, StopForeground,
 };
 
 /// Recognize supported root cancellation aliases at the transport boundary.
@@ -179,44 +179,18 @@ pub(super) fn capture_steering_interrupt(
     };
     let admitted = controller.exchange_owner.admitted_prompts()?;
     let queue = controller.coordinator.submissions.snapshot()?;
-    if queue.suspended {
-        return Ok(None);
-    }
-    let mut steering = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let presentation = controller
-        .presentation
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-    let exchange = presentation.live_exchange(exchange_id.as_str());
-    if let Some(exchange) = exchange {
-        for prompt in exchange.awaiting_inputs() {
-            if matches!(
-                &prompt.intent,
-                crate::exchange::InputIntent::User {
-                    content: crate::input::UserInputContent::UserText { .. },
-                }
-            ) && seen.insert(prompt.id.clone())
-            {
-                steering.push(InputId::new(prompt.id.clone())?);
-            }
-        }
-    }
-    for message in queue.messages {
-        if message.is_pending_steering() && seen.insert(message.id.clone()) {
-            steering.push(InputId::new(message.id)?);
-        }
-    }
-    for prompt in admitted {
-        if prompt.can_steer
-            && !exchange
-                .and_then(|exchange| exchange.input_node(&prompt.id))
-                .is_some_and(|input| input.consumption.is_consumed())
-            && seen.insert(prompt.id.clone())
-        {
-            steering.push(InputId::new(prompt.id)?);
-        }
-    }
+    let steering = {
+        let presentation = controller
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+        crate::input::interrupt_candidates(
+            Some(exchange_id),
+            presentation.live_exchange(exchange_id.as_str()),
+            &queue,
+            &admitted,
+        )?
+    };
     Ok((!steering.is_empty()).then_some(CancelExchangeRequest {
         input: CancelledInputPolicy::Retain,
         foreground: StopForeground::Unspecified,
@@ -227,6 +201,7 @@ pub(super) fn capture_steering_interrupt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange::command::InputId;
 
     /// Create an idle real session owner without starting a native process or automatic input work.
     async fn controller(root: &std::path::Path) -> Result<Arc<SessionController>> {

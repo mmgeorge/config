@@ -1877,18 +1877,12 @@ mod tests {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         let address = crate::storage::test::allocate_fixture_turn(&broker.store, exchange, now)?;
-        let start = exchange
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
+        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
                     event: TurnEvent::Started(TurnStarted::new(now)),
-                },
-                now,
-                Vec::new(),
-            )?
-            .turn_start
+                })?
             .context("fixture native turn was not admitted")?;
         assert!(broker.store.save_native_turn_start(exchange, &start, &[])?);
         Ok(address)
@@ -1991,7 +1985,7 @@ mod tests {
             )
             .expect_err("completion accepted unprotected evidence");
         assert!(error.to_string().contains("reserved workspace evidence"));
-        let snapshot = super::super::foreground_goal_effect::GoalWorkspace::Reserved(
+        let snapshot = super::super::execution::goal_effect::GoalWorkspace::Reserved(
             broker.prepare_workspace_capture().run_reserved().await?,
         );
         assert!(
@@ -2057,12 +2051,12 @@ mod tests {
             )?
             .run()
             .await?;
-        let crate::broker::execution::ExecutionControlStage::Report(job) =
+        let crate::broker::plan_execution::ExecutionControlStage::Report(job) =
             broker.apply_execution_control(evidence, &mut fixture.exchange)?
         else {
             anyhow::bail!("matched completion must capture a report");
         };
-        let crate::broker::execution::ReportDecision::Ready(pending) =
+        let crate::broker::plan_execution::ReportDecision::Ready(pending) =
             broker.defer_execution_control_report(job.run().await?)?
         else {
             anyhow::bail!("matched completion requires no explanations");

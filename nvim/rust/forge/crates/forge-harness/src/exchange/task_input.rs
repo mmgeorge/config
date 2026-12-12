@@ -1,9 +1,7 @@
 //! Select pending task work from committed task state at the exchange boundary.
 
-use super::{
-    input_readiness::{InputOfferError, questions_block_task_work},
-    services::OwnerServices,
-};
+use super::services::OwnerServices;
+use crate::input::{InputOfferError, questions_block_task_work};
 use crate::{
     input::{InputIntent, InputMessage, InputPurpose, InputSnapshot, InputUpdate},
     task::{Task, TaskInputDelivery, TaskNextAction, TaskStatus},

@@ -214,7 +214,6 @@ pub(in crate::storage) fn load(
         session_id: &exchange.session_id,
         exchange_id: id,
     };
-    exchange.checklist = super::super::checklist::visible(connection, owner)?;
     let elicitation = elicitation
         .as_deref()
         .map(serde_json::from_str)

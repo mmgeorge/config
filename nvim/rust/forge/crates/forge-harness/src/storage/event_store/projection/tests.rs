@@ -57,10 +57,9 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
              tool_count, tool_success_count, tool_failure_count, tool_denial_count,
              check_has_detail, check_run_count, check_definition_count,
              check_definition_passed_count, check_case_count, check_case_passed_count,
-             checklist_item_count, checklist_completed_count, checklist_superseded_count,
              timeline_has_notices
          )
-         SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+         SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
          FROM exchange;
          UPDATE exchange_summary SET opening_text_end_byte = 5,
              response_stream_id = 'answer', response_text_end_byte = 5,
@@ -69,8 +68,13 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
              tool_duration_ms = 1900, token_input_count = 200,
              token_cached_input_count = 100, response_token_output_count = 60,
              response_duration_ms = 9000, response_timing_complete = 1,
-             estimated_model_active_ms = 2000, token_output_count = 60
+             estimated_model_active_ms = 2000, token_output_count = 60,
+             context_before = 0, context_after = 58700
          WHERE exchange_id = 1;
+         UPDATE exchange_summary SET token_input_count = 200, token_cached_input_count = 100,
+             token_output_count = 60, response_token_output_count = 60,
+             estimated_model_active_ms = 2000, file_provider_changed_count = 1
+         WHERE exchange_id = 5;
          INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
              settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('fork', 'workspace', 'Fork', 5, 'session', 'mock', '{}', 0, 1, 10);
@@ -99,9 +103,6 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
                      'question-wording', 11, 0, 1, 0, 'Which path?');
              INSERT INTO question_option (id, question_id, ordinal, label, description, recommended)
              VALUES ('yes', '7:sessionfixture-question', 0, 'Yes', 'Use the saved path', 1);
-             INSERT INTO checklist (id, exchange_id, scope_id, name, revision, complete, items_json)
-             VALUES (1, 1, 'fixture', 'Fixture checklist', 1, 1,
-                 '[[{\"id\":\"fixture-checklist-item\",\"title\":\"Saved item\",\"status\":\"completed\",\"provider_ordinal\":0}],[]]');
              INSERT INTO compaction (id, session_id, item_id, provider_thread_id, provider_operation_id,
                  display_at_ms, observed_at_ms, result_json, state, manual, turn_restarted,
                  detail_stream_id, detail_end_byte, summary_stream_id, summary_end_byte, detail_text, summary_text)
@@ -118,9 +119,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
          INSERT INTO notice (id, session_id, exchange_id, turn_id, display_at_ms, kind,
              heading)
          VALUES (6, 'session', 1, 10, 12, 7, 'Turn refused');
-             UPDATE exchange_summary SET timeline_has_notices = 1, checklist_id = 1,
-                 checklist_name = 'Fixture checklist', checklist_item_count = 1,
-                 checklist_completed_count = 1, check_latest_state = 5,
+             UPDATE exchange_summary SET timeline_has_notices = 1, check_latest_state = 5,
                  file_edits_unavailable_reason = 0, file_edits_diagnostic = 'Fixture patch error'
              WHERE exchange_id = 1;",
     )?;
@@ -209,10 +208,33 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
 
     let folds = HashSet::from([
         FoldId("1:exchange".into()),
-        FoldId("1:provider-checklist".into()),
         FoldId("1:question-set:fixture-set".into()),
         FoldId("1:agents".into()),
     ]);
+    for token_usage in [false, true] {
+        for context_growth in [false, true] {
+            let display = HeadingDisplay::from_settings(Some(token_usage), Some(context_growth));
+            let reopened = store.indexed_transcript_expansion_with_usage(
+                "session", "1", &width, &folds, display,
+            )?.context("expanded saved exchange")?;
+            for (id, root) in [("1:summary", true), ("1:agents:5", false)] {
+                let block = reopened.entry.block.iter().find(|block| block.id.0 == id)
+                    .context("missing saved heading")?;
+                // Wrapped continuation rows include the section's hanging indent.
+                let row = block.text.wire_rows().iter()
+                    .map(|line| line.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert_eq!(row.contains("30 tps"), token_usage, "{row}");
+                assert_eq!(row.contains("cached"), token_usage, "{row}");
+                assert_eq!(row.contains("ctx 0 → 58.7k"), root && context_growth, "{row}");
+                if !root {
+                    assert!(row.contains("fixture-model"), "{row}");
+                    assert!(row.contains("1 file changed"), "{row}");
+                }
+            }
+        }
+    }
     let expanded = store
         .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, SHOWN)?
         .context("missing expanded save")?;
@@ -273,7 +295,6 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     .context("missing standalone compaction body")?;
     assert_eq!(compaction.bytes, b"s\n\nsu");
     assert_eq!(compaction.next_offset, Some(11));
-    assert!(rows.iter().any(|row| row.contains("Saved item")));
     assert!(rows.iter().any(|row| row.contains("fixture-model")));
     assert!(rows.iter().any(|row| row.contains("Fixture patch error")));
     assert!(
@@ -380,11 +401,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
              body = 'Revised path?'
          WHERE id = '7:sessionfixture-question';
          INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title, outcome)
-         VALUES (10, 'session', 1, 10, 'later-tool', 13, 0, 'Post-fork tool', 0);
-         UPDATE checklist SET name = 'Revised checklist', revision = 2 WHERE exchange_id = 1;
-         UPDATE checklist SET items_json = json_set(items_json, '$[0][0].title', 'Revised item') WHERE id = 1;
-         UPDATE exchange_summary SET checklist_name = 'Revised checklist'
-         WHERE exchange_id = 1;",
+         VALUES (10, 'session', 1, 10, 'later-tool', 13, 0, 'Post-fork tool', 0);",
     )?;
     let revised = store
         .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, SHOWN)?
@@ -396,7 +413,6 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         .flat_map(|block| block.text.wire_rows())
         .collect::<Vec<_>>();
     assert!(revised_rows.iter().any(|row| row.contains("Revised path?")));
-    assert!(revised_rows.iter().any(|row| row.contains("Revised item")));
     assert!(
         revised_rows
             .iter()
@@ -454,9 +470,8 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
              tool_count, tool_success_count, tool_failure_count, tool_denial_count,
              check_has_detail, check_run_count, check_definition_count,
              check_definition_passed_count, check_case_count, check_case_passed_count,
-             checklist_item_count, checklist_completed_count, checklist_superseded_count,
              timeline_has_notices
-         ) VALUES (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+         ) VALUES (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
     )?;
     let mixed = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
     assert_eq!(

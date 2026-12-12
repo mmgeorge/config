@@ -42,18 +42,12 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
     };
     let owner = turn_owner("session", &call)?;
     let scope = address.scope.clone().into();
-    let start = exchange
-        .observe_provider_evidence(
-            &scope,
+    let start = crate::exchange::fixture::start(&mut exchange, &scope,
             &ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
                 event: TurnEvent::Started(TurnStarted::new(10)),
-            },
-            10,
-            Vec::new(),
-        )?
-        .turn_start
+            })?
         .context("missing initial start")?;
     assert!(store.save_native_turn_start(&exchange, &start, &[])?);
     let event = |event| ProviderEvent::Item {
@@ -62,7 +56,7 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         item_id: call.item_id.clone(),
         event,
     };
-    let admission = exchange
+    let admission = crate::exchange::fixture::lifecycle(exchange
         .observe_provider_evidence(
             &scope,
             &event(ItemEvent::Started(ItemStart::CommandExecution(
@@ -75,9 +69,7 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
             ))),
             11,
             Vec::new(),
-        )?
-        .tool_lifecycle
-        .context("missing tool admission")?;
+        )?).context("missing tool admission")?;
     assert!(store.save_addressed_item_admission(&exchange, None, Some(&admission))?);
     let id = call.item_id.as_str();
     let tool = ToolOwner {
@@ -93,15 +85,13 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         (ToolItemEvent::ExecutionStarted, 12),
         (ToolItemEvent::Backgrounded, 13),
     ] {
-        let update = exchange
+        let update = crate::exchange::fixture::lifecycle(exchange
             .observe_provider_evidence(
                 &scope,
                 &event(ItemEvent::Tool { event: observation }),
                 now,
                 Vec::new(),
-            )?
-            .tool_lifecycle
-            .context("missing tool activity")?;
+            )?).context("missing tool activity")?;
         store.save_tool_lifecycle(&exchange, &update)?;
     }
     exchange.observe_provider_evidence(

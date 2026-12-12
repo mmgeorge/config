@@ -342,18 +342,12 @@ mod tests {
         store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         let address = crate::storage::test::next_indexed_turn_address(store, &exchange)?;
         super::super::test::seed_event_turn_request(store, &address.scope, at - 1)?;
-        let started = exchange
-            .observe_provider_evidence(
-                &address.scope.clone().into(),
+        let started = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
                 &ProviderEvent::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
                     event: TurnEvent::Started(TurnStarted::new(at)),
-                },
-                at,
-                Vec::new(),
-            )?
-            .turn_start
+                })?
             .context("missing native start")?;
         assert!(store.save_native_turn_start(&exchange, &started, &[])?);
         Ok((exchange, address))
@@ -406,18 +400,12 @@ mod tests {
                      at|
          -> Result<()> {
             super::super::test::seed_event_turn_request(store, &address.scope, at - 1)?;
-            let started = exchange
-                .observe_provider_evidence(
-                    &address.scope.clone().into(),
+            let started = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
                     &ProviderEvent::Turn {
                         thread_id: address.thread_id.clone(),
                         turn_id: address.turn_id.clone(),
                         event: TurnEvent::Started(TurnStarted::new(at)),
-                    },
-                    at,
-                    Vec::new(),
-                )?
-                .turn_start
+                    })?
                 .context("missing native start")?;
             assert!(store.save_native_turn_start(exchange, &started, &[])?);
             Ok(())
@@ -445,7 +433,7 @@ mod tests {
         let address = crate::storage::test::indexed_turn_address(&exchange, "2");
         start(&mut store, &mut exchange, &address, 40)?;
         let scope = address.scope.clone().into();
-        let commentary = exchange
+        let commentary = crate::exchange::fixture::message(exchange
             .observe_provider_evidence(
                 &scope,
                 &ProviderEvent::Item {
@@ -459,9 +447,7 @@ mod tests {
                 },
                 41,
                 Vec::new(),
-            )?
-            .message
-            .context("missing commentary source")?;
+            )?).context("missing commentary source")?;
         assert!(store.save_addressed_item_admission(&exchange, Some(&commentary), None)?);
         let prior_count = exchange.source_node_count();
         let predecessor = exchange

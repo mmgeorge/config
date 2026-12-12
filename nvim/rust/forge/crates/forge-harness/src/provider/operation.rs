@@ -123,6 +123,7 @@ pub(crate) fn operation_timeout(operation: ProviderOperation) -> Option<Duration
         | ProviderOperation::ModelList
         | ProviderOperation::SkillList
         | ProviderOperation::McpList
+        | ProviderOperation::GetTodos
         | ProviderOperation::TerminalList => Some(Duration::from_secs(30)),
         // These existing limits still require a separate policy decision.
         // They are neither generation nor discovery/whole-binding cleanup operations.
@@ -406,6 +407,7 @@ pub(super) async fn observe_owned<T>(
                 | ProviderOperation::ModelList
                 | ProviderOperation::SkillList
                 | ProviderOperation::McpList
+                | ProviderOperation::GetTodos
                 | ProviderOperation::TerminalList => {
                     forge_provider_api::FailureDisposition::Unchanged
                 }

@@ -187,7 +187,8 @@ pub enum TurnMetadataEvent {
     },
     ModelResolved(crate::model::ResolvedModel),
     Usage(TurnUsageReport),
-    ChecklistUpdated(ProviderChecklistUpdate),
+    /// Request a fresh read of the binding's todos.
+    TodosChanged,
     /// Report instruction content positively read by this provider turn.
     InstructionRead(InstructionRead),
 }
@@ -217,9 +218,7 @@ impl From<AdapterActivity> for ProviderEvent {
                     TurnMetadataEvent::Error { error, message } => TurnEvent::Error { error, message },
                     TurnMetadataEvent::ModelResolved(model) => TurnEvent::ModelResolved(model),
                     TurnMetadataEvent::Usage(usage) => TurnEvent::Usage(usage),
-                    TurnMetadataEvent::ChecklistUpdated(checklist) => {
-                        TurnEvent::ChecklistUpdated(checklist)
-                    }
+                    TurnMetadataEvent::TodosChanged => TurnEvent::TodosChanged,
                     TurnMetadataEvent::InstructionRead(read) => TurnEvent::InstructionRead(read),
                 },
             },

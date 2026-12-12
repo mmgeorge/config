@@ -566,9 +566,9 @@ impl ConfigurationReconcileJob {
 pub(crate) enum SelectedContinuation {
     NoWork,
     Staged {
-        interaction: Box<foreground_dispatch::StagedInteraction>,
-        clarification: Option<foreground_dispatch::ClarificationContext>,
-        planning: Option<foreground_dispatch::PlanningContext>,
+        interaction: Box<execution::admission::StagedInteraction>,
+        clarification: Option<execution::admission::ClarificationContext>,
+        planning: Option<execution::admission::PlanningContext>,
     },
 }
 
@@ -1565,7 +1565,7 @@ impl HarnessBroker {
             provider_setting: provider_setting.clone(),
         };
         let committed = controller.with_task_snapshot(|current| {
-        anyhow::ensure!(foreground_failure::same_retraction_task(current.as_ref(), expected_task.as_ref()), "configuration task authority changed before commit");
+        anyhow::ensure!(execution::failure::same_retraction_task(current.as_ref(), expected_task.as_ref()), "configuration task authority changed before commit");
         settings.commit_configuration(expected_revision, target, changed.then_some(&portable), provider_setting.as_ref().map(|value| (provider_id.as_str(), value)), Some(crate::settings::IntentCommit { intent: &intent, retry_until: commit_deadline }), || {
         let ConfigurationCandidate {
             configured,
@@ -1837,7 +1837,7 @@ impl HarnessBroker {
                 && current.shell == expected.shell
                 && current.approval_timeout == expected.approval_timeout
                 && current.tool_timeout == expected.tool_timeout
-                && foreground_failure::same_retraction_task(
+                && execution::failure::same_retraction_task(
                     self.task_controller.current()?.as_ref(),
                     authority.task.as_ref()
                 ),
@@ -2054,7 +2054,7 @@ impl HarnessBroker {
         let controller = self.task_controller.clone();
         controller.with_task_snapshot(|current| {
             anyhow::ensure!(
-                foreground_failure::same_retraction_task(
+                execution::failure::same_retraction_task(
                     current.as_ref(),
                     captured.expected_task.as_ref()
                 ) && self.session.id == captured.session_id
@@ -2181,8 +2181,8 @@ impl HarnessBroker {
                 Some(selected),
             )?;
             let clarification = Some(match pending_plan {
-                Some(plan) => foreground_dispatch::ClarificationContext::Plan { plan_id: plan.id },
-                None => foreground_dispatch::ClarificationContext::Interaction,
+                Some(plan) => execution::admission::ClarificationContext::Plan { plan_id: plan.id },
+                None => execution::admission::ClarificationContext::Interaction,
             });
             return Ok(SelectedContinuation::Staged {
                 interaction: Box::new(staged),

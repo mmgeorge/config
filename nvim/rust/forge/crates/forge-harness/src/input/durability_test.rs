@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use anyhow::{Context, Result, ensure};
 use super::*;
 use crate::provider::submission::SubmissionStore;
 
@@ -247,10 +249,10 @@ fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
     )?;
     let questions = crate::question::QuestionController::open(root.path(), "session")?;
     let snapshot = queue.snapshot()?;
-    let crate::exchange::PendingInput::Ready(message) = crate::exchange::select_pending_input(
+    let crate::input::PendingInput::Ready(message) = crate::input::select_pending_input(
         snapshot,
         &questions,
-        crate::exchange::InputQueuePolicy::Ordered,
+        crate::input::InputQueuePolicy::Ordered,
     )?
     else {
         anyhow::bail!("the task continuation was held behind the composer draft");

@@ -117,8 +117,8 @@ pub enum TurnEvent {
         #[serde(skip)]
         message: Option<String>,
     },
-    /// Apply a native plan observation to its owning turn.
-    ChecklistUpdated(crate::ProviderChecklistUpdate),
+    /// Request a fresh read of the binding's todos.
+    TodosChanged,
     Started(crate::turn::TurnStarted),
     /// Report identified accounting without ending the turn.
     Usage(crate::TurnUsageReport),

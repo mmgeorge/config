@@ -160,6 +160,7 @@ impl MockOperation {
                         | ProviderOperation::ModelList
                         | ProviderOperation::SkillList
                         | ProviderOperation::McpList
+                        | ProviderOperation::GetTodos
                         | ProviderOperation::TerminalList
                 ) {
                     FailureDisposition::Unchanged
@@ -1080,6 +1081,18 @@ impl Provider for MockProvider {
             .await
     }
 
+    async fn get_todos(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
+        let operation = ProviderOperation::GetTodos;
+        context.check_admission(operation)?;
+        let session = self.binding(binding, operation).await?;
+        ensure_open(&session, operation)?;
+        Ok(session.todos.lock().await.clone())
+    }
+
     async fn terminal_list(
         &self,
         context: OperationContext,
@@ -1227,6 +1240,7 @@ impl MockProvider {
             resources,
         } = request.configuration;
         let session = Arc::new(MockSession {
+            todos: Mutex::new(Vec::new()),
             binding: binding.clone(),
             owner: request.thread_id.clone(),
             receipts: self.receipts.clone(),
@@ -2363,6 +2377,7 @@ impl MockOperations {
 }
 
 struct MockSession {
+    todos: Mutex<Vec<forge_provider_api::Todo>>,
     binding: SessionBinding,
     owner: ThreadId,
     receipts: AcceptedInputOwners,
@@ -3306,11 +3321,19 @@ async fn run_prompt_inner(
                 })
                 .await?;
             }
-            TestPromptStep::Checklist { update } => {
+            TestPromptStep::Todos { todos } => {
+                *session.todos.lock().await = todos;
                 sink.send_wait(AdapterActivity::Turn {
                     thread_id: turn.thread_id.clone(),
                     turn_id: turn.turn_id.clone(),
-                    event: forge_provider_api::TurnMetadataEvent::ChecklistUpdated(update),
+                    event: forge_provider_api::TurnMetadataEvent::TodosChanged,
+                })
+                .await?;
+            }
+            TestPromptStep::ContextUsage { report } => {
+                sink.send_wait(AdapterActivity::Thread {
+                    thread_id: turn.thread_id.clone(),
+                    event: ThreadEvent::ContextUsage(report),
                 })
                 .await?;
             }

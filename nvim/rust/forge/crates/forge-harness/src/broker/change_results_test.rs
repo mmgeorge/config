@@ -33,8 +33,8 @@ fn complete_indexed_turn(broker: &mut HarnessBroker, exchange: &mut Exchange) ->
         },
     );
     assert!(matches!(
-        broker.commit_terminal_evidence(exchange, &observation, &[])?,
-        Some(AddressedTerminal::Committed(_))
+        broker.ingest_root(exchange, &observation, None, &[], None)?,
+        crate::exchange::ExchangeChange::Terminal(_)
     ));
     Ok(())
 }

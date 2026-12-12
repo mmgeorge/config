@@ -141,7 +141,7 @@ impl SqliteStore {
             let reason: Option<String> = row.get(13)?;
             let native_ms: Option<u64> = row.get(14)?;
             let (tps, native_tps) = if reason.as_deref() == Some(normal_reason.as_str()) {
-                use crate::exchange::model_activity::tokens_per_second;
+                use crate::exchange::metrics::timing::tokens_per_second;
                 (
                     tokens_per_second(output, active_ms),
                     native_ms.and_then(|ms| tokens_per_second(output, ms)),

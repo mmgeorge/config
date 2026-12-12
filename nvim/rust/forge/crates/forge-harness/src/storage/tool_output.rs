@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 
 use super::{SqliteStore, event_store::admission::read_id};
-use crate::exchange::{CommittedBackgroundTool, Exchange};
+use crate::exchange::{CommittedBackgroundTool, Exchange, ToolEdit};
 
 const MANAGED_SESSION_TREE: &str = "
     WITH RECURSIVE member(id) AS (
@@ -40,6 +40,23 @@ impl SqliteStore {
         self.save_event_approval_wait(exchange, event)
     }
 
+    /// Write one tool lifecycle boundary and retain intermediate metadata and output in memory.
+    pub(crate) fn save_tool(&mut self, source: &Exchange, edit: &ToolEdit) -> Result<()> {
+        match edit {
+            ToolEdit::Lifecycle(update) if update.updates_existing_tool() => {
+                self.save_tool_lifecycle(source, update)
+            }
+            ToolEdit::Lifecycle(update) => {
+                ensure!(
+                    self.save_addressed_item_admission(source, None, Some(update))?,
+                    "tool admission lost its original owner"
+                );
+                Ok(())
+            }
+            ToolEdit::Metadata(_) | ToolEdit::Append(_) | ToolEdit::Replace(_) => Ok(()),
+        }
+    }
+
     /// Commit one existing tool and its occupancy without rewriting the exchange header.
     pub(crate) fn save_tool_lifecycle(
         &mut self,
@@ -50,6 +67,9 @@ impl SqliteStore {
             update.updates_existing_tool(),
             "tool lifecycle requires an existing tool owner"
         );
+        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
+            return Err(failure.into());
+        }
         self.event_save_existing_tool(exchange, update)
     }
 
@@ -159,9 +179,7 @@ mod tests {
             turn_id: address.turn_id.clone(),
             event: TurnEvent::Started(TurnStarted::new(30)),
         };
-        let start = exchange
-            .observe_provider_evidence(&address.scope.clone().into(), &event, 30, Vec::new())?
-            .turn_start
+        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(), &event)?
             .context("fixture native turn start")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
@@ -234,7 +252,7 @@ mod tests {
             event,
         };
         let scope = address.scope.clone().into();
-        let opened = exchange
+        let opened = crate::exchange::fixture::lifecycle(exchange
             .observe_provider_evidence(
                 &scope,
                 &event(ItemEvent::Started(ItemStart::CommandExecution(
@@ -247,11 +265,9 @@ mod tests {
                 ))),
                 at,
                 Vec::new(),
-            )?
-            .tool_lifecycle
-            .context("fixture tool opening")?;
+            )?).context("fixture tool opening")?;
         assert!(store.save_addressed_item_admission(exchange, None, Some(&opened))?);
-        let started = exchange
+        let started = crate::exchange::fixture::lifecycle(exchange
             .observe_provider_evidence(
                 &scope,
                 &event(ItemEvent::Tool {
@@ -259,9 +275,7 @@ mod tests {
                 }),
                 at,
                 Vec::new(),
-            )?
-            .tool_lifecycle
-            .context("fixture tool activity")?;
+            )?).context("fixture tool activity")?;
         store.save_tool_lifecycle(exchange, &started)
     }
 
@@ -428,19 +442,6 @@ mod tests {
             turn: address.clone(),
             item_id: item.clone(),
         };
-        let observe = |exchange: &mut Exchange, event, now| {
-            exchange.observe_provider_evidence(
-                &address.scope.clone().into(),
-                &ProviderEvent::Item {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    item_id: item.clone(),
-                    event,
-                },
-                now,
-                Vec::new(),
-            )
-        };
         for event in [
             ToolItemEvent::TitleChanged("after".into()),
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append("λ".into()))),
@@ -449,7 +450,9 @@ mod tests {
             ))),
             ToolItemEvent::Output(TextUpdate::Append("raw-tool-prefix".into())),
         ] {
-            observe(&mut exchange, ItemEvent::Tool { event }, 50)?;
+            exchange.edit(&address.scope)?.apply_tool(
+                &call, &ItemEvent::Tool { event }, 50, |source, edit| store.save_tool(source, edit),
+            )?;
         }
         let saved = store
             .load_exchange(&exchange.id)?
@@ -459,17 +462,18 @@ mod tests {
         assert!(execution.input.is_empty());
         assert!(tool.output.is_empty());
 
-        let completion = observe(
-            &mut exchange,
-            ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
+        let completion = exchange.edit(&address.scope)?.apply_tool(
+            &call,
+            &ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
                 outcome: ToolOutcome::Succeeded,
                 descriptor: None,
                 output: Some("raw-tool-final".into()),
                 changes: Default::default(),
             })),
             60,
+            |source, edit| store.save_tool(source, edit),
         )?;
-        store.save_tool_lifecycle(&exchange, &completion.tool_lifecycle.context("completion")?)?;
+        assert!(matches!(completion, crate::exchange::ExchangeChange::Tool(ToolEdit::Lifecycle(_))));
         let saved = store
             .load_exchange(&exchange.id)?
             .context("completed exchange")?;
@@ -528,7 +532,7 @@ mod tests {
                 assert!(store.save_addressed_item_admission(
                     &exchange,
                     None,
-                    opened.tool_lifecycle.as_ref()
+                    crate::exchange::fixture::lifecycle(opened).as_ref()
                 )?);
             }
         }
@@ -549,7 +553,7 @@ mod tests {
 
             assert!(store.save_addressed_item_admission(
                 &exchange,
-                opened.message.as_ref(),
+                crate::exchange::fixture::message(opened).as_ref(),
                 None
             )?);
             let approval = PermissionApprovalEvent::Requested(PermissionApprovalRequest {
@@ -584,7 +588,7 @@ mod tests {
                 },
                 time,
             )?;
-            store.save_tool_lifecycle(&exchange, &update.tool_lifecycle.context("tool start")?)?;
+            store.save_tool_lifecycle(&exchange, &crate::exchange::fixture::lifecycle(update).context("tool start")?)?;
         }
         apply(
             &mut exchange,
@@ -602,7 +606,7 @@ mod tests {
             },
             52,
         )?;
-        let background = background.tool_lifecycle.context("background")?;
+        let background = crate::exchange::fixture::lifecycle(background).context("background")?;
         store.save_tool_lifecycle(&exchange, &background)?;
         let loaded = store
             .load_exchange_metadata(&exchange.id)?
@@ -625,7 +629,7 @@ mod tests {
             })),
             65,
         )?;
-        store.save_tool_lifecycle(&exchange, &completed.tool_lifecycle.context("completion")?)?;
+        store.save_tool_lifecycle(&exchange, &crate::exchange::fixture::lifecycle(completed).context("completion")?)?;
         let message = apply(
             &mut exchange,
             &message,
@@ -634,7 +638,7 @@ mod tests {
             },
             70,
         )?;
-        let Some(crate::exchange::MessageUpdate::Appended(append)) = message.message else {
+        let Some(crate::exchange::MessageUpdate::Appended(append)) = crate::exchange::fixture::message(message) else {
             anyhow::bail!("expected an accepted message append");
         };
         assert!(!append.text.is_empty());

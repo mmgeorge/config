@@ -412,6 +412,23 @@ impl CopilotSession {
         Ok(())
     }
 
+    /// Read the current session-wide list without blocking the prompt event loop.
+    pub async fn get_todos(&self) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
+        self.ensure_healthy()?;
+        let operation = ProviderOperation::GetTodos;
+        let snapshot = super::operation::wait(
+            self.inner
+                .rpc()
+                .plan()
+                .read_sql_todos_with_dependencies()
+                .trace_request("session.plan.readSqlTodosWithDependencies"),
+        )
+        .await?
+        .map_err(|error| transport_failure(operation, &error))?;
+        super::decode::todos(snapshot.rows)
+            .ok_or_else(|| native_failure(operation, ProviderFailureKind::Protocol))
+    }
+
     /// Inspect native tasks before allowing a destructive SDK refresh of the binding.
     pub async fn terminal_snapshot(
         &self,

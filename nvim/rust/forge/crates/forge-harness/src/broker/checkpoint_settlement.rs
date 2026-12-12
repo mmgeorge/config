@@ -280,16 +280,16 @@ impl HarnessBroker {
     /// Commit the capture with the outcome established by final owner settlement.
     pub(super) fn commit_owned_final_checkpoint(
         &mut self,
-        interaction: &mut crate::exchange::ActiveExchange,
+        interaction: &mut crate::broker::ActiveExchange,
         captured: FinalCheckpointResult,
         outcome: crate::exchange::ExchangeOutcome,
         task_events: &mut Vec<SessionEvent>,
         phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<FinalCheckpointCommit> {
-        self.commit_final_checkpoint_as(interaction, captured, outcome, Some(task_events), phase)
+        interaction.commit_owned_final_checkpoint(self, captured, outcome, task_events, phase)
     }
 
-    fn commit_final_checkpoint_as(
+    pub(crate) fn commit_final_checkpoint_as(
         &mut self,
         interaction: &mut Exchange,
         captured: FinalCheckpointResult,
@@ -389,15 +389,15 @@ impl HarnessBroker {
     /// Close the root exchange and commit its task decision without a closing checkpoint.
     pub(super) fn close_foreground_without_checkpoint(
         &mut self,
-        exchange: &mut crate::exchange::ActiveExchange,
+        exchange: &mut crate::broker::ActiveExchange,
         outcome: crate::exchange::ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
         phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<()> {
-        self.require_settled_resident_descendants(exchange)?;
-        let approval = self.approval_prepare(exchange, outcome)?;
+        self.require_settled_resident_descendants(exchange.record())?;
+        let approval = self.approval_prepare(exchange.record(), outcome)?;
         let task_close =
-            phase.is_some() || approval.is_some() || self.task_owns_exchange_progress(exchange)?;
+            phase.is_some() || approval.is_some() || self.task_owns_exchange_progress(exchange.record())?;
         let mut decision = None;
         exchange.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
             if task_close {
@@ -409,9 +409,9 @@ impl HarnessBroker {
                 self.store.save_event_exchange_close(closed)
             }
         })?;
-        self.review_approval_release(&exchange.id);
+        self.review_approval_release(&exchange.record().id);
         self.resident_workspace_baseline.take();
-        self.remember_following_usage(exchange);
+        self.remember_following_usage(exchange.record());
         self.publish_task_close(decision, events)
     }
 

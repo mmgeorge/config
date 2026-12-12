@@ -942,9 +942,8 @@ mod tests {
                  response_text_end_byte, response_at_ms, tool_count, tool_success_count,
                  tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
                  check_definition_count, check_definition_passed_count, check_case_count,
-                 check_case_passed_count, checklist_item_count, checklist_completed_count,
-                 checklist_superseded_count, timeline_has_notices)
-             VALUES (7, 0, 'resp', 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                 check_case_passed_count, timeline_has_notices)
+             VALUES (7, 0, 'resp', 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
              COMMIT;",
         )?;
         connection.authorizer(Some(|context: AuthContext<'_>| match context.action {

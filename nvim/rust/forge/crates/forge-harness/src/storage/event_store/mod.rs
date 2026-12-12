@@ -5,7 +5,6 @@ pub(in crate::storage) mod admission;
 mod artifact;
 pub(crate) mod authored_prompt;
 mod check;
-pub(super) mod checklist;
 pub(super) mod checkpoint;
 mod notice;
 pub(super) use artifact::checkpoint_identity;

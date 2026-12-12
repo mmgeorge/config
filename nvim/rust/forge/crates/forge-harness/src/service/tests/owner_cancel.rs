@@ -693,6 +693,8 @@ async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
             changed.await;
         }
         let exchange_id = fixture.stop_echoed_prompt().await?;
+        assert!(fixture.controller.coordinator.submissions.snapshot()?.suspended);
+        assert!(super::super::cancellation::capture_steering_interrupt(&fixture.controller)?.is_none());
         let store = SqliteStore::read_only(&fixture.controller.data_root)?;
         let exchange = store
             .load_exchange(&exchange_id)?

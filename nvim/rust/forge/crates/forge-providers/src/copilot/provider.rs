@@ -94,6 +94,7 @@ struct Operations {
         ),
         Option<NativeUsageBreakdown>,
     >,
+    todos: forge_provider_api::retained_operation::Store<BindingId, Vec<forge_provider_api::Todo>>,
     terminals: forge_provider_api::retained_operation::Store<
         BindingId,
         forge_provider_api::terminal::TerminalInventory,
@@ -129,6 +130,7 @@ impl Operations {
             usage_breakdown: forge_provider_api::retained_operation::Store::registered(
                 identities.clone(),
             ),
+            todos: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             terminals: forge_provider_api::retained_operation::Store::registered(
                 identities.clone(),
             ),
@@ -185,6 +187,9 @@ impl Operations {
             failures.push(error);
         }
         if let Err(error) = self.usage.join_all_except(excluded).await {
+            failures.push(error);
+        }
+        if let Err(error) = self.todos.join_all_except(excluded).await {
             failures.push(error);
         }
         if let Err(error) = self.terminals.join_all_except(excluded).await {
@@ -2180,6 +2185,37 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         .await
     }
 
+    async fn get_todos(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
+        let operation = ProviderOperation::GetTodos;
+        let cancellation = context.cancellation().clone();
+        let provider = self.clone();
+        let binding = binding.clone();
+        self.observe(
+            &self.operations.todos,
+            context,
+            operation,
+            binding.clone(),
+            InterruptedResource::Observe,
+            async move {
+                super::operation::check()?;
+                let state = provider.binding(&binding, operation).await?;
+                let session = provider.sessions.active(&state.owner).await
+                    .ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))?;
+                super::operation::check()?;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Err(ProviderError::Cancelled),
+                    result = session.get_todos() => result,
+                }
+            },
+        )
+        .await
+    }
+
     async fn terminal_list(
         &self,
         context: OperationContext,
@@ -2286,6 +2322,7 @@ impl CopilotProvider {
                         | ProviderOperation::SkillList
                         | ProviderOperation::McpList
                         | ProviderOperation::UsageRead
+                        | ProviderOperation::GetTodos
                         | ProviderOperation::TerminalList
                         | ProviderOperation::TerminalTerminate => {
                             forge_provider_api::ProviderPhase::Observation
@@ -5539,6 +5576,31 @@ mod retained_recovery_tests {
             published.push(envelope.event);
         }
         published
+    }
+
+    /// Attach one initial read signal to the root and query only its live binding.
+    #[tokio::test(start_paused = true)]
+    async fn todos_signal_once_and_require_a_live_binding() {
+        let (provider, opened, _root, _peer) = opened_helper_fixture(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            AbortAcknowledgement::Success,
+            None,
+            HelperBehavior::CreatedFile,
+        )
+        .await;
+        let binding = opened.binding.id;
+        let mut events = opened.events;
+        let published = completed_turn_events(&provider, &binding, &mut events, "todos").await;
+        let signals = published.iter().filter(|event| matches!(
+            event,
+            ProviderEvent::Turn { event: forge_provider_api::TurnEvent::TodosChanged, .. }
+        ));
+        assert_eq!(signals.count(), 1);
+        assert!(provider.get_todos(context("todos-read"), &binding).await.unwrap().is_empty());
+        provider.thread_close(context("todos-close"), &binding).await.unwrap();
+        assert!(provider.get_todos(context("todos-stale"), &binding).await.is_err());
+        provider.shutdown(context("todos-shutdown")).await.unwrap();
     }
 
     /// Copilot's own session directory is not the project, so reported paths resolve against the

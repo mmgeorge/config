@@ -154,7 +154,7 @@ replays against the original descriptor, outcome, output snapshot, and change
 set. Its dynamic tool callback resolves the original turn before moving the
 native parameters into the host call decoder.
 
-Native protocols keep adding notification types, while the normalized vocabulary stays closed, so a decoder that dropped every unrecognized type would hide lost content or lifecycle evidence behind an apparently healthy turn. Each decoder therefore admits an unmapped notification only through an explicit, tested policy. The Copilot decoder's `unmapped_disposition` names the SDK types that another retained observer consumes, such as idle, checklist, background-inventory, and permission events, and `session.snapshot_rewind`, which only echoes the history truncation that the adapter's own retraction request performed. It also names the types the pinned SDK defines as presentation, catalog, or configuration metadata. The ACP session decoder admits `current_mode_update` and `session_info_update`, plus an echoed `user_message_chunk` whose input Harness already retains. Every other type produces one `Provider.Warning` of kind `UnsupportedNativeEvent` per binding and type, scoped to the receiving thread; the warning changes no turn lifecycle or retry decision. Copilot builds a decoder for each turn, so the binding owns the reported types as `ReportedEventTypes` and lends them to every decoder; a decoder-owned set would repeat the warning on each turn. Codex reads collaboration items to identify native turns that its interrupt and recovery paths may need to stop. Those items do not admit a child runner.
+Native protocols keep adding notification types, while the normalized vocabulary stays closed, so a decoder that dropped every unrecognized type would hide lost content or lifecycle evidence behind an apparently healthy turn. Each decoder therefore admits an unmapped notification only through an explicit, tested policy. The Copilot decoder's `unmapped_disposition` names the SDK types that another retained observer consumes, such as idle, todo changes, background-inventory, and permission events, and `session.snapshot_rewind`, which only echoes the history truncation that the adapter's own retraction request performed. It also names the types the pinned SDK defines as presentation, catalog, or configuration metadata. The ACP session decoder admits `current_mode_update` and `session_info_update`, plus an echoed `user_message_chunk` whose input Harness already retains. Every other type produces one `Provider.Warning` of kind `UnsupportedNativeEvent` per binding and type, scoped to the receiving thread; the warning changes no turn lifecycle or retry decision. Copilot builds a decoder for each turn, so the binding owns the reported types as `ReportedEventTypes` and lends them to every decoder; a decoder-owned set would repeat the warning on each turn. Codex reads collaboration items to identify native turns that its interrupt and recovery paths may need to stop. Those items do not admit a child runner.
 
 `ProviderTools`, `ProviderPermissions`, `InputReceipt`, `ProviderTrace`, `TurnControl`, and `ProviderHostEffects` are callback boundaries into the host. Native code asks for tool results and permission decisions, and reports live input acceptance through the owning callback. Prompt requests carry full invocation configuration, the current tool allowlist, typed task commands, structured question replies, and the ordered input selected for the turn. Harness owns goal scheduling and enqueues ordinary input for continuation. Initial tool registration remains stable, and each invocation enforces its own allowlist. Adapters that need HTTP MCP receive a binding-scoped endpoint when they open the binding. Direct native tool callbacks use `ProviderTools`. `ProviderTools::call_reply` returns a `ToolReply` whose `ToolOutcome` says whether Harness refused or failed the call. Adapters report a failure through the native failure field (Claude `isError`, Codex `success: false`, Copilot a `failure` result with its `error`), so the provider and the timeline show a failed call with its reason. A call that answered, even negatively, is a success. An admission refusal, such as a task that changed or stopped during the call, is a failure whose text names the cause. `forge-shell` separately owns shell parsing and process primitives used by the policy layer and native runtimes.
 
@@ -620,6 +620,24 @@ selection borrows the settings workspace and visible session identity. Fork
 preparation uses the target session identity for resource selection, then
 hands the adapter an owned target configuration alongside the original source
 binding or checkpoint.
+
+### Live Copilot todos
+
+Copilot owns one ordered todo list per session. The prompt driver signals
+`TodosChanged` on attachment and on each `session.todos_changed` notification,
+including changes from native agents. The decoder coalesces early signals until
+the root turn has an address. The prompt loop never waits for a todo query.
+
+Only the active root refreshes status. The bridge verifies the original owner
+and binding before calling `Provider::get_todos`. Copilot reads the existing
+session with `read_sql_todos_with_dependencies` and keeps text and progress in
+provider order, including duplicates and completed rows. A malformed row fails
+the whole read. An empty list clears the block. Retiring the refresh cancels
+only its read. Todo rows never enter exchange history.
+
+Other production adapters leave the operation unsupported and emit no signal.
+ACP plan updates still count as startup activity. Claude tool events and Codex
+plan policy retain their ordinary behavior.
 
 ### Event-driven terminal inventory
 

@@ -417,13 +417,6 @@ fn section_version(
                 notice::NoticeKind::Status(notice::StatusNotice::ApprovalTimeout)));
             return fingerprint(&(activity, questions, notices)).map(Some);
         }
-        Some("provider-checklist") => {
-            let revision: Option<(i64, i64)> = connection.query_row(
-                "SELECT id, revision FROM checklist WHERE exchange_id = ?1",
-                [exchange_id], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()?;
-            return revision.map(|version| fingerprint(&version)).transpose();
-        }
         Some("agents") => {
             return fingerprint(&display::saved_agents(connection, exchange_id)?).map(Some);
         }

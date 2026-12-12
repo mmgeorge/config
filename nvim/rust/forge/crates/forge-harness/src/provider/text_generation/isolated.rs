@@ -925,7 +925,7 @@ async fn collect(
                     api::TurnEvent::Started(_)
                     | api::TurnEvent::ModelResolved(_)
                     | api::TurnEvent::Usage(_)
-                    | api::TurnEvent::ChecklistUpdated(_) => {}
+                    | api::TurnEvent::TodosChanged => {}
                     api::TurnEvent::InstructionRead(_) => {}
                 }
             }

@@ -37,6 +37,8 @@ pub enum ProviderOperation {
     SkillList,
     /// Read configured or observed MCP state.
     McpList,
+    /// Read todos from one existing binding.
+    GetTodos,
     /// Read shells owned by one exact binding.
     TerminalList,
     /// Stop one shell without interrupting unrelated execution.

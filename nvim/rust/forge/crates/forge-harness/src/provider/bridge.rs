@@ -231,6 +231,16 @@ impl Drop for HostObservation {
     }
 }
 
+/// A retired status refresh requests interruption of its own read only.
+struct TodoRead(OperationControl);
+
+impl Drop for TodoRead {
+    /// Signal cancellation when the live turn discards its outstanding read.
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct BindingEndpoint {
     server: ControlServer,
     control: Arc<BindingControl>,
@@ -2341,6 +2351,24 @@ impl ProviderBridge {
                 .ok_or_else(|| failure(operation, ProviderFailureKind::Runtime))?;
         }
         Ok((binding, HostObservation { host }))
+    }
+
+    /// Read live todos only while the requesting turn still owns this binding.
+    pub async fn get_todos(
+        &self,
+        owner: &ThreadOwner,
+        binding: &BindingId,
+    ) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
+        let operation = ProviderOperation::GetTodos;
+        self.ensure_admission(operation)?;
+        let (current, _permit) = self.observe_binding(operation, owner).await?;
+        if &current != binding {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        let read = TodoRead(OperationControl::fresh(operation)?);
+        let context = read.0.context();
+        self.register_binding_operation(&context, binding).await?;
+        self.native.get_todos(context, binding).await
     }
 
     /// Read terminals from an existing exact binding without opening a missing session.

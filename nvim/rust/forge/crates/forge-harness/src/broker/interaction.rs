@@ -601,12 +601,6 @@ impl HarnessBroker {
                 interaction.check_setup = self.continued_check_setup(admission)?;
             }
             interaction.check_owner.clone_from(&admission.check_owner);
-            if interaction.checklist.is_none() && self.current_execution()?.is_some() {
-                interaction.checklist = self
-                    .store
-                    .latest_exchange(&self.session.id)?
-                    .and_then(|previous| previous.checklist);
-            }
         }
         if new_interaction
             && let Some(task) = self.task_controller.current()?
@@ -803,7 +797,7 @@ impl HarnessBroker {
     }
 
     /// Persist an authenticated host file effect without recreating native tool activity.
-    pub(super) fn commit_host_file_change(
+    pub(crate) fn commit_host_file_change(
         &mut self,
         interaction: &mut Exchange,
         change: &crate::tools::lsp::HostFileChange,
@@ -992,9 +986,7 @@ mod receipt_tests {
             )),
         };
         {
-            let start = exchange
-                .observe_provider_evidence(&scope.into(), &event, 100, Vec::new())?
-                .turn_start
+            let start = crate::exchange::fixture::start(&mut exchange, &scope.into(), &event)?
                 .context("fixture turn did not start")?;
             assert!(
                 broker
@@ -1040,8 +1032,8 @@ mod receipt_tests {
                 },
             );
             assert!(matches!(
-                broker.commit_terminal_evidence(&mut exchange, &observation, &[])?,
-                Some(super::super::AddressedTerminal::Committed(_))
+                broker.ingest_root(&mut exchange, &observation, None, &[], None)?,
+        crate::exchange::ExchangeChange::Terminal(_)
             ));
         }
         let retained_clock = broker

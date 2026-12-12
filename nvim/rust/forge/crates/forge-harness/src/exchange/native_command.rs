@@ -322,7 +322,7 @@ impl NativeCommandRun {
         &mut self,
         event: NativeCommandEvent,
         foreground: TurnStatus,
-        foreground_id: Option<uuid::Uuid>,
+        running: Option<(uuid::Uuid, &super::Exchange)>,
         broker: &mut HarnessBroker,
         services: &OwnerServices,
         can_commit: bool,
@@ -497,19 +497,16 @@ impl NativeCommandRun {
                         TransitionEvent::Acquired(super::transition::Acquisition::Ready(_))
                     )
                 {
-                    let (Some(foreground_id), TurnStatus::Running(scope)) =
-                        (foreground_id, &foreground)
+                    let (Some((foreground_id, exchange)), TurnStatus::Running(scope)) =
+                        (running, &foreground)
                     else {
                         return Ok(no_steering_work());
                     };
                     // This acquisition task has already yielded. Retain its result on any
                     // fallible preparation so cleanup never tries to await that task twice.
-                    let preparation = (|| -> anyhow::Result<_> {
-                        let pending = broker.pending_restart_steering(scope, inputs)?;
-                        let queue = services.input.snapshot()?;
-                        Ok((queue, pending))
-                    })();
-                    let (queue, (acknowledged, events)) = match preparation {
+                    let (pending, events) = match broker.pending_restart_steering(
+                        scope, exchange, &services.input, inputs,
+                    ) {
                         Ok(prepared) => prepared,
                         Err(error) => {
                             self.retain_transition_event(event);
@@ -517,13 +514,7 @@ impl NativeCommandRun {
                         }
                     };
                     observed = events;
-                    if queue.suspended
-                        || (!acknowledged
-                            && !queue.messages.iter().any(|message| {
-                                message.is_pending_steering()
-                                    && inputs.iter().any(|id| id.as_str() == message.id)
-                            }))
-                    {
+                    if !pending {
                         self.stage = NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
                         return Ok(NativeCommandProgress::Waiting {
                             events: observed,

@@ -72,20 +72,20 @@ struct RunningToolPosition {
 /// Keep the original lifecycle of each tool whose execution was settled.
 pub(super) struct ToolSettlement(Vec<(ToolPosition, crate::turn::ToolFinishUndo)>);
 
-/// Restore one staged tool and its occupancy when checklist persistence rejects the event.
+/// Restore one staged tool and its occupancy when persistence rejects the event.
 #[derive(Debug)]
-pub(crate) struct ChecklistToolUndo {
+pub(crate) struct ToolUndo {
     timing: super::metrics::ToolTimingPredecessor,
-    edit: ChecklistToolUndoEdit,
+    edit: ToolUndoEdit,
 }
 
 #[derive(Debug)]
-enum ChecklistToolUndoEdit {
+enum ToolUndoEdit {
     Admission {
         entry_next: usize,
         owner: Option<(EntryPosition, usize)>,
     },
-    Existing(crate::turn::ChecklistToolEventUndo),
+    Existing(crate::turn::ToolEventUndo),
     Metadata,
 }
 
@@ -639,6 +639,24 @@ impl Exchange {
                 .handle_at(index)
                 .expect("newly admitted node"),
         );
+    }
+
+    /// Remove the read rows and display entries appended by one rejected admission.
+    pub(super) fn restore_read_rows(&mut self, source_start: usize) {
+        while self.source_node_count() > source_start {
+            let source = self.tail_placement();
+            let node = &self.node_list[source.handle];
+            let (ExchangeNode::InstructionRead { turn_id, .. } | ExchangeNode::SkillRead { turn_id, .. }) = node else {
+                unreachable!("staged read row")
+            };
+            remove_placement(&mut self.content_index.turn_nodes, turn_id, &source);
+            self.content_index.nodes.remove(node.id());
+            let position = self.entry.by_id[node.id()].clone();
+            self.entry.remove(&position);
+            self.content_index.boundaries.remove(&position);
+            self.content_index.commentary.remove(&position);
+            self.node_list.pop();
+        }
     }
 
     /// Install saved message content without applying a provider observation.
@@ -1426,7 +1444,7 @@ impl Exchange {
         self.content_index.has_final_assistant = previous.has_final_assistant;
     }
 
-    pub(super) fn restore_message_admission(
+    pub(super) fn restore_message_source(
         &mut self,
         turn_index: usize,
         item: &forge_provider_api::ItemId,
@@ -1466,7 +1484,6 @@ impl Exchange {
             self.refresh_response_candidate(&source, false);
             self.node_list.pop();
         }
-        self.turn[turn_index].restore_message_admission(item);
     }
 
     /// Borrow the identified tool in its original turn without searching commentary groups.
@@ -1557,26 +1574,6 @@ impl Exchange {
             unreachable!("indexed tool commentary");
         };
         Some(&commentary.tool[group].store)
-    }
-
-    pub(super) fn restore_tool_output(
-        &mut self,
-        turn_id: &str,
-        item_id: &forge_provider_api::ItemId,
-        output: crate::turn::ToolOutputText,
-    ) {
-        let ToolPosition { entry, group, .. } = self
-            .tool_position(turn_id, item_id.as_str())
-            .expect("staged tool output owner");
-        let ExchangeEntry::Commentary { commentary } = self
-            .entry
-            .ordered
-            .get_mut(&entry)
-            .expect("indexed tool owner")
-        else {
-            unreachable!("tool owner is commentary");
-        };
-        commentary.tool[group].store.restore_output(item_id, output);
     }
 
     /// Apply committed output bytes to the presentation copy at the corresponding prefix.
@@ -1989,19 +1986,6 @@ impl Exchange {
         (&tools.turn_id, item, tool)
     }
 
-    pub(crate) fn attribute_tool(
-        &mut self,
-        turn_id: &str,
-        tool_id: &forge_provider_api::ItemId,
-        checklist_item_id: &str,
-    ) -> Result<bool> {
-        ensure!(self.turn.iter().any(|turn| turn.id() == turn_id && turn.state() == crate::turn::TurnState::Running),
-            "completed turn rejects attribution changes");
-        Ok(self
-            .tool_store_mut(turn_id, tool_id.as_str())?
-            .attribute(tool_id, checklist_item_id))
-    }
-
     pub fn tools_for_turn<'exchange>(
         &'exchange self,
         turn_id: &'exchange str,
@@ -2110,17 +2094,14 @@ impl Exchange {
         })
     }
 
-    /// Stage only the records that an eligible first checklist attribution can change.
-    pub(crate) fn stage_checklist_tool(
+    /// Capture the addressed predecessor, including for a late completion.
+    pub(super) fn stage_tool_update(
         &self,
         call: &crate::turn::ToolAddress,
         event: &forge_provider_api::ItemEvent,
-    ) -> Option<ChecklistToolUndo> {
+    ) -> Option<ToolUndo> {
         use forge_provider_api::ItemEvent;
         let turn = self.turn_by_address(&call.turn)?;
-        if turn.state() != crate::turn::TurnState::Running {
-            return None;
-        }
         let item = &call.item_id;
         let edit = match event {
             ItemEvent::Started(_)
@@ -2135,19 +2116,16 @@ impl Exchange {
                     };
                     (position, commentary.tool.len())
                 });
-                ChecklistToolUndoEdit::Admission {
+                ToolUndoEdit::Admission {
                     entry_next: self.entry.next,
                     owner,
                 }
             }
-            ItemEvent::Tool { .. } => {
+            ItemEvent::Tool { .. } | ItemEvent::Completed(_) => {
                 let store = self.tool_store(turn.id(), item.as_str())?;
-                if store.get_item(item)?.checklist_item_id.is_some() {
-                    return None;
-                }
-                store.stage_checklist_event(item, event).map_or(
-                    ChecklistToolUndoEdit::Metadata,
-                    ChecklistToolUndoEdit::Existing,
+                store.stage_event(item, event).map_or(
+                    ToolUndoEdit::Metadata,
+                    ToolUndoEdit::Existing,
                 )
             }
             _ => return None,
@@ -2155,41 +2133,41 @@ impl Exchange {
         let timing = self
             .metrics
             .tool_timing_predecessor(turn.id(), item.as_str());
-        Some(ChecklistToolUndo { timing, edit })
+        Some(ToolUndo { timing, edit })
     }
 
     /// Restore the exact staged tool mutation and its activity before error finalization.
-    pub(crate) fn restore_checklist_tool(
+    pub(crate) fn restore_tool_update(
         &mut self,
         call: &crate::turn::ToolAddress,
-        undo: ChecklistToolUndo,
+        undo: ToolUndo,
         metadata: Option<&super::ToolMetadataUpdate>,
     ) {
         let turn_id = self
             .turn_by_address(&call.turn)
-            .expect("staged checklist owner")
+            .expect("staged owner")
             .id()
             .to_owned();
         match undo.edit {
-            ChecklistToolUndoEdit::Admission { entry_next, owner } => {
-                self.restore_checklist_tool_admission(call, &turn_id, entry_next, owner);
+            ToolUndoEdit::Admission { entry_next, owner } => {
+                self.restore_tool_admission(call, &turn_id, entry_next, owner);
             }
-            ChecklistToolUndoEdit::Existing(previous) => {
+            ToolUndoEdit::Existing(previous) => {
                 let position = self
                     .tool_position(&turn_id, call.item_id.as_str())
-                    .expect("staged checklist tool");
+                    .expect("staged tool");
                 self.update_settling_tool(&position, |store, item| {
-                    store.restore_checklist_event(item, previous);
+                    store.restore_event(item, previous);
                 });
             }
-            ChecklistToolUndoEdit::Metadata => {
-                self.restore_tool_metadata(metadata.expect("accepted checklist metadata"));
+            ToolUndoEdit::Metadata => {
+                self.restore_tool_metadata(metadata.expect("accepted metadata"));
             }
         }
         self.metrics.restore_tool_timing(undo.timing);
     }
 
-    fn restore_checklist_tool_admission(
+    fn restore_tool_admission(
         &mut self,
         call: &crate::turn::ToolAddress,
         turn_id: &str,
@@ -2894,15 +2872,16 @@ mod tests {
             turn: second.clone(),
             item_id: ItemId::new("three")?,
         };
-        let undo = exchange
-            .stage_checklist_tool(&call, &tool())
-            .context("admission predecessor")?;
-        assert!(exchange.observe_event(&item_event(&second, "three", tool()), 6)?);
-        assert_eq!(
-            exchange.tool_history_location(&second_id, &call.item_id),
-            Some((commentary.as_str(), 1, 0))
+        let rejected = exchange.edit(&second.scope)?.apply_tool(
+            &call, &tool(), 6, |staged, _| {
+                assert_eq!(
+                    staged.tool_history_location(&second_id, &call.item_id),
+                    Some((commentary.as_str(), 1, 0))
+                );
+                anyhow::bail!("reject second tool group")
+            },
         );
-        exchange.restore_checklist_tool(&call, undo, None);
+        assert_eq!(rejected.unwrap_err().to_string(), "reject second tool group");
         assert!(
             exchange
                 .tool_history_location(&second_id, &call.item_id)

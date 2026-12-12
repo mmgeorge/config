@@ -422,18 +422,12 @@ fn record_display_file_paths(store: &mut SqliteStore, child: &Exchange) -> Resul
     let mut child = child.clone();
     let address = crate::provider::test_support::address(&scope);
     let observation_scope = scope.clone().into();
-    let started = child
-        .observe_provider_evidence(
-            &observation_scope,
+    let started = crate::exchange::fixture::start(&mut child, &observation_scope,
             &ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
                 event: TurnEvent::Started(TurnStarted::new(2)),
-            },
-            2,
-            Vec::new(),
-        )?
-        .turn_start
+            })?
         .context("expected accepted child turn start")?;
     assert!(store.save_native_turn_start(&child, &started, &[])?);
     for (id, effect, outcome) in [
@@ -478,9 +472,9 @@ fn record_display_file_paths(store: &mut SqliteStore, child: &Exchange) -> Resul
         assert!(store.save_addressed_item_admission(
             &child,
             None,
-            opened.tool_lifecycle.as_ref()
+            crate::exchange::fixture::lifecycle(opened).as_ref()
         )?);
-        let settled = child
+        let settled = crate::exchange::fixture::lifecycle(child
             .observe_provider_evidence(
                 &observation_scope,
                 &event(ItemEvent::Completed(ItemCompletion::FileChange(
@@ -493,9 +487,7 @@ fn record_display_file_paths(store: &mut SqliteStore, child: &Exchange) -> Resul
                 ))),
                 4,
                 Vec::new(),
-            )?
-            .tool_lifecycle
-            .context("expected accepted file-change result")?;
+            )?).context("expected accepted file-change result")?;
         store.save_tool_lifecycle(&child, &settled)?;
     }
     let completed = crate::provider::test_support::completed_turn(

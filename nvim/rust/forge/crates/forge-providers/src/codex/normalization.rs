@@ -1311,13 +1311,6 @@ impl CodexNormalization {
                 item.completed = Some(signature);
                 events.push(event);
             }
-        } else if let Some(update) = normalize_checklist_update(method, params) {
-            self.replay_sensitive = true;
-            events.push(AdapterActivity::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnMetadataEvent::ChecklistUpdated(update),
-            });
         }
         Ok(events)
     }

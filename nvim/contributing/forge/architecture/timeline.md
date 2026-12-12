@@ -4,6 +4,13 @@ A transcript that Lua assembles from provider events can disagree with durable h
 
 ## Timeline stream
 
+`buffer/projection.rs` places transcript entries and sections. Its `message`,
+`tool`, and `compaction` modules render individual blocks. The `heading`
+module composes labels from measurements shared by live and saved views.
+Live projection samples the exchange clock and tool intervals together.
+Saved projection supplies the committed measurements so reopening history
+does not advance those clocks.
+
 ### Visual publication
 
 The interactive session applies each accepted observation to the resident
@@ -307,12 +314,13 @@ blocks, while a closed group updates its heading and retains the full tool
 source for expansion. Layout changes and partial loaded sections retain
 their entry projection path.
 
-A standalone provider checklist revision replaces only the last conversation
-section's checklist blocks in both transcript documents. The heading and
-retained items keep their identities, and the loaded section keeps its
-expansion choice. An empty checklist removes the branch, and the first
-nonempty revision inserts one at a certified entry tail. Presence changes
-ahead of later root rows use entry projection to preserve their node order.
+The foreground broker consumes `TodosChanged` for the current root turn and
+provider binding. It coalesces changes during a read into one follow-up read
+and discards stale replies. An empty list, a failed read, or retirement of
+the foreground turn clears the rows. The session presentation retains the
+latest list across document closes while that turn remains live. Saved
+history and child views omit these rows. Todo changes leave transcript
+revisions and folds untouched.
 
 Plain prose appends carry the accepted byte range into transcript projection.
 The block retains its prior byte offset and trailing newline count, so the
@@ -461,7 +469,12 @@ hidden while another owner still displays it. When the last owner leaves,
 staging suppresses that input until the pending snapshot drops it.
 Input and width changes render the status sections from
 borrowed input text. Prose and tool patches leave staging in place, and the
-status document updates its phase and staging blocks independently.
+status document updates staging, todos, and phase independently. Each
+occupied slot owns one block and neighboring blocks share one blank row.
+The todos block keeps one physical row per item in provider order. The
+editor wraps long rows and animates the leading glyph of each active item
+using the same spinner decoration as a running check. Pending items show
+`○` and completed items show `✓` without an overlay.
 
 The exchange keeps a running-tool index ordered by start timestamp and
 transcript position. Status reads its last item. Admission, start, and
@@ -755,29 +768,12 @@ through transport. Forge renders the delegating invocation's own work in
 its transcript. An independent child transcript and an Agents result come
 from a Harness-managed assignment, which has its own saved exchange.
 
-The **Provider-reported checklist** renders the resident exchange's current
-items after activity and before host file changes. The heading counts
-completed and current entries and shows the provider's checklist name and
-superseded count. Current entries display their provider-reported state.
-Superseded items stay in the snapshot for attribution and appear as a count.
-Block identities use the exchange ID and stable item IDs, so the saved fold
-can reconstruct the same row identities. The fold closes at exchange
-settlement. An interrupted turn leaves remaining entries in their last
-reported state.
-
 Each committed host callback's file diff appears as **Host file changes** after activity and before results. Its identity includes the original scope's exchange and a digest of that scope and exact host call ID. The view remains independent from native file-change snapshots, including when the host effect arrives before the matching native transcript item.
 
 File headings inside the activity **Edits** group display paths in the owning
 session's editable plan workspace relative to `<session>`. Live tool rows and
 saved diff expansion use the same label rule. Fold identities, file actions,
 and raw patches use the original paths.
-
-Provider checklist revisions update the owner in memory. Settlement and tool
-admission with a durable checklist attribution save one snapshot containing
-the revision, ordered items, and attribution. A late revision for an older
-saved running turn resolves its original owner before it updates that
-snapshot. Reopened transcripts read the snapshot for the saved checklist
-fold.
 
 ## Check results
 
@@ -902,8 +898,9 @@ the section hidden.
 The saved `show_context_growth` preference, which defaults to off, adds
 `ctx {before} → {after}` after the token section and before the trailing file
 tally. `HeadingDisplay` carries both preferences through live and saved heading
-projection. Live exchanges read `exchange.metrics.context`; saved headings read
-`context_before` and `context_after` from the `exchange_summary` row, so
+projection. The live renderer reads context before the first started turn
+and after the last started turn. Saved headings read `context_before` and
+`context_after` from the `exchange_summary` row, so
 reopening history reads nothing from `session_event`. The section is omitted
 unless both values are known, and compacted tokens never appear in it.
 

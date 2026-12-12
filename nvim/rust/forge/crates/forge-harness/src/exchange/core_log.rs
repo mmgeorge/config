@@ -184,8 +184,8 @@ impl CoreProviderEvidence {
                 }),
                 TurnEvent::ModelResolved(_)
                 | TurnEvent::InstructionRead(_)
-                | TurnEvent::Usage(_)
-                | TurnEvent::ChecklistUpdated(_) => None,
+                | TurnEvent::TodosChanged
+                | TurnEvent::Usage(_) => None,
             },
             ProviderEvent::Item { .. } | ProviderEvent::Agent { .. } => None,
         }

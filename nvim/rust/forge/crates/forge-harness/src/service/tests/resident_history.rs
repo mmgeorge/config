@@ -19,7 +19,7 @@ use forge_buffer::{
 };
 use forge_protocol::outbound::{self, MessageSender};
 use forge_provider_api::{
-    ChecklistStatus, InspectableArguments, ItemId, ProviderChecklistEntry, ProviderChecklistUpdate,
+    InspectableArguments, ItemId,
     ProviderFailureKind, ToolDescriptor, ToolOutcome, TurnUsageReport, UsageReportId,
     testing::{
         TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
@@ -103,6 +103,102 @@ async fn provider_error_message_survives_exchange_close() -> Result<()> {
     assert_eq!(history[0].state(), crate::exchange::ExchangeState::Failed);
     assert_eq!(history[1].state(), crate::exchange::ExchangeState::Complete);
     assert_eq!((history[0].turn.len(), history[1].turn.len()), (1, 1));
+    fixture.finish().await
+}
+
+/// A binding-only report must reach the current heading before any further item arrives.
+#[tokio::test]
+async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
+    context_growth_scenario(true).await
+}
+
+#[tokio::test]
+async fn context_growth_is_collected_while_hidden() -> Result<()> {
+    context_growth_scenario(false).await
+}
+
+async fn context_growth_scenario(visible: bool) -> Result<()> {
+    use crate::buffer::projection::HeadingDisplay;
+    use crate::settings::{PortableSettings, SettingScope, SettingTarget, SettingsStore};
+    let root = tempfile::tempdir()?;
+    let workspace = crate::broker::test::git_repository();
+    let mut request = initialize(&root, "mock");
+    request.workspace = workspace.path().to_string_lossy().into_owned();
+    SettingsStore::open(std::path::Path::new(&request.data_root))?.patch(
+        SettingTarget { scope: SettingScope::Global, workspace: &request.workspace, session: "" },
+        &PortableSettings {
+            show_context_growth: Some(visible),
+            show_token_usage: Some(false),
+            ..Default::default()
+        },
+    )?;
+    let fixture = Box::pin(LiveHistoryFixture::start(request)).await?;
+    let display = HeadingDisplay::from_settings(Some(false), Some(true));
+    let database = fixture.database()?;
+    for (input, used) in [("baseline", 42_100), ("growth", 58_700)] {
+        let hold = TestHoldId::new(input)?;
+        let estimate = TestHoldId::new(format!("{input}-estimated"))?;
+        fixture.script(vec![
+            TestPromptStep::Message {
+                content: TestMessageContent::Commentary,
+                text: format!("Working on {input}"),
+            },
+            TestPromptStep::ContextUsage {
+                report: forge_provider_api::context::ContextUsage::reported(used, 100_000)
+                    .context("valid window")?,
+            },
+            TestPromptStep::Barrier { id: hold.clone() },
+            TestPromptStep::ContextUsage {
+                report: forge_provider_api::context::ContextUsage {
+                    estimated: true,
+                    ..forge_provider_api::context::ContextUsage::reported(used + 101, 100_000)
+                        .context("valid estimate")?
+                },
+            },
+            TestPromptStep::Barrier { id: estimate.clone() },
+            TestPromptStep::Message {
+                content: TestMessageContent::Response,
+                text: format!("Finished {input}"),
+            },
+        ]).await?;
+        fixture.submit(input, input).await?;
+        fixture.wait(&hold).await?;
+        while fixture.controller.observer.context_usage()?.map(|value| value.used) != Some(used) {
+            tokio::task::yield_now().await;
+        }
+        let exchange: i64 = database.query_row(
+            "SELECT max(id) FROM exchange WHERE session_id = ?1", [&fixture.session], |row| row.get(0),
+        )?;
+        let snapshot = fixture.snapshot().await?;
+        let label = "ctx 42.1k → 58.7k";
+        let expected = visible && input == "growth";
+        assert_eq!(contains(&snapshot, label), expected, "live heading during {input}");
+        if input == "growth" && !visible {
+            fixture.controller.presentation.lock().unwrap().set_heading_display(display)?;
+            assert!(contains(&fixture.snapshot().await?, label));
+        }
+        fixture.release(&hold).await?;
+        fixture.wait(&estimate).await?;
+        while fixture.controller.observer.context_usage()?.map(|value| value.used) != Some(used + 101) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(contains(&fixture.snapshot().await?, label), input == "growth");
+        fixture.release(&estimate).await?;
+        wait_for_close(&database, exchange).await?;
+        if input == "growth" {
+            let endpoints: (i64, i64, i64) = database.query_row(
+                "SELECT context_before, context_after, context_compacted FROM exchange_summary WHERE exchange_id = ?1",
+                [exchange], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(endpoints, (42_100, 58_700, 0));
+            let turn: (i64, i64, i64) = database.query_row(
+                "SELECT context_before, context_after, context_compacted FROM turn WHERE exchange_id = ?1",
+                [exchange], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(turn, endpoints);
+            assert!(fixture.saved_exchange_with_display(exchange, display)?.contains(label));
+        }
+    }
     fixture.finish().await
 }
 
@@ -262,20 +358,9 @@ async fn resident_exchange() -> Result<()> {
                 None,
             )?,
         },
-        TestPromptStep::Checklist {
-            update: ProviderChecklistUpdate {
-                scope_id: "resident-checklist".into(),
-                name: Some("Workflow".into()),
-                complete: true,
-                replace_entries: true,
-                entry_list: vec![ProviderChecklistEntry {
-                    provider_id: Some("stream".into()),
-                    content: "Commit live work".into(),
-                    priority: None,
-                    status: ChecklistStatus::Completed,
-                    provider_ordinal: 0,
-                }],
-            },
+        TestPromptStep::ContextUsage {
+            report: forge_provider_api::context::ContextUsage::reported(42_100, 100_000)
+                .context("valid resident window")?,
         },
         TestPromptStep::Barrier { id: hold.clone() },
     ];
@@ -329,18 +414,12 @@ async fn resident_exchange() -> Result<()> {
             {
                 let presentation = fixture.controller.presentation.lock().unwrap();
                 if let Some(resident) = presentation.live_exchange(&exchange_id.to_string())
-                    && resident.checklist.as_ref().is_some_and(|snapshot| snapshot.complete)
                 {
                     break resident.clone();
                 }
             }
             tokio::task::yield_now().await;
         };
-        let checklist_saved: bool = database.query_row(
-            "SELECT EXISTS (SELECT 1 FROM checklist WHERE exchange_id = ?1)",
-            [exchange_id], |row| row.get(0),
-        )?;
-        assert!(!checklist_saved, "live checklist progress reached history");
         let active_checkpoint_count: i64 = database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
         assert_eq!(active_checkpoint_count, initial_checkpoint_count + 1);
         drop(fixture.controller.broker.lock().await);
@@ -381,20 +460,18 @@ async fn resident_exchange() -> Result<()> {
         while fixture.controller.coordinator.execution.available_permits() == 0 {
             tokio::task::yield_now().await;
         }
-        let (closing, turn_count, with_boundary, input, output, checklist): (String, i64, i64, i64, i64, i64) = database.query_row(
+        let (closing, turn_count, with_boundary, input, output): (String, i64, i64, i64, i64) = database.query_row(
             "SELECT e.closing_checkpoint_id,
                     (SELECT count(*) FROM turn WHERE exchange_id = e.id),
                     (SELECT count(*) FROM turn WHERE exchange_id = e.id AND provider_boundary_id IS NOT NULL),
                     (SELECT sum(input_tokens) FROM turn WHERE exchange_id = e.id),
-                    (SELECT sum(output_tokens) FROM turn WHERE exchange_id = e.id),
-                    (SELECT json_array_length(c.items_json, '$[0]') FROM checklist AS c
-                     WHERE c.exchange_id = e.id)
+                    (SELECT sum(output_tokens) FROM turn WHERE exchange_id = e.id)
              FROM exchange AS e JOIN exchange_summary AS s ON s.exchange_id = e.id
              WHERE e.id = ?1 AND e.state = 3",
-            [exchange_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            [exchange_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         assert_ne!(baseline, closing, "the closing checkpoint did not capture the workspace change");
-        assert_eq!((turn_count, with_boundary, input, output, checklist), (2, 2, 16, 7, 1));
+        assert_eq!((turn_count, with_boundary, input, output), (2, 2, 16, 7));
         let saved_tool: bool = database.query_row(
             "SELECT EXISTS (SELECT 1 FROM tool_call AS t
               WHERE t.exchange_id = ?1 AND t.item_id = ?2 AND t.outcome IS NOT NULL)",
@@ -402,7 +479,7 @@ async fn resident_exchange() -> Result<()> {
         )?;
         assert!(saved_tool);
         let legacy: bool = database.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name IN ('session_event', 'content_chunk', 'checklist_item'))
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name IN ('session_event', 'content_chunk', 'checklist_item', 'checklist'))
                  OR EXISTS (SELECT 1 FROM pragma_table_info('tool_call') WHERE name LIKE 'output_%')
                  OR EXISTS (SELECT 1 FROM pragma_table_info('turn') WHERE name = 'timeline_snapshot_artifact_id')",
             [], |row| row.get(0),
@@ -903,6 +980,14 @@ impl LiveHistoryFixture {
 
     /// Render committed rows from a fresh reader without replaying session events.
     fn saved_exchange_text(&self, exchange: i64) -> Result<String> {
+        self.saved_exchange_with_display(exchange, Default::default())
+    }
+
+    fn saved_exchange_with_display(
+        &self,
+        exchange: i64,
+        display: crate::buffer::projection::HeadingDisplay,
+    ) -> Result<String> {
         let store = crate::storage::SqliteStore::read_only(&self.controller.data_root)?;
         crate::storage::test::fixture_connection(&store).authorizer(Some(
             |context: AuthContext<'_>| match context.action {
@@ -911,11 +996,12 @@ impl LiveHistoryFixture {
             },
         ))?;
         let page = store
-            .indexed_transcript_expansion(
+            .indexed_transcript_expansion_with_usage(
                 &self.session,
                 &exchange.to_string(),
                 &WidthProfile::default(),
                 &Default::default(),
+                display,
             )?
             .context("missing saved exchange")?;
         Ok(page

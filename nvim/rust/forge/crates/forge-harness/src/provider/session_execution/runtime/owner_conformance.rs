@@ -388,7 +388,7 @@ async fn boundary(
                 | TurnEvent::ModelResolved(_)
                 | TurnEvent::Usage(_)
                 | TurnEvent::InstructionRead(_)
-                | TurnEvent::ChecklistUpdated(_) => {}
+                | TurnEvent::TodosChanged => {}
             }
         }
     }

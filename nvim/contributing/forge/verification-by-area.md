@@ -11,7 +11,8 @@ Run Rust filters as `cargo nextest run --cargo-profile dev --locked -p <package>
 | Project checks | `checks::` | None |
 | Plan review | `plan::` | `document::document`, `checks::plan_check_selection`, `workspace_definition::plan_workspace_definition` |
 | Provider lifecycle | Exact selectors and package ownership below | `harness::prompt_lifecycle` |
-| Input and queues | `broker::test::input::` | `harness::editor_prompt_captures_visual_text_and_active_session_before_input`, `harness::editor_prompts_create_an_active_timeline_and_show_its_live_status` |
+| Input and queues | `input::queue::tests::`, `input::readiness::tests::`, `broker::test::input::` | `harness::editor_prompt_captures_visual_text_and_active_session_before_input`, `harness::editor_prompts_create_an_active_timeline_and_show_its_live_status` |
+| Foreground execution | `broker::execution::`, `broker::cancellation_test::`, `service::tests::owner_cancel::`, `service::tests::task_steering::` | `harness::prompt_lifecycle` |
 | Status diff questions | None | `status::diff_question_uses_active_timeline_and_follows_change` |
 | Status line staging | `edit::tests::partial_line` in `forge-diff` | `status::visual_stage_and_unstage_select_lines_within_a_hunk` |
 | Status stashes | `stash::tests::` in `forge-git` | `status::stash_visual_selection_updates_the_selected_existing_entry`, `status::stash_unfold_and_pop_preserve_the_saved_index_split`, `status::stash_first_transfer_saves_a_new_native_entry`, `status::stash_restore_moves_only_the_selected_lines_back`, `status::stash_drop_confirms_and_removes_the_stash_under_the_cursor`, `status::stash_drop_confirms_and_removes_only_highlighted_stashes` |
@@ -21,6 +22,12 @@ Run Rust filters as `cargo nextest run --cargo-profile dev --locked -p <package>
 | Configuration controls | None | `picker::picker`, `settings::settings`, `commit_settings` |
 | Provider registry | None | `client::provider_registry_config_reload` |
 | Harness tab labels | None | `harness::controller_native` |
+
+## Input and foreground execution
+
+Follow a pending message from `input/queue.rs` through the gates in `input/readiness.rs` to `broker/execution/admission.rs`. Run `input::queue::tests::interrupt_prioritizes_only_the_selected_steering` for queue order and `input::readiness::tests::eligible_steer_passes_failed_follow_up` for delivery eligibility.
+
+Under `broker/execution/`, `foreground.rs` owns the request phase, `step.rs` applies observations in order, and `cancellation.rs` validates the selected target. Run `service::tests::owner_cancel::stop_keeps_the_opening_and_its_dispatched_steer` for retention after dispatch and `broker::execution::failure::tests::undispatched_prepared_cancellation_restores_exact_draft` for restoration before dispatch. Use `broker::execution::settlement::cancellation_tests::` for cancellation during finalization. Plan comparison has a separate owner in `broker/plan_execution.rs` and a separate filter, `broker::plan_execution::comparison_tests::`.
 
 ## Project checks
 

@@ -377,7 +377,7 @@ impl AcpSessionState {
             | AdapterActivity::Turn {
                 thread_id,
                 turn_id,
-                event: TurnMetadataEvent::ChecklistUpdated(_) | TurnMetadataEvent::Usage(_),
+                event: TurnMetadataEvent::TodosChanged | TurnMetadataEvent::Usage(_),
                 ..
             } => {
                 self.active.read().await.is_some()
@@ -1218,62 +1218,7 @@ impl AcpSessionState {
                 self.update_catalog(json!({"configOptions": update["configOptions"]}))
                     .await;
             }
-            "plan" => {
-                use agent_client_protocol::schema::v1::{
-                    PlanEntry, PlanEntryPriority, PlanEntryStatus,
-                };
-                let invalid = || {
-                    ProviderError::Observation(
-                        forge_provider_api::lifecycle::ObservationFailure::Protocol,
-                    )
-                };
-                let entries: Vec<PlanEntry> =
-                    serde_json::from_value(update.get("entries").cloned().ok_or_else(invalid)?)
-                        .map_err(|_| invalid())?;
-                let address = self.address(session_id).await.ok_or_else(invalid)?;
-                let mut entry_list = Vec::new();
-                for (provider_ordinal, entry) in entries.into_iter().enumerate() {
-                    let status = match entry.status {
-                        PlanEntryStatus::Pending => forge_provider_api::ChecklistStatus::Pending,
-                        PlanEntryStatus::InProgress => {
-                            forge_provider_api::ChecklistStatus::InProgress
-                        }
-                        PlanEntryStatus::Completed => {
-                            forge_provider_api::ChecklistStatus::Completed
-                        }
-                        _ => return Err(invalid().into()),
-                    };
-                    let priority = match entry.priority {
-                        PlanEntryPriority::High => "high",
-                        PlanEntryPriority::Medium => "medium",
-                        PlanEntryPriority::Low => "low",
-                        _ => return Err(invalid().into()),
-                    };
-                    entry_list.push(forge_provider_api::ProviderChecklistEntry {
-                        provider_id: None,
-                        content: entry.content,
-                        priority: Some(priority.into()),
-                        status,
-                        provider_ordinal,
-                    });
-                }
-                self.emit(AdapterActivity::Turn {
-                    event: TurnMetadataEvent::ChecklistUpdated(
-                        forge_provider_api::ProviderChecklistUpdate {
-                            scope_id: format!("acp:plan:{}", address.turn_id),
-                            name: None,
-                            complete: entry_list.iter().all(|entry| {
-                                entry.status == forge_provider_api::ChecklistStatus::Completed
-                            }),
-                            replace_entries: true,
-                            entry_list,
-                        },
-                    ),
-                    thread_id: address.thread_id,
-                    turn_id: address.turn_id,
-                })
-                .await?;
-            }
+            "plan" => {}
             "agent_message_chunk" | "agent_thought_chunk" => {
                 let thought = update["sessionUpdate"] == "agent_thought_chunk";
                 let text = update

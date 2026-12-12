@@ -627,9 +627,8 @@ mod tests {
                     (4, 'first', 1, 7, NULL, 0, 'running', 'running-body', 'In progress');
              INSERT INTO exchange_summary (exchange_id, thinking_has_detail, tool_count, tool_success_count,
                  tool_failure_count, tool_denial_count, check_has_detail, check_run_count, check_definition_count,
-                 check_definition_passed_count, check_case_count, check_case_passed_count, checklist_item_count,
-                 checklist_completed_count, checklist_superseded_count, timeline_has_notices)
-             SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 FROM exchange WHERE id < 4;
+                 check_definition_passed_count, check_case_count, check_case_passed_count, timeline_has_notices)
+             SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 FROM exchange WHERE id < 4;
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
              VALUES (1, 2, 'mock', 2, 3, 4);
              INSERT INTO prompt (id, recall_eligible, session_id, authored_text)

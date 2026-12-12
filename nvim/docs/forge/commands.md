@@ -102,11 +102,11 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-The v115 host opens only `state/v115/`. The new plan capture format stores
-per-file references to immutable declaration objects. Older sessions, transcripts,
-and plans remain in their original directories and are unavailable for listing,
-preview, inspection, fork, or resume in this host. Running v114 hosts can keep
-using their own state. `:ForgeHistoryClear` skips versions with active owners.
+The v116 host opens only `state/v116/`. History no longer stores provider
+checklists or links them to tool calls. Older sessions, transcripts, and plans
+remain in their original directories and are unavailable for listing, preview,
+inspection, fork, or resume in this host. Running v115 hosts can keep using
+their own state. `:ForgeHistoryClear` skips versions with active owners.
 Persistent preferences and permissions stay outside the versioned store.
 
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
@@ -991,12 +991,11 @@ the missing checkpoint. You can resume the session with a new exchange.
 The raw diff opens in a separate read-only tab when the transcript window is
 protected. Press `q` in that diff to return to the transcript.
 
-When the provider reports a checklist, the exchange shows it as **Provider-reported
-checklist** after its activity. The heading counts completed entries and names the checklist.
-Each entry shows `[ ]` pending, `[>]` in progress, `[x]` completed, or `[-]` superseded,
-exactly as the provider reported it. This is the provider's own progress note: completing
-every entry does not complete a plan, goal, or check, and an interrupted turn leaves
-unfinished entries unchecked. Exchanges without a reported checklist show no section.
+During a Copilot turn the status area shows current todos. An empty circle
+marks a pending step, a rotating circle marks work in progress and a check
+mark shows completion. Copilot supplies the list. Checking off the last step
+does not finish a plan, goal or check. Todos disappear when the turn ends
+and do not appear in saved exchanges.
 
 A file created and deleted within the captured interval is absent from the workspace result
 but remains in Edits. An empty saved comparison produces no workspace-change row.

@@ -9,7 +9,7 @@ use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
 
 use super::document::{
-    ActivityActivation, ActivityPromotion, ChecklistChange, EntryOrderChange, FoldChildAppend,
+    ActivityActivation, ActivityPromotion, EntryOrderChange, FoldChildAppend,
     FoldLeafReplacement, TranscriptChange, TranscriptDocument, TranscriptEntry, TranscriptSource,
 };
 
@@ -153,7 +153,6 @@ impl SectionProjection {
         source.appended_fold_child.clear();
         source.activated_activity.clear();
         source.promoted_activity.clear();
-        source.checklist_dirty.clear();
         source.replaced_fold_leaf.clear();
         source.body_dirty.clear();
         source.clear_entry_order();
@@ -218,16 +217,6 @@ impl SectionProjection {
                 } else {
                     source.dirty.insert(change.owner);
                 }
-            }
-        }
-        for change in std::mem::take(&mut source.checklist_dirty) {
-            if source.dirty.contains(&change.owner) {
-                continue;
-            }
-            if let Some(patches) = self.update_checklist(source, &change)? {
-                patch.extend(patches);
-            } else {
-                source.dirty.insert(change.owner);
             }
         }
         for change in std::mem::take(&mut source.activated_activity) {
@@ -700,7 +689,6 @@ impl SectionProjection {
         self.document.appended_fold_child.clear();
         self.document.activated_activity.clear();
         self.document.promoted_activity.clear();
-        self.document.checklist_dirty.clear();
         self.document.replaced_fold_leaf.clear();
         self.document.body_dirty.clear();
         self.document.clear_entry_order();
@@ -902,89 +890,6 @@ impl SectionProjection {
                 owner: change.owner.clone(),
                 anchor: change.anchor.clone(),
                 parent: change.parent.clone(),
-                block,
-            }])
-            .map(Some)
-    }
-
-    /// Refresh one loaded checklist branch and preserve its expansion and page quota.
-    fn update_checklist(
-        &mut self,
-        source: &TranscriptDocument,
-        change: &ChecklistChange,
-    ) -> Result<Option<Vec<BufferPatch>>> {
-        let owner = &change.owner;
-        let removed = if change.removed.is_empty() {
-            if self.document.entry_position(owner).is_none() {
-                return Ok(None);
-            }
-            0
-        } else {
-            let Some((count, _)) = self.document.checklist_extent(owner, &change.heading) else {
-                return Ok(None);
-            };
-            count
-        };
-        let id = &change.heading.0;
-        let block = if change.block.is_empty() {
-            self.owner.remove(id);
-            self.entry_sections
-                .entry(owner.clone())
-                .or_default()
-                .remove(id);
-            self.quota.remove(id);
-            self.pending.remove(id);
-            self.nodes.retire(id);
-            Vec::new()
-        } else {
-            let blocks = change
-                .block
-                .iter()
-                .map(|id| {
-                    source
-                        .document
-                        .block(id)
-                        .context("provider checklist source is missing")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for block in &blocks {
-                self.nodes.register(block)?;
-            }
-            let branch = TranscriptSource {
-                id: owner,
-                block: blocks,
-            };
-            self.entry_sections
-                .entry(owner.clone())
-                .or_default()
-                .extend(index(&branch, &mut self.owner, &mut self.file));
-            project(
-                branch,
-                self.document.document.revision().0 + 1,
-                &self.nodes.choice,
-                &self.quota,
-            )?
-            .block
-        };
-        for id in &change.removed {
-            self.complete.remove(id);
-        }
-        let mut block = block;
-        for block in &mut block {
-            if source
-                .document
-                .block(&block.id)
-                .is_some_and(|original| original.text == block.text)
-            {
-                self.complete.insert(block.id.clone());
-            }
-            self.nodes.project(block);
-        }
-        self.document
-            .tool_layout(vec![TranscriptChange::Checklist {
-                owner: owner.clone(),
-                heading: change.heading.clone(),
-                removed,
                 block,
             }])
             .map(Some)

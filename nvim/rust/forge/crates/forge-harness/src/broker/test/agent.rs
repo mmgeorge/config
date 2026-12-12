@@ -2375,7 +2375,6 @@ async fn child_report_waits_for_owned_background_terminal() -> Result<()> {
             agent_id.clone(),
             super::super::ChildExchangeRuntime {
                 exchange: HarnessBroker::child_assignment_exchange(&child.task),
-                checklist: Default::default(),
                 pending,
                 pending_offer: None,
                 background_settled: None,

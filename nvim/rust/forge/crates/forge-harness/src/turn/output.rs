@@ -36,7 +36,39 @@ pub struct ToolOutputText {
     characters: usize,
 }
 
+/// The pre-append frontier. Existing bytes remain in the stream until a writer rejects it.
+#[derive(Debug)]
+pub(super) struct OutputAppendUndo {
+    hash: Sha256,
+    bytes: usize,
+    characters: usize,
+}
+
 impl ToolOutputText {
+    /// Capture a streaming frontier without copying even the mutable tail.
+    pub(super) fn stage_append(&self) -> OutputAppendUndo {
+        OutputAppendUndo {
+            hash: self.hash.clone(),
+            bytes: self.bytes,
+            characters: self.characters,
+        }
+    }
+
+    /// Discard newly sealed chunks and recover the old writable tail after a rejected append.
+    pub(super) fn restore_append(&mut self, previous: OutputAppendUndo) {
+        while self.bytes - self.tail.len() > previous.bytes {
+            self.bytes -= self.tail.len();
+            let chunk = self.sealed.take().expect("appended output chunk");
+            self.tail.clone_from(&chunk.text);
+            self.sealed = chunk.previous.clone();
+        }
+        self.tail.truncate(previous.bytes - (self.bytes - self.tail.len()));
+        self.bytes = previous.bytes;
+        self.characters = previous.characters;
+        self.hash = previous.hash;
+        self.text = Default::default();
+        self.digest = Default::default();
+    }
     /// Get the byte offset for the next append.
     pub(crate) fn len(&self) -> usize {
         self.bytes
@@ -215,6 +247,23 @@ impl<'de> Deserialize<'de> for ToolOutputText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Recover both a partial UTF-8 tail and the hash state after crossing several chunks.
+    #[test]
+    fn rejected_append_restores_output_across_sealed_chunks() {
+        let prefix = "a".repeat(CHUNK_BYTES - 1);
+        let mut output = ToolOutputText::from(prefix.as_str());
+        let previous = output.stage_append();
+        output.push_str(&"é".repeat(CHUNK_BYTES));
+        let snapshot = output.clone();
+        output.restore_append(previous);
+        assert_eq!(output, prefix);
+        assert_eq!(output.characters(), CHUNK_BYTES - 1);
+        assert_eq!(snapshot.len(), CHUNK_BYTES * 3 - 1);
+        output.push_str("λ");
+        let expected = prefix + "λ";
+        assert_eq!(output.digest(), hex::encode(Sha256::digest(expected.as_bytes())));
+    }
 
     #[test]
     fn appending_after_a_snapshot_preserves_its_prefix_and_digest() {

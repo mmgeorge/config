@@ -72,24 +72,8 @@ impl DiagnosticView {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Keep prepared observation edits inline through the synchronous commit and publication path."
-)]
 pub(crate) enum LiveUpdate {
     QuestionWaitChanged(Option<crate::question::QuestionRows>),
-    Observation {
-        event: Box<HarnessEvent>,
-        read_source_start: Option<usize>,
-        native_input: Option<crate::exchange::NativeInputHistoryEdit>,
-        confirmed_resumed_steering: bool,
-        turn_metadata: Option<crate::turn::TurnMetadataEdit>,
-        tool_output: Option<Box<crate::exchange::ToolOutputAppend>>,
-        tool_output_replacement: Option<Box<crate::exchange::ToolOutputReplacement>>,
-        tool_lifecycle: Option<crate::exchange::ToolLifecycleUpdate>,
-        message: Option<crate::exchange::MessageUpdate>,
-        usage: Option<crate::exchange::UsageMutation>,
-    },
     Notification(Box<SessionUpdate>),
 }
 
@@ -286,7 +270,7 @@ impl SessionUpdate {
                     | TurnEvent::ModelResolved(_)
                     | TurnEvent::Usage(_)
                     | TurnEvent::InstructionRead(_)
-                    | TurnEvent::ChecklistUpdated(_) => None,
+                    | TurnEvent::TodosChanged => None,
                 },
                 ProviderEvent::Item { .. } | ProviderEvent::Agent { .. } => None,
             },
@@ -588,4 +572,115 @@ pub async fn failed(sink: Option<&SessionUpdateSink>) -> std::io::Error {
         Some(sink) => sink.failed().await,
         None => std::future::pending().await,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectionTarget {
+    Root,
+    Child,
+}
+
+/// Apply one accepted record edit. A missing predecessor requests the owner's full projection.
+pub(super) fn project_change(
+    broker: &super::HarnessBroker,
+    source: &crate::exchange::Exchange,
+    change: crate::exchange::ExchangeChange,
+    target: ProjectionTarget,
+) -> anyhow::Result<Option<crate::timeline::stream::TimelinePatch>> {
+    use crate::exchange::{ExchangeChange, ToolEdit};
+    let status = || -> anyhow::Result<_> {
+        Ok((broker.live_interaction_status(Some(source))?,
+            broker.observer.status_thoughts.load(std::sync::atomic::Ordering::Relaxed)))
+    };
+    let presentation = || broker.presentation.lock()
+        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"));
+    match change {
+        ExchangeChange::Unchanged => unreachable!("no-op handled by owner"),
+        ExchangeChange::Started { resumed_steering } => {
+            if resumed_steering || target == ProjectionTarget::Child {
+                return Ok(None);
+            }
+            let (phase, thoughts) = status()?;
+            presentation()?.start_exchange_turn(source, &phase, thoughts)
+        }
+        ExchangeChange::Metadata(edit) => presentation()?.update_turn_metadata(&source.id, &edit),
+        ExchangeChange::Usage(usage) => presentation()?.update_exchange_usage(
+            &source.id, source.turn.len(), source.metrics.observed_elapsed_ms, usage,
+        ),
+        ExchangeChange::Context(change) => {
+            anyhow::ensure!(target == ProjectionTarget::Root, "child cannot update root context");
+            presentation()?.update_exchange_context(&change)
+        }
+        ExchangeChange::Compaction { position, context } => {
+            anyhow::ensure!(target == ProjectionTarget::Root, "child cannot update root compaction");
+            let (phase, thoughts) = status()?;
+            presentation()?.update_exchange_compaction_with_context(
+                source, position, &phase, thoughts, context.as_ref(),
+            )
+        }
+        ExchangeChange::Terminal(terminal) => {
+            let phase = (target == ProjectionTarget::Root).then(status).transpose()?;
+            presentation()?.update_terminal_turn(
+                &source.id, &terminal, phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
+            )
+        }
+        ExchangeChange::Read { turn, source_start } => {
+            anyhow::ensure!(source.has_turn(&turn), "read lost its original turn");
+            let phase = (target == ProjectionTarget::Root).then(status).transpose()?;
+            presentation()?.append_read_rows(
+                source, source_start, phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
+            )
+        }
+        ExchangeChange::Message(message) => {
+            if let Some(input) = message.input {
+                if target == ProjectionTarget::Child {
+                    return Ok(None);
+                }
+                let (phase, thoughts) = status()?;
+                presentation()?.update_root_native_input(source, &message.update, &input.edit, &phase, thoughts)
+            } else {
+                presentation()?.update_message(source, &message.update)
+            }
+        }
+        ExchangeChange::Tool(edit) => match edit {
+            ToolEdit::Append(output) => presentation()?.append_tool_output(source, output),
+            ToolEdit::Replace(output) => presentation()?.replace_live_tool_output(source, &output),
+            ToolEdit::Lifecycle(update) => presentation()?.update_tool_lifecycle(source, &update),
+            ToolEdit::Metadata(update) => presentation()?.update_tool_metadata(source, &update),
+        },
+    }
+}
+
+/// Publish session effects before content and the first consumption after it.
+pub(super) fn publish_change(
+    broker: &super::HarnessBroker,
+    source: &crate::exchange::Exchange,
+    mut change: crate::exchange::ExchangeChange,
+    notification: Option<SessionUpdate>,
+) -> anyhow::Result<super::AppliedProviderEvent> {
+    use crate::exchange::ExchangeChange;
+    use super::AppliedProviderEvent;
+    if matches!(change, ExchangeChange::Unchanged) {
+        return Ok(notification.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update));
+    }
+    let consumed = if let ExchangeChange::Message(message) = &mut change {
+        message.input.as_mut().and_then(|input| input.consumed.take())
+    } else {
+        None
+    };
+    let patch = match project_change(broker, source, change, ProjectionTarget::Root)? {
+        Some(patch) => patch,
+        None => broker.reconcile_committed_live_interaction(source)?,
+    };
+    let mut effects = Vec::new();
+    if let Some(update) = notification {
+        effects.push(AppliedProviderEvent::Update(update));
+    }
+    effects.push(AppliedProviderEvent::Timeline(patch));
+    if let Some(prompt) = consumed {
+        effects.push(AppliedProviderEvent::Update(SessionUpdate::Timeline {
+            update: TimelineUpdate::Node { prompt: Some(Box::new(prompt)) },
+        }));
+    }
+    Ok(AppliedProviderEvent::Effects(effects))
 }
