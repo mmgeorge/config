@@ -72,6 +72,7 @@ pub(crate) enum PlanReviewSource {
 }
 
 pub(crate) struct ReviewSourceData {
+    pub analysis: std::sync::Arc<super::analysis::DeclarationCache>,
     pub files: Option<super::review_files::ReviewFiles>,
     pub execution_review: Option<String>,
     pub trace: Option<ReviewTrace>,
@@ -259,7 +260,7 @@ impl PlanFileStore {
             .context("missing report exchange")?;
         let report = store.execution_report(session, exchange)?;
         let document = report.review_document(id)?;
-        let rendered = super::design_review::render(&document)?;
+        let rendered = self.analysis.clone().run(|| super::design_review::render(&document))?;
         let bytes = super::codec::to_vec(&document)?;
         let checksum = digest(&bytes);
         let directory = self.state_root.join("execution-reviews").join(session).join(&checksum);
@@ -269,6 +270,7 @@ impl PlanFileStore {
         super::write_bytes_atomically(&path.with_extension("json"), &bytes)?;
         super::write_text_atomically(&path, &rendered.markdown)?;
         Ok(PlanReviewSource::Report(ReviewSourceData {
+            analysis: self.analysis.clone(),
             files: None,
             trace: None,
             execution_review: None,
@@ -309,6 +311,7 @@ impl PlanFileStore {
             )?)?,
         };
         Ok(PlanReviewSource::Historical(ReviewSourceData {
+            analysis: self.analysis.clone(),
             files: None,
             trace: None,
             execution_review: None,
@@ -371,6 +374,7 @@ impl PlanFileStore {
         };
         Ok(PlanReviewSource::Working(EditableReviewSource(
             ReviewSourceData {
+                analysis: self.analysis.clone(),
                 files: None,
                 trace: None,
                 execution_review: None,

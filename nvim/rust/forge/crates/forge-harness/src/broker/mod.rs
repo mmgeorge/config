@@ -2689,6 +2689,7 @@ pub struct HarnessBroker {
     store: SqliteStore,
     pub(crate) submission_store: Arc<crate::provider::submission::SubmissionStore>,
     plan_file: Arc<PlanFileStore>,
+    comparison_retry: Option<Arc<execution::ComparisonRetry>>,
     check_runner: Arc<crate::checks::CheckSupervisor>,
     check_setup: bool,
     /// The session is a chat forked to another provider, so its turns ask storage whether the
@@ -3393,6 +3394,7 @@ impl HarnessBroker {
             diff: Arc::clone(&runtime.diff),
             store,
             plan_file,
+            comparison_retry: None,
             check_runner,
             check_setup: false,
             retracted_exchange_id: None,
@@ -4303,6 +4305,7 @@ impl HarnessBroker {
 
     async fn pause_task(&mut self, clear: bool) -> Result<(Value, Vec<SessionEvent>)> {
         let (_, events) = self.retry_finalization().await?;
+        self.comparison_retry = None;
         let current = self.task_controller.current()?;
         if let Some(task) = current {
             self.task_controller.change(
@@ -6735,6 +6738,7 @@ impl HarnessBroker {
             self.retain_resolved_model(snapshot.resolved_model)?;
         }
         self.session.active_task = current;
+        self.comparison_retry = None;
         // A native usage sample predates the cut and cannot authorize maintenance.
         self.context_usage_fresh = false;
         Ok(())
@@ -12855,6 +12859,7 @@ impl HarnessBroker {
                 self.clock.now_ms(),
             )?;
             session.active_task = None;
+            self.comparison_retry = None;
         }
         self.apply_rewound_conversation(&mut session, native.as_ref())?;
         self.store.record_rollback(&session, exchange_ids)?;

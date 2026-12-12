@@ -340,32 +340,43 @@ async fn refresh_baselines(
 /// Print one line per file and warning message, so a file with many unchecked dependency
 /// references reports a count instead of one identical line per reference.
 fn grouped_warnings(warnings: Vec<crate::plan::PlanViolation>) -> Vec<String> {
-    let mut group = Vec::<(String, String, Vec<String>)>::new();
+    let mut offsets = std::collections::HashMap::new();
+    let mut groups = Vec::<(String, String, String, usize)>::new();
     for warning in warnings {
-        let (file, position) = warning
-            .path
-            .split_once(':')
-            .map_or((warning.path.as_str(), ""), |(file, position)| {
-                (file, position)
-            });
-        match group
-            .iter_mut()
-            .find(|(path, message, _)| path == file && *message == warning.message)
-        {
-            Some((_, _, positions)) => positions.push(position.into()),
-            None => group.push((file.into(), warning.message, vec![position.into()])),
-        }
+        let (file, position) = warning.path.split_once(':')
+            .unwrap_or((&warning.path, ""));
+        let key = (file.to_owned(), warning.message);
+        let offset = *offsets.entry(key).or_insert_with_key(|(file, message)| {
+            groups.push((file.clone(), message.clone(), position.into(), 0));
+            groups.len() - 1
+        });
+        groups[offset].3 += 1;
     }
-    group
+    groups.into_iter().map(|(file, message, position, count)| {
+        if count == 1 {
+            format!("{file}:{position}: warning: {message}")
+        } else {
+            format!("{file}: warning: {message} ({count} references)")
+        }
+    }).collect()
+}
+
+#[test]
+fn warning_groups_preserve_first_seen_order_and_single_positions() {
+    assert!(grouped_warnings(Vec::new()).is_empty());
+    let warnings = [("a:1", "x"), ("b:2:3", "x"), ("a:4", "y"), ("a:5", "x"), ("c", "x")]
         .into_iter()
-        .map(|(file, message, positions)| match positions.as_slice() {
-            [position] => format!("{file}:{position}: warning: {message}"),
-            _ => format!(
-                "{file}: warning: {message} ({} references)",
-                positions.len()
-            ),
+        .map(|(path, message)| crate::plan::PlanViolation {
+            path: path.into(),
+            message: message.into(),
         })
-        .collect()
+        .collect();
+    assert_eq!(grouped_warnings(warnings), [
+        "a: warning: x (2 references)",
+        "b:2:3: warning: x",
+        "a:4: warning: y",
+        "c:: warning: x",
+    ]);
 }
 
 /// Decode the tool's replayable completion fields.

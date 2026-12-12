@@ -6,6 +6,8 @@ A review that drifts from the submitted revision, or loses comments when a reque
 
 ## Document
 
+Working plans, frozen revisions, and execution reports carry their owning plan store's analysis cache into rendering and navigation. A presentation matches the parser path, declaration text, and ordered callable owners and behavior blocks. Editing only an Algorithm or Change block refreshes the displayed rows and source mappings even when declaration analysis remains reusable. Visibility selection, annotations, and viewed state stay with the review. The broker retains up to 64 presentations within an estimated 8 MiB budget. Larger results render normally without retention. Rendering outside a cache scope uses the same builder.
+
 Submission validates the plan and saves its Markdown and navigation index. PlanReview loads these artifacts for the selected revision, verifies their identity, and projects the review into one compact block snapshot. The submitted overview appears in the author's order, followed by the generated Flows, declaration changes, Tests, and Checks sections where applicable. Manual checks appear where the author placed them in the overview.
 
 The host renders narrative regions with the shared Markdown renderer and maps their visible spans to the authored row identities used by review anchors. When a review opens or refreshes, the host analyzes supported code fences and retains the results in memory by language and literal code. Reflow applies those captures at the new display positions before splitting the text into review blocks. Fences whose language is unsupported or whose analysis fails keep their Markdown code style. Declaration rows retain their diff coordinates.

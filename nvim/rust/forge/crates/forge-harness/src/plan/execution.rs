@@ -2,7 +2,7 @@ use super::{DeclarationDesign, ExchangeAnchor, PlanDocument};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::sync::{mpsc, oneshot};
 
@@ -96,69 +96,7 @@ impl SemanticProgress {
         workspace: &Path,
         source_at: impl Fn(&str) -> Result<Option<String>>,
     ) -> Result<Self> {
-        let parsed = design.parsed()?;
-        let mut progress = Self::default();
-        for path in design
-            .baseline
-            .keys()
-            .chain(parsed.proposed.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-        {
-            let expected = parsed.proposed.get(&path);
-            let source = match source_at(&path) {
-                Ok(source) => source,
-                Err(error) => {
-                    progress.unverified.push(format!("{path}: {error:#}"));
-                    continue;
-                }
-            };
-            progress.source_digest.insert(
-                path.clone(),
-                source.as_ref().map_or_else(
-                    || "absent".into(),
-                    |source| super::digest(source.as_bytes()),
-                ),
-            );
-            match (expected, source) {
-                (None, None) => progress.matched.push(path),
-                (None, Some(_)) => progress
-                    .different
-                    .push(format!("{path}: planned deletion still exists")),
-                (Some(expected), None) => {
-                    progress
-                        .declaration_changes
-                        .push(super::conformance::declaration_mismatch(
-                            &path,
-                            "Missing file",
-                            expected,
-                            "",
-                            "missing planned file",
-                        )?);
-                    progress.missing.push(path);
-                }
-                (Some(expected), Some(source)) => {
-                    match super::conformance::inspect_sources(
-                        workspace, &path, expected, &source, &source_at,
-                    ) {
-                        Ok((differences, changes)) => {
-                            progress.declaration_changes.extend(changes);
-                            if differences.is_empty() {
-                                progress.matched.push(path);
-                            } else {
-                                progress.different.extend(
-                                    differences
-                                        .into_iter()
-                                        .map(|difference| format!("{path}: {difference}")),
-                                );
-                            }
-                        }
-                        Err(error) => progress.unverified.push(format!("{path}: {error:#}")),
-                    }
-                }
-            }
-        }
-        Ok(progress)
+        super::comparison::progress(design, workspace, source_at)
     }
 
     /// Report whether every comparable planned file satisfies the accepted target.

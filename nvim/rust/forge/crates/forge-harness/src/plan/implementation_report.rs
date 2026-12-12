@@ -278,121 +278,44 @@ impl ImplementationReport {
             (Some(initial), Some(current)) => initial.changed_paths(current)?.into_iter().collect(),
             _ => BTreeSet::new(),
         };
-        self.inspect(
-            original,
-            initial,
-            objects,
-            workspace,
-            paths,
+        let comparison = super::comparison::ExecutionComparison::collect(
+            original, initial, objects, workspace, paths,
             |path| match current {
                 Some(current) => current
                     .read(objects, path)
                     .and_then(|bytes| bytes.map(String::from_utf8).transpose().map_err(Into::into)),
                 None => super::workspace_source(workspace, path),
             },
-        )
+        )?;
+        ensure!(comparison.progress.unverified.is_empty(), "{:?}", comparison.progress.unverified);
+        Ok((self.project(&comparison)?, comparison.digests))
     }
 
-    /// Build the report from the same path inventory as conformance.
-    pub(crate) fn inspect(
+    /// Bind fresh report text and explanations to the verified declaration pairs.
+    pub(crate) fn project(
         mut self,
-        original: &DeclarationDesign,
-        initial: Option<&CheckpointRecord>,
-        objects: &ObjectStore,
-        workspace: &Path,
-        changed_paths: BTreeSet<String>,
-        source_at: impl Fn(&str) -> Result<Option<String>>,
-    ) -> Result<(Self, BTreeMap<String, String>)> {
-        let parsed = original.parsed()?;
-        let mut paths = parsed.proposed.keys().chain(original.baseline.keys())
-            .cloned().collect::<BTreeSet<_>>();
-        paths.extend(changed_paths);
-        if initial.is_none() {
+        comparison: &super::comparison::ExecutionComparison,
+    ) -> Result<Self> {
+        if !comparison.workspace_wide {
             self.unavailable.push(
                 "Workspace-wide comparison unavailable without an execution baseline.".into(),
             );
         }
-        let mut digests = BTreeMap::new();
-        for path in paths {
-            if !DeclarationOverview::supports(&path) {
-                continue;
-            }
-            let source = source_at(&path)?;
-            digests.insert(path.clone(), source.as_deref().map_or_else(
-                || "absent".into(), |text| super::digest(text.as_bytes()),
-            ));
-            let configuration = forge_diff::syntax::ConfigurationFormat::for_path(&path).is_some();
-            let project = |text: &str| -> Result<String> {
-                if configuration {
-                    return Ok(super::design_artifact::lf_line_endings(text));
-                }
-                super::analysis::overview(&path, text).map(|text| (*text).clone())
-            };
-            let accepted = if let Some(expected) = parsed.proposed.get(&path) {
-                Some(expected.clone())
-            } else if original.baseline.contains_key(&path) {
-                None
-            } else {
-                initial.map(|checkpoint| checkpoint.read(objects, &path)).transpose()?
-                    .flatten().map(|bytes| project(std::str::from_utf8(&bytes)?)).transpose()?
-            };
-            let implemented = source.as_deref().map(project).transpose()?;
-            if accepted == implemented {
-                continue;
-            }
-            let mut file = ImplementationFile {
-                path: path.clone(),
-                internal: Vec::new(),
-                contract: Vec::new(),
-            };
-            match (&accepted, &implemented) {
-                (None, Some(_)) => file.contract.push("Added file".into()),
-                (Some(_), None) => file.contract.push("Removed file".into()),
-                (Some(before), Some(after)) if configuration => {
-                    if !super::conformance::compare(&path, before, after)?.is_empty() {
-                        file.contract.push("Configuration changed".into());
-                    }
-                }
-                _ => {}
-            }
-            if !configuration {
-                let planned = super::analysis::contract(&path, accepted.as_deref().unwrap_or(""))?;
-                let actual = super::conformance::contract(
-                    workspace, &path, implemented.as_deref().unwrap_or(""),
-                )?;
-                for change in planned.changes(&actual) {
-                    let detail = if change.expected.is_empty() {
-                        format!("Added {}", change.identity)
-                    } else if change.observed.is_empty() {
-                        format!("Removed {}", change.identity)
-                    } else {
-                        format!("{} → {}", change.expected.trim(), change.observed.trim())
-                    };
-                    file.contract.push(detail);
-                }
-                for (identity, declarations) in &actual.declaration {
-                    if declarations.iter().all(|item| !item.exposed)
-                        && planned.declaration.get(identity).is_none_or(|items| items.len() < declarations.len())
-                    {
-                        file.internal.push(identity.clone());
-                    }
-                }
-            }
-            if file.internal.is_empty() && file.contract.is_empty() {
-                continue;
-            }
+        let review = self.review.as_mut().context("missing execution report")?;
+        for difference in &comparison.differences {
+            let path = &difference.file.path;
             let fingerprint = serde_json::to_vec(&(
-                self.accepted_revision, &path, &accepted, &implemented,
+                self.accepted_revision, path, &difference.accepted, &difference.implemented,
             ))?;
-            self.review.as_mut().context("missing execution report")?.deviations.push(Deviation {
+            review.deviations.push(Deviation {
                 id: super::digest(&fingerprint)[..16].to_owned(),
-                path,
-                accepted,
-                implemented,
+                path: path.clone(),
+                accepted: difference.accepted.clone(),
+                implemented: difference.implemented.clone(),
             });
-            self.file.push(file);
+            self.file.push(difference.file.clone());
         }
-        Ok((self, digests))
+        Ok(self)
     }
 
     /// Publish immutable report bytes before their reference joins the execution transaction.
@@ -413,6 +336,44 @@ impl ImplementationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_comparison_reads_once_and_rebinds_explanations() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let objects = ObjectStore::open(data.path())?;
+        let design = DeclarationDesign::scratch(BTreeMap::from([
+            ("settings.json".into(), "{\"mode\":1}".into()),
+            ("src/lib.rs".into(), "pub fn load() -> u32;\n".into()),
+        ]))?;
+        let mut seen = BTreeSet::new();
+        let paths = std::cell::RefCell::new(&mut seen);
+        let comparison = crate::plan::comparison::ExecutionComparison::collect(
+            &design, None, &objects, workspace.path(), BTreeSet::new(), |path| {
+                assert!(paths.borrow_mut().insert(path.to_owned()), "duplicate read of {path}");
+                Ok(match path {
+                    "src/lib.rs" => Some("pub fn load() -> u64 { 1 }".into()),
+                    "settings.json" => Some("{\"mode\":2}".into()),
+                    _ => None,
+                })
+            },
+        )?;
+        assert!(comparison.progress.unverified.is_empty());
+        assert_eq!(comparison.progress.declaration_changes.len(), 2);
+        let first = report().project(&comparison)?;
+        let review = first.review.unwrap();
+        assert_eq!(review.deviations.len(), 2);
+        assert!(review.validate().is_err());
+        let ids = review.deviations.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        let mut next = report();
+        let review = next.review.as_mut().unwrap();
+        review.markdown = "Updated report".into();
+        review.explanations.push(Explanation { ids: ids.clone(), reason: "New format".into() });
+        let updated = next.project(&comparison)?.review.unwrap();
+        assert_eq!(updated.markdown, "Updated report");
+        assert_eq!(updated.deviations[0].id, ids[0]);
+        updated.validate()
+    }
 
     fn report() -> ImplementationReport {
         ImplementationReport {

@@ -399,11 +399,11 @@ impl HarnessService {
                     );
                 }
                 if let Some(design) = &source.document.design {
-                    source.files = Some(crate::plan::review_files::ReviewFiles::new(
+                    source.files = Some(source.analysis.clone().run(|| crate::plan::review_files::ReviewFiles::new(
                         design,
                         &source.rendered,
                         expanded_files,
-                    )?);
+                    ))?);
                 }
                 let syntax_started = Instant::now();
                 analyze_plan_source(&mut source, &self.syntax, || Ok(admission.check()?), None)
@@ -2952,11 +2952,11 @@ async fn analyze_plan_source(
                 } else {
                     &parsed.proposed_calls
                 };
-                let presentation = crate::plan::calls::present(
+                let presentation = source.analysis.clone().run(|| crate::plan::calls::present(
                     &path,
                     text,
                     calls.get(&path).map(Vec::as_slice).unwrap_or_default(),
-                )?;
+                ))?;
                 check()?;
                 if let Some(handle) =
                     analyze_review_side(&path, &presentation, syntax, &check).await?

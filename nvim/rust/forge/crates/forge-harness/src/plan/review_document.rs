@@ -169,11 +169,11 @@ impl PlanReviewStore {
                     ),
                 ] {
                     if let Some(text) = text {
-                        let presentation = super::calls::present(
+                        let presentation = document.source.analysis.clone().run(|| super::calls::present(
                             path,
                             text,
                             calls.get(path).map(Vec::as_slice).unwrap_or_default(),
-                        )?;
+                        ))?;
                         sides.push((side, path.clone(), presentation));
                     }
                 }
@@ -372,16 +372,12 @@ impl PlanReviewStore {
             return Ok(());
         };
         if document.source.resolver.get().is_none() {
-            let mut proposed = crate::declaration::DeclarationResolver::planned(
-                &document.source.workspace,
-                design,
-                false,
-            )?;
-            let mut baseline = crate::declaration::DeclarationResolver::planned(
-                &document.source.workspace,
-                design,
-                true,
-            )?;
+            let mut proposed = document.source.analysis.clone().run(|| {
+                crate::declaration::DeclarationResolver::planned(&document.source.workspace, design, false)
+            })?;
+            let mut baseline = document.source.analysis.clone().run(|| {
+                crate::declaration::DeclarationResolver::planned(&document.source.workspace, design, true)
+            })?;
             proposed.trace = trace.cloned();
             baseline.trace = trace.cloned();
             document
@@ -784,11 +780,11 @@ impl EditablePlanReview<'_> {
         let document = self.0;
         let source: &mut super::review_source::ReviewSourceData = source;
         if let (Some(files), Some(design)) = (&document.source.files, &source.document.design) {
-            source.files = Some(super::review_files::ReviewFiles::new(
+            source.files = Some(source.analysis.clone().run(|| super::review_files::ReviewFiles::new(
                 design,
                 &source.rendered,
                 &files.loaded,
-            )?);
+            ))?);
         }
         ensure!(
             source.document.plan_id == document.source.document.plan_id
@@ -1165,12 +1161,9 @@ impl EditablePlanReview<'_> {
                 preview.push(serde_json::json!({"block":block.id,"column":column,"length":symbol.name.len()}));
             }
         }
-        let mut resolver = crate::declaration::DeclarationResolver::planned(
-            &document.source.workspace,
-            design,
-            false,
-        )?;
-        resolver.discard_snapshot_originals();
+        let mut resolver = document.source.analysis.clone().run(|| {
+            crate::declaration::DeclarationResolver::planned(&document.source.workspace, design, false)
+        })?;
         for block in snapshot.block {
             for target in &block.metadata.target {
                 let Some(anchor) = document.target.get(&target.id) else {
@@ -1466,11 +1459,11 @@ impl ReadOnlyPlanReview {
                 design.parsed()?.proposed_calls.get(&reference.path),
             )
         };
-        let presentation = super::calls::present(
+        let presentation = self.source.analysis.clone().run(|| super::calls::present(
             &reference.path,
             text.context("reference file is missing")?,
             calls.map(Vec::as_slice).unwrap_or_default(),
-        )?;
+        ))?;
         let selected_row = presentation
             .declaration
             .source
@@ -1500,7 +1493,7 @@ impl ReadOnlyPlanReview {
             .revealed
             .insert((path.to_owned(), side.to_owned(), selected_row as u32));
         let projection = (|| -> Result<_> {
-            let (mut blocks, mut targets) = super::design_review::project(
+            let (mut blocks, mut targets) = self.source.analysis.clone().run(|| super::design_review::project(
                 &self.source.document,
                 &self.width,
                 crate::plan::design_review::ReviewAnnotationView {
@@ -1516,7 +1509,7 @@ impl ReadOnlyPlanReview {
                     revealed: &self.source.revealed,
                     body: None,
                 },
-            )?;
+            ))?;
             let (selected, jump) = locate(&blocks, &targets)
                 .context("reference no longer has a display occurrence")?;
             let endpoint: HashMap<_, _> = blocks
@@ -2174,11 +2167,11 @@ impl ReadOnlyPlanReview {
             } else {
                 &design.parsed()?.proposed_calls
             };
-            let combined = super::calls::present(
+            let combined = self.source.analysis.clone().run(|| super::calls::present(
                 &relative,
                 text,
                 calls.get(&relative).map(Vec::as_slice).unwrap_or_default(),
-            )?;
+            ))?;
             let selected_row = *combined
                 .declaration_row
                 .get(&(display_position.line as usize - 1))
@@ -2642,7 +2635,7 @@ impl ReadOnlyPlanReview {
             .path
             .as_deref()
             .context("plan file path is missing")?;
-        let (body, targets) = super::design_review::project(
+        let (body, targets) = self.source.analysis.clone().run(|| super::design_review::project(
             &self.source.document,
             &self.width,
             super::design_review::ReviewAnnotationView {
@@ -2662,7 +2655,7 @@ impl ReadOnlyPlanReview {
                     first_line: anchor.line,
                 }),
             },
-        )?;
+        ))?;
         let mut body = forge_buffer::collapse::project(body, &self.source.collapse)?;
         if file.starts_with("plan:design:file:") {
             for block in &mut body {

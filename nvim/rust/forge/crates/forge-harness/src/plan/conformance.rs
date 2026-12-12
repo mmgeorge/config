@@ -40,84 +40,78 @@ pub(crate) fn compare(path: &str, expected: &str, source: &str) -> Result<Vec<St
     Ok(expected.differences(&actual))
 }
 
-/// Reuse the declaration resolver's export graph for methods, aliases, and private modules.
-pub(crate) fn contract(
+/// A file's visible contract also depends on manifests, module roots and missing candidates.
+pub(super) struct Exposure {
+    workspace: std::path::PathBuf,
+    dependencies: std::collections::BTreeMap<String, Option<String>>,
+    pub(super) contract: DeclarationContract,
+}
+
+pub(super) fn contract_from(
     workspace: &std::path::Path,
     path: &str,
     overview: &str,
-) -> Result<DeclarationContract> {
-    contract_from(workspace, path, overview, &|path| {
-        super::workspace_source(workspace, path)
+    source_at: &impl Fn(&str) -> Result<Option<String>>,
+) -> Result<std::sync::Arc<Exposure>> {
+    super::analysis::exposure(path, overview, |previous| {
+        if previous.workspace != workspace {
+            return Ok(false);
+        }
+        for (dependency, expected) in &previous.dependencies {
+            if source_at(dependency)? != *expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }, || {
+        let mut contract = (*super::analysis::contract(path, overview)?).clone();
+        let design = super::DeclarationDesign::scratch(std::collections::BTreeMap::from([(
+            path.to_owned(), overview.to_owned(),
+        )]))?;
+        let dependencies = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let exposed = crate::declaration::exposure::snapshot_symbols(workspace, &design, &|path| {
+            let source = source_at(path)?;
+            dependencies.borrow_mut().insert(path.to_owned(), source.clone());
+            Ok(source)
+        })?;
+        let positions = exposed.into_iter()
+            .filter(|(file, _, _)| file == path)
+            .map(|(_, line, column)| (line, column))
+            .collect();
+        contract.retain_exposed(&positions);
+        Ok(Exposure {
+            workspace: workspace.into(),
+            dependencies: dependencies.into_inner(),
+            contract,
+        })
     })
 }
 
-/// Resolve public declarations from the captured source graph.
-fn contract_from(
-    workspace: &std::path::Path,
-    path: &str,
-    overview: &str,
-    source_at: &impl Fn(&str) -> Result<Option<String>>,
-) -> Result<DeclarationContract> {
-    let mut contract =
-        (*super::analysis::contract(path, overview)?).clone();
-    let design = super::DeclarationDesign::scratch(std::collections::BTreeMap::from([(
-        path.to_owned(),
-        overview.to_owned(),
-    )]))?;
-    let exposed = crate::declaration::exposure::snapshot_symbols(workspace, &design, source_at)?;
-    let positions = exposed
-        .into_iter()
-        .filter(|(file, _, _)| file == path)
-        .map(|(_, line, column)| (line, column))
-        .collect();
-    contract.retain_exposed(&positions);
-    Ok(contract)
+/// Compute the contract delta once. Both progress and review consume the same changes.
+pub(super) struct ContractDelta {
+    pub changes: Vec<forge_diff::syntax::ContractDifference>,
+    pub internal: Vec<String>,
 }
 
-pub(crate) fn inspect_sources(
+pub(super) fn delta(
     workspace: &std::path::Path,
     path: &str,
     expected: &str,
-    source: &str,
+    overview: &str,
     source_at: &impl Fn(&str) -> Result<Option<String>>,
-) -> Result<(Vec<String>, Vec<super::execution::DeclarationMismatch>)> {
-    if ConfigurationFormat::for_path(path).is_some() {
-        let findings = compare(path, expected, source)?;
-        let mut changes = Vec::new();
-        if !findings.is_empty() {
-            changes.push(declaration_mismatch(
-                path,
-                "Configuration",
-                expected,
-                source,
-                &findings[0],
-            )?);
-        }
-        return Ok((findings, changes));
-    }
-    let overview =
-        super::analysis::overview(path, source)?;
-    let planned =
-        super::analysis::contract(path, expected)?;
-    let actual = contract_from(workspace, path, &overview, source_at)?;
-    let changes = planned.changes(&actual);
-    let differences = changes
-        .iter()
-        .map(|change| change.message.clone())
-        .collect();
-    let changes = changes
-        .into_iter()
-        .map(|change| {
-            declaration_mismatch(
-                path,
-                &change.identity,
-                &change.expected,
-                &change.observed,
-                &change.message,
-            )
+) -> Result<ContractDelta> {
+    let planned = super::analysis::contract(path, expected)?;
+    let exposure = contract_from(workspace, path, overview, source_at)?;
+    let actual = &exposure.contract;
+    let changes = planned.changes(actual);
+    let internal = actual.declaration.iter()
+        .filter(|(identity, declarations)| {
+            declarations.iter().all(|item| !item.exposed)
+                && planned.declaration.get(*identity).is_none_or(|items| items.len() < declarations.len())
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((differences, changes))
+        .map(|(identity, _)| identity.clone())
+        .collect();
+    Ok(ContractDelta { changes, internal })
 }
 
 pub(crate) fn declaration_mismatch(

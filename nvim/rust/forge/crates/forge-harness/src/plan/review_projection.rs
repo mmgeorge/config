@@ -206,7 +206,7 @@ pub(crate) fn project(
 ) -> Result<(Vec<BufferBlock>, HashMap<TargetId, PlanNavigationAnchor>)> {
     if source.document.design.is_some() {
         let started = Instant::now();
-        let result = super::design_review::project(
+        let result = source.analysis.clone().run(|| super::design_review::project(
             &source.document,
             width,
             crate::plan::design_review::ReviewAnnotationView {
@@ -222,7 +222,7 @@ pub(crate) fn project(
                 revealed: &source.revealed,
                 body: None,
             },
-        )
+        ))
         .and_then(|(mut block, mut target)| {
             if let Some(review) = &source.execution_review {
                 let (heading, body) = review.split_once('\n').unwrap_or((review, ""));

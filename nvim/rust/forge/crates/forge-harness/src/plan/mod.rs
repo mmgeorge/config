@@ -17,6 +17,7 @@ pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label, is_authorin
 pub(crate) use design::{CapturedSourceChanged, PlanSourceDrift};
 mod audit;
 mod comment_lint;
+pub(crate) mod comparison;
 pub(crate) mod conformance;
 mod documentation;
 pub(crate) mod implementation_report;

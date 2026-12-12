@@ -290,16 +290,14 @@ impl PlanAuthoringScope {
 
     /// Describe draft identity and inventory without exposing host-owned storage.
     pub(crate) fn status(&self) -> Result<String> {
-        let (original, document) = self.snapshot()?;
-        let design = document
-            .design
-            .as_ref()
-            .context("planning requires a declaration design")?;
-        let dirty = original
-            .design
-            .as_ref()
-            .and_then(|design| design.authoring_fingerprint.as_ref())
-            != design.authoring_fingerprint.as_ref();
+        let original = self.files.read_working_document(&self.session_id, &self.plan_id)?;
+        let snapshot = self.files.observe_draft(
+            &self.session_id, &self.plan_id, Some(&self.files.analysis),
+        )?;
+        let previous = original.design.as_ref().context("planning requires a declaration design")?;
+        let dirty = previous.authoring_fingerprint.as_ref() != Some(&snapshot.fingerprint()?);
+        let inputs = DraftInputs::parse(&snapshot.directory, snapshot.contents)?;
+        let baseline = snapshot.baseline;
         let revision = if crate::storage::state::database(&self.files.root).exists() {
             crate::storage::HistoryReader::current(&self.files.root)?
                 .load_plan(&self.plan_id)?
@@ -309,14 +307,13 @@ impl PlanAuthoringScope {
         } else {
             "none".into()
         };
-        let inventory = design
-            .baseline
+        let inventory = baseline
             .keys()
-            .chain(design.proposed_source.keys())
+            .chain(inputs.proposals.keys())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .map(|path| {
-                let state = match (design.baseline.get(path), design.proposed_source.get(path)) {
+                let state = match (baseline.get(path), inputs.proposals.get(path)) {
                     (_, None) => "deletion",
                     (None, Some(_)) => "addition",
                     (Some(baseline), Some(proposed)) if &baseline.editable_text == proposed => {
@@ -455,7 +452,7 @@ impl PlanFileStore {
         if !directory.try_exists()? {
             return Ok(false);
         }
-        let contents = directory_contents(&directory)?;
+        let contents = self.observe_contents(session_id, plan_id, &directory, Some(&self.analysis))?;
         for artifact in [
             PlanArtifact::Overview,
             PlanArtifact::Flows,
@@ -470,7 +467,7 @@ impl PlanFileStore {
                 return Ok(true);
             }
         }
-        let baseline = self.captures(session_id, plan_id).all()?;
+        let baseline = self.captures(session_id, plan_id).baseline(Some(&self.analysis))?;
         let changed_proposal = contents.iter().any(|(path, text)| {
             path.strip_prefix("files/").is_some_and(|path| {
                 baseline
@@ -561,9 +558,8 @@ impl PlanFileStore {
             );
             return Ok((false, false));
         }
-        let inventory = directory_contents(&directory)?;
-        let baseline = self.captures(session_id, &document.plan_id).all()?;
-        let fingerprint = authoring_fingerprint(&inventory, &baseline)?;
+        let fingerprint = self.observe_draft(session_id, &document.plan_id, Some(&self.analysis))?
+            .fingerprint()?;
         let path = self
             .plan_dir(session_id, &document.plan_id)
             .join("draft-observation.json");
@@ -726,27 +722,50 @@ impl PlanFileStore {
         self.import_draft(session_id, original, None)
     }
 
+    fn observe_contents(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        directory: &Path,
+        cache: Option<&super::analysis::DeclarationCache>,
+    ) -> Result<BTreeMap<String, String>> {
+        ensure!(
+            !self
+                .plan_dir(session_id, plan_id)
+                .join(CAPTURE)
+                .exists(),
+            "an interrupted capture must recover before the planning directory can be submitted"
+        );
+        read_directory(directory, cache)
+    }
+
+    fn observe_draft(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        cache: Option<&super::analysis::DeclarationCache>,
+    ) -> Result<DraftSnapshot> {
+        let directory = self.authoring_directory(session_id, plan_id);
+        let contents = self.observe_contents(session_id, plan_id, &directory, cache)?;
+        let baseline = self.captures(session_id, plan_id).baseline(cache)?;
+        Ok(DraftSnapshot { directory, contents, baseline })
+    }
+
     fn import_draft(
         &self,
         session_id: &str,
         original: &PlanDocument,
         cache: Option<&super::analysis::DeclarationCache>,
     ) -> Result<PlanDocument> {
-        ensure!(
-            !self
-                .plan_dir(session_id, &original.plan_id)
-                .join(CAPTURE)
-                .exists(),
-            "an interrupted capture must recover before the planning directory can be submitted"
-        );
-        let directory = self.authoring_directory(session_id, &original.plan_id);
-        let mut inventory = read_directory(&directory, cache)?;
-        let baseline = self.captures(session_id, &original.plan_id).baseline(cache)?;
+        let snapshot = self.observe_draft(session_id, &original.plan_id, cache)?;
+        let fingerprint = snapshot.fingerprint()?;
+        let baseline = snapshot.baseline;
+        let DraftInputs { artifacts, proposals } =
+            DraftInputs::parse(&snapshot.directory, snapshot.contents)?;
         let previous = original
             .design
             .as_ref()
             .context("planning requires a declaration design")?;
-        let fingerprint = authoring_fingerprint(&inventory, &baseline)?;
         let unchanged = previous.authoring_fingerprint.as_ref() == Some(&fingerprint);
         let mut design = super::DeclarationDesign {
             submission_warnings: previous.submission_warnings.clone(),
@@ -756,45 +775,16 @@ impl PlanFileStore {
             check_configuration: previous.check_configuration.clone(),
             cargo_lock: previous.cargo_lock.clone(),
             document: previous.document.clone(),
-            artifact_text: BTreeMap::new(),
+            artifact_text: artifacts,
             line_width: previous.line_width,
             baseline,
             moved: BTreeMap::new(),
             baseline_calls: BTreeMap::new(),
-            proposed_source: BTreeMap::new(),
+            proposed_source: proposals,
             parsed: None,
         };
-
-        // Transfer the exact authored inputs after fingerprinting their original inventory.
-        for artifact in PlanArtifact::AUTHORED {
-            super::resolution_deadline::ResolutionDeadline::check()?;
-            let relative = artifact_file(artifact)?;
-            if artifact == PlanArtifact::Walkthrough && !inventory.contains_key(&relative) {
-                design.document.walkthrough.clear();
-                continue;
-            }
-            let text = inventory.remove(&relative).with_context(|| {
-                format!(
-                    "{}: required planning artifact is missing",
-                    directory.join(&relative).display()
-                )
-            })?;
-            let text = if text.contains('\r') {
-                super::design_artifact::lf_line_endings(&text)
-            } else {
-                text
-            };
-            design.artifact_text.insert(artifact.path().into(), text);
-        }
-        for (path, text) in inventory {
-            super::resolution_deadline::ResolutionDeadline::check()?;
-            let relative = path.strip_prefix("files/").with_context(|| {
-                format!(
-                    "{path}: only authored docs and proposed files belong in the planning directory"
-                )
-            })?;
-            super::design::validate_path(relative)?;
-            design.proposed_source.insert(relative.into(), text);
+        if !design.artifact_text.contains_key(PlanArtifact::Walkthrough.path()) {
+            design.document.walkthrough.clear();
         }
         let title = super::design_artifact::overview_title(
             &design.artifact_text[PlanArtifact::Overview.path()],
@@ -918,13 +908,11 @@ impl PlanFileStore {
         else {
             return Ok(());
         };
-        let current = self.authoring_import(session_id, document)?;
+        let current = self.observe_draft(session_id, &document.plan_id, None)?;
+        let fingerprint = current.fingerprint()?;
+        DraftInputs::parse(&current.directory, current.contents)?;
         ensure!(
-            current
-                .design
-                .as_ref()
-                .and_then(|design| design.authoring_fingerprint.as_ref())
-                == Some(expected),
+            &fingerprint == expected,
             "planning directory changed; submit the current draft before review or acceptance"
         );
         Ok(())
@@ -1017,7 +1005,61 @@ impl PlanFileStore {
     }
 }
 
-/// Render only authored inputs, preserving text overrides and keeping host data outside the draft.
+/// One observation of directory membership and trusted captures. Never reused across requests.
+struct DraftSnapshot {
+    directory: PathBuf,
+    contents: BTreeMap<String, String>,
+    baseline: BTreeMap<String, DeclarationFile>,
+}
+
+impl DraftSnapshot {
+    fn fingerprint(&self) -> Result<String> {
+        authoring_fingerprint(&self.contents, &self.baseline)
+    }
+}
+
+struct DraftInputs {
+    artifacts: BTreeMap<String, String>,
+    proposals: BTreeMap<String, String>,
+}
+
+impl DraftInputs {
+    fn parse(directory: &Path, mut inventory: BTreeMap<String, String>) -> Result<Self> {
+        let mut artifacts = BTreeMap::new();
+        let mut proposals = BTreeMap::new();
+        for artifact in PlanArtifact::AUTHORED {
+            super::resolution_deadline::ResolutionDeadline::check()?;
+            let relative = artifact_file(artifact)?;
+            if artifact == PlanArtifact::Walkthrough && !inventory.contains_key(&relative) {
+                continue;
+            }
+            let text = inventory.remove(&relative).with_context(|| {
+                format!(
+                    "{}: required planning artifact is missing",
+                    directory.join(&relative).display()
+                )
+            })?;
+            let text = if text.contains('\r') {
+                super::design_artifact::lf_line_endings(&text)
+            } else {
+                text
+            };
+            artifacts.insert(artifact.path().into(), text);
+        }
+        for (path, text) in inventory {
+            super::resolution_deadline::ResolutionDeadline::check()?;
+            let relative = path.strip_prefix("files/").with_context(|| {
+                format!(
+                    "{path}: only authored docs and proposed files belong in the planning directory"
+                )
+            })?;
+            super::design::validate_path(relative)?;
+            proposals.insert(relative.into(), text);
+        }
+        Ok(Self { artifacts, proposals })
+    }
+}
+
 /// Fingerprint what the planner authored: each file's text with LF line endings, and the
 /// captured baselines.
 ///
@@ -1044,6 +1086,7 @@ fn authoring_fingerprint(
     ))?))
 }
 
+/// Render only authored inputs, preserving text overrides and keeping host data outside the draft.
 fn authored_inputs(
     document: &PlanDocument,
     walkthrough_exists: bool,

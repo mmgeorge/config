@@ -298,7 +298,7 @@ fn accessible(
 #[derive(Clone)]
 pub(crate) struct DeclarationResolver {
     workspace: PathBuf,
-    snapshot: BTreeMap<String, String>,
+    snapshot: Arc<BTreeMap<String, String>>,
     workspace_files: HashSet<String>,
     changed: HashSet<String>,
     baseline: bool,
@@ -312,6 +312,13 @@ pub(crate) struct DeclarationResolver {
     pub(crate) trace: Option<trace::DeclarationTrace>,
     work: ResolutionWork,
     returns: HashMap<PathBuf, Vec<forge_diff::syntax::DeclarationCallable>>,
+}
+
+/// Queries mutate traversal state. Only retain the pristine graph before any query.
+#[derive(Default)]
+pub(crate) struct ResolutionCache {
+    baseline: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
+    proposed: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -365,9 +372,52 @@ impl DeclarationResolver {
         design: &DeclarationDesign,
         baseline: bool,
     ) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let cache = crate::plan::analysis::active();
+        let slot = cache.as_ref().map(|cache| {
+            if baseline { &cache.resolution.baseline } else { &cache.resolution.proposed }
+        });
         let mut resolver = Self::snapshot(workspace, design, baseline)?;
+        // Project discovery reads only this closed snapshot. Its complete membership
+        // also accounts for negative lookups, manifest changes and re-export cycles.
+        if let Some(previous) = slot.and_then(|slot| slot.lock().ok()?.clone())
+            && previous.workspace == resolver.workspace
+            && previous.snapshot == resolver.snapshot
+            && previous.workspace_files == resolver.workspace_files
+            && previous.changed == resolver.changed
+        {
+            if let Some(cache) = &cache {
+                cache.log("resolution", if baseline { "baseline" } else { "proposed" }, true, started);
+            }
+            return Ok((*previous).clone());
+        }
+        let paths = resolver
+            .snapshot
+            .keys()
+            .filter(|path| {
+                matches!(
+                    Path::new(path)
+                        .extension()
+                        .and_then(|extension| extension.to_str()),
+                    Some("ts" | "tsx" | "mts" | "cts")
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for path in paths {
+            resolver.load_file(&resolver.workspace.join(path), "", &[])?;
+        }
         sources::project(&mut resolver)?;
         resolver.discard_snapshot_originals();
+        if let Some(slot) = slot {
+            let saved = Arc::new(resolver.clone());
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(saved);
+            }
+        }
+        if let Some(cache) = &cache {
+            cache.log("resolution", if baseline { "baseline" } else { "proposed" }, false, started);
+        }
         Ok(resolver)
     }
 
@@ -396,9 +446,9 @@ impl DeclarationResolver {
             .cloned()
             .collect();
         let changed = design.changed_paths().into_iter().collect();
-        let mut resolver = Self {
+        let resolver = Self {
             workspace,
-            snapshot,
+            snapshot: Arc::new(snapshot),
             workspace_files,
             changed,
             baseline,
@@ -412,22 +462,6 @@ impl DeclarationResolver {
             work: Default::default(),
             returns: HashMap::new(),
         };
-        let paths = resolver
-            .snapshot
-            .keys()
-            .filter(|path| {
-                matches!(
-                    Path::new(path)
-                        .extension()
-                        .and_then(|extension| extension.to_str()),
-                    Some("ts" | "tsx" | "mts" | "cts")
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in paths {
-            resolver.load_file(&resolver.workspace.join(path), "", &[])?;
-        }
         Ok(resolver)
     }
 
@@ -1854,4 +1888,34 @@ fn record(
         reason,
         kind: DeclarationDiagnosticKind::Reference,
     });
+}
+
+#[cfg(test)]
+mod resolution_cache_tests {
+    use super::*;
+
+    #[test]
+    fn resolver_matches_complete_view_and_isolates_queries() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = Arc::new(crate::plan::analysis::DeclarationCache::default());
+        let resolve = |sources| cache.clone().run(|| {
+            let design = DeclarationDesign::scratch(sources)?;
+            DeclarationResolver::planned(root.path(), &design, false)
+        });
+        let mut sources = BTreeMap::from([("lib.rs".into(), "pub mod inner;".into())]);
+        let mut first = resolve(sources.clone())?;
+        first.warning.push("query-local warning".into());
+        let repeated = resolve(sources.clone())?;
+        assert!(Arc::ptr_eq(&first.snapshot, &repeated.snapshot));
+        assert!(!repeated.warning.iter().any(|warning| warning == "query-local warning"));
+        sources.insert("inner.rs".into(), "pub struct Item;".into());
+        let expanded = resolve(sources.clone())?;
+        assert!(!Arc::ptr_eq(&first.snapshot, &expanded.snapshot));
+        assert!(expanded.index("inner.rs").is_some());
+        sources.insert("inner.rs".into(), "pub struct Other;".into());
+        let edited = resolve(sources)?;
+        assert!(!Arc::ptr_eq(&expanded.snapshot, &edited.snapshot));
+        assert_eq!(edited.index("inner.rs").unwrap().symbol[0].name, "Other");
+        Ok(())
+    }
 }

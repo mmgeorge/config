@@ -52,6 +52,55 @@ fn proposal_miss_retries_and_behavior_edits_reuse_declarations() -> Result<()> {
 }
 
 #[test]
+fn exposure_rechecks_missing_and_transitive_sources() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cache = Arc::new(DeclarationCache::default());
+    let sources = std::cell::RefCell::new(BTreeMap::<String, String>::new());
+    let inspect = || cache.clone().run(|| {
+        crate::plan::conformance::contract_from(
+            root.path(), "src/outer/item.rs", "pub fn run();\n",
+            &|path| Ok(sources.borrow().get(path).cloned()),
+        )
+    });
+    let empty = inspect()?;
+    sources.borrow_mut().insert("unrelated.rs".into(), "fn other() {}".into());
+    assert!(Arc::ptr_eq(&empty, &inspect()?));
+    sources.borrow_mut().insert("Cargo.toml".into(), "[package]\nname='sample'\n".into());
+    sources.borrow_mut().insert("src/lib.rs".into(), "pub mod outer;".into());
+    let rooted = inspect()?;
+    assert!(!Arc::ptr_eq(&empty, &rooted));
+    sources.borrow_mut().insert("src/outer.rs".into(), "pub mod item;".into());
+    let exported = inspect()?;
+    assert!(!Arc::ptr_eq(&rooted, &exported));
+    assert!(Arc::ptr_eq(&exported, &inspect()?));
+    sources.borrow_mut().insert("src/lib.rs".into(), "mod outer;".into());
+    assert!(!Arc::ptr_eq(&exported, &inspect()?));
+    sources.borrow_mut().remove("src/outer.rs");
+    assert!(!Arc::ptr_eq(&exported, &inspect()?));
+    Ok(())
+}
+
+#[test]
+fn presentation_matches_ordered_behavior_and_broker() -> Result<()> {
+    use crate::plan::calls::{parse, present};
+    let path = "lib.rs";
+    let (text, calls) = parse(path, "pub fn example();\nAlgorithm\n  return 1\n")?;
+    let (_, changed) = parse(path, "pub fn example();\nAlgorithm\n  return 2\n")?;
+    let cold = present(path, &text, &calls)?;
+    let cache = Arc::new(DeclarationCache::default());
+    let first = cache.clone().run(|| present(path, &text, &calls))?;
+    assert_eq!(first.plain, cold.plain);
+    assert_eq!(first.declaration_row, cold.declaration_row);
+    assert!(Arc::ptr_eq(&first, &cache.clone().run(|| present(path, &text, &calls))?));
+    let second = cache.clone().run(|| present(path, &text, &changed))?;
+    assert_ne!(first.declaration.text, second.declaration.text);
+    assert!(Arc::ptr_eq(&first, &cache.run(|| present(path, &text, &calls))?));
+    let other = Arc::new(DeclarationCache::default()).run(|| present(path, &text, &calls))?;
+    assert!(!Arc::ptr_eq(&first, &other));
+    Ok(())
+}
+
+#[test]
 fn capture_and_status_share_draft_bytes_but_freshness_rechecks_the_file() -> Result<()> {
     use crate::plan::{PlanAuthoringScope, PlanFileStore};
     let root = tempfile::tempdir()?;
@@ -74,7 +123,13 @@ fn capture_and_status_share_draft_bytes_but_freshness_rechecks_the_file() -> Res
         std::fs::write(&proposal, "pub fn replacement();\n")?;
         assert!(files.authoring_require_current("session", &snapshot).is_err());
         assert!(scope.status()?.contains("files/source.rs (modified)"));
-        std::fs::remove_file(&proposal)?;
+        let moved = proposal.with_file_name("added.rs");
+        std::fs::rename(&proposal, &moved)?;
+        let status = scope.status()?;
+        assert!(status.contains("files/added.rs (addition)"));
+        assert!(status.contains("files/source.rs (deletion)"));
+        assert!(files.authoring_require_current("session", &snapshot).is_err());
+        std::fs::remove_file(moved)?;
         assert!(scope.status()?.contains("files/source.rs (deletion)"));
         Ok(())
     })

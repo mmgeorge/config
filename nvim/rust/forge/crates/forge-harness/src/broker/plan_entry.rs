@@ -135,6 +135,7 @@ impl HarnessBroker {
             prepared.effects,
             now_ms,
         )?;
+        self.comparison_retry = None;
         self.session.active_task = self.task_controller.current()?;
         let snapshot = serde_json::to_value(self.snapshot()?)?;
         let events = event_name

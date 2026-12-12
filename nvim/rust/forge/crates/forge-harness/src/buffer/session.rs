@@ -10319,6 +10319,7 @@ mod tests {
         let diff = DiffEngine::new(Default::default(), 2);
         let syntax = SyntaxEngine::new(diff.analysis_pool());
         let mut sequence = 0;
+        let repositories = Arc::new(forge_git::store::RepositoryStore::default());
         for selector in [
             "changes", "file", "semantic", "public", "visible", "full", "all",
         ] {
@@ -10396,7 +10397,7 @@ mod tests {
                 data.path().to_owned(),
                 diff.clone(),
                 syntax.clone(),
-                Arc::new(forge_git::store::RepositoryStore::default()),
+                repositories.clone(),
             )
             .await?
             .context("timeline diff input was not handled")?;
@@ -10496,12 +10497,14 @@ mod tests {
             data.path().to_owned(),
             diff.clone(),
             syntax.clone(),
-            Arc::new(forge_git::store::RepositoryStore::default()),
+            repositories.clone(),
         )
         .await?;
+        // Cross two 128-row chunk boundaries in both presentation modes.
+        let last_row = 260;
         let later = format!(
             "pub fn visible() {{\n{}}}\nfn hidden() {{ later_private(); }}\n",
-            (0..700)
+            (0..=last_row)
                 .map(|index| format!("    later_public_{index}();\n"))
                 .collect::<String>()
         );
@@ -10563,7 +10566,7 @@ mod tests {
                 data.path().to_owned(),
                 diff.clone(),
                 syntax.clone(),
-                Arc::new(forge_git::store::RepositoryStore::default()),
+                repositories.clone(),
             )
             .await?
             .is_none()
@@ -10601,7 +10604,7 @@ mod tests {
             data.path().to_owned(),
             diff.clone(),
             syntax.clone(),
-            Arc::new(forge_git::store::RepositoryStore::default()),
+            repositories.clone(),
         )
         .await?;
         let frame = presentation
@@ -10656,7 +10659,7 @@ mod tests {
                     data.path().to_owned(),
                     diff.clone(),
                     syntax.clone(),
-                    Arc::new(forge_git::store::RepositoryStore::default()),
+                    repositories.clone(),
                 )
                 .await?;
             }
@@ -10673,7 +10676,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 assert!(!text.contains("later_private"));
-                if text.contains("later_public_699();") {
+                if text.contains(&format!("later_public_{last_row}();")) {
                     break;
                 }
                 ensure!(text != previous, "timeline source paging did not advance");
@@ -10711,7 +10714,7 @@ mod tests {
                     data.path().to_owned(),
                     diff.clone(),
                     syntax.clone(),
-                    Arc::new(forge_git::store::RepositoryStore::default()),
+                    repositories.clone(),
                 )
                 .await
                 .with_context(|| {

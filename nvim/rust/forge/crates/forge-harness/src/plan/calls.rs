@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::declaration::DeclarationDiagnosticKind;
@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 
 const PRESENTATION_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const PRESENTATION_CACHE_ENTRIES: usize = 64;
-static PRESENTATION_CACHE: OnceLock<Mutex<VecDeque<CachedPresentation>>> = OnceLock::new();
 
 /// The semantic operation a navigation or search target performs on its declaration.
 #[derive(
@@ -219,10 +218,56 @@ pub(crate) struct CallBody {
     pub declaration: String,
 }
 
+#[derive(Default)]
+pub(super) struct PresentationCache {
+    files: Mutex<BTreeMap<String, Vec<CachedPresentation>>>,
+}
+
 struct CachedPresentation {
-    key: String,
+    text: String,
+    calls: Vec<FunctionBody>,
+    used: std::time::Instant,
     bytes: usize,
     value: Arc<CallPresentation>,
+}
+
+impl PresentationCache {
+    fn get(&self, path: &str, text: &str, calls: &[FunctionBody]) -> Option<Arc<CallPresentation>> {
+        let mut files = self.files.lock().ok()?;
+        let entry = files.get_mut(path)?.iter_mut()
+            .find(|entry| entry.text == text && entry.calls == calls)?;
+        entry.used = std::time::Instant::now();
+        Some(entry.value.clone())
+    }
+
+    fn retain(&self, path: &str, entry: CachedPresentation) {
+        if entry.bytes > PRESENTATION_CACHE_BYTES {
+            return;
+        }
+        let Ok(mut files) = self.files.lock() else { return };
+        if files.get(path).is_some_and(|versions| versions.iter()
+            .any(|item| item.text == entry.text && item.calls == entry.calls))
+        {
+            return;
+        }
+        let mut count = files.values().map(Vec::len).sum::<usize>();
+        let mut bytes = files.values().flatten().map(|item| item.bytes).sum::<usize>();
+        while count >= PRESENTATION_CACHE_ENTRIES || bytes + entry.bytes > PRESENTATION_CACHE_BYTES {
+            let Some((path, offset, _)) = files.iter()
+                .flat_map(|(path, versions)| versions.iter().enumerate()
+                    .map(move |(offset, item)| (path, offset, item.used)))
+                .min_by_key(|(_, _, used)| *used)
+            else { break };
+            let path = path.clone();
+            let versions = files.get_mut(&path).expect("selected existing presentation");
+            bytes -= versions.swap_remove(offset).bytes;
+            count -= 1;
+            if versions.is_empty() {
+                files.remove(&path);
+            }
+        }
+        files.entry(path.into()).or_default().push(entry);
+    }
 }
 
 /// Return an editable file view in declaration and stored call order.
@@ -362,20 +407,35 @@ pub(crate) fn present(
     text: &str,
     calls: &[FunctionBody],
 ) -> Result<Arc<CallPresentation>> {
-    let key = super::digest(&serde_json::to_vec(&(path, text, calls))?);
-    let cache = PRESENTATION_CACHE.get_or_init(Default::default);
+    let started = std::time::Instant::now();
+    let cache = super::analysis::active();
+    if let Some(cache) = &cache
+        && let Some(value) = cache.presentations.get(path, text, calls)
     {
-        let mut entries = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("call presentation cache lock poisoned"))?;
-        if let Some(index) = entries.iter().position(|entry| entry.key == key)
-            && let Some(entry) = entries.remove(index)
-        {
-            let result = Arc::clone(&entry.value);
-            entries.push_back(entry);
-            return Ok(result);
-        }
+        cache.log("presentation", path, true, started);
+        return Ok(value);
     }
+    let result = Arc::new(build_presentation(path, text, calls)?);
+    if let Some(cache) = cache {
+        let bytes = presentation_bytes(&result) + path.len() + text.len()
+            + std::mem::size_of_val(calls)
+            + calls.iter().map(|body| body.owner.len()
+                + body.behavior.as_ref().map_or(0, |behavior| behavior.text().len())).sum::<usize>();
+        if bytes <= PRESENTATION_CACHE_BYTES {
+            cache.presentations.retain(path, CachedPresentation {
+                text: text.into(),
+                calls: calls.to_vec(),
+                used: std::time::Instant::now(),
+                bytes,
+                value: result.clone(),
+            });
+        }
+        cache.log("presentation", path, false, started);
+    }
+    Ok(result)
+}
+
+fn build_presentation(path: &str, text: &str, calls: &[FunctionBody]) -> Result<CallPresentation> {
     let presentation =
         DeclarationOverview::present(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let mut result = insert(path, &presentation.text, calls, true)?;
@@ -387,7 +447,11 @@ pub(crate) fn present(
             .flatten()
             .unwrap_or(*position);
     }
-    let bytes = result.plain.capacity() * 3
+    Ok(result)
+}
+
+fn presentation_bytes(result: &CallPresentation) -> usize {
+    result.plain.capacity() * 3
         + result.declaration.text.capacity()
         + result.plain.lines().count() * 256
         + result.declaration.source.capacity() * std::mem::size_of::<Option<DeclarationPosition>>()
@@ -402,25 +466,7 @@ pub(crate) fn present(
             .body
             .values()
             .map(|body| body.declaration.capacity() + 128)
-            .sum::<usize>();
-    let result = Arc::new(result);
-    if bytes <= PRESENTATION_CACHE_BYTES {
-        let mut entries = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("call presentation cache lock poisoned"))?;
-        while entries.len() >= PRESENTATION_CACHE_ENTRIES
-            || entries.iter().map(|entry| entry.bytes).sum::<usize>() + bytes
-                > PRESENTATION_CACHE_BYTES
-        {
-            entries.pop_front();
-        }
-        entries.push_back(CachedPresentation {
-            key,
-            bytes,
-            value: Arc::clone(&result),
-        });
-    }
-    Ok(result)
+            .sum::<usize>()
 }
 
 pub(crate) fn insert(

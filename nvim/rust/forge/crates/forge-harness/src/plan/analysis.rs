@@ -1,4 +1,4 @@
-//! Broker-local memoization of pure file analysis. Workspace resolution stays per request.
+//! Broker-local memoization of pure file analysis. Reuse graph results only for verified source views.
 
 #[cfg(test)]
 mod tests;
@@ -28,6 +28,8 @@ const CAPACITY: usize = 512;
 
 #[derive(Default)]
 pub(crate) struct DeclarationCache {
+    pub(super) presentations: super::calls::PresentationCache,
+    pub(crate) resolution: crate::declaration::ResolutionCache,
     analysis: Mutex<AnalysisStore>,
     drafts: Mutex<Entries<PathBuf, (FileStamp, Arc<str>)>>,
     objects: Mutex<Entries<String, Arc<str>>>,
@@ -47,7 +49,7 @@ impl DeclarationCache {
         ACTIVE.sync_scope(self, work)
     }
 
-    fn log(&self, kind: &str, path: &str, hit: bool, started: Instant) {
+    pub(crate) fn log(&self, kind: &str, path: &str, hit: bool, started: Instant) {
         if let Some((trace, session)) = &self.trace
             && trace.is_enabled()
         {
@@ -182,6 +184,7 @@ struct Analysis {
     callables: Slot<Callables>,
     comments: Slot<Vec<DeclarationComment>>,
     contract: Slot<DeclarationContract>,
+    exposure: Slot<super::conformance::Exposure>,
 }
 
 /// Look up borrowed text without allocating a copy on every hit. The same path can
@@ -236,6 +239,35 @@ impl<K: Ord + Clone, V> Entries<K, V> {
             }
         }
     }
+}
+
+pub(super) fn exposure(
+    path: &str,
+    text: &str,
+    current: impl FnOnce(&super::conformance::Exposure) -> Result<bool>,
+    build: impl FnOnce() -> Result<super::conformance::Exposure>,
+) -> Result<Arc<super::conformance::Exposure>> {
+    let started = Instant::now();
+    let Some(cache) = active() else { return build().map(Arc::new) };
+    let entry = cache.analysis.lock().ok().map(|mut store| store.entry(path, text));
+    let Some(entry) = entry else { return build().map(Arc::new) };
+    let previous = entry.exposure.lock().ok().and_then(|slot| slot.clone());
+    if let Some(previous) = previous
+        && current(&previous)?
+    {
+        cache.log("exposure", path, true, started);
+        return Ok(previous);
+    }
+    let value = Arc::new(build()?);
+    if let Ok(mut slot) = entry.exposure.lock() {
+        *slot = Some(value.clone());
+    }
+    cache.log("exposure", path, false, started);
+    Ok(value)
+}
+
+pub(crate) fn active() -> Option<Arc<DeclarationCache>> {
+    ACTIVE.try_with(Arc::clone).ok()
 }
 
 pub(crate) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {

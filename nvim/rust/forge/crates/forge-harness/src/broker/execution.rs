@@ -2,13 +2,14 @@ use super::HarnessBroker;
 use crate::checkpoint::GitCheckpoint;
 use crate::exchange::{Exchange, ExchangeNode};
 use crate::goal::GoalState;
+use crate::plan::comparison::{ExecutionComparison, Observations};
 use crate::plan::execution::SemanticProgress;
 use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
 use crate::timeline::stream::TimelinePatch;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -61,8 +62,7 @@ pub(crate) struct ExecutionControlJob {
 /// Completed control evidence awaiting revision-checked broker application.
 pub(crate) struct ExecutionControlEvidence {
     job: ExecutionControlJob,
-    progress: SemanticProgress,
-    files: CompletionFiles,
+    comparison: Option<Arc<ComparisonRetry>>,
     baseline: Option<Arc<crate::checkpoint::CheckpointRecord>>,
 }
 
@@ -259,14 +259,13 @@ impl ExecutionControlJob {
     /// Collect phase evidence without holding a broker guard.
     pub(super) async fn run(mut self) -> Result<ExecutionControlEvidence> {
         let baseline = self.evidence.as_ref().and_then(|job| job.initial.clone());
-        let (progress, files) = match self.evidence.take() {
-            Some(job) => job.run().await?,
-            None => Default::default(),
+        let comparison = match self.evidence.take() {
+            Some(job) => Some(job.run().await?),
+            None => None,
         };
         Ok(ExecutionControlEvidence {
             job: self,
-            progress,
-            files,
+            comparison,
             baseline,
         })
     }
@@ -366,20 +365,32 @@ impl WorkspaceCaptureJob {
 pub(super) struct ExecutionConformanceJob {
     analysis: Arc<crate::plan::analysis::DeclarationCache>,
     design: crate::plan::DeclarationDesign,
+    identity: ComparisonIdentity,
+    previous: Option<Arc<ComparisonRetry>>,
     initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     workspace: PathBuf,
     data_root: PathBuf,
     objects: crate::storage::objects::ObjectStore,
 }
 
-/// Own the immutable inputs needed to capture an implementation report.
+#[derive(PartialEq)]
+struct ComparisonIdentity {
+    execution: String,
+    revision: u32,
+    accepted_digest: String,
+    checkpoint: Option<String>,
+}
+
+pub(super) struct ComparisonRetry {
+    identity: ComparisonIdentity,
+    files: CompletionFiles,
+    sources: Observations,
+    comparison: ExecutionComparison,
+}
+
+/// Only the verified differences survive a retry. Each request supplies fresh review content.
 pub(super) struct ImplementationReportJob {
-    analysis: Arc<crate::plan::analysis::DeclarationCache>,
-    original: crate::plan::DeclarationDesign,
-    initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
-    workspace: PathBuf,
-    objects: crate::storage::objects::ObjectStore,
-    paths: BTreeSet<String>,
+    verified: Arc<ComparisonRetry>,
     report: crate::plan::implementation_report::ImplementationReport,
 }
 
@@ -390,133 +401,76 @@ pub(super) struct ImplementationReportResult {
     digests: std::collections::BTreeMap<String, String>,
 }
 
+/// Recheck every compared source and export dependency once at the commit boundary.
+fn verify_sources(
+    workspace: &Path,
+    progress: &SemanticProgress,
+    report: Option<&ImplementationReportResult>,
+) -> Result<()> {
+    let mut expected = progress.source_digest.iter().collect::<BTreeMap<_, _>>();
+    if let Some(report) = report {
+        for (path, digest) in &report.digests {
+            if let Some(previous) = expected.insert(path, digest) {
+                anyhow::ensure!(previous == digest,
+                    "{path}: implementation report differs from verification source; retry phase completion");
+            }
+        }
+    }
+    for (path, digest) in expected {
+        let source = crate::plan::workspace_source(workspace, path)?;
+        if crate::plan::comparison::digest(source.as_deref()) != *digest {
+            return Err(CompletionRefused(format!(
+                "{path} changed while completion was being checked. Another session, an \
+                 editor, or a saved approval may have written it. Review the current source \
+                 and request completion again."
+            )).into());
+        }
+    }
+    Ok(())
+}
+
 impl ImplementationReportJob {
-    /// Capture the report and source identities without borrowing broker state.
-    pub(super) async fn run(self) -> Result<ImplementationReportResult> {
-        let Self {
-            analysis,
-            original,
-            initial,
-            workspace,
-            objects,
-            paths,
-            report,
-        } = self;
-        let (report, digests) = tokio::task::spawn_blocking(move || analysis.run(|| {
-            report.inspect(
-                &original,
-                initial.as_deref(),
-                &objects,
-                &workspace,
-                paths,
-                |path| crate::plan::workspace_source(&workspace, path),
-            )
-        }))
-        .await??;
-        Ok(ImplementationReportResult { report, digests })
+    async fn run(self) -> Result<ImplementationReportResult> {
+        tokio::task::spawn_blocking(move || {
+            let comparison = &self.verified.comparison;
+            Ok(ImplementationReportResult {
+                report: self.report.project(comparison)?,
+                digests: comparison.digests.clone(),
+            })
+        }).await?
     }
 }
 
 impl ExecutionConformanceJob {
-    /// Compare the accepted design and captured workspace without borrowing broker state.
-    pub(super) async fn run(self) -> Result<(SemanticProgress, CompletionFiles)> {
+    async fn run(self) -> Result<Arc<ComparisonRetry>> {
         let Self {
-            analysis,
-            design,
-            initial,
-            workspace,
-            data_root,
-            objects,
+            analysis, design, identity, previous, initial, workspace, data_root, objects,
         } = self;
-        tokio::task::spawn_blocking(move || analysis.run(|| {
-            let source_at = |path: &str| crate::plan::workspace_source(&workspace, path);
-            let mut progress = SemanticProgress::scan_sources(&design, &workspace, source_at)?;
-            let Some(initial) = initial else {
-                return Ok((progress, Default::default()));
-            };
-            let files = CompletionFiles::read(Some(initial.as_ref()), &workspace, &data_root)?;
-            let accepted_paths = design
-                .baseline
-                .keys()
-                .chain(design.proposed_source.keys())
-                .collect::<BTreeSet<_>>();
-            for path in files.0.keys() {
-                let path = path.as_str();
-                if !forge_diff::syntax::DeclarationOverview::supports(path) {
-                    continue;
-                }
-                if accepted_paths
-                    .iter()
-                    .any(|accepted| accepted.as_str() == path)
-                {
-                    continue;
-                }
-                let expected = initial.read(&objects, path)?;
-                let source = match source_at(path) {
-                    Ok(source) => source,
-                    Err(error) => {
-                        progress.unverified.push(format!("{path}: {error:#}"));
-                        continue;
-                    }
-                };
-                if expected.as_deref() == source.as_deref().map(str::as_bytes) {
-                    continue;
-                }
-                progress.source_digest.insert(
-                    path.to_owned(),
-                    source.as_deref().map_or_else(
-                        || "absent".into(),
-                        |text| crate::plan::digest(text.as_bytes()),
-                    ),
-                );
-                let expected = expected.map(String::from_utf8).transpose()?;
-                match (expected, source) {
-                    (Some(expected), Some(source)) => {
-                        let overview =
-                            forge_diff::syntax::DeclarationOverview::extract(path, &expected)
-                                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-                        match crate::plan::conformance::inspect_sources(
-                            &workspace, path, &overview, &source, &source_at,
-                        ) {
-                            Ok((differences, changes)) => {
-                                progress.different.extend(
-                                    differences
-                                        .into_iter()
-                                        .map(|item| format!("{path}: {item}")),
-                                );
-                                progress.declaration_changes.extend(changes);
-                            }
-                            Err(error) => progress.unverified.push(format!("{path}: {error:#}")),
-                        }
-                    }
-                    (None, Some(source))
-                        if forge_diff::syntax::ConfigurationFormat::for_path(path).is_none() =>
-                    {
-                        match crate::plan::conformance::inspect_sources(
-                            &workspace, path, "", &source, &source_at,
-                        ) {
-                            Ok((differences, changes)) => {
-                                progress.different.extend(
-                                    differences
-                                        .into_iter()
-                                        .map(|item| format!("{path}: {item}")),
-                                );
-                                progress.declaration_changes.extend(changes);
-                            }
-                            Err(error) => progress.unverified.push(format!("{path}: {error:#}")),
-                        }
-                    }
-                    (Some(_), None) => progress
-                        .different
-                        .push(format!("{path}: unplanned deletion")),
-                    _ => progress
-                        .warning
-                        .push(format!("{path}: additional configuration artifact")),
-                }
+        tokio::task::spawn_blocking(move || analysis.clone().run(|| {
+            let started = std::time::Instant::now();
+            let files = CompletionFiles::read(initial.as_deref(), &workspace, &data_root)?;
+            if let Some(previous) = previous
+                && previous.identity == identity
+                && previous.files == files
+                && previous.sources.current(&workspace)
+            {
+                analysis.log("comparison", &identity.execution, true, started);
+                return Ok(previous);
             }
-            Ok((progress, files))
-        }))
-        .await?
+            let sources = std::cell::RefCell::new(Observations::default());
+            let comparison = ExecutionComparison::collect(
+                &design, initial.as_deref(), &objects, &workspace,
+                files.0.keys().cloned().collect(),
+                |path| sources.borrow_mut().read(&workspace, path),
+            )?;
+            analysis.log("comparison", &identity.execution, false, started);
+            Ok(Arc::new(ComparisonRetry {
+                identity,
+                files,
+                sources: sources.into_inner(),
+                comparison,
+            }))
+        })).await?
     }
 }
 
@@ -635,12 +589,20 @@ impl HarnessBroker {
     pub(super) fn prepare_execution_conformance(
         &self,
         execution: &PlanExecutionRecord,
-        design: &crate::plan::DeclarationDesign,
+        design: crate::plan::DeclarationDesign,
+        accepted_digest: String,
     ) -> Result<ExecutionConformanceJob> {
         let initial = self.execution_baseline(execution)?.cloned();
         Ok(ExecutionConformanceJob {
             analysis: self.plan_file.analysis.clone(),
-            design: design.clone(),
+            design,
+            identity: ComparisonIdentity {
+                execution: execution.id.clone(),
+                revision: execution.revision,
+                accepted_digest,
+                checkpoint: initial.as_ref().map(|record| record.id.clone()),
+            },
+            previous: self.comparison_retry.clone(),
             initial,
             workspace: PathBuf::from(&self.session.workspace),
             data_root: self.data_root.clone(),
@@ -792,7 +754,9 @@ impl HarnessBroker {
             let design = document
                 .design
                 .context("execution requires a semantic design")?;
-            Some(self.prepare_execution_conformance(&execution, &design)?)
+            Some(self.prepare_execution_conformance(
+                &execution, design, plan.accepted_digest.clone().context("missing accepted digest")?,
+            )?)
         } else {
             None
         };
@@ -885,8 +849,7 @@ impl HarnessBroker {
     ) -> Result<ExecutionControlStage> {
         let ExecutionControlEvidence {
             job,
-            progress,
-            files,
+            comparison,
             baseline,
         } = evidence;
         let ExecutionControlJob {
@@ -937,6 +900,8 @@ impl HarnessBroker {
         let title;
         let phase_completion = matches!(operation.as_ref(), ExecutionOperation::Complete { .. });
         let mut report = None;
+        self.comparison_retry = None;
+        let mut files = CompletionFiles::default();
         match *operation {
             ExecutionOperation::Submit {
                 baseline,
@@ -1015,6 +980,9 @@ impl HarnessBroker {
             }
             ExecutionOperation::Complete { markdown, explanations } => {
                 anyhow::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
+                let verified = comparison.context("missing completion evidence")?;
+                let progress = verified.comparison.progress.clone();
+                files = verified.files.clone();
                 if !progress.unverified.is_empty() {
                     let detail = progress.unverified.join("\n");
                     execution.findings = progress.findings();
@@ -1025,11 +993,11 @@ impl HarnessBroker {
                     )?;
                     anyhow::bail!("Comparison unavailable. {detail}");
                 }
-                let mut job = self.prepare_implementation_report(
-                    &execution,
-                    baseline.clone(),
-                    files.0.keys().cloned().collect(),
-                )?;
+                let mut job = ImplementationReportJob {
+                    verified: verified.clone(),
+                    report: crate::plan::implementation_report::ImplementationReport::new(&execution),
+                };
+                self.comparison_retry = Some(verified);
                 let review = job.report.review.as_mut().context("missing execution report")?;
                 review.markdown = markdown;
                 review.explanations = explanations;
@@ -1112,6 +1080,7 @@ impl HarnessBroker {
             )?;
             return Ok(ReportDecision::Explain(detail));
         }
+        self.comparison_retry = None;
         Ok(ReportDecision::Ready(Box::new(PendingExecutionPhase {
             proposal,
             report: Some(report),
@@ -1163,21 +1132,7 @@ impl HarnessBroker {
         {
             return Err(invalid().into());
         }
-        for (path, expected) in &proposal.execution.progress.source_digest {
-            let source = crate::plan::workspace_source(Path::new(&self.session.workspace), path)?;
-            let actual = source.as_deref().map_or_else(
-                || "absent".into(),
-                |source| crate::plan::digest(source.as_bytes()),
-            );
-            if actual != *expected {
-                return Err(CompletionRefused(format!(
-                    "{path} changed while completion was being checked. Another session, an \
-                     editor, or a saved approval may have written it. Review the current source \
-                     and request completion again."
-                ))
-                .into());
-            }
-        }
+        verify_sources(workspace, &proposal.execution.progress, pending.report.as_ref())?;
         let mut execution = proposal.execution.clone();
         let report = pending
             .report
@@ -1336,17 +1291,7 @@ impl HarnessBroker {
                         == Some(crate::plan::digest(&serde_json::to_vec(&document)?).as_str()),
                 "accepted plan revision changed during control validation"
             );
-            for (path, expected) in &execution.progress.source_digest {
-                let source =
-                    crate::plan::workspace_source(Path::new(&self.session.workspace), path)?;
-                let actual = source.as_ref().map_or_else(
-                    || "absent".into(),
-                    |text| crate::plan::digest(text.as_bytes()),
-                );
-                if actual != *expected {
-                    return Err(CompletionRefused(format!("{path} changed while completion was being checked. Another session, an editor, or a saved approval may have written it. Review the current source and request completion again.")).into());
-                }
-            }
+            verify_sources(Path::new(&self.session.workspace), &execution.progress, report.as_ref())?;
         }
         // Apply only this control's additions to the latest exchange; stream events
         // observed while evidence was collected remain owned by the foreground.
@@ -1509,34 +1454,6 @@ impl HarnessBroker {
             )
     }
 
-    /// Capture immutable report inputs without retaining an execution borrow.
-    pub(super) fn prepare_implementation_report(
-        &self,
-        execution: &PlanExecutionRecord,
-        initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
-        paths: BTreeSet<String>,
-    ) -> Result<ImplementationReportJob> {
-        let original = self
-            .plan_file
-            .read_submitted_document(
-                &self.session.id,
-                &execution.plan_id,
-                execution.revision,
-            )?
-            .design
-            .context("accepted design is missing")?;
-        let report = crate::plan::implementation_report::ImplementationReport::new(execution);
-        Ok(ImplementationReportJob {
-            analysis: self.plan_file.analysis.clone(),
-            original,
-            initial,
-            workspace: PathBuf::from(&self.session.workspace),
-            objects: self.store.objects.clone(),
-            paths,
-            report,
-        })
-    }
-
     /// Validate and store captured content before staging its exchange reference.
     fn prepare_implementation_report_node(
         &self,
@@ -1544,26 +1461,7 @@ impl HarnessBroker {
         exchange_id: &str,
         captured: ImplementationReportResult,
     ) -> Result<ExchangeNode> {
-        let ImplementationReportResult { mut report, digests } = captured;
-        for (path, digest) in &digests {
-            let source = crate::plan::workspace_source(Path::new(&self.session.workspace), path)?;
-            let actual = source.as_deref().map_or_else(
-                || "absent".into(),
-                |source| crate::plan::digest(source.as_bytes()),
-            );
-            anyhow::ensure!(
-                &actual == digest,
-                "{path}: workspace changed while capturing implementation report; retry phase completion"
-            );
-            if execution.state == PlanExecutionState::Complete
-                && let Some(verified) = execution.progress.source_digest.get(path)
-            {
-                anyhow::ensure!(
-                    verified == digest,
-                    "{path}: implementation report differs from verification source; retry phase completion"
-                );
-            }
-        }
+        let mut report = captured.report;
         anyhow::ensure!(
             execution.state != PlanExecutionState::Complete
                 || !self.turn_cancellation.is_requested(),
@@ -1702,5 +1600,51 @@ impl HarnessBroker {
                 design: accepted.execution_json()?,
             },
         )))
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn completion_reuses_only_verified_inputs() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let analysis = Arc::new(crate::plan::analysis::DeclarationCache::default());
+        let objects = crate::storage::objects::ObjectStore::open(data.path())?;
+        let design = crate::plan::DeclarationDesign::scratch(BTreeMap::from([(
+            "lib.rs".into(), "pub fn planned();\n".into(),
+        )]))?;
+        let job = |previous, revision| ExecutionConformanceJob {
+            analysis: analysis.clone(),
+            design: design.clone(),
+            identity: ComparisonIdentity {
+                execution: "execution".into(),
+                revision,
+                accepted_digest: "accepted".into(),
+                checkpoint: None,
+            },
+            previous,
+            initial: None,
+            workspace: workspace.path().into(),
+            data_root: data.path().into(),
+            objects: objects.clone(),
+        };
+        std::fs::write(workspace.path().join("lib.rs"), "pub fn changed() {}")?;
+        let first = job(None, 1).run().await?;
+        assert!(first.comparison.progress.unverified.is_empty());
+        assert!(first.comparison.digests.contains_key("Cargo.toml"));
+        let retry = job(Some(first.clone()), 1).run().await?;
+        assert!(Arc::ptr_eq(&first, &retry));
+        let amended = job(Some(retry.clone()), 2).run().await?;
+        assert!(!Arc::ptr_eq(&retry, &amended));
+        std::fs::write(workspace.path().join("Cargo.toml"), "[package]\nname='library'\n")?;
+        let dependency = job(Some(first.clone()), 1).run().await?;
+        assert!(!Arc::ptr_eq(&first, &dependency));
+        std::fs::remove_file(workspace.path().join("lib.rs"))?;
+        let deleted = job(Some(dependency), 1).run().await?;
+        assert_eq!(deleted.comparison.progress.missing, ["lib.rs"]);
+        Ok(())
     }
 }

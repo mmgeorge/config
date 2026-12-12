@@ -1078,6 +1078,27 @@ mod tests {
     use super::*;
     use forge_diff::cache::CacheLimits;
 
+    /// Create a mock background request for the fixture repository.
+    async fn background_request(
+        root: &std::path::Path,
+        workspace: &std::path::Path,
+        repositories: &RepositoryStore,
+    ) -> Result<BackgroundRequest> {
+        Ok(BackgroundRequest {
+            cancellation: super::super::CancellationToken::new(),
+            purpose: crate::provider::TextGeneration::CommitMessage,
+            config: serde_json::from_value(json!({
+                "data_root":root.join("data"),
+                "provider":{"kind":"mock","command":[]},
+                "model":"mock-model",
+                "auto_compaction":{"enabled":false,"threshold_tokens":100000}
+            }))?,
+            context: BackgroundContext::read(repositories, &workspace.to_string_lossy()).await?,
+            input: "A test diff".into(),
+            delivery: None,
+        })
+    }
+
     /// Keep independent hosts separate while each reuses its own background history.
     #[tokio::test]
     async fn background_sessions_are_private_to_each_host() -> Result<()> {
@@ -1090,19 +1111,7 @@ mod tests {
         let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
         let first = BackgroundManager::new(repositories.clone(), diff.clone(), syntax.clone());
         let second = BackgroundManager::new(repositories.clone(), diff, syntax);
-        let mut request = BackgroundRequest {
-            cancellation: super::super::CancellationToken::new(),
-            purpose: crate::provider::TextGeneration::CommitMessage,
-            config: serde_json::from_value(json!({
-                "data_root":fixture.path().join("data"),
-                "provider":{"kind":"mock","command":[]},
-                "model":"mock-model",
-                "auto_compaction":{"enabled":false,"threshold_tokens":100000}
-            }))?,
-            context: BackgroundContext::read(&repositories, &workspace.to_string_lossy()).await?,
-            input: "A test diff".into(),
-            delivery: None,
-        };
+        let mut request = background_request(fixture.path(), &workspace, &repositories).await?;
         let key = format!(
             "{}:{}",
             request.config.data_root.display(),
@@ -1173,20 +1182,47 @@ mod tests {
             forge_diff::syntax::SyntaxEngine::new(first.diff.analysis_pool()),
         );
         let trace = Arc::new(crate::trace::TraceStore::open(&request.config.data_root)?);
-        let (mut broker, lease, model) = third.prepare(&request, &key, trace).await?;
+        let (mut broker, lease, _) = third.prepare(&request, &key, trace).await?;
         assert_ne!(lease.retained.session_id, session_id);
         assert_ne!(lease.retained.session_id, second_id);
-        let third_id = &lease.retained.session_id;
+        broker.release_lease()?;
+        drop(broker);
+        drop(lease);
+        third.shutdown().await?;
+        Ok(())
+    }
+
+    /// Observe a running background exchange and reopen its saved transcript from another host.
+    #[tokio::test]
+    async fn background_timeline_syncs_live_and_reopens_in_another_host() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(&workspace)?;
+        forge_git::test_support::init_repository(&workspace);
+        let repositories = Arc::new(RepositoryStore::default());
+        let diff = DiffEngine::new(CacheLimits::default(), 1);
+        let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
+        let writer = BackgroundManager::new(repositories.clone(), diff.clone(), syntax.clone());
+        let reader = BackgroundManager::new(repositories.clone(), diff, syntax);
+        let request = background_request(fixture.path(), &workspace, &repositories).await?;
+        let key = format!(
+            "{}:{}",
+            request.config.data_root.display(),
+            request.context.workspace
+        );
+        let trace = Arc::new(crate::trace::TraceStore::open(&request.config.data_root)?);
+        let (mut broker, lease, model) = writer.prepare(&request, &key, trace).await?;
+        let session_id = &lease.retained.session_id;
         let query = json!({
             "data_root":request.config.data_root,"workspace":request.context.workspace,
-            "session_id":third_id
+            "session_id":session_id
         });
         let mut opened = query.clone();
         opened["presentation"] = json!({
             "operation":"open","document":"background-test","view":"background-test",
             "width":forge_buffer::width::WidthProfile::default()
         });
-        let opened = third.timeline(opened).await?;
+        let opened = writer.timeline(opened).await?;
         let revision = &opened["result"]["transcript"]["revision"];
         assert!(revision.is_number());
 
@@ -1197,7 +1233,7 @@ mod tests {
             .context("mock provider response control")?;
         let held = control
             .dispatch(
-                third_id,
+                session_id,
                 MockResponseCommand::Hold {
                     mode: None,
                     any_session: false,
@@ -1210,19 +1246,19 @@ mod tests {
             "operation":"sync","document":"background-test","revision":revision
         });
         let (sink, events) = crate::broker::publication::channel();
-        let forward = tokio::spawn(forward_progress(events, None, third_id.clone()));
+        let forward = tokio::spawn(forward_progress(events, None, session_id.clone()));
         let observe_running = async {
             control
                 .dispatch(
-                    third_id,
+                    session_id,
                     MockResponseCommand::Wait {
                         id: hold_id.clone(),
                     },
                 )
                 .await?;
-            let observed = third.timeline(synchronized.clone()).await;
+            let observed = writer.timeline(synchronized.clone()).await;
             control
-                .dispatch(third_id, MockResponseCommand::Release { id: hold_id })
+                .dispatch(session_id, MockResponseCommand::Release { id: hold_id })
                 .await?;
             observed
         };
@@ -1241,7 +1277,7 @@ mod tests {
         let opening = "Current Background task: commit_message";
         let running = running?;
         assert!(running["result"].to_string().contains(opening));
-        let synchronized = third.timeline(synchronized).await?;
+        let synchronized = writer.timeline(synchronized).await?;
         assert!(
             !synchronized["result"]["patch"]
                 .as_array()
@@ -1256,7 +1292,7 @@ mod tests {
             "operation":"open","document":"reopened-background-test","view":"reopened-background-test",
             "width":forge_buffer::width::WidthProfile::default()
         });
-        let reopened = second.timeline(reopened).await?;
+        let reopened = reader.timeline(reopened).await?;
         assert!(
             reopened["result"]["transcript"]["block"]
                 .to_string()
@@ -1266,7 +1302,8 @@ mod tests {
         broker.release_lease()?;
         drop(broker);
         drop(lease);
-        third.shutdown().await?;
+        writer.shutdown().await?;
+        reader.shutdown().await?;
         Ok(())
     }
 }
