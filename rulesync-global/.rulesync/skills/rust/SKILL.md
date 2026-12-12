@@ -11,6 +11,7 @@ description: >-
 
 ## Required conventions
 
+- **Module organization:** Follow [the item ordering and visibility rules](references/modules.md#item-ordering-and-visibility) whenever you add, move, or reorder Rust declarations. Group top-level items by kind and put public and restricted-visibility items before private items within each group. Keep inherent and trait `impl` blocks beside the type definition in its defining module. Never move an `impl` to another module just to access private items there. Expose the needed operation on its owning module or type with the narrowest visibility that reaches its callers. Check the surrounding declarations before finishing.
 - **Validate once:** Keep validated fields private and enforce invariants in fallible constructors or `TryFrom` (routing deserialization through `#[serde(try_from = "...")]` or Facet's proxy). Use newtypes or standard types (`Duration`, `PathBuf`, `NonZero*`) for confusable primitives, `Option` instead of sentinels, and `From`/`TryFrom` instead of lossy `as` casts.
 - **Enums over strings:** Treat `String` or `&str` for a finite set of cases as a code smell. Use exhaustive enums for closed cases, choices, states, and boundary contracts instead of `kind: String`, `bool` parameters, `serde_json::Value`, or co-dependent `Option`s, boxing large variants when `clippy::large_enum_variant` fires. Parse external protocols inside the receiving adapter, separating provider observations, internal state, and wire notifications. Preserve unrecognized values in an `Unknown(raw)` variant when callers need them.
 - **Optional results:** Use `Option<T>` for presence or absence, and `Result<Option<T>, E>` for a fallible lookup or parse. Use `Ok(None)` when no declaration was found and `Err` when a declaration was rejected, including when the caller can report the rejection as a warning. Do not invent a `Missing` / `Parsed(T)` / `Rejected(E)` enum or nest another `Result` to represent the same cases.
@@ -48,7 +49,7 @@ drop(guard);
 | Reference | Read before |
 | --- | --- |
 | [invariants.md](references/invariants.md) | Designing public mutation methods, scoped edits, `Drop` guards, borrowing transactions, or interior mutability |
-| [modules.md](references/modules.md) | Splitting or promoting modules, placing test helpers or `#[path]`, ordering trait impls, or changing re-exports |
+| [modules.md](references/modules.md) | Adding, moving, or reordering declarations, splitting or promoting modules, placing test helpers or `#[path]`, or changing re-exports |
 | [errors.md](references/errors.md) | Defining error types, derives, source preservation, or error conversions |
 | [documentation.md](references/documentation.md) | Writing rustdoc contracts, safety comments, or Facet error messages |
 | [synchronization.md](references/synchronization.md) | Adding or restructuring locks, atomics, channels, completion queues, cancellation, or shared mutable state |
