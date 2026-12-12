@@ -161,14 +161,17 @@ return {
 
       vim.lsp.enable("ltex_plus", false)
 
-      -- Disable semantic tokens
+      local action_key = "<Leader>" .. require("keyboard_layout").key("a")
       vim.api.nvim_create_autocmd('LspAttach', {
         group = vim.api.nvim_create_augroup('UserLspConfig', {}),
         callback = function(ev)
           local client = vim.lsp.get_client_by_id(ev.data.client_id)
-          -- if client.name ~= "slangd" then
-          if client then client.server_capabilities.semanticTokensProvider = nil end
-          -- end
+          if not client then return end
+          client.server_capabilities.semanticTokensProvider = nil
+          if client:supports_method("textDocument/codeAction", ev.buf) then
+            vim.keymap.set({ "n", "x" }, action_key, vim.lsp.buf.code_action,
+              { buffer = ev.buf, silent = true, desc = "Code actions" })
+          end
         end,
       })
 

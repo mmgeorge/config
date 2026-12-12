@@ -21,11 +21,17 @@ local no_preview = {
 -- k.keymap('n', 'ot', '<CMD>Glance type_definitions<CR>')
 
 return {
+  -- Overseer loads Dressing on demand. Keep its input UI without replacing the picker.
+  { "stevearc/dressing.nvim", lazy = true, opts = { select = { enabled = false } } },
   {
     "folke/snacks.nvim",
     priority = 1000,
     lazy = false,
     init = function ()
+      require("cursor_picker").setup(function(...)
+        return Snacks.picker.select(...)
+      end)
+
       vim.api.nvim_create_user_command('Notifications', function(_opts)
         Snacks.notifier.show_history()
       end, { desc = 'Get notification history (on)', nargs = '*' })
@@ -499,6 +505,7 @@ return {
         end
       },
       picker = {
+        ui_select = false, -- cursor_picker delegates ordinary selections to Snacks
         sources = {
           gh_diff = {
             auto_close = false,
