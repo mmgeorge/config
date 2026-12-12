@@ -21,6 +21,7 @@ description: >-
 - **Match the existing stack:** Use Serde if any serialized type uses it and `thiserror` if any error type uses it, otherwise default to Facet. Ask the user before adding a parallel stack. Serialize only durable domain facts or explicit transport values (never locks, handles, caches, or callbacks), keep wire and persisted shapes stable across refactors, and validate complete replacements before publishing.
 - **Flat flow and single-owner async:** Return early, drop `else` after a return, and skip single-line forwarding or error-wrapping helpers. Centralize async mutations behind one owner (see [synchronization.md](references/synchronization.md) before adding locks, atomics, or channels).
 - **Async coordination:** Prefer primitives from the standard library or existing dependencies over custom wrappers.
+- **Separate iteration flows:** When a loop advances distinct sequences, give each sequence its own iterator or next-item helper. For example, let a batch helper advance through files and prefetch windows, and let its caller decode batches and advance the row offset and limit. Use `Iterator` for synchronous traversal and an async next-item helper when advancing requires `.await`. Keep stop checks at the boundary where work resumes after waiting.
 
 ## Naming
 
