@@ -631,12 +631,15 @@ impl HarnessBroker {
 
     /// Capture the catalog query that validates inherited tuning, so discovery runs without the
     /// broker: a provider whose model list answers late must not hold the session's open.
-    pub(crate) fn inherited_model_catalog(&self) -> Result<InheritedModelCatalog> {
-        Ok(InheritedModelCatalog {
+    pub(crate) fn inherited_model_catalog(&self) -> Result<Option<InheritedModelCatalog>> {
+        if self.new_session_model_verified {
+            return Ok(None);
+        }
+        Ok(Some(InheritedModelCatalog {
             provider: Arc::clone(&self.provider),
             request: self.provider_catalog_request()?,
             inherited: InheritedModelSettings::of(&self.session),
-        })
+        }))
     }
 
     /// Correct inherited tuning that `models` does not offer, unless a configuration has replaced

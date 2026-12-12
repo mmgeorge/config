@@ -34,8 +34,8 @@ description: >-
 ## Code Comments
 
 - **Doc comments (`///`):** Document every function and every non-function item visible outside its module using the `technical-writing` API profile. Open function and method docs with `Get`, `Create`, or an imperative verb (never `Return`/`Returns`), and place doc comments above all attributes (`#[derive]`, `#[serde]`, `#[facet]`, `#[cfg]`, attribute macros).
-- **Safety and inline comments (`//`):** Place `// SAFETY:` directly above unsafe operations. Add other `//` comments only when correctness depends on non-obvious context (domain rules, lock or atomic ordering, platform quirks, non-obvious optimizations), directly above the statement, naming the invariant and failure prevented.
-- **Phase labels:** In 40+ line functions spanning multiple phases (validation, mutation/publication, cleanup), mark each phase with a short imperative state-boundary comment.
+- **Safety and inline comments (`//`):** Place `// SAFETY:` directly above unsafe operations. Outside phase labels, add `//` comments only when correctness depends on non-obvious context (domain rules, lock or atomic ordering, platform quirks, non-obvious optimizations), directly above the statement, naming the invariant and failure prevented.
+- **Phase labels:** Keep each function focused on one responsibility. When distinct steps stay inline, put a short imperative comment above each step that names its purpose, regardless of function length. Let named calls label steps they already explain.
 
 ```rust
 // Flush before releasing the lock, or workers read the stale buffer.

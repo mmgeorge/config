@@ -222,7 +222,7 @@ export def "wt prune" [
 
 # Preview removal by local branch or checkout directory prefix, including unmerged branches.
 export def "wt remove" [
-  names?: string # Comma-separated, case-insensitive prefixes. Omit to pick one directory with fzf.
+  names?: string # Comma-separated, case-insensitive prefixes. Trailing slashes are ignored. Omit to pick with fzf.
   --not          # Select only worktrees that match none of the prefixes.
   --directory: string # Select one exact worktree path instead of matching prefixes.
   --execute      # Remove the selected worktrees and local branches, discarding uncommitted changes.
@@ -246,7 +246,7 @@ export def "wt remove" [
     run-removal [$item] $execute false $"wt remove --directory ($item.worktree | to json --raw)"
     return
   }
-  let prefixes = ($names | split row ',' | each {|name| $name | str trim })
+  let prefixes = ($names | split row ',' | each {|name| $name | str trim | str trim --right --char '/' })
   if ($prefixes | is-empty) or ('' in $prefixes) {
     error make {msg: "Provide nonempty comma-separated prefixes, e.g. wt remove --not yaro,main"}
   }

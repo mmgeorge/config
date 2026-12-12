@@ -7,7 +7,7 @@ use super::owner_transition::{finish_first_exchange, settle_exchanges, submit_in
 use super::response_for;
 use crate::provider::mock_response::MockResponseCommand;
 use crate::session::{ProviderForkState, SessionStore};
-use crate::storage::SqliteStore;
+use crate::storage::{HistoryReader, SqliteStore};
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
 use serde_json::json;
@@ -49,6 +49,14 @@ async fn verify_cross_provider_root_open() -> Result<()> {
         move |request, _, start, _| {
             let alternate_prompt = alternate_prompt.clone();
             async move {
+                assert_eq!(
+                    request.configuration.model.model.as_deref(),
+                    Some("alternate-model")
+                );
+                assert_eq!(
+                    request.configuration.model.reasoning,
+                    forge_provider_api::ReasoningSelection::Level("high".into())
+                );
                 start.observed(1).await?;
                 alternate_prompt.add_permits(1);
                 Ok(crate::provider::test_support::native_result(
@@ -74,7 +82,7 @@ async fn verify_cross_provider_root_open() -> Result<()> {
         }
     });
     native.with_models(vec![serde_json::from_value(json!({
-        "id":"alternate-model", "reasoning":[], "context_window":[],
+        "id":"alternate-model", "reasoning":["high"], "context_window":[],
         "vision":false, "is_default":true,
     }))?]);
     crate::broker::test::install_root_provider_fixture(&registry.runtime, native.registration());
@@ -122,7 +130,8 @@ async fn verify_cross_provider_root_open() -> Result<()> {
         (
             3,
             "session.new",
-            json!({"source_session_id": source, "provider": alternate, "wait_for_provider": true}),
+            json!({"source_session_id": source, "provider": alternate, "wait_for_provider": true,
+                "model": "alternate-model", "reasoning_effort": "high"}),
         ),
         (
             4,
@@ -169,6 +178,13 @@ async fn verify_cross_provider_root_open() -> Result<()> {
         let response = response.await?;
         let session = &response["result"]["session"];
         assert_eq!(session["provider"], alternate.as_str(), "{response}");
+        assert_eq!(session["model"], "alternate-model", "{response}");
+        assert_eq!(session["effort"], "high", "{response}");
+        assert!(
+            HistoryReader::current(data_root)?
+                .load_preference(&registry.initialize.workspace, alternate.as_str())?
+                .is_none()
+        );
         let alternate_session = session["id"].as_str().context("alternate ID missing")?;
         let alternate_controller = registry.resolve(alternate_session).await?;
         let catalog = alternate_controller.catalog_request.read().await.clone();
@@ -202,6 +218,95 @@ async fn verify_cross_provider_root_open() -> Result<()> {
         .dispatch(&source, MockResponseCommand::Release { id: hold_id })
         .await?;
     settle_exchanges(&controller, &source, 1).await?;
+    host.shutdown(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// Validate exact creation settings without changing the source or workspace defaults.
+#[tokio::test]
+async fn session_new_validates_session_local_model() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let host = service();
+    host.open_session(1, initialize(&fixture, "mock")).await?;
+    let registry = host.registry().await?;
+    let source = registry.initial_session_id().to_owned();
+    let store = HistoryReader::current(std::path::Path::new(&registry.initialize.data_root))?;
+    let before = store.load_session(&source)?.context("source missing")?;
+    let preferences = serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?;
+    let count = store.list_session(None)?.len();
+    let (sink, mut output) = forge_protocol::outbound::channel();
+
+    for (id, params, message) in [
+        (2, json!({"model": "missing"}), "does not offer model"),
+        (
+            3,
+            json!({"model": "mock-alternate", "reasoning_effort": "HIGH"}),
+            "does not offer reasoning effort",
+        ),
+        (
+            4,
+            json!({"reasoning_effort": "high"}),
+            "reasoning_effort requires a model",
+        ),
+    ] {
+        let error = host
+            .dispatch(
+                Some(source.clone()),
+                Request {
+                    id,
+                    method: "session.new".into(),
+                    params,
+                },
+                &sink,
+            )
+            .await
+            .expect_err("invalid selection should reject creation");
+        assert!(error.to_string().contains(message), "{error:#}");
+    }
+    assert_eq!(store.list_session(None)?.len(), count);
+
+    for (id, params, model, effort) in [
+        (
+            5,
+            json!({"model": "mock-alternate", "reasoning_effort": "high", "wait_for_provider": true}),
+            "mock-alternate",
+            "high",
+        ),
+        (
+            6,
+            json!({"model": "mock-alternate"}),
+            "mock-alternate",
+            "default",
+        ),
+        (7, json!({}), before.model.as_str(), before.effort.as_str()),
+    ] {
+        host.dispatch(
+            Some(source.clone()),
+            Request {
+                id,
+                method: "session.new".into(),
+                params,
+            },
+            &sink,
+        )
+        .await?;
+        let response = response_for(&mut output, id).await?;
+        let session = &response["result"]["session"];
+        assert_eq!(session["model"], model, "{response}");
+        assert_eq!(session["effort"], effort, "{response}");
+        let id = session["id"].as_str().context("new session ID missing")?;
+        let saved = store.load_session(id)?.context("new session missing")?;
+        assert_eq!(saved.model, model);
+        assert_eq!(saved.effort, effort);
+    }
+    assert_eq!(
+        serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?,
+        preferences
+    );
+    let after = store.load_session(&source)?.context("source missing")?;
+    assert_eq!(after.model, before.model);
+    assert_eq!(after.effort, before.effort);
+    drop(store);
     host.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }

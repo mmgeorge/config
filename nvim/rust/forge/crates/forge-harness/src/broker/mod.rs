@@ -88,6 +88,7 @@ pub(crate) use observation::BrokerObserver;
 pub use fork::ForkPreparation;
 pub(crate) use fork::ForkTarget;
 pub use new_session::prepare_new_session;
+pub(crate) use new_session::{NewSessionModel, prepare_new_session_with_model};
 
 use self::agent_catalog::{AgentExchangeCatalog, agent_summaries};
 use crate::agent::{Agent, AgentRegistry, AgentState};
@@ -2729,6 +2730,7 @@ pub struct HarnessBroker {
         HashMap<String, Arc<crate::provider::session_execution::SessionExecutionRegistry>>,
     mcp_notice: HashMap<String, String>,
     resource_selection: configuration::ResourceSelection,
+    new_session_model_verified: bool,
     session_tools_enabled: bool,
     child_exchange_runtime_by_agent: HashMap<String, ChildExchangeRuntime>,
     presentation: Arc<std::sync::Mutex<SessionPresentation>>,
@@ -2812,7 +2814,14 @@ impl HarnessBroker {
             Arc::new(forge_git::store::RepositoryStore::default()),
             forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 4),
         )?;
-        Self::initialize_with_runtime_and_clock(request, runtime, Arc::from(clock), None, None)
+        Self::initialize_with_runtime_and_clock(
+            request,
+            runtime,
+            Arc::from(clock),
+            None,
+            None,
+            None,
+        )
     }
 
     /// Initialize one session controller against shared provider infrastructure.
@@ -2820,7 +2829,14 @@ impl HarnessBroker {
         request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
     ) -> Result<Self> {
-        Self::initialize_with_runtime_and_clock(request, runtime, Arc::new(SystemClock), None, None)
+        Self::initialize_with_runtime_and_clock(
+            request,
+            runtime,
+            Arc::new(SystemClock),
+            None,
+            None,
+            None,
+        )
     }
 
     /// Resume Background work in the presentation retained by the same host.
@@ -2838,37 +2854,41 @@ impl HarnessBroker {
             .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .session_clock(session_id)?;
-        Self::initialize_with_runtime_and_clock(request, runtime, clock, None, Some(presentation))
-    }
-
-    /// Create a destination using its own provider defaults and the source's access policy.
-    pub(crate) fn initialize_provider_destination(
-        request: InitializeRequest,
-        runtime: Arc<BrokerRuntime>,
-        source: &HarnessSession,
-    ) -> Result<Self> {
         Self::initialize_with_runtime_and_clock(
             request,
             runtime,
-            Arc::new(SystemClock),
-            Some(SessionStartup::ProviderDestination(source)),
+            clock,
+            None,
+            Some(presentation),
             None,
         )
     }
 
-    /// Fork an idle source chat onto the request's provider with a one-time handoff of its
-    /// conversation.
-    pub(crate) fn initialize_provider_continuation(
+    /// Create a root with an optional verified model and a source's access policy.
+    ///
+    /// A continuation carries the source transcript as a first-turn handoff without sharing the
+    /// source provider's conversation.
+    pub(crate) fn initialize_new_session(
         request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
-        source: &HarnessSession,
+        source: Option<&HarnessSession>,
+        continuation: bool,
+        model: Option<NewSessionModel>,
     ) -> Result<Self> {
+        let startup = source.map(|source| {
+            if continuation {
+                SessionStartup::Continuation(source)
+            } else {
+                SessionStartup::ProviderDestination(source)
+            }
+        });
         Self::initialize_with_runtime_and_clock(
             request,
             runtime,
             Arc::new(SystemClock),
-            Some(SessionStartup::Continuation(source)),
+            startup,
             None,
+            model,
         )
     }
 
@@ -2889,6 +2909,7 @@ impl HarnessBroker {
             Arc::new(SystemClock),
             Some(SessionStartup::InlineDiscussion { id, reservation }),
             None,
+            None,
         )
     }
 
@@ -2898,6 +2919,7 @@ impl HarnessBroker {
         clock: Arc<dyn Clock>,
         startup: Option<SessionStartup<'_>>,
         presentation: Option<Arc<std::sync::Mutex<SessionPresentation>>>,
+        new_session_model: Option<NewSessionModel>,
     ) -> Result<Self> {
         // A continuation takes the source's approval mode and access exactly like a provider
         // destination; only its final write differs.
@@ -3110,6 +3132,10 @@ impl HarnessBroker {
             let workspace_choice = store.load_preference(&session.workspace, &session.provider)?;
             shared.apply_provider_defaults(&mut session, workspace_choice.as_ref())?;
         }
+        let new_session_model_verified = new_session_model.is_some();
+        if let Some(model) = new_session_model {
+            model.apply(&mut session);
+        }
         if request.background || discussion.is_some() {
             session.access.write_access = crate::session::WriteScope::Off;
         }
@@ -3165,7 +3191,10 @@ impl HarnessBroker {
             store.save_agent_run(&Agent::primary(&session.id, now_ms))?;
         }
         let previous_preference = store.load_preference(&session.workspace, &session.provider)?;
-        if previous_preference.is_none()
+        // Opening saved sessions must not turn their models into workspace defaults.
+        if created_session
+            && !new_session_model_verified
+            && previous_preference.is_none()
             && !request.background
             && session.purpose == crate::session::SessionPurpose::Conversation
         {
@@ -3386,6 +3415,7 @@ impl HarnessBroker {
             child_execution_by_agent: HashMap::new(),
             mcp_notice: HashMap::new(),
             resource_selection: configuration::ResourceSelection::from(&shared.desired),
+            new_session_model_verified,
             session_tools_enabled: shared.desired.session_tools.unwrap_or(true),
             child_exchange_runtime_by_agent: HashMap::new(),
             presentation,
@@ -12854,12 +12884,10 @@ impl HarnessBroker {
     }
 
     async fn new_session(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        self.new_session_now(params)
-    }
-
-    fn new_session_now(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+        let model =
+            NewSessionModel::resolve(&self.provider, &self.session.workspace, &params).await?;
         let now_ms = self.clock.now_ms();
-        let child = prepare_new_session(
+        let child = prepare_new_session_with_model(
             &self.data_root,
             &self.client_id,
             self.provider_launch.kind.as_str(),
@@ -12867,6 +12895,7 @@ impl HarnessBroker {
             &self.session.id,
             &params,
             now_ms,
+            model,
         )?;
         let snapshot = self.snapshot_for_session(child.clone())?;
         Ok((
@@ -12877,6 +12906,11 @@ impl HarnessBroker {
                 payload: serde_json::to_value(child)?,
             }],
         ))
+    }
+
+    /// Keep the startup catalog from treating a verified new-session choice as inherited tuning.
+    pub(crate) fn mark_new_session_model_verified(&mut self) {
+        self.new_session_model_verified = true;
     }
 
     async fn configure_session(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {

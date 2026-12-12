@@ -2832,19 +2832,20 @@ local function apply_pending_layout(window, pane)
   end
 end
 
-local function start_webgis_fix(window, pane, nonce)
+local function start_webgis_issue(window, pane, nonce, mode)
   -- Terminal output can emit OSC user variables. Require a matching local shell request.
-  local request_path = join_path(wezterm.home_dir, '.cache/wezterm/webgis-fix/' .. pane:pane_id())
+  local request_path = join_path(wezterm.home_dir, '.cache/wezterm/webgis-' .. mode .. '/' .. pane:pane_id())
   local request = io.open(request_path, 'r')
   if not request then return end
   local expected_nonce = request:read('*l')
   local url = request:read('*l')
   local requested_name = trim(request:read('*l'))
+  local agent = request:read('*l')
   request:close()
   if expected_nonce ~= nonce then return end
   local removed, removal_error = os.remove(request_path)
   if not removed then
-    notify(window, 'Could not consume WebGIS fix request: ' .. tostring(removal_error))
+    notify(window, 'Could not consume WebGIS ' .. mode .. ' request: ' .. tostring(removal_error))
     return
   end
 
@@ -2852,6 +2853,10 @@ local function start_webgis_fix(window, pane, nonce)
   local issue = issue_url:match('^https://[^/%s]+/[^/%s]+/[^/%s]+/issues/([1-9][0-9]*)$')
   if not issue then
     notify(window, 'Invalid WebGIS issue URL')
+    return
+  end
+  if agent and not agent:match('^[a-z]+$') then
+    notify(window, 'Invalid WebGIS agent profile')
     return
   end
 
@@ -2890,7 +2895,7 @@ local function start_webgis_fix(window, pane, nonce)
     return
   end
   if not exists and requested_name == issue then
-    notify(window, 'The existing issue branch disappeared. Run webgis fix again.')
+    notify(window, 'The existing issue branch disappeared. Run webgis ' .. mode .. ' again.')
     return
   end
   local start_point = exists and branch or 'refs/heads/main'
@@ -2913,13 +2918,14 @@ local function start_webgis_fix(window, pane, nonce)
     start_point = start_point,
     -- The creation runner leaves the primary pane in Nushell.
     primary_startup = table.concat({ '^nu --no-config-file', wezterm.json_encode(editor_runner_path),
-      wezterm.json_encode(worktree_path), wezterm.json_encode(issue_url) }, ' '),
+      wezterm.json_encode(worktree_path), wezterm.json_encode(issue_url),
+      wezterm.json_encode(agent or 'med'), '--mode', mode }, ' '),
   })
 end
 
 function M.handle_user_var_changed(window, pane, name, value)
-  if name == 'WEBGIS_FIX_REQUEST' then
-    start_webgis_fix(window, pane, value)
+  if name == 'WEBGIS_FIX_REQUEST' or name == 'WEBGIS_PREP_REQUEST' then
+    start_webgis_issue(window, pane, value, name == 'WEBGIS_FIX_REQUEST' and 'fix' or 'prep')
     return
   end
   if name ~= 'WORKTREE_CREATE_READY' and name ~= 'WORKTREE_CREATE_FAILED' then

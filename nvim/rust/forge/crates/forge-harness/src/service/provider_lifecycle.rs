@@ -185,7 +185,12 @@ impl SessionController {
             let Some(controller) = controller.upgrade() else {
                 return;
             };
-            let inherited_model_catalog = controller.broker.lock().await.inherited_model_catalog();
+            let inherited_model_catalog = controller
+                .broker
+                .lock()
+                .await
+                .inherited_model_catalog()
+                .transpose();
             let initialized = controller
                 .prepare_provider_initialization(provider, Some(sink.clone()))
                 .await;
@@ -195,12 +200,14 @@ impl SessionController {
                 .await;
             // Prefer the opened conversation's catalog. A failed open can still use
             // workspace discovery to correct inherited settings for a later attempt.
-            if !matches!(
-                &result,
-                Err(ProviderLifecycleFailure::GenerationChanged
-                    | ProviderLifecycleFailure::ControllerClosed)
-            ) {
-                controller.resolve_inherited_model_settings(&sink, inherited_model_catalog);
+            if let Some(catalog) = inherited_model_catalog
+                && !matches!(
+                    &result,
+                    Err(ProviderLifecycleFailure::GenerationChanged
+                        | ProviderLifecycleFailure::ControllerClosed)
+                )
+            {
+                controller.resolve_inherited_model_settings(&sink, catalog);
             }
             if let Err(error) = result {
                 if matches!(

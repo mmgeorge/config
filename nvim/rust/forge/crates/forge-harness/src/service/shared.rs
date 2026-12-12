@@ -910,6 +910,9 @@ async fn require_idle_source(
 /// a source and a different provider, refuses unless the source is completely idle, and receives
 /// the source's conversation as a one-time `<handoff>`. Without it, a new chat on another provider
 /// opens while the source keeps running, as before.
+///
+/// An explicit model and optional reasoning effort must match the destination catalog before
+/// creation. The selection belongs to the new conversation, not its workspace defaults.
 pub(super) async fn create_session(
     registry: Arc<SessionControllerRegistry>,
     session_id: Option<String>,
@@ -951,13 +954,38 @@ pub(super) async fn create_session(
             "a chat forks to another provider only when the provider differs"
         );
     }
-    if let Some(source) = &source
-        && selected.is_none_or(|provider| provider == source.provider)
-    {
+    let inherited = source
+        .as_ref()
+        .filter(|source| selected.is_none_or(|provider| provider == source.provider));
+    let launch = selected
+        .filter(|_| inherited.is_none())
+        .map(|provider| {
+            let launch = registry.runtime.provider_launch(provider)?;
+            ensure!(
+                forge_providers::registry::resolve(&launch.kind)?.selectable,
+                "provider is not selectable"
+            );
+            Ok(launch)
+        })
+        .transpose()?;
+    // Validate before allocating a session or holding the source's idle permit.
+    let provider = selected
+        .or_else(|| source.as_ref().map(|source| source.provider.as_str()))
+        .unwrap_or(registry.initialize.provider.kind.as_str());
+    let adapter = registry.runtime.provider_handle(provider)?;
+    let catalog_workspace = match registry.runtime.workspace_kind() {
+        crate::workspace::WorkspaceKind::Git(path)
+        | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy(),
+    };
+    let model =
+        crate::broker::NewSessionModel::resolve(&adapter, &catalog_workspace, &request.params)
+            .await?;
+    if let Some(source) = inherited {
         return route_new_session(
             registry,
             source.id.clone(),
             &source.provider,
+            model,
             request,
             message_sink,
         )
@@ -967,12 +995,7 @@ pub(super) async fn create_session(
     if let Some(workspace) = workspace {
         initialize.workspace = workspace.to_owned();
     }
-    if let Some(selected) = selected {
-        let launch = registry.runtime.provider_launch(selected)?;
-        ensure!(
-            forge_providers::registry::resolve(&launch.kind)?.selectable,
-            "provider is not selectable"
-        );
+    if let Some(launch) = launch {
         if launch.kind != initialize.provider.kind {
             initialize.model = "default".into();
             initialize.effort = "default".into();
@@ -994,14 +1017,8 @@ pub(super) async fn create_session(
         _ => None,
     };
     let runtime = registry.runtime.clone();
-    let broker = tokio::task::spawn_blocking(move || match source {
-        Some(source) if forking => {
-            HarnessBroker::initialize_provider_continuation(initialize, runtime, &source)
-        }
-        Some(source) => {
-            HarnessBroker::initialize_provider_destination(initialize, runtime, &source)
-        }
-        None => HarnessBroker::initialize_with_runtime(initialize, runtime),
+    let broker = tokio::task::spawn_blocking(move || {
+        HarnessBroker::initialize_new_session(initialize, runtime, source.as_ref(), forking, model)
     })
     .await
     .context("new session initialization worker failed")??;

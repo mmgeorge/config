@@ -68,7 +68,9 @@ refresh. Antigravity does not report readiness. Enabled rows spin when starting
 or when status is unavailable. The Status column distinguishes those states.
 Expand a connected row with
 Tab to load its tools and any available token count. Other rows keep updating
-while that request runs. The first prompt reuses the initialized provider thread. Startup failures appear as session
+while that request runs. The first prompt reuses the initialized provider thread.
+Copilot can queue a prompt while selected MCP servers finish starting. A slow
+server can delay the turn until Copilot's startup timeout. Startup failures appear as session
 errors and remain available through `/mcp`. When a provider supplies an error
 message for a server or its tool list, `/mcp` shows that message. Providers that
 only report a session notice show the reason in the session instead.
@@ -1025,6 +1027,21 @@ turn, so its question runs at once even while the origin is running.
 context argument as a separate paragraph. Escape spaces in the file path or
 context with `\`. An unreadable or empty file stops the command before it opens
 a session. With no arguments, the new composer starts empty.
+
+From Lua, pass the opening message as text and optionally select the new
+session's provider, model ID, and thinking level:
+
+```lua
+require("forge").new_harness_session(prompt, {
+  provider = "copilot",
+  model = "gpt-6.2-sol",
+  reasoning_effort = "high",
+})
+```
+
+Harness checks the requested model and effort against the provider's catalog
+before submitting the prompt. The selection applies to this session, not to
+workspace or global defaults. Omit the selection to use normal session defaults.
 
 Saved rules apply to the next turn and to new provider approval requests in the current turn.
 A saved denial rejects a pending approval only when it denies that approval's own request; other rule changes leave pending approvals and running tools alone.

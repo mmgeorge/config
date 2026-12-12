@@ -333,7 +333,6 @@ pub async fn open(
             inner: Arc::new(session),
             events: super::intake::SessionIntake::new(events, generation.clone()),
             generation,
-            mcp_loading: Default::default(),
             instructions: Default::default(),
             disabled_instruction_sources: Default::default(),
         };

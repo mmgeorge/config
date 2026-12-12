@@ -49,7 +49,9 @@ Implement the assigned code change and its directly affected documentation. Pres
 
 ## Source Comments
 
-- Prefer semantic names and explicit control flow. Add a comment only when correctness depends on information the code does not express.
+- Prefer semantic names, explicit control flow, and functions with one responsibility.
+- When distinct steps stay inline, put a short imperative comment above each step that names its purpose, regardless of function length. Let named calls label steps they already explain.
+- Outside phase labels, add a comment only when correctness depends on information the code does not express.
 - Explain non-obvious domain rules, safety constraints, resource bounds, lock or event ordering, external API workarounds, and measured performance tradeoffs.
 - Place each comment immediately above the statement or branch that enforces its constraint.
 - State the invariant and the failure caused by violating it. Do not narrate assignments, loops, or other visible syntax.

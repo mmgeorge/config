@@ -43,7 +43,7 @@ const provider: ExtentProvider = {
 
 - **Doc comments (`/** */`):** Document every function and every exported type, interface, class, and constant using the `technical-writing` API profile. Open function and method docs with `Get`, `Create`, or an imperative verb (never `Return`/`Returns`), omit `{type}` tags, and place comments above all decorators.
 - **Inline comments (`//`):** Add only when correctness depends on non-obvious context (invariants, `await`/event ordering, browser or API quirks, non-obvious optimizations), placed above the statement and naming the invariant and failure prevented.
-- **Phase labels:** In 40+ line functions spanning multiple phases (validation, mutation, cleanup), mark each phase with a short imperative state-boundary comment.
+- **Phase labels:** Keep each function focused on one responsibility. When distinct steps stay inline, put a short imperative comment above each step that names its purpose, regardless of function length. Let named calls label steps they already explain.
 
 ```ts
 // Capture the revision before awaiting, or a concurrent save can publish a newer one first.

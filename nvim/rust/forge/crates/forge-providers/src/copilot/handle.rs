@@ -31,8 +31,6 @@ pub struct CopilotSession {
     pub(crate) inner: Arc<github_copilot_sdk::session::Session>,
     pub(crate) events: super::intake::SessionIntake,
     pub(crate) generation: super::client_generation::ClientGeneration,
-    /// Set while selected MCP servers are still starting, so accepted input must release the load.
-    pub(crate) mcp_loading: std::sync::atomic::AtomicBool,
     pub(crate) instructions: Arc<std::sync::Mutex<crate::instructions::InstructionTracker>>,
     pub(super) disabled_instruction_sources: BTreeSet<String>,
 }
@@ -267,25 +265,6 @@ impl CopilotSession {
         CopilotClient {
             inner: self.inner.client().clone(),
             generation: self.generation.clone(),
-        }
-    }
-
-    /// Let accepted input proceed while selected MCP servers finish starting.
-    ///
-    /// Copilot holds a queued turn until its in-flight MCP load settles, which a hung server holds
-    /// for the native startup bound. `moveLoadingToBackground` releases only turns already
-    /// waiting, so the call follows native acceptance of the input; before any turn waits it is a
-    /// no-op. Release is best effort: on failure the turn waits for the load as Copilot defaults to.
-    pub async fn release_mcp_loading(&self) {
-        if self.mcp_loading.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = super::operation::wait(
-                self.inner
-                    .rpc()
-                    .mcp()
-                    .move_loading_to_background()
-                    .trace_request("session.mcp.moveLoadingToBackground"),
-            )
-            .await;
         }
     }
 

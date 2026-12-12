@@ -364,9 +364,6 @@ pub async fn run(
             },
         )
         .await;
-    if sending.is_ok() {
-        owned_session.release_mcp_loading().await;
-    }
     if let Err(error) = sending {
         let acceptance_error = error
             .downcast_ref::<ProviderError>()

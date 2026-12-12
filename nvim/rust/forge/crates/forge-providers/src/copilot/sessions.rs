@@ -137,17 +137,7 @@ impl McpStartup {
         if launch.is_empty() {
             return Self::idle();
         }
-        session
-            .mcp_loading
-            .store(true, std::sync::atomic::Ordering::Release);
-        let loading = session.clone();
-        let startup = super::mcp::start_selected(session, launch);
-        let task = tokio::spawn(async move {
-            startup.await;
-            loading
-                .mcp_loading
-                .store(false, std::sync::atomic::Ordering::Release);
-        });
+        let task = tokio::spawn(super::mcp::start_selected(session, launch));
         Self { task: Some(task) }
     }
 }

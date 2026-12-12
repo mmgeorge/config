@@ -174,9 +174,8 @@ pub async fn exclude_unselected<'a>(
 /// live native status.
 ///
 /// The SDK commits a request frame on its first poll, so this synchronous pass sends every start
-/// before the binding can accept input: a hung server cannot delay another server's start, and
-/// Copilot's foreground load already exists when accepted input releases it through
-/// [`super::handle::CopilotSession::release_mcp_loading`].
+/// before the binding can accept input. A hung server cannot delay another server's start,
+/// and Copilot can queue the first turn behind the in-flight loads.
 pub fn start_selected(
     binding: Arc<super::handle::CopilotSession>,
     launch: Vec<(String, serde_json::Map<String, Value>)>,

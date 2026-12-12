@@ -436,4 +436,36 @@ T["new_session_traces_response_and_watches_the_created_view"] = function()
   eq(watched, nil)
 end
 
+T["opening_prompt_waits_for_selected_session"] = function()
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local navigation = require("forge.views.harness.session_navigation")
+  local state = require("forge.session").new_harness_state()
+  state.transcript_buf = vim.api.nvim_get_current_buf()
+  state.timeline_tab = vim.api.nvim_get_current_tabpage()
+  local render, sent, failure
+  stub(navigation, "begin_new", function() return { state = state } end)
+  stub(navigation, "fail_pending", function(_, message) failure = message end)
+  stub(navigation, "complete_pending", function(_, result)
+    state.session = result.session
+    state.presentation = { when_rendered = function(callback) render = callback end }
+  end)
+  stub(require("forge.views.harness.controller"), "submit_initial_prompt", function(target, text)
+    sent = { target.session.id, text }
+  end)
+  local selection = { provider = "mock", model = "example", reasoning_effort = "high" }
+  local forge = require("forge")
+  forge.new_harness_session("investigate", selection)
+  eq(requests[1].spec, { method = "session.new", params = selection })
+  requests[1].callback(nil, "unsupported effort")
+  eq(failure, "unsupported effort")
+  eq(render, nil)
+  eq(sent, nil)
+  forge.new_harness_session("investigate", selection)
+  requests[2].callback({ session = { id = "target" } })
+  eq(sent, nil)
+  render(true)
+  eq(sent, { "target", "investigate" })
+end
+
 return T

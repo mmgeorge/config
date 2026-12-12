@@ -1406,14 +1406,14 @@ local function session_scope_callback(request_state, callback)
   end
 end
 
----@param options? {source_session_id?: string, name?: string, provider?: string, workspace?: string, wait_for_provider?: boolean, fork?: boolean}
+---@param options? {source_session_id?: string, name?: string, provider?: string, model?: string, reasoning_effort?: string, workspace?: string, wait_for_provider?: boolean, fork?: boolean}
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
 function M.session_create(options, callback)
   options = options or {}
   M.request({ method = "session.new", params = {
     name = options.name, source_session_id = options.source_session_id,
     provider = options.provider, workspace = options.workspace, wait_for_provider = options.wait_for_provider,
-    fork = options.fork,
+    fork = options.fork, model = options.model, reasoning_effort = options.reasoning_effort,
   } }, callback)
 end
 

@@ -136,6 +136,12 @@ saved chat through the same host using the chat's stored provider, with the
 startup default independent of that selection. The [timeline chapter](timeline.md)
 describes how the destination replaces the source once it renders.
 
+For a programmatic new chat, the editor sends any explicit provider, model ID,
+and reasoning effort in `session.new`, not as a later `/model` command. The
+host owns catalog validation and stores the selection on the new session
+without changing the workspace's preferred model. The editor submits the
+opening message only after the accepted session's composer renders.
+
 `check_detail` reads the saved runs of other undeleted sessions in the same workspace, not only the current session's runs.
 
 Each session has a `SessionCoordinator`. Provider work needs its `ExecutionPermit`, while control commands and input admission do not, so one session never waits behind another's provider work and a busy session can still accept input. The permit lasts from request preparation through execution finalization and is released before the final response or input update publishes readiness. A delayed input snapshot must not leave the editor busy after native work has settled. The exchange owner serializes mutation commands and retains their asynchronous jobs, so dropping a request waiter cannot abandon cleanup or publish a later result out of order. Transport admission reserves capacity for control requests during saturation.

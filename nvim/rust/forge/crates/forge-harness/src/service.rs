@@ -14,8 +14,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, RwLockReadGuard};
 use tokio::task::JoinSet;
 
+#[cfg(test)]
+use crate::broker::prepare_new_session;
 use crate::broker::{
-    BrokerRuntime, HarnessBroker, InitializeRequest, TurnCancellation, prepare_new_session,
+    BrokerRuntime, HarnessBroker, InitializeRequest, TurnCancellation, prepare_new_session_with_model,
 };
 use crate::command::{CommandAdmission, CommandIdentity, ExecutionPermit, SessionCoordinator};
 use crate::protocol::{RuntimeMethod, validate_root_control};
@@ -3517,11 +3519,13 @@ async fn route_new_session(
     registry: Arc<SessionControllerRegistry>,
     session_id: String,
     provider: &str,
+    model: Option<crate::broker::NewSessionModel>,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
     let started = Instant::now();
-    let child = prepare_new_session(
+    let model_verified = model.is_some();
+    let child = prepare_new_session_with_model(
         PathBuf::from(&registry.initialize.data_root).as_path(),
         &registry.initialize.client_id,
         provider,
@@ -3537,11 +3541,19 @@ async fn route_new_session(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64,
+        model,
     )?;
     tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
         session_id = child.id, phase = "persist_new_session",
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
     let child_controller = registry.resolve(&child.id).await?;
+    if model_verified {
+        child_controller
+            .broker
+            .lock()
+            .await
+            .mark_new_session_model_verified();
+    }
     if request.params["wait_for_provider"] == true {
         child_controller.wait_for_provider(message_sink).await?;
     }

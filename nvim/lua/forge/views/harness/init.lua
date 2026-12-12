@@ -384,7 +384,7 @@ function M.switch_provider(provider, destination)
 end
 
 ---@param name? string
----@param options? {open_mode?: "current"|"tab", initial_prompt?: string}
+---@param options? {open_mode?: "current"|"tab", initial_prompt?: string, selection?: ForgeNewSessionSelection}
 function M.new_session(name, options)
   local source_state = session.harness
   local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd(), operation = "new" })
@@ -399,7 +399,11 @@ function M.new_session(name, options)
   if replace_current and vim.api.nvim_get_current_win() == source_state.composer_win then vim.cmd("stopinsert") end
   startup.mark("layout.ready")
   startup.mark("session.new.dispatch")
-  client.session_create({ source_session_id = source_session_id, name = name }, function(result, request_error)
+  local selection = options and options.selection
+  client.session_create({
+    source_session_id = source_session_id, name = name, provider = selection and selection.provider,
+    model = selection and selection.model, reasoning_effort = selection and selection.reasoning_effort,
+  }, function(result, request_error)
     startup.mark("session.new.received", { session_id = result and result.session and result.session.id,
       success = request_error == nil })
     if request_error then

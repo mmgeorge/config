@@ -176,6 +176,11 @@ The first interactive initialization with no options uses the configured initial
 
 Create a persisted session and return its snapshot asynchronously. Optional `options.name` names the session. Optional `options.source_session_id` selects inherited context, including the source provider. Omission does not read the active session. Set `options.provider` to open a fresh chat with a specific provider. Set `options.wait_for_provider = true` to delay the callback until the provider opens or returns a failure. The host persists the session before waiting for that result. Read the new identity from `result.session.id`.
 
+Pass `options.model` to select an exact provider model ID for the new session.
+`options.reasoning_effort` is optional and requires a model. An unsupported
+selection fails the creation request rather than submitting with a fallback.
+Neither option updates the user's default model preferences.
+
 ## Event subscriptions
 
 ### `session_events_subscribe(callback)`

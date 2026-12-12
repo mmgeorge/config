@@ -4558,6 +4558,7 @@ async fn forks_a_live_session_without_taking_its_lease() {
         Arc::new(FixedClock(100)),
         None,
         None,
+        None,
     )
     .unwrap();
     let source_session_id = source.session.id.clone();
@@ -4654,6 +4655,7 @@ async fn assert_indexed_live_session_fork(
             request,
             runtime.clone(),
             Arc::new(FixedClock(at)),
+            None,
             None,
             None,
         )
