@@ -1,5 +1,5 @@
 use anyhow::Result;
-use forge_diff::syntax::{ConfigurationFormat, DeclarationContract, DeclarationOverview};
+use forge_diff::syntax::{ConfigurationFormat, DeclarationContract};
 
 /// Compare required declarations without imposing implementation bodies or layout.
 pub(crate) fn compare(path: &str, expected: &str, source: &str) -> Result<Vec<String>> {
@@ -33,11 +33,10 @@ pub(crate) fn compare(path: &str, expected: &str, source: &str) -> Result<Vec<St
         });
     }
     let overview =
-        DeclarationOverview::extract(path, source).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        super::analysis::overview(path, source)?;
     let expected =
-        DeclarationContract::parse(path, expected).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let actual = DeclarationContract::parse(path, &overview)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        super::analysis::contract(path, expected)?;
+    let actual = super::analysis::contract(path, &overview)?;
     Ok(expected.differences(&actual))
 }
 
@@ -60,7 +59,7 @@ fn contract_from(
     source_at: &impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<DeclarationContract> {
     let mut contract =
-        DeclarationContract::parse(path, overview).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        (*super::analysis::contract(path, overview)?).clone();
     let design = super::DeclarationDesign::scratch(std::collections::BTreeMap::from([(
         path.to_owned(),
         overview.to_owned(),
@@ -97,9 +96,9 @@ pub(crate) fn inspect_sources(
         return Ok((findings, changes));
     }
     let overview =
-        DeclarationOverview::extract(path, source).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        super::analysis::overview(path, source)?;
     let planned =
-        DeclarationContract::parse(path, expected).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        super::analysis::contract(path, expected)?;
     let actual = contract_from(workspace, path, &overview, source_at)?;
     let changes = planned.changes(&actual);
     let differences = changes

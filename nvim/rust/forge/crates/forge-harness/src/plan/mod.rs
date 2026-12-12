@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use self::edit_trace::{PlanEditTrace, measure};
 use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 
+pub(crate) mod analysis;
 mod artifact_recovery;
 mod authoring;
 pub(crate) mod capture_store;
@@ -1076,6 +1077,7 @@ impl std::error::Error for WorkingDocumentChanged {}
 
 /// Owns physical plan files and immutable revision history.
 pub struct PlanFileStore {
+    pub(crate) analysis: std::sync::Arc<analysis::DeclarationCache>,
     review_cache: review_cache::ReviewCache,
     implementation_report_cache: std::sync::Mutex<
         std::collections::HashMap<
@@ -1249,6 +1251,7 @@ impl PlanFileStore {
     ) -> Result<Self> {
         let root = dunce::canonicalize(root)?;
         Ok(Self {
+            analysis: Default::default(),
             objects: crate::storage::objects::ObjectStore::with_lease(&state_root, lease)?,
             root,
             state_root: dunce::canonicalize(state_root)?,

@@ -234,7 +234,7 @@ pub(crate) fn snapshot_symbols(
         .iter()
         .filter(|(path, _)| path.ends_with(".lua"))
     {
-        let index = forge_diff::syntax::DeclarationIndex::extract(path, text)
+        let index = crate::plan::analysis::index(path, text)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         for symbol in index
             .symbol

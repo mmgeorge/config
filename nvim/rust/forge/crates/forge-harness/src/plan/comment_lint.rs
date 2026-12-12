@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use forge_diff::syntax::{DeclarationOverview, DeclarationPosition};
+use forge_diff::syntax::DeclarationPosition;
 
 use super::DeclarationDesign;
 use crate::declaration::{DeclarationDiagnostic, DeclarationDiagnosticKind};
@@ -66,11 +66,10 @@ struct PlanComment {
 }
 
 fn comments(path: &str, text: &str) -> Result<Vec<PlanComment>> {
-    let extracted = DeclarationOverview::comments(path, text)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))
+    let extracted = super::analysis::comments(path, text)
         .with_context(|| format!("extract plan comments from {path}"))?;
     let mut comment = Vec::<PlanComment>::new();
-    for source in extracted {
+    for source in extracted.iter() {
         let raw = source.text.trim_end_matches(['\r', '\n']);
         let end_line = source.position.line + raw.lines().count().saturating_sub(1) as u32;
         let (marker, body) = comment_body(raw);

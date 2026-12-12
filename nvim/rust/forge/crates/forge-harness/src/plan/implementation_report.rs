@@ -90,8 +90,7 @@ impl Deviation {
         if let (Some(before), Some(after)) = (&self.accepted, &self.implemented)
             && forge_diff::syntax::ConfigurationFormat::for_path(&self.path).is_none()
         {
-            let parse = |text| DeclarationContract::parse(&self.path, text)
-                .map_err(|error| anyhow::anyhow!("{error:?}"));
+            let parse = |text| super::analysis::contract(&self.path, text);
             let old = parse(before)?;
             let new = parse(after)?;
             let left = self.changed_source(before, &old, &new);
@@ -327,8 +326,7 @@ impl ImplementationReport {
                 if configuration {
                     return Ok(super::design_artifact::lf_line_endings(text));
                 }
-                DeclarationOverview::extract(&path, text)
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))
+                super::analysis::overview(&path, text).map(|text| (*text).clone())
             };
             let accepted = if let Some(expected) = parsed.proposed.get(&path) {
                 Some(expected.clone())
@@ -358,8 +356,7 @@ impl ImplementationReport {
                 _ => {}
             }
             if !configuration {
-                let planned = DeclarationContract::parse(&path, accepted.as_deref().unwrap_or(""))
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                let planned = super::analysis::contract(&path, accepted.as_deref().unwrap_or(""))?;
                 let actual = super::conformance::contract(
                     workspace, &path, implemented.as_deref().unwrap_or(""),
                 )?;

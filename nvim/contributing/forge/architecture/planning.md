@@ -59,6 +59,16 @@ Cancellation ends the live task and retains its authored files alongside any sub
 
 Turn settlement fingerprints the editable tree and records the last observed input identity outside it. A changed directory counts as progress once. Later edits enter review on the next successful submission. Repeated turns over the same files leave the progress count unchanged.
 
+### File analysis cache
+
+Each broker's `PlanFileStore` owns a disposable `DeclarationCache`. Plan tools, submission workers, and implementation comparison workers share it for the broker lifetime. A worker without a cache computes the same result directly. Nothing in the cache is persisted.
+
+Capture retains the extracted overview and width-specific formatting result. It records the proposal bytes with the file stamp after writing. Status and the first submission read can reuse draft bytes when the absolute path and checkpoint `FileStamp` match. A miss reads the file and checks its identity before and after the read. Snapshot publication and acceptance still read current inputs independently.
+
+For text already in memory, the cache matches the parser path and exact text. This distinguishes the workspace, baseline, and proposal even when they share a relative path. No extra content hash is required. A change to a behavior block can reuse the index for unchanged signatures. Analysis runs lazily and shares successful results for each input and operation. Cross-file resolution, export visibility, and final source digest checks run against current inputs. Eviction affects only reuse.
+
+At Trace level, filter for `plan.cache.lookup`. Group by `kind` and `stage_item` to compare `cached` hits and misses and their `duration_ms`. Nested lookups overlap. The events omit source text.
+
 ### Artifacts
 
 A new filesystem draft starts with an empty `docs/overview.md`. Submission requires non-whitespace overview text, and PlanReview displays the submitted Markdown in its authored order. Forge reads an optional `# Title` as the plan title and presents dash-list items under `## Manual checks` to the implementer. The `forge-planning` skill supplies a suggested template, and seeded drafts retain their authored overview. The agent can read and edit artifacts in `docs/` with ordinary file tools. Planning diagnostics identify the physical relative paths.

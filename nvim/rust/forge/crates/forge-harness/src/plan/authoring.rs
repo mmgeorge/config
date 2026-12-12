@@ -68,6 +68,10 @@ pub(crate) struct PlanAuthoringScope {
 }
 
 impl PlanAuthoringScope {
+    pub(crate) fn analysis(&self) -> Arc<super::analysis::DeclarationCache> {
+        self.files.analysis.clone()
+    }
+
     /// Get the data root for check selection during plan validation.
     pub(crate) fn settings_root(&self) -> &Path {
         self.files.settings_root()
@@ -202,7 +206,11 @@ impl PlanAuthoringScope {
         let original = self
             .files
             .read_working_document(&self.session_id, &self.plan_id)?;
-        let document = self.files.authoring_import(&self.session_id, &original)?;
+        let document = self.files.import_draft(
+            &self.session_id,
+            &original,
+            Some(&self.files.analysis),
+        )?;
         Ok((original, document))
     }
 
@@ -702,6 +710,7 @@ impl PlanFileStore {
                 .open(&destination)?;
             file.write_all(editable.as_bytes())?;
             file.sync_all()?;
+            self.analysis.remember_write(&destination, &file, editable);
         }
         self.captures(session_id, plan_id).publish(&journal, editable)?;
         fs::remove_file(directory.join(CAPTURE))?;
@@ -714,6 +723,15 @@ impl PlanFileStore {
         session_id: &str,
         original: &PlanDocument,
     ) -> Result<PlanDocument> {
+        self.import_draft(session_id, original, None)
+    }
+
+    fn import_draft(
+        &self,
+        session_id: &str,
+        original: &PlanDocument,
+        cache: Option<&super::analysis::DeclarationCache>,
+    ) -> Result<PlanDocument> {
         ensure!(
             !self
                 .plan_dir(session_id, &original.plan_id)
@@ -722,8 +740,8 @@ impl PlanFileStore {
             "an interrupted capture must recover before the planning directory can be submitted"
         );
         let directory = self.authoring_directory(session_id, &original.plan_id);
-        let mut inventory = directory_contents(&directory)?;
-        let baseline = self.captures(session_id, &original.plan_id).all()?;
+        let mut inventory = read_directory(&directory, cache)?;
+        let baseline = self.captures(session_id, &original.plan_id).baseline(cache)?;
         let previous = original
             .design
             .as_ref()
@@ -1117,6 +1135,13 @@ pub(super) fn checked_destination(root: &Path, relative: &str) -> Result<PathBuf
 
 /// Inventory all regular files, rejecting unsupported entries rather than silently skipping them.
 fn directory_contents(root: &Path) -> Result<BTreeMap<String, String>> {
+    read_directory(root, None)
+}
+
+fn read_directory(
+    root: &Path,
+    cache: Option<&super::analysis::DeclarationCache>,
+) -> Result<BTreeMap<String, String>> {
     ensure!(
         fs::symlink_metadata(root)?.is_dir(),
         "planning directory is missing or not a directory"
@@ -1161,8 +1186,11 @@ fn directory_contents(root: &Path) -> Result<BTreeMap<String, String>> {
                 );
                 contents.insert(
                     relative,
-                    fs::read_to_string(&path)
-                        .with_context(|| format!("read {}", path.display()))?,
+                    match cache {
+                        Some(cache) => cache.read_draft(&path),
+                        None => fs::read_to_string(&path).map_err(anyhow::Error::from),
+                    }
+                    .with_context(|| format!("read {}", path.display()))?,
                 );
             }
         }

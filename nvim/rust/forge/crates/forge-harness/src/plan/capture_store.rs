@@ -26,9 +26,24 @@ type RefreshUndo = BTreeMap<String, Option<CaptureRecord>>;
 
 impl CaptureRecord {
     pub fn load(&self, objects: &ObjectStore) -> Result<DeclarationFile> {
-        let text = String::from_utf8(objects.get(&self.declaration_object_id)?)?;
+        self.read(objects, None)
+    }
+
+    fn read(
+        &self,
+        objects: &ObjectStore,
+        cache: Option<&super::analysis::DeclarationCache>,
+    ) -> Result<DeclarationFile> {
+        let read = |id: &str| -> Result<String> {
+            let load = || Ok(String::from_utf8(objects.get(id)?)?);
+            match cache {
+                Some(cache) => cache.object(id, load),
+                None => load(),
+            }
+        };
+        let text = read(&self.declaration_object_id)?;
         let editable_text = match &self.editable_object_id {
-            Some(id) => String::from_utf8(objects.get(id)?)?,
+            Some(id) => read(id)?,
             None => text.clone(),
         };
         Ok(DeclarationFile {
@@ -87,6 +102,13 @@ impl CaptureStore<'_> {
     }
 
     pub fn all(&self) -> Result<BTreeMap<String, DeclarationFile>> {
+        self.baseline(None)
+    }
+
+    pub fn baseline(
+        &self,
+        cache: Option<&super::analysis::DeclarationCache>,
+    ) -> Result<BTreeMap<String, DeclarationFile>> {
         ensure!(!self.directory.join(REFRESH).try_exists()?, "interrupted baseline refresh");
         let mut files = BTreeMap::new();
         visit_records(
@@ -101,7 +123,7 @@ impl CaptureStore<'_> {
                     "misplaced capture for {}",
                     record.path
                 );
-                let file = record.load(self.objects)?;
+                let file = record.read(self.objects, cache)?;
                 files.insert(record.path, file);
                 Ok(())
             },

@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// A resolved declaration in the proposal or an exact source file.
@@ -245,6 +245,7 @@ struct IndexedFile {
     path: PathBuf,
     strategy: ResolverStrategy,
     index: Arc<DeclarationIndex>,
+    positions: Arc<crate::plan::analysis::Positions>,
     original: Option<Arc<DeclarationIndex>>,
     package: String,
     module: Vec<String>,
@@ -329,9 +330,6 @@ struct ResolutionWork {
     module_probe_ms: f64,
     module_probes: usize,
 }
-
-type ParseCache = Mutex<BTreeMap<String, Arc<DeclarationIndex>>>;
-static PARSE_CACHE: OnceLock<ParseCache> = OnceLock::new();
 
 impl DeclarationResolver {
     /// Reuse a snapshot's parsed declaration evidence without another source read.
@@ -482,46 +480,20 @@ impl DeclarationResolver {
         };
         let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
         self.bytes += text.len();
-        let key = format!(
-            "{}:{}",
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or(""),
-            crate::plan::digest(text.as_bytes())
-        );
-        let cache = PARSE_CACHE.get_or_init(Default::default);
-        let cached = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("declaration cache lock poisoned"))?
-            .get(&key)
-            .cloned();
+        let mut timing = DeclarationIndexTiming::default();
+        let relative = path.strip_prefix(&self.workspace).unwrap_or(&path);
+        let (analysis, cache_hit) = crate::plan::analysis::indexed(
+            &relative.to_string_lossy().replace('\\', "/"),
+            &text,
+            &mut timing,
+        )?;
         if self.trace.is_some() {
-            if cached.is_some() {
+            if cache_hit {
                 self.work.parse_cache_hits += 1;
             } else {
                 self.work.parse_cache_misses += 1;
             }
         }
-        let cache_hit = cached.is_some();
-        let mut timing = DeclarationIndexTiming::default();
-        let index = match cached {
-            Some(index) => index,
-            None => {
-                let (index, measured) =
-                    DeclarationIndex::extract_timed(&path.to_string_lossy(), &text)
-                        .map_err(|error| anyhow::anyhow!("{}: {error:?}", path.display()))?;
-                timing = measured;
-                let index = Arc::new(index);
-                let mut cache = cache
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("declaration cache lock poisoned"))?;
-                if cache.len() >= 512 {
-                    cache.clear();
-                }
-                cache.insert(key, index.clone());
-                index
-            }
-        };
         let proposed = !self.baseline
             && path.strip_prefix(&self.workspace).ok().is_some_and(|path| {
                 self.changed
@@ -533,7 +505,8 @@ impl DeclarationResolver {
             IndexedFile {
                 strategy,
                 path: path.clone(),
-                index,
+                index: analysis.index.clone(),
+                positions: analysis.positions.clone(),
                 original: None,
                 package: package.into(),
                 module: module.to_vec(),
@@ -821,18 +794,22 @@ impl DeclarationResolver {
             let Some(file) = self.file.get(&absolute).cloned() else {
                 return unverified("this file has no Rust or TypeScript declaration index");
             };
-            if let Some(reference) = file.index.reference.iter().find(|reference| {
-                reference.position.line == line
-                    && reference.position.column <= column
-                    && (column as usize) < reference.position.column as usize + reference.length
-            }) {
+            if let Some(reference) = file.positions.references(line)
+                .map(|offset| &file.index.reference[offset])
+                .find(|reference| {
+                    reference.position.column <= column
+                        && (column as usize) < reference.position.column as usize + reference.length
+                })
+            {
                 return self.resolve_reference(&file, reference, true);
             }
-            if let Some(symbol) = file.index.symbol.iter().find(|symbol| {
-                symbol.position.line == line
-                    && symbol.position.column <= column
-                    && column < symbol.position.column + symbol.name.len() as u32
-            }) {
+            if let Some(symbol) = file.positions.symbols(line)
+                .map(|offset| &file.index.symbol[offset])
+                .find(|symbol| {
+                    symbol.position.column <= column
+                        && column < symbol.position.column + symbol.name.len() as u32
+                })
+            {
                 if let Some(module) = file.index.module.iter().find(|module| {
                     !module.inline && module.name == symbol.name && module.scope == symbol.scope
                 }) {

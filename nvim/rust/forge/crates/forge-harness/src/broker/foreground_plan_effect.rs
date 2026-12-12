@@ -150,11 +150,12 @@ impl PlanSubmissionJob {
                 .unwrap_or(crate::plan::resolution_deadline::LIMIT),
         );
         let call = self.call.clone();
+        let cache = self.store.analysis.clone();
         crate::plan::submission_trace::SubmissionLog::scope(
             Some(self.log.clone()),
             call.as_ref().map(|id| id.as_str()),
             deadline,
-            Box::pin(self.prepare(before, deadline)),
+            Box::pin(cache.scope(self.prepare(before, deadline))),
         )
         .await
     }

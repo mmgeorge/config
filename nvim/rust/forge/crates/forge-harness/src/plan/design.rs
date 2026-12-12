@@ -88,9 +88,6 @@ pub(crate) struct DesignFileInventory<'a> {
     changed_paths: Vec<String>,
 }
 
-type SourceOverviewCache = std::sync::Mutex<BTreeMap<String, String>>;
-static SOURCE_OVERVIEW_CACHE: std::sync::OnceLock<SourceOverviewCache> = std::sync::OnceLock::new();
-
 /// Owns baseline declarations and the agent's proposed file contents.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct DeclarationDesign {
@@ -173,6 +170,15 @@ pub struct DeclarationDelta {
 }
 
 impl ParsedDeclarations {
+    /// Preserve the first behavior for each owner, matching the original lookup order.
+    pub(super) fn bodies_by_owner(&self, path: &str) -> BTreeMap<&str, &super::FunctionBody> {
+        let mut bodies = BTreeMap::new();
+        for body in self.proposed_calls.get(path).into_iter().flatten() {
+            bodies.entry(body.owner.as_str()).or_insert(body);
+        }
+        bodies
+    }
+
     /// Preserve missing entries and reclassify legacy summaries using the revision's saved sources.
     pub(super) fn review_delta(
         &self,
@@ -652,32 +658,7 @@ impl DeclarationDesign {
         line_width: usize,
     ) -> Result<DeclarationFile> {
         let source_digest = super::digest(source.as_bytes());
-        let key = format!("{path}:{line_width}:{source_digest}");
-        let cache = SOURCE_OVERVIEW_CACHE.get_or_init(Default::default);
-        let cached = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("source overview cache lock poisoned"))?
-            .get(&key)
-            .cloned();
-        let text = if let Some(text) = cached {
-            text
-        } else {
-            let text = DeclarationOverview::extract(path, source)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))
-                .with_context(|| format!("extract {path}"))?;
-            let text = DeclarationOverview::format_with_width(path, &text, line_width)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))
-                .with_context(|| format!("format captured declarations for {path}"))?;
-            let mut cache = cache
-                .lock()
-                .map_err(|_| anyhow::anyhow!("source overview cache lock poisoned"))?;
-            let bytes = cache.values().map(String::len).sum::<usize>();
-            if cache.len() >= 16 || bytes >= 8 * 1024 * 1024 {
-                cache.clear();
-            }
-            cache.insert(key, text.clone());
-            text
-        };
+        let text = super::analysis::formatted(path, source, line_width)?;
         DeclarationFile::new(path, text, source_digest, &[])
     }
 
@@ -720,9 +701,8 @@ impl DeclarationDesign {
         for (path, file) in &self.baseline {
             validate_path(path)?;
             super::submission_trace::measure("declarations.baseline_file", Some(path), || {
-                DeclarationOverview::parse(path, &file.text)
+                super::analysis::validated(path, &file.text)
             })
-            .map_err(|error| anyhow::anyhow!("{error:?}"))
             .with_context(|| format!("validate baseline {path}"))?;
         }
         for path in self.proposed_source.keys() {
@@ -759,9 +739,8 @@ impl DeclarationDesign {
             );
             for (path, text) in &parsed.proposed {
                 super::submission_trace::measure("declarations.validate_file", Some(path), || {
-                    DeclarationOverview::parse(path, text)
+                    super::analysis::validated(path, text)
                 })
-                .map_err(|error| anyhow::anyhow!("{error:?}"))
                 .with_context(|| format!("validate {path}"))?;
             }
             for (path, calls) in &parsed.proposed_calls {
@@ -1274,7 +1253,7 @@ fn is_configuration(path: &str) -> bool {
 /// Source files are stored as written; `plan_submit` reports their structure problems.
 fn validate_configuration_text(path: &str, text: &str) -> Result<()> {
     if is_configuration(path) {
-        DeclarationOverview::parse(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        super::analysis::validated(path, text)?;
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::Result;
-use forge_diff::syntax::{DeclarationOverview, DeclarationRole};
+use forge_diff::syntax::DeclarationRole;
 
 use super::{DeclarationDesign, references::PlanReferenceIndex};
 use crate::declaration::{DeclarationDiagnostic, DeclarationDiagnosticKind};
@@ -23,15 +23,16 @@ pub(super) fn diagnostics(
             continue;
         };
         let lines = text.lines().collect::<Vec<_>>();
-        let documented_end = DeclarationOverview::comments(path, text)
+        let documented_end = super::analysis::comments(path, text)
             .map_err(|error| anyhow::anyhow!("extract plan comments from {path}: {error:?}"))?
-            .into_iter()
+            .iter()
             .filter(|comment| marker.iter().any(|marker| comment.text.starts_with(marker)))
             .map(|comment| {
                 let span = comment.text.trim_end_matches(['\r', '\n']).lines().count();
                 comment.position.line + span.saturating_sub(1) as u32
             })
             .collect::<BTreeSet<_>>();
+        let bodies = design.parsed()?.bodies_by_owner(path);
         for symbol in &declaration.symbol {
             let owner = symbol
                 .scope
@@ -41,16 +42,9 @@ pub(super) fn diagnostics(
                 .collect::<Vec<_>>()
                 .join("::");
             let introduced = if symbol.role == DeclarationRole::Callable {
-                design
-                    .parsed()?
-                    .proposed_calls
-                    .get(path)
-                    .into_iter()
-                    .flatten()
-                    .any(|body| {
-                        body.owner == owner
-                            && matches!(body.behavior, Some(super::FunctionBehavior::Algorithm(_)))
-                    })
+                bodies.get(owner.as_str()).is_some_and(|body| {
+                    matches!(body.behavior, Some(super::FunctionBehavior::Algorithm(_)))
+                })
             } else {
                 index.introduced.contains(&(
                     path.clone(),

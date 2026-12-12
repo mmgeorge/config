@@ -56,6 +56,7 @@ struct Attempt {
 
 /// Carry the submitting task's trace identity onto its blocking worker.
 pub(super) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let work = super::analysis::worker(work);
     let attempt = ATTEMPT.try_with(Clone::clone).ok();
     move || match attempt {
         Some(attempt) => ATTEMPT.sync_scope(attempt, work),

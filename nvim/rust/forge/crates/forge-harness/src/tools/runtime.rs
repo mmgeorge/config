@@ -436,7 +436,12 @@ impl ControlToolRuntime {
                 super::repository::execute(self, invocation, output).await
             }
             name if super::plan::is_tool(name) => {
-                super::plan::execute(self, invocation, output).await
+                let cache = self.context.plan_authoring.as_ref().map(|scope| scope.analysis());
+                let work = super::plan::execute(self, invocation, output);
+                match cache {
+                    Some(cache) => cache.scope(work).await,
+                    None => work.await,
+                }
             }
             name if super::questions::is_tool(name) => {
                 super::questions::execute(self, invocation, output).await

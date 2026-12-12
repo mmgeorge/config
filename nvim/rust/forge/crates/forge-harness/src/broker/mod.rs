@@ -3294,7 +3294,12 @@ impl HarnessBroker {
             Arc::clone(&presentation),
             trace.clone(),
         )?;
-        let plan_file = Arc::new(PlanFileStore::new(&data_root, &session.workspace).unwrap());
+        let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
+        plan_file.analysis = Arc::new(crate::plan::analysis::DeclarationCache::new(
+            trace.clone(),
+            session.id.clone(),
+        ));
+        let plan_file = Arc::new(plan_file);
         let questions = Arc::new(crate::question::QuestionController::open_for_workspace(
             &data_root,
             &session.id,

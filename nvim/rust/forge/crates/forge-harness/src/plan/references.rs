@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use forge_diff::syntax::{
-    DeclarationCalls, DeclarationIndex, DeclarationRole, LanguageSpec, SyntaxLanguage,
+    DeclarationIndex, DeclarationRole, LanguageSpec, SyntaxLanguage,
 };
 use serde::Serialize;
 
@@ -131,17 +131,13 @@ impl PlanReferenceIndex {
                 if !design.proposed_source.contains_key(path)
                     && forge_diff::syntax::ConfigurationFormat::for_path(path).is_none()
                 {
-                    let previous = DeclarationIndex::extract(path, &file.text)
-                        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                    let previous = super::analysis::index(path, &file.text)?;
                     removed_symbol.extend(previous.symbol.iter().map(symbol_key));
                 }
             }
         }
         for (path, text) in files.iter().filter(|(path, _)| path.ends_with(".lua")) {
-            let index = std::sync::Arc::new(
-                DeclarationIndex::extract(path, text)
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?,
-            );
+            let index = super::analysis::index(path, text)?;
             for symbol in &index.symbol {
                 lua_function.insert(
                     (
@@ -168,10 +164,7 @@ impl PlanReferenceIndex {
                 Some(index) => index,
                 None => match lua_index.get(path) {
                     Some(index) => index.clone(),
-                    None => std::sync::Arc::new(
-                        DeclarationIndex::extract(path, text)
-                            .map_err(|error| anyhow::anyhow!("{error:?}"))?,
-                    ),
+                    None => super::analysis::index(path, text)?,
                 },
             };
             if !baseline {
@@ -184,9 +177,8 @@ impl PlanReferenceIndex {
                 let previous = design
                     .baseline
                     .get(origin)
-                    .map(|file| DeclarationIndex::extract(origin, &file.text))
-                    .transpose()
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                    .map(|file| super::analysis::index(origin, &file.text))
+                    .transpose()?;
                 let mut existing = previous
                     .iter()
                     .flat_map(|index| &index.symbol)
@@ -210,8 +202,10 @@ impl PlanReferenceIndex {
                     }
                 }
             }
+            let mut self_parameters = BTreeSet::new();
             for symbol in &index.symbol {
                 if symbol.parameter && symbol.name == "Self" {
+                    self_parameters.insert((symbol.position.line, symbol.position.column));
                     continue;
                 }
                 if let Some(identity) = if path.ends_with(".lua") {
@@ -260,11 +254,7 @@ impl PlanReferenceIndex {
                             column: reference.position.column,
                         },
                         &reference.path.join("::"),
-                        if index.symbol.iter().any(|symbol| {
-                            symbol.parameter
-                                && symbol.name == "Self"
-                                && symbol.position == reference.position
-                        }) {
+                        if self_parameters.contains(&(reference.position.line, reference.position.column)) {
                             "owner"
                         } else {
                             "type"
@@ -274,14 +264,15 @@ impl PlanReferenceIndex {
                     );
                 }
             }
+            let lines = text.lines().collect::<Vec<_>>();
             for reference in &index.reference {
                 crate::plan::resolution_deadline::ResolutionDeadline::check()?;
                 if reference.conditional {
                     continue;
                 }
-                let row = text
-                    .lines()
-                    .nth(reference.position.line as usize - 1)
+                let row = lines
+                    .get(reference.position.line as usize - 1)
+                    .copied()
                     .unwrap_or_default();
                 let mut offset = reference.position.column as usize;
                 for (position, part) in reference
@@ -351,12 +342,7 @@ impl PlanReferenceIndex {
                     unresolved_module_import.push((path.clone(), import.clone()));
                 }
             }
-            let callable = DeclarationCalls::extract(path, text, true)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-            let callable = callable
-                .iter()
-                .map(|function| (function.owner.as_str(), function))
-                .collect::<BTreeMap<_, _>>();
+            let callable = super::analysis::callables(path, text)?;
             for body in calls.get(path).into_iter().flatten() {
                 let Some(behavior) = &body.behavior else {
                     continue;
@@ -679,10 +665,9 @@ impl PlanReferenceIndex {
         } else {
             &design.parsed()?.proposed[path]
         };
-        let callable = DeclarationCalls::extract(path, text, true)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let callable = super::analysis::callables(path, text)?;
         let index =
-            DeclarationIndex::extract(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            super::analysis::index(path, text)?;
         let symbol = index
             .symbol
             .iter()
@@ -769,8 +754,7 @@ impl PlanReferenceIndex {
         if let Some(file) = design.baseline.get(origin)
             && self.baseline_digest.get(origin) != Some(&super::digest(file.text.as_bytes()))
         {
-            let previous = DeclarationIndex::extract(origin, &file.text)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let previous = super::analysis::index(origin, &file.text)?;
             ensure!(
                 !previous
                     .symbol
@@ -925,12 +909,10 @@ impl PlanReferenceIndex {
             if parsed.proposed.get(path) == original_parsed.proposed.get(path) {
                 continue;
             }
-            let before = DeclarationCalls::extract(path, &original_parsed.proposed[path], true)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-            let after = DeclarationCalls::extract(path, &parsed.proposed[path], true)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let before = super::analysis::callables(path, &original_parsed.proposed[path])?;
+            let after = super::analysis::callables(path, &parsed.proposed[path])?;
             ensure!(
-                before.len() == after.len(),
+                before.ordered().len() == after.ordered().len(),
                 "rename changed declaration structure"
             );
             for function in functions {
@@ -938,7 +920,7 @@ impl PlanReferenceIndex {
                     .iter()
                     .position(|callable| callable.owner == function.owner)
                     .ok_or_else(|| anyhow::anyhow!("call owner is unavailable"))?;
-                function.owner.clone_from(&after[position].owner);
+                function.owner.clone_from(&after.ordered()[position].owner);
             }
         }
         let mut renamed_paths = Vec::new();
@@ -948,8 +930,7 @@ impl PlanReferenceIndex {
             {
                 continue;
             }
-            forge_diff::syntax::DeclarationOverview::parse(path, text)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            super::analysis::validated(path, text)?;
             let functions = parsed
                 .proposed_calls
                 .get(path)
@@ -1211,8 +1192,7 @@ pub(crate) fn names_in_scope(
     proposed: &str,
     symbol: &forge_diff::syntax::DeclarationSymbol,
 ) -> Result<BTreeSet<String>> {
-    let index = DeclarationIndex::extract(definition_path, proposed)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let index = super::analysis::index(definition_path, proposed)?;
     let mut names = index
         .symbol
         .iter()
@@ -1231,8 +1211,7 @@ pub(crate) fn names_in_scope(
         .collect::<BTreeSet<_>>();
     if definition_path.ends_with(".lua") {
         let scope = symbol.scope.join(".");
-        for function in DeclarationCalls::extract(definition_path, proposed, true)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        for function in super::analysis::callables(definition_path, proposed)?.iter()
         {
             let owner = function.owner.replace(':', ".");
             let name = match owner.rsplit_once('.') {
@@ -1274,7 +1253,7 @@ fn lua_symbol(
     line: u32,
     column: u32,
 ) -> Option<forge_diff::syntax::DeclarationSymbol> {
-    let functions = DeclarationCalls::extract(path, text, true).ok()?;
+    let functions = super::analysis::callables(path, text).ok()?;
     let function = functions
         .iter()
         .find(|function| function.line == line && function.column == column)?;

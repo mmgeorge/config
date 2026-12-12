@@ -364,6 +364,7 @@ impl WorkspaceCaptureJob {
 
 /// Own the accepted design and baseline needed for an unlocked conformance scan.
 pub(super) struct ExecutionConformanceJob {
+    analysis: Arc<crate::plan::analysis::DeclarationCache>,
     design: crate::plan::DeclarationDesign,
     initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     workspace: PathBuf,
@@ -373,6 +374,7 @@ pub(super) struct ExecutionConformanceJob {
 
 /// Own the immutable inputs needed to capture an implementation report.
 pub(super) struct ImplementationReportJob {
+    analysis: Arc<crate::plan::analysis::DeclarationCache>,
     original: crate::plan::DeclarationDesign,
     initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     workspace: PathBuf,
@@ -392,6 +394,7 @@ impl ImplementationReportJob {
     /// Capture the report and source identities without borrowing broker state.
     pub(super) async fn run(self) -> Result<ImplementationReportResult> {
         let Self {
+            analysis,
             original,
             initial,
             workspace,
@@ -399,7 +402,7 @@ impl ImplementationReportJob {
             paths,
             report,
         } = self;
-        let (report, digests) = tokio::task::spawn_blocking(move || {
+        let (report, digests) = tokio::task::spawn_blocking(move || analysis.run(|| {
             report.inspect(
                 &original,
                 initial.as_deref(),
@@ -408,7 +411,7 @@ impl ImplementationReportJob {
                 paths,
                 |path| crate::plan::workspace_source(&workspace, path),
             )
-        })
+        }))
         .await??;
         Ok(ImplementationReportResult { report, digests })
     }
@@ -418,13 +421,14 @@ impl ExecutionConformanceJob {
     /// Compare the accepted design and captured workspace without borrowing broker state.
     pub(super) async fn run(self) -> Result<(SemanticProgress, CompletionFiles)> {
         let Self {
+            analysis,
             design,
             initial,
             workspace,
             data_root,
             objects,
         } = self;
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || analysis.run(|| {
             let source_at = |path: &str| crate::plan::workspace_source(&workspace, path);
             let mut progress = SemanticProgress::scan_sources(&design, &workspace, source_at)?;
             let Some(initial) = initial else {
@@ -511,7 +515,7 @@ impl ExecutionConformanceJob {
                 }
             }
             Ok((progress, files))
-        })
+        }))
         .await?
     }
 }
@@ -635,6 +639,7 @@ impl HarnessBroker {
     ) -> Result<ExecutionConformanceJob> {
         let initial = self.execution_baseline(execution)?.cloned();
         Ok(ExecutionConformanceJob {
+            analysis: self.plan_file.analysis.clone(),
             design: design.clone(),
             initial,
             workspace: PathBuf::from(&self.session.workspace),
@@ -1522,6 +1527,7 @@ impl HarnessBroker {
             .context("accepted design is missing")?;
         let report = crate::plan::implementation_report::ImplementationReport::new(execution);
         Ok(ImplementationReportJob {
+            analysis: self.plan_file.analysis.clone(),
             original,
             initial,
             workspace: PathBuf::from(&self.session.workspace),

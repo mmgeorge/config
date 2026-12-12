@@ -477,7 +477,7 @@ pub(crate) fn source_stamp_from_metadata(
     }
 }
 
-fn handle_stamp(file: &fs::File) -> Result<FileStamp> {
+pub(crate) fn handle_stamp(file: &fs::File) -> Result<FileStamp> {
     #[allow(unused_mut)]
     let mut stamp = file_stamp(&file.metadata()?)?;
     #[cfg(windows)]

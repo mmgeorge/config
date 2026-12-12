@@ -279,12 +279,11 @@ pub(crate) fn algorithm_reference(
     let Some(reference) = reference.map_err(|error| anyhow::anyhow!("{error:?}"))? else {
         return Ok(None);
     };
-    let function = DeclarationCalls::extract(path, declarations, true)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?
-        .into_iter()
-        .find(|function| function.owner == body.owner)
+    let functions = super::analysis::callables(path, declarations)?;
+    let function = functions
+        .get(&body.owner)
         .context("Behavior callable signature is unavailable")?;
-    Ok(resolve_algorithm_reference(path, &function, reference))
+    Ok(resolve_algorithm_reference(path, function, reference))
 }
 
 /// Name the declaration an Algorithm identifier refers to, without validating it.
@@ -455,14 +454,13 @@ pub(crate) fn insert(
             declaration_row: (0..text.lines().count()).map(|row| (row, row)).collect(),
         });
     }
-    let functions = DeclarationCalls::extract(path, text, true)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let functions = super::analysis::callables(path, text)?;
     let by_owner = calls
         .iter()
         .map(|call| (call.owner.as_str(), call))
         .collect::<BTreeMap<_, _>>();
     let mut at = BTreeMap::<usize, Vec<_>>::new();
-    for function in functions {
+    for function in functions.iter() {
         if let Some(call) = by_owner.get(function.owner.as_str()) {
             at.entry(function.end_line as usize)
                 .or_default()
@@ -612,20 +610,15 @@ pub(super) fn validate_behaviors(
     let mut diagnostics = Vec::new();
     let parsed = design.parsed()?;
     for (path, text) in &parsed.proposed {
-        let proposed = DeclarationCalls::extract(path, text, true)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        for function in proposed {
+        let proposed = super::analysis::callables(path, text)?;
+        let bodies = parsed.bodies_by_owner(path);
+        for function in proposed.iter() {
             let mut callable = CallableDiagnostics {
                 path,
-                function: &function,
+                function,
                 diagnostics: &mut diagnostics,
             };
-            let body = parsed
-                .proposed_calls
-                .get(path)
-                .into_iter()
-                .flatten()
-                .find(|body| body.owner == function.owner);
+            let body = bodies.get(function.owner.as_str());
             let Some(behavior) = body.and_then(|body| body.behavior.as_ref()) else {
                 continue;
             };
@@ -832,9 +825,13 @@ fn protected_declaration_lines(
 
 /// Split function summaries and references from signatures, retaining unchanged source evidence.
 pub(crate) fn parse(path: &str, text: &str) -> Result<(String, Vec<FunctionBody>)> {
+    super::analysis::proposal(path, text, || parse_uncached(path, text))
+}
+
+fn parse_uncached(path: &str, text: &str) -> Result<(String, Vec<FunctionBody>)> {
     if forge_diff::syntax::ConfigurationFormat::for_path(path).is_some() {
         return Ok((
-            DeclarationOverview::parse(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))?,
+            super::analysis::validated(path, text)?,
             Vec::new(),
         ));
     }
@@ -905,10 +902,8 @@ pub(crate) fn parse(path: &str, text: &str) -> Result<(String, Vec<FunctionBody>
             index += 1;
         }
     }
-    let declaration = DeclarationOverview::parse(path, &declaration)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let functions = DeclarationCalls::extract(path, &declaration, true)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let declaration = super::analysis::validated(path, &declaration)?;
+    let functions = super::analysis::callables(path, &declaration)?;
     let mut behaviors = BTreeMap::<usize, FunctionBehavior>::new();
     let by_line = functions
         .iter()
