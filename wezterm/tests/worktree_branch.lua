@@ -295,9 +295,12 @@ assert_equal(current_action.spec.title, 'Start point from local for repo',
   'new branch local source must show local refs')
 
 choose_id('main')
-worktree.settings.layouts.by_repo.repo = {
-  tabs = worktree.settings.layouts.by_repo.webgis.tabs,
+local picker_tabs = {
+  { title = 'main', focus = true, first_run_commands = { 'nvim' },
+    panes = { { direction = 'Bottom', first_run_commands = { 'build' } } } },
+  { title = 'logs', first_run_commands = { 'logs' } },
 }
+worktree.settings.layouts.by_repo.repo = { tabs = picker_tabs }
 current_action.spec.action(fake_window, fake_pane, 'progress')
 assert_equal(current_action.kind, 'workspace', 'new local branch must switch to a progress workspace immediately')
 assert_equal(current_action.spec.name, 'repo:mmgeorge/progress',
@@ -330,20 +333,16 @@ active_workspace = 'repo:mmgeorge/progress'
 worktree.handle_user_var_changed(fake_window, fake_pane, 'WORKTREE_CREATE_READY', active_workspace)
 assert_equal(active_tab_title, 'main',
   'successful creation must apply the layout without waiting for a status event')
-assert_equal(#spawned_tabs, 1, 'WebGIS layout must create its Copilot tab')
-assert_equal(spawned_tabs[1].title, 'copilot', 'second tab must use the WebGIS title')
-assert_equal(spawned_tabs[1].cwd, 'D:/mmgeorge/progress', 'Copilot tab must start in the new worktree')
-assert_equal(#split_panes, 1, 'WebGIS layout must create its development split')
+assert_equal(#spawned_tabs, 1, 'picker layout must create its second tab')
+assert_equal(spawned_tabs[1].title, 'logs', 'second tab must use its configured title')
+assert_equal(spawned_tabs[1].cwd, 'D:/mmgeorge/progress', 'second tab must start in the new worktree')
+assert_equal(#split_panes, 1, 'picker layout must create its development split')
 assert_equal(split_panes[1].direction, 'Bottom', 'development split must remain below the editor')
-assert_equal(focused_pane, fake_pane, 'WebGIS layout must focus the editor pane')
-assert_equal(#startup_commands, 3, 'each configured WebGIS pane must receive its startup command')
+assert_equal(focused_pane, fake_pane, 'picker layout must focus the editor pane')
+assert_equal(#startup_commands, 3, 'each configured pane must receive its startup command')
 assert_equal(startup_commands[1], 'nvim\n', 'editor startup must remain attached to the primary pane')
-assert_equal(startup_commands[2],
-  worktree.settings.layouts.by_repo.webgis.tabs[1].panes[1].first_run_commands.commands[1] .. '\n',
-  'development startup must remain attached to the split pane')
-assert_equal(startup_commands[3],
-  worktree.settings.layouts.by_repo.webgis.tabs[2].first_run_commands.commands[1] .. '\n',
-  'Copilot startup must retain its configured WebGIS instructions and skills')
+assert_equal(startup_commands[2], 'build\n', 'development startup must remain attached to the split pane')
+assert_equal(startup_commands[3], 'logs\n', 'the second tab must receive its own startup command')
 worktree.handle_update_status(fake_window, fake_pane)
 worktree.handle_user_var_changed(fake_window, fake_pane, 'WORKTREE_CREATE_READY', active_workspace)
 assert_equal(#spawned_tabs, 1, 'later status and repeated readiness events must not duplicate tabs')
@@ -422,9 +421,7 @@ fake_repository.worktrees = fake_repository.worktrees .. table.concat({
   'branch refs/heads/local-only',
   '',
 }, '\n')
-worktree.settings.layouts.by_repo.repo = {
-  tabs = worktree.settings.layouts.by_repo.webgis.tabs,
-}
+worktree.settings.layouts.by_repo.repo = { tabs = picker_tabs }
 worktree.handle_user_var_changed(fake_window, fake_pane, 'WORKTREE_CREATE_READY', 'repo:local-only')
 assert_equal(#spawned_tabs, 1, 'background completion must not apply its layout to the current workspace')
 active_workspace = 'repo:local-only'

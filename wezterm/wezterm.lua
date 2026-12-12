@@ -121,6 +121,10 @@ wezterm.on('update-status', function(window, pane)
 end)
 
 wezterm.on('user-var-changed', function(window, pane, name, value)
+  if name == 'OPEN_LOCAL_EDITOR' then
+    require('editor_workspace').handle(window, pane, value)
+    return
+  end
   worktree.handle_user_var_changed(window, pane, name, value)
 end)
 

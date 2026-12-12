@@ -1096,13 +1096,13 @@ local function startup_command_for_spec(worktree_path, spec)
   return table.concat(commands, ' && ')
 end
 
-local function apply_tab_layout(tab, pane, worktree_path, spec, primary_startup)
+local function apply_tab_layout(tab, pane, worktree_path, spec)
   local tab_state = {
     panes = {
       {
         pane = pane,
         spec = spec,
-        startup_command = primary_startup or startup_command_for_spec(worktree_path, spec),
+        startup_command = startup_command_for_spec(worktree_path, spec),
       },
     },
     focus_pane = spec.focus and pane or nil,
@@ -1244,7 +1244,7 @@ local function apply_layout(window, pane, worktree)
     }
   end
 
-  local first_tab_state = apply_tab_layout(window:active_tab(), pane, worktree.path, tabs[1], worktree.primary_startup)
+  local first_tab_state = apply_tab_layout(window:active_tab(), pane, worktree.path, tabs[1])
   local tab_states = { first_tab_state }
 
   local mux_window = window:mux_window()
@@ -1302,7 +1302,6 @@ local function queue_layout(worktree, opts)
   opts = opts or {}
   pending_layouts()[worktree.workspace_name] = {
     first_run = opts.first_run,
-    primary_startup = opts.primary_startup,
     path = worktree.path,
     repo_name = worktree.repo_name,
     workspace_name = worktree.workspace_name,
@@ -1797,7 +1796,6 @@ local function finish_created_worktree(window, repo, opts)
 
   local layout_options = {
     first_run = resolve_layout(worktree).first_run,
-    primary_startup = opts.primary_startup,
   }
   queue_layout(worktree, layout_options)
 end
@@ -1881,7 +1879,6 @@ local function start_visible_worktree_creation(window, pane, repo, opts)
     branch = opts.branch,
     new_branch = opts.new_branch,
     path = opts.path,
-    primary_startup = opts.primary_startup,
     repo_main_path = repo.main_path,
     repo_git_path = repo.git_path,
     start_point = opts.start_point,
@@ -2832,102 +2829,7 @@ local function apply_pending_layout(window, pane)
   end
 end
 
-local function start_webgis_issue(window, pane, nonce, mode)
-  -- Terminal output can emit OSC user variables. Require a matching local shell request.
-  local request_path = join_path(wezterm.home_dir, '.cache/wezterm/webgis-' .. mode .. '/' .. pane:pane_id())
-  local request = io.open(request_path, 'r')
-  if not request then return end
-  local expected_nonce = request:read('*l')
-  local url = request:read('*l')
-  local requested_name = trim(request:read('*l'))
-  local agent = request:read('*l')
-  request:close()
-  if expected_nonce ~= nonce then return end
-  local removed, removal_error = os.remove(request_path)
-  if not removed then
-    notify(window, 'Could not consume WebGIS ' .. mode .. ' request: ' .. tostring(removal_error))
-    return
-  end
-
-  local issue_url = trim(url):gsub('/$', '')
-  local issue = issue_url:match('^https://[^/%s]+/[^/%s]+/[^/%s]+/issues/([1-9][0-9]*)$')
-  if not issue then
-    notify(window, 'Invalid WebGIS issue URL')
-    return
-  end
-  if agent and not agent:match('^[a-z]+$') then
-    notify(window, 'Invalid WebGIS agent profile')
-    return
-  end
-
-  local root = join_path(wezterm.home_dir, 'Developer/webgis')
-  local repo, failure = build_repo(root)
-  if not repo or repo.name ~= 'webgis' or repo.worktree_parent ~= root then
-    notify(window, 'Could not open the WebGIS repository at ' .. root .. (failure and ': ' .. failure or ''))
-    return
-  end
-
-  -- Older shells send no name. They may reopen a numeric branch, but must
-  -- not silently create another number-only branch.
-  local branch = qualify_branch_name(repo, requested_name ~= '' and requested_name or issue)
-  if requested_name ~= '' and requested_name ~= issue
-    and not requested_name:match('^' .. issue .. '_[a-z][a-z0-9]*%-[a-z][a-z0-9]*$') then
-    notify(window, 'Invalid WebGIS issue branch name')
-    return
-  end
-  local existing = checked_out_worktree(repo, branch)
-  if existing then
-    create_worktree(window, pane, repo, {
-      branch = branch,
-      path = existing.path,
-      start_point = 'refs/heads/' .. branch,
-    })
-    return
-  end
-
-  if requested_name == '' then
-    notify(window, 'Reload Nushell before creating a new WebGIS issue branch')
-    return
-  end
-  local exists, branch_error = local_branch_exists(repo, branch)
-  if exists == nil then
-    notify(window, 'Could not inspect WebGIS issue branch: ' .. tostring(branch_error))
-    return
-  end
-  if not exists and requested_name == issue then
-    notify(window, 'The existing issue branch disappeared. Run webgis ' .. mode .. ' again.')
-    return
-  end
-  local start_point = exists and branch or 'refs/heads/main'
-  local base, base_error = ref_oid(repo, start_point)
-  if not base then
-    notify(window, 'Could not resolve ' .. start_point .. ': ' .. tostring(base_error))
-    return
-  end
-
-  local worktree_path = default_worktree_path(repo, sanitize_name(branch))
-  local editor_runner_path = join_path(root, 'scripts/webgis-fix-editor.nu')
-  if not path_exists(editor_runner_path) then
-    notify(window, 'Missing WebGIS editor script: ' .. editor_runner_path)
-    return
-  end
-  create_worktree(window, pane, repo, {
-    branch = exists and branch or nil,
-    new_branch = not exists and branch or nil,
-    path = worktree_path,
-    start_point = start_point,
-    -- The creation runner leaves the primary pane in Nushell.
-    primary_startup = table.concat({ '^nu --no-config-file', wezterm.json_encode(editor_runner_path),
-      wezterm.json_encode(worktree_path), wezterm.json_encode(issue_url),
-      wezterm.json_encode(agent or 'med'), '--mode', mode }, ' '),
-  })
-end
-
 function M.handle_user_var_changed(window, pane, name, value)
-  if name == 'WEBGIS_FIX_REQUEST' or name == 'WEBGIS_PREP_REQUEST' then
-    start_webgis_issue(window, pane, value, name == 'WEBGIS_FIX_REQUEST' and 'fix' or 'prep')
-    return
-  end
   if name ~= 'WORKTREE_CREATE_READY' and name ~= 'WORKTREE_CREATE_FAILED' then
     return
   end

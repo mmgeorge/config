@@ -1,3 +1,5 @@
+use worktree-open.nu
+
 def --wrapped git-output [...arguments: string] {
   let result = (^git ...$arguments | complete)
   if $result.exit_code != 0 { error make {msg: ($result.stderr | str trim)} }
@@ -148,7 +150,7 @@ def committed-changes-at-risk [tip: string] {
 }
 
 def run-removal [selected: list, execute: bool, merged_only: bool, invocation: string] {
-  let command = if $merged_only { "wt prune" } else { "wt remove" }
+  let command = if $merged_only { "worktree prune" } else { "worktree remove" }
   let candidates = ($selected | each {|item|
     let loss = (changes-at-risk $item.directory $item.worktree $item.tip)
     if not $merged_only or ($loss | is-empty) { $item | insert loss $loss }
@@ -213,15 +215,101 @@ def run-removal [selected: list, execute: bool, merged_only: bool, invocation: s
   }
 }
 
-# Preview linked worktrees whose local branch tips are ancestors of the current HEAD.
-export def "wt prune" [
-  --execute  # Remove the listed worktrees, registrations, and local branches.
-] {
-  run-removal (removal-candidates true [] false) $execute true "wt prune"
+# Manage Git worktrees. Alias: wt.
+#
+#   worktree open <root>   Pick a local checkout and switch to Neovim.
+#   worktree init <url>    Clone a bare repo and create its first checkout.
+#   worktree remove        Pick a worktree to remove, or select by branch or directory.
+#   worktree prune         Select clean worktrees with branches merged into HEAD.
+#
+# Remove and prune preview by default. Add --execute to remove the selected
+# worktrees and their local branches. Run any subcommand with --help for examples.
+@example "Pick a worktree and preview its removal" 'worktree remove'
+export def worktree [] { help worktree }
+
+def worktree-root-completions [] {
+  let roots = $env.WORKTREE_ROOTS? | default {}
+  $roots | transpose value description
 }
 
-# Preview removal by local branch or checkout directory prefix, including unmerged branches.
-export def "wt remove" [
+# Open an existing checkout in Neovim and switch to its WezTerm workspace. Alias: wt open.
+#
+# Set $env.WORKTREE_ROOTS to a record of names and project paths. Tab
+# completes those names. You can also pass a repository path directly.
+# Omit <worktree> to pick from local checkouts, newest directory first.
+# This command does not create worktrees, install dependencies, or build.
+@example "Pick a checkout from a configured repository" 'worktree open sdk'
+@example "Open a known branch directly" 'wt open sdk feature/demo'
+@example "Register a repository name" '$env.WORKTREE_ROOTS = {sdk: "~/Developer/sdk"}'
+export def "worktree open" [
+  root: string@worktree-root-completions # Registered name or path to a Git repository.
+  worktree?: string # Exact branch or checkout path. Omit for the fzf picker.
+] {
+  let roots = $env.WORKTREE_ROOTS? | default {}
+  let mapped = $roots | transpose name path | where name == $root | get -o 0.path
+  worktree-open ($mapped | default $root) $worktree
+}
+
+# Clone a bare repo and set it up for linked checkouts. Alias: wt init.
+#
+# Store the repository in <dir>/.bare and create the initial checkout
+# beside it. Omit <dir> to use the repository name from the URL.
+@example "Clone and check out the main branch" 'worktree init https://example.com/team/project.git --branch main'
+export def "worktree init" [
+  url: string   # Git URL to clone.
+  dir?: string  # Project directory.
+  --branch: string # Initial branch. Defaults to the remote HEAD.
+  --no-worktree # Clone the repository without creating an initial checkout.
+] {
+  let project_dir = if $dir == null {
+    $url | path basename | str replace -r '\.git$' ''
+  } else {
+    $dir
+  }
+
+  print $"→ Cloning bare repo into ($project_dir)/.bare"
+  git clone --bare $url $"($project_dir)/.bare"
+
+  print $"→ Creating .git pointer file"
+  "gitdir: ./.bare" | save $"($project_dir)/.git"
+
+  print $"→ Fixing fetch refspec"
+  git -C $project_dir config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+
+  print $"→ Fetching all branches"
+  git -C $project_dir fetch origin
+
+  if not $no_worktree {
+    let target = if $branch == null {
+      git -C $"($project_dir)/.bare" symbolic-ref --short HEAD | str trim
+    } else {
+      $branch
+    }
+    print $"→ Creating worktree for ($target)"
+    git -C $project_dir worktree add $target $target
+    print $"\n✓ Ready! → cd ($project_dir)/($target)"
+  } else {
+    print $"\n✓ Ready! Project at ($project_dir)/"
+  }
+}
+
+# Preview removal of clean linked worktrees with branches merged into HEAD. Alias: wt prune.
+@example "See what would be removed without deleting it" 'worktree prune'
+export def "worktree prune" [
+  --execute  # Remove the listed worktrees, registrations, and local branches.
+] {
+  run-removal (removal-candidates true [] false) $execute true "worktree prune"
+}
+
+# Preview removal of linked worktrees and their local branches. Alias: wt remove.
+#
+# Run without a selector to pick one worktree with fzf. A prefix can select
+# more than one, including unmerged branches. Use --directory for an exact path.
+# Pass --execute only when you are ready to discard any uncommitted changes.
+@example "Pick a single worktree to preview" 'worktree remove'
+@example "Preview removal by branch or directory prefix" 'worktree remove feature/demo'
+@example "Remove one exact checkout and its branch" 'worktree remove --directory ./feature/demo --execute'
+export def "worktree remove" [
   names?: string # Comma-separated, case-insensitive prefixes. Trailing slashes are ignored. Omit to pick with fzf.
   --not          # Select only worktrees that match none of the prefixes.
   --directory: string # Select one exact worktree path instead of matching prefixes.
@@ -238,22 +326,28 @@ export def "wt remove" [
       removal-candidates false [] false ($directory | path expand)
     }
     if ($candidates | is-empty) {
-      print "wt remove: nothing to remove."
+      print "worktree remove: nothing to remove."
       return
     }
     let item = if $directory == null { pick-worktree $candidates $execute } else { $candidates | first }
     if $item == null { return }
-    run-removal [$item] $execute false $"wt remove --directory ($item.worktree | to json --raw)"
+    run-removal [$item] $execute false $"worktree remove --directory ($item.worktree | to json --raw)"
     return
   }
   let prefixes = ($names | split row ',' | each {|name| $name | str trim | str trim --right --char '/' })
   if ($prefixes | is-empty) or ('' in $prefixes) {
-    error make {msg: "Provide nonempty comma-separated prefixes, e.g. wt remove --not yaro,main"}
+    error make {msg: "Provide nonempty comma-separated prefixes, e.g. worktree remove --not yaro,main"}
   }
   let argument = if $names =~ '^[a-zA-Z_][a-zA-Z0-9_./,-]*$' { $names } else { $names | to json --raw }
   let selector = if $not { $"--not ($argument)" } else { $"($argument)" }
-  run-removal (removal-candidates false $prefixes $not) $execute false $"wt remove ($selector)"
+  run-removal (removal-candidates false $prefixes $not) $execute false $"worktree remove ($selector)"
 }
+
+export alias wt = worktree
+export alias "wt open" = worktree open
+export alias "wt init" = worktree init
+export alias "wt prune" = worktree prune
+export alias "wt remove" = worktree remove
 
 # Preview unused local branches that are fully merged into the current HEAD.
 export def "gt branch prune" [
