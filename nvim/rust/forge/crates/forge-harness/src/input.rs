@@ -1352,7 +1352,7 @@ impl SessionInputQueue {
     /// finds no foreground work to stop, so without retraction the prompt would start
     /// right after the user interrupted it. Retracting it returns the draft to the composer
     /// as a cancel of started work does, through the unsent copy [`Self::retract`] describes.
-    /// Deliberately queued follow-ups stay queued.
+    /// The caller discards queued follow-ups when it commits Stop.
     ///
     /// A paused queue starts nothing, so it has no such prompt. An automatic prompt waiting
     /// there is one an earlier Stop held, such as a steer that Stop found unclaimed, and it
@@ -1377,7 +1377,7 @@ impl SessionInputQueue {
         }) else {
             return Ok(None);
         };
-        let update = self.retract_at(&mut retained, index, Some(operation_id), false)?;
+        let update = self.retract_at(&mut retained, index, Some(operation_id), true)?;
         drop(retained);
         self.changed.notify_one();
         Ok(Some(update))

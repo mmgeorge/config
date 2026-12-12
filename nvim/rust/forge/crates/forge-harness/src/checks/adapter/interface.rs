@@ -37,6 +37,8 @@ pub trait TestAdapter: CheckAdapter {
     ) -> Result<Discovery, AdapterError>;
 
     /// Run the admitted selection and deliver every normalized event to its validating sink.
+    /// Every test adapter must accept multiple exact case IDs in one selection.
+    /// Reject missing cases and never widen an exact request to neighboring tests.
     async fn run(
         &self,
         context: &AdapterContext<'_>,

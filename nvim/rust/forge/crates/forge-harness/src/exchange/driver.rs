@@ -923,6 +923,7 @@ enum DriverWake {
     ),
     QuestionWait,
     BrokerAvailable,
+    CheckGroupReady,
     QuestionInput,
     Publication,
     InputDelivery(InputDeliveryTarget, InputDeliveryEvent),

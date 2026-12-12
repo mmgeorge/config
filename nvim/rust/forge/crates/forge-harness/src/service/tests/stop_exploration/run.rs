@@ -33,7 +33,7 @@ pub(super) struct Submitted {
     /// The words, unique within the sequence, that identify the input wherever it rests.
     pub(super) text: String,
     pub(super) intent: InputIntent,
-    /// Whether the user removed the input from the queue.
+    /// Whether Remove or Stop discarded the waiting input.
     pub(super) removed: bool,
     /// The request that carried the submission.
     pub(super) request: u64,
@@ -437,7 +437,7 @@ impl Run {
                 match action {
                     Action::Send | Action::Queue => self.editor.inputs.len() < INPUT_LIMIT,
                     Action::Stop => self.editor.stop_count < STOP_LIMIT,
-                    Action::Resume => world.suspended && !world.queue.is_empty(),
+                    Action::Resume => world.suspended,
                     Action::Retry => world
                         .queue
                         .iter()
@@ -496,6 +496,15 @@ impl Run {
             }
             Action::Stop => {
                 self.editor.stop_count += 1;
+                for input in &mut self.editor.inputs {
+                    if world.queue.iter().any(|entry| {
+                        entry.text == input.text
+                            && entry.intent == InputIntent::Queue
+                            && entry.delivery == InputDelivery::Queued
+                    }) {
+                        input.removed = true;
+                    }
+                }
                 let id = self.request_id(action);
                 // The editor names the foreground it shows, or reports that it shows none.
                 let mut params = json!({

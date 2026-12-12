@@ -242,6 +242,13 @@ fn accounting(editor: &Editor, world: &World) -> Vec<Violation> {
             ));
         }
         if input.removed {
+            if !queued.is_empty() || shown != 0 || accepted != 0 {
+                found.push(violation(
+                    "G3",
+                    "discarded-input-retained",
+                    format!("discarded input `{text}` survived removal: {}", world.summary()),
+                ));
+            }
             continue;
         }
         // A refused submission stays with the editor, and an unanswered one is still in flight.

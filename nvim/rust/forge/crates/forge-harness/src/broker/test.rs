@@ -1184,15 +1184,12 @@ async fn model_child_completes_through_the_active_root_lane_and_continues_the_sa
     let (turn, provider) = delegating_root_fixture();
     broker.provider = workflow_fixture_bridge(&broker, provider);
     broker.agent_coordinator.set_enabled(true);
-    broker
-        .run_interaction(
-            "Root request".into(),
-            PromptMode::Chat,
-            Some(ExchangeAdmission::chat("Root request".into())),
-        )
-        .await?;
+    // Child result delivery belongs to the exchange owner, including the continuation.
+    let session_id = broker.session.id.clone();
+    crate::service::tests::settle_fixture_prompt(broker, "Root request").await?;
+    let history = crate::storage::SqliteStore::read_only(data.path())?;
     assert_eq!(turn.load(Ordering::Acquire), 2);
-    let exchange = broker.store.list_exchange(&broker.session.id)?;
+    let exchange = history.list_exchange(&session_id)?;
     assert_eq!(exchange.len(), 1);
     assert_eq!(exchange[0].state(), ExchangeState::Complete);
     assert!(
@@ -1202,7 +1199,7 @@ async fn model_child_completes_through_the_active_root_lane_and_continues_the_sa
             .flat_map(|turn| turn.messages())
             .any(|message| message.text().contains("SYNTHESIZED_RESULT"))
     );
-    let task = broker.store.list_agent_task(&broker.session.id)?;
+    let task = history.list_agent_task(&session_id)?;
     assert_eq!(task.len(), 1);
     assert!(task[0].parent_reported);
     assert_eq!(task[0].parent_exchange_id, exchange[0].id);

@@ -198,7 +198,7 @@ fn resource_collision(kind: &str, name: &str, first: &str, second: &str) -> Prov
     ProviderError::Explained {
         cause: Box::new(ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected).into()),
         explanation: SanitizedMessage::new(format!(
-            "{kind} {name:?} is enabled in both {first:?} and {second:?}. Disable one definition and reopen the session."
+            "{kind} {name:?} is enabled in both \"{first}\" and \"{second}\". Disable one definition and reopen the session."
         )).expect("collision explanation has fixed text"),
     }
 }

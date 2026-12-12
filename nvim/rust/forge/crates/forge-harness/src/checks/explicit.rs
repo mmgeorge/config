@@ -31,6 +31,8 @@ pub enum SelectorType {
 #[schemars(with = "RawDefinition")]
 pub struct Definition {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -59,6 +61,8 @@ enum Backend {
 #[serde(deny_unknown_fields)]
 struct RawDefinition {
     name: String,
+    /// Run one check at a time within this workspace group.
+    serial_group: Option<String>,
     directory: Option<String>,
     #[serde(default)]
     before: Vec<BeforeCommand>,
@@ -160,6 +164,7 @@ impl TryFrom<RawDefinition> for Definition {
     fn try_from(raw: RawDefinition) -> Result<Self> {
         let RawDefinition {
             name,
+            serial_group,
             directory,
             before,
             _legacy_ignore: _,
@@ -167,6 +172,10 @@ impl TryFrom<RawDefinition> for Definition {
             builtin,
         } = raw;
         nonblank(&name, "check name")?;
+        if let Some(group) = &serial_group {
+            nonblank(group, "serial group")?;
+            ensure!(group.trim() == group, "serial group has surrounding whitespace");
+        }
         if let Some(directory) = &directory {
             super::config::relative_path(directory)?;
         }
@@ -190,6 +199,7 @@ impl TryFrom<RawDefinition> for Definition {
         };
         Ok(Self {
             name,
+            serial_group,
             directory,
             before,
             backend,
@@ -334,6 +344,10 @@ impl ScopeBinding for Selector {
 }
 
 impl Definition {
+    pub(super) fn serial_group(&self) -> Option<&str> {
+        self.serial_group.as_deref()
+    }
+
     /// Show the exact configured template without resolving paths or starting an executable.
     pub(super) fn template(&self, invocation: &Invocation) -> Result<String> {
         self.validate_invocation(invocation)?;
@@ -454,12 +468,16 @@ impl Definition {
             }
             Backend::Builtin {
                 builtin: Builtin::Vitest,
-            } => ensure!(
-                invocation.operation == Operation::Run
-                    && matches!(invocation.select, Selector::All | Selector::File { .. }),
-                "{}: vitest supports run.all and run.file",
-                self.name
-            ),
+            } => {
+                ensure!(invocation.operation == Operation::Run, "vitest requires run");
+                match &invocation.select {
+                    Selector::All | Selector::File { .. } => {}
+                    Selector::Case(CaseAddress::Ids { ids }) => {
+                        super::adapter::VitestAdapter::cases(ids)?;
+                    }
+                    _ => anyhow::bail!("vitest supports run.all, run.file and exact case IDs"),
+                }
+            }
         }
         Ok(())
     }
@@ -526,7 +544,7 @@ impl Definition {
             }),
             Backend::Builtin {
                 builtin: Builtin::Vitest,
-            } => json!({"run":[{"type":"all","fields":[]},{"type":"file","fields":["path"]}]}),
+            } => json!({"run":[{"type":"all","fields":[]},{"type":"file","fields":["path"]},{"type":"case","fields":["ids"]}]}),
         }
     }
 }
@@ -728,9 +746,27 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn serial_group_round_trips_for_commands_and_builtins() -> Result<()> {
+        for mut value in [
+            json!({"name":"tests", "builtin":"rust-nextest"}),
+            json!({"name":"build", "command":{"type":"build", "run":{"select":[
+                {"type":"all","argv":["cargo","build"]}
+            ]}}}),
+        ] {
+            value["serial_group"] = json!("cargo");
+            let definition: Definition = serde_json::from_value(value.clone())?;
+            assert_eq!(definition.serial_group(), Some("cargo"));
+            assert_eq!(serde_json::to_value(definition)?["serial_group"], "cargo");
+            value["serial_group"] = json!(" ");
+            assert!(serde_json::from_value::<Definition>(value).is_err());
+        }
+        Ok(())
+    }
+
     /// Advertise only selectors the Vitest builtin will admit.
     #[test]
-    fn vitest_accepts_only_all_and_file_runs() -> Result<()> {
+    fn vitest_accepts_all_file_and_exact_case_runs() -> Result<()> {
         let definition: Definition = serde_json::from_value(json!({
             "name": "core-vitest",
             "directory": "packages/core",
@@ -750,11 +786,16 @@ mod tests {
             filter: "case name".into(),
         };
         assert!(definition.validate_invocation(&request).is_err());
+        request.select = Selector::Case(CaseAddress::Ids {
+            ids: vec!["case:one".into(), "case:two".into()],
+        });
+        assert!(definition.validate_invocation(&request).is_ok());
         assert_eq!(
             definition.capabilities()["run"],
             json!([
                 {"type":"all", "fields":[]},
-                {"type":"file", "fields":["path"]}
+                {"type":"file", "fields":["path"]},
+                {"type":"case", "fields":["ids"]}
             ])
         );
         Ok(())

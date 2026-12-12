@@ -312,8 +312,8 @@ async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
     let root = fixture.path();
     let data = root.join("data");
     let workspace = root.join("workspace");
-    let global = root.join("rulesync-global/.rulesync/mcp.json");
-    let local = workspace.join(".rulesync/mcp.json");
+    let global = root.join("rulesync-global").join(".rulesync").join("mcp.json");
+    let local = workspace.join(".rulesync").join("mcp.json");
     for (path, command) in [(&global, "global-command"), (&local, "local-command")] {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(

@@ -2875,7 +2875,7 @@ impl CheckSupervisor {
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
-        self.admit_and_launch(run, sink, external_cancelled, None, None)
+        self.admit_and_launch(run, sink, external_cancelled, None, None, None)
     }
 
     /// Launch a queued tool check once its repository access is available.
@@ -2884,11 +2884,12 @@ impl CheckSupervisor {
         run: PreparedCheckRun,
         sink: Option<SessionUpdateSink>,
         external_cancelled: tokio::sync::watch::Receiver<bool>,
+        ticket: Option<super::serial_group::Ticket>,
     ) -> Result<(
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
-        self.admit_and_launch(run, sink, Some(external_cancelled), None, None)
+        self.admit_and_launch(run, sink, Some(external_cancelled), None, None, ticket)
     }
 
     async fn launch(
@@ -2902,8 +2903,33 @@ impl CheckSupervisor {
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let ticket = super::serial_group::Ticket::register(&self.workspace, &run, wake.clone());
+        if let Some(ticket) = &ticket {
+            let mut cancellation = external_cancelled.clone();
+            while !ticket.ready() {
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = async {
+                        if let Some(receiver) = &mut cancellation
+                            && receiver.wait_for(|value| *value).await.is_ok()
+                        {
+                            return;
+                        }
+                        std::future::pending::<()>().await;
+                    } => anyhow::bail!("check cancelled while queued"),
+                    _ = async {
+                        if let Some(limit) = deadline {
+                            tokio::time::sleep_until(limit.instant()).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => deadline.expect("deadline elapsed").check()?,
+                }
+            }
+        }
         let run = self.resolve(run).await?;
-        self.admit_and_launch(run, sink, external_cancelled, admission, deadline)
+        self.admit_and_launch(run, sink, external_cancelled, admission, deadline, ticket)
     }
 
     fn admit_and_launch(
@@ -2913,6 +2939,7 @@ impl CheckSupervisor {
         external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
+        ticket: Option<super::serial_group::Ticket>,
     ) -> Result<(
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
@@ -2953,6 +2980,7 @@ impl CheckSupervisor {
                     serde_json::json!({"run_id":task_id,"error":error}),
                 );
             }
+            drop(ticket);
             let _ = completed.send(result);
             if let Ok(mut state) = supervisor.state.lock() {
                 state.task.remove(&task_id);

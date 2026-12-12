@@ -117,12 +117,30 @@ pub(super) fn compress(
     if selected == available {
         return Ok(format!("binary_id(={})", escape(binary)));
     }
-    let cases = selected
-        .iter()
-        .map(|name| format!("test(={})", escape(name)))
-        .collect::<Vec<_>>()
-        .join(" | ");
+    // A module is complete exactly when no unselected case has that prefix.
+    // Sorted names keep its descendants contiguous, so emit the prefix once.
+    let incomplete: std::collections::HashSet<_> = available
+        .difference(selected)
+        .flat_map(|name| module_prefixes(name))
+        .collect();
+    let mut covered = None;
+    let mut terms = Vec::new();
+    for name in selected {
+        if covered.is_some_and(|prefix: &str| name.starts_with(prefix)) {
+            continue;
+        }
+        covered = module_prefixes(name).find(|prefix| !incomplete.contains(prefix));
+        terms.push(match covered {
+            Some(prefix) => format!("test(/^{}/)", regex::escape(prefix).replace('/', "\\/")),
+            None => format!("test(={})", escape(name)),
+        });
+    }
+    let cases = terms.join(" | ");
     Ok(format!("binary_id(={}) & ({cases})", escape(binary)))
+}
+
+fn module_prefixes(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices("::").map(|(index, _)| &name[..index + 2])
 }
 
 /// Enforce the execution bound after exact-case compression, never by broadening the selection.
@@ -222,6 +240,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.expressions, ["rdeps(=root)"]);
+    }
+
+    #[test]
+    fn compression_keeps_partial_siblings_exact() {
+        let selected = BTreeSet::from([
+            "checks::owner::first".into(),
+            "checks::owner::second".into(),
+            "checks::other::one".into(),
+        ]);
+        let mut available = selected.clone();
+        available.insert("checks::other::two".into());
+        assert_eq!(
+            compress("unit", &selected, &available).unwrap(),
+            "binary_id(=unit) & (test(=checks::other::one) | test(/^checks::owner::/))"
+        );
     }
 
     /// Large complete selections compress while partial selections retain the execution limit.

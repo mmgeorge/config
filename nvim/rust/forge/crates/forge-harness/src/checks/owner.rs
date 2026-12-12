@@ -235,6 +235,7 @@ enum CheckToolReceiptState {
 
 /// Retain process collection independently of a dropped tool response receiver.
 pub(crate) struct CheckOwnerRuns {
+    pub(crate) group_ready: Arc<tokio::sync::Notify>,
     published_queue: Vec<String>,
     runner: Arc<CheckSupervisor>,
     queued: VecDeque<QueuedToolCheck>,
@@ -244,6 +245,7 @@ pub(crate) struct CheckOwnerRuns {
 }
 
 struct QueuedToolCheck {
+    ticket: Option<super::serial_group::Ticket>,
     scope: InvocationScope,
     purpose: CheckPurpose,
     run: PreparedCheckRun,
@@ -363,6 +365,7 @@ impl CheckOwnerRuns {
     /// Create process ownership for one session's check supervisor.
     pub(crate) fn new(runner: Arc<CheckSupervisor>) -> Self {
         Self {
+            group_ready: Arc::default(),
             published_queue: Vec::new(),
             runner,
             queued: VecDeque::new(),
@@ -509,6 +512,11 @@ impl CheckOwnerRuns {
         }
         self.admitted.insert(key, (fingerprint, run_id.clone()));
         self.queued.push_back(QueuedToolCheck {
+            ticket: super::serial_group::Ticket::register(
+                &self.runner.workspace,
+                &run,
+                self.group_ready.clone(),
+            ),
             scope,
             purpose,
             run,
@@ -520,18 +528,27 @@ impl CheckOwnerRuns {
         Ok(())
     }
 
-    /// Collect cancelled requests and start the ready prefix in queue order.
+    /// Bypass blocked verification groups, but never cross a source preparation barrier.
     pub(crate) fn advance_queue(&mut self, open: bool) {
         let mut index = 0;
+        let mut barrier = false;
         while index < self.queued.len() {
             let check = &self.queued[index];
             let cancelled =
                 *check.cancelled.borrow() || self.runner.queued_cancelled(&check.run.id);
-            if !cancelled && !(open && index == 0 && self.can_start(check.purpose)) {
+            let preparing = check.purpose == CheckPurpose::Prepare;
+            if !cancelled && (!open
+                || barrier
+                || (preparing && index != 0)
+                || !self.can_start(check.purpose)
+                || check.ticket.as_ref().is_some_and(|ticket| !ticket.ready()))
+            {
+                barrier |= preparing;
                 index += 1;
                 continue;
             }
             let QueuedToolCheck {
+                ticket,
                 scope,
                 purpose,
                 run,
@@ -547,7 +564,7 @@ impl CheckOwnerRuns {
                 Err(None)
             } else {
                 self.runner
-                    .launch_tool(run.clone(), sink.clone(), invocation_cancelled)
+                    .launch_tool(run.clone(), sink.clone(), invocation_cancelled, ticket)
                     .map(|(_, receiver)| receiver)
                     .map_err(Some)
             };

@@ -1324,6 +1324,9 @@ The timeline cannot overwrite the opening checkpoint. If the transfer write
 fails, the broker reports the error and drops the selected steers. A turn that
 fails to start does not recreate them as drafts. Stop discards waiting user
 follow-ups and unsent steers while keeping provider acceptance evidence.
+When Stop overtakes an unclaimed opening prompt, the owner records its
+recoverable draft before clearing follow-ups. The idle cleanup path applies
+only when no opening prompt needs that recovery.
 
 When a manual compaction stops a turn, indexed history records the attempt
 inside the parked exchange before dispatch. Provider notifications and the

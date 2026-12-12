@@ -3,6 +3,7 @@
   "permission": {
     "bash": {
       "= agy --help": "allow",
+      "= agy --version": "allow",
       "= agy acp --help": "allow",
       "= claude --help": "allow",
       "= claude --version": "allow",

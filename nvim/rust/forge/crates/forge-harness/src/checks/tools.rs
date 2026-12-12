@@ -317,10 +317,16 @@ impl CheckToolScope {
             "check_definition_list" => {
                 json!({
                     "revision":crate::plan::digest(&serde_json::to_vec(&document)?),
-                    "definitions":available().map(|definition| json!({
-                        "name":definition.name(), "type":definition.category(),
-                        "operations":definition.capabilities()
-                    })).collect::<Vec<_>>(),
+                    "definitions":available().map(|definition| {
+                        let mut entry = json!({
+                            "name":definition.name(), "type":definition.category(),
+                            "operations":definition.capabilities()
+                        });
+                        if let Some(group) = definition.serial_group() {
+                            entry["serial_group"] = json!(group);
+                        }
+                        entry
+                    }).collect::<Vec<_>>(),
                     "builtins":super::explicit::Builtin::ALL, "check_editing":self.editing_enabled()
                 })
             }

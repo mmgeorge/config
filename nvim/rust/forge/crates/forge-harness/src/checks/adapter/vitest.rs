@@ -23,11 +23,28 @@ impl VitestAdapter {
     /// Show the fixed CLI prefix without exposing per-run IPC arguments.
     pub(in crate::checks) const COMMAND: &str = "pnpm exec vitest run --browser.headless";
 
-    /// Run all configured specs or one exact file from the workspace.
-    pub(in crate::checks) async fn run_file(
+    /// Only leaf IDs emitted by the Forge reporter can select exact tests.
+    pub(in crate::checks) fn cases(ids: &[String]) -> Result<TestSelection, AdapterError> {
+        if ids.is_empty() || ids.iter().any(|id| {
+            id.strip_prefix("case:").is_none_or(|task| task.trim().is_empty())
+        }) {
+            return Err(AdapterError::Selection("expected exact Vitest case IDs".into()));
+        }
+        let mut selection = TestSelection {
+            ids: ids.iter().cloned().map(super::TestItemId::try_from)
+                .collect::<Result<_, _>>()?,
+            affected: Vec::new(),
+        };
+        selection.normalize()?;
+        Ok(selection)
+    }
+
+    /// Run the suite, one exact file, or a set of exact Vitest task IDs.
+    pub(in crate::checks) async fn run_selected(
         &self,
         context: &AdapterContext<'_>,
         file: Option<&Path>,
+        selection: &TestSelection,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
         // Keep the socket path short, independent of the session and worktree paths.
@@ -60,7 +77,20 @@ impl VitestAdapter {
             "--reporter=default".into(),
             format!("--reporter={}", cli_path(&reporter)?),
         ];
-        if let Some(file) = file {
+        if !selection.ids.is_empty() {
+            let script = directory.path().join("cases.mjs");
+            let ids = directory.path().join("ids.json");
+            tokio::fs::write(&script, include_str!("vitest_cases.mjs"))
+                .await
+                .map_err(AdapterError::Storage)?;
+            let encoded = serde_json::to_vec(&selection.ids)
+                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            tokio::fs::write(&ids, encoded)
+                .await
+                .map_err(AdapterError::Storage)?;
+            env.push(("FORGE_VITEST_FILE".into(), String::new()));
+            args = vec!["exec".into(), "node".into(), path_argument(&script)?];
+        } else if let Some(file) = file {
             env.push(("FORGE_VITEST_FILE".into(), path_argument(file)?));
             // Vitest only treats arguments before `--` as positional file filters.
             args.push(cli_path(file)?);
@@ -148,12 +178,12 @@ impl TestAdapter for VitestAdapter {
         selection: &TestSelection,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
-        if !selection.ids.is_empty() || !selection.affected.is_empty() {
+        if !selection.affected.is_empty() {
             return Err(AdapterError::Unsupported(
-                "Vitest impact and case selection".into(),
+                "Vitest impact selection".into(),
             ));
         }
-        self.run_file(context, None, events).await
+        self.run_selected(context, None, selection, events).await
     }
 }
 
@@ -270,6 +300,17 @@ mod tests {
         sync::watch,
         time::Instant,
     };
+
+    #[test]
+    fn exact_cases_preserve_distinct_tasks_and_reject_module_ids() -> anyhow::Result<()> {
+        let selection = VitestAdapter::cases(&[
+            "case:2_0".into(), "case:1_0".into(), "case:2_0".into(),
+        ])?;
+        assert_eq!(serde_json::to_value(selection.ids)?, serde_json::json!(["case:1_0", "case:2_0"]));
+        assert!(VitestAdapter::cases(&["module:1".into()]).is_err());
+        assert!(VitestAdapter::cases(&[]).is_err());
+        Ok(())
+    }
 
     /// Observe progress before EOF and isolate two simultaneous reporter streams.
     #[tokio::test]

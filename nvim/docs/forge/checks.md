@@ -88,6 +88,17 @@ The live row shows the requested scope while the adapter builds or discovers tes
 The `checks` list preserves definition order. Each name is unique. Set
 `directory` relative to the repository root or omit it to use the root.
 
+Set the same `serial_group` on checks that contend for one resource. For
+example, add `"serial_group": "cargo"` to the nextest, Cargo build, and Cargo
+check definitions. The group applies to every operation, including setup.
+Use a nonempty name without surrounding whitespace. Names are case-sensitive.
+
+Within one Forge host, sessions sharing a workspace run each group in request
+order. A waiting check shows `queued`. Other groups and ungrouped checks can
+proceed subject to the normal source access rules. Failed checks release their
+place after collection. Cancelling a waiting check removes it without starting
+its commands. Separate Forge hosts schedule independently.
+
 Add `before` to a command check or builtin to run prerequisite commands
 before its selected operation. Each step takes literal `argv` and an optional
 repository-relative `directory`, which defaults to the repository root
@@ -174,7 +185,11 @@ example, add this definition to WebGIS's shared `.forge/checks.json`:
 {"name":"core-vitest","directory":"packages/core-packages/core","builtin":"vitest"}
 ```
 
-The builtin supports `run` with `all` or `file`. File paths are relative to the
+The builtin supports `run` with `all`, `file`, or `case`. Supply one or more
+exact IDs from a previous case report in `{"type":"case","ids":["case:…","case:…"]}`.
+Forge uses Vitest's Node API to collect the configured suite and resolve the
+IDs before executing the selected cases. Unknown or ambiguous IDs fail the
+request. File paths are relative to the
 repository root. Forge rejects a file filter that would run other files and
 reports a no-match run as failed. The status shows `Discovering tests` until
 Vitest knows the case count, then `0/238 tests · 0 failed`, for example, before

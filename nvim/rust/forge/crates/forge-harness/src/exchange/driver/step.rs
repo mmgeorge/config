@@ -619,18 +619,7 @@ impl ExchangeDriver {
             }
             let task = task?;
             let mut input = Vec::new();
-            if restore
-                && !active
-                && !stops_work
-                && self.execution_state == ExecutionState::Ready
-                && let Some(update) = services.input.discard_idle_stop_inputs(id.as_str())?
-            {
-                return Ok((
-                    CommandOutcome::Cancelled(CancellationOutcome::Stopped),
-                    observed,
-                    vec![update],
-                ));
-            }
+
             if !stops_work
                 && pause.is_none()
                 && matches!(
@@ -698,6 +687,18 @@ impl ExchangeDriver {
                     stops_work = true;
                     input.push(retracted);
                 }
+            }
+            if restore
+                && !active
+                && !stops_work
+                && self.execution_state == ExecutionState::Ready
+                && let Some(update) = services.input.discard_idle_stop_inputs(id.as_str())?
+            {
+                return Ok((
+                    CommandOutcome::Cancelled(CancellationOutcome::Stopped),
+                    observed,
+                    vec![update],
+                ));
             }
             if stops_work {
                 // Only a Stop that terminates the provider can lose an input the adapter

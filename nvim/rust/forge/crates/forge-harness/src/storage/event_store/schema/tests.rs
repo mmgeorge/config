@@ -77,53 +77,80 @@ fn older_and_newer_databases_keep_their_version() -> Result<()> {
 
 #[test]
 fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() -> Result<()> {
-    for (statement, table) in [
-        ("DROP TABLE thread", "thread"),
-        ("DROP TABLE pending_messages", "pending_messages"),
-        (
-            "DROP TABLE pending_messages;
-             CREATE TABLE pending_messages (id TEXT PRIMARY KEY, payload TEXT)",
-            "pending_messages",
-        ),
-        ("ALTER TABLE subagent DROP COLUMN instructions", "subagent"),
-        ("ALTER TABLE exchange DROP COLUMN close_cause", "exchange"),
-        ("ALTER TABLE turn DROP COLUMN provider_boundary_id", "turn"),
-        (
-            "ALTER TABLE turn DROP COLUMN estimated_model_active_ms",
-            "turn",
-        ),
-        (
-            "ALTER TABLE turn DROP COLUMN native_model_active_ms",
-            "turn",
-        ),
-        (
-            "ALTER TABLE turn DROP COLUMN requested_service_tier",
-            "turn",
-        ),
-        (
-            "ALTER TABLE exchange_summary DROP COLUMN estimated_model_active_ms",
-            "exchange_summary",
-        ),
-        (
-            "ALTER TABLE exchange_summary DROP COLUMN native_model_active_ms",
-            "exchange_summary",
-        ),
-        ("ALTER TABLE turn DROP COLUMN context_compacted", "turn"),
-        (
-            "ALTER TABLE exchange_summary DROP COLUMN context_after",
-            "exchange_summary",
-        ),
-    ] {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
-        connection.execute_batch(statement)?;
-        let expected = schema_objects(&connection)?;
-        assert_rejects_both_open_modes(root, &format!("Required table {table}"))?;
-        let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, VERSION, "{statement}");
-        assert_eq!(schema_objects(&connection)?, expected, "{statement}");
-    }
+    reject_invalid_table("DROP TABLE thread", "thread")
+}
+
+#[test]
+fn matching_version_rejects_pending_messages() -> Result<()> {
+    reject_invalid_table("DROP TABLE pending_messages", "pending_messages")
+}
+
+#[test]
+fn matching_version_rejects_malformed_pending_messages() -> Result<()> {
+    reject_invalid_table("DROP TABLE pending_messages;
+             CREATE TABLE pending_messages (id TEXT PRIMARY KEY, payload TEXT)", "pending_messages")
+}
+
+#[test]
+fn matching_version_rejects_subagent_without_instructions() -> Result<()> {
+    reject_invalid_table("ALTER TABLE subagent DROP COLUMN instructions", "subagent")
+}
+
+#[test]
+fn matching_version_rejects_exchange_without_close_cause() -> Result<()> {
+    reject_invalid_table("ALTER TABLE exchange DROP COLUMN close_cause", "exchange")
+}
+
+#[test]
+fn matching_version_rejects_turn_without_provider_boundary_id() -> Result<()> {
+    reject_invalid_table("ALTER TABLE turn DROP COLUMN provider_boundary_id", "turn")
+}
+
+#[test]
+fn matching_version_rejects_turn_without_estimated_model_active_ms() -> Result<()> {
+    reject_invalid_table("ALTER TABLE turn DROP COLUMN estimated_model_active_ms", "turn")
+}
+
+#[test]
+fn matching_version_rejects_turn_without_native_model_active_ms() -> Result<()> {
+    reject_invalid_table("ALTER TABLE turn DROP COLUMN native_model_active_ms", "turn")
+}
+
+#[test]
+fn matching_version_rejects_turn_without_requested_service_tier() -> Result<()> {
+    reject_invalid_table("ALTER TABLE turn DROP COLUMN requested_service_tier", "turn")
+}
+
+#[test]
+fn matching_version_rejects_exchange_summary_without_estimated_model_active_ms() -> Result<()> {
+    reject_invalid_table("ALTER TABLE exchange_summary DROP COLUMN estimated_model_active_ms", "exchange_summary")
+}
+
+#[test]
+fn matching_version_rejects_exchange_summary_without_native_model_active_ms() -> Result<()> {
+    reject_invalid_table("ALTER TABLE exchange_summary DROP COLUMN native_model_active_ms", "exchange_summary")
+}
+
+#[test]
+fn matching_version_rejects_turn_without_context_compacted() -> Result<()> {
+    reject_invalid_table("ALTER TABLE turn DROP COLUMN context_compacted", "turn")
+}
+
+#[test]
+fn matching_version_rejects_exchange_summary_without_context_after() -> Result<()> {
+    reject_invalid_table("ALTER TABLE exchange_summary DROP COLUMN context_after", "exchange_summary")
+}
+
+fn reject_invalid_table(statement: &str, table: &str) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
+    connection.execute_batch(statement)?;
+    let expected = schema_objects(&connection)?;
+    assert_rejects_both_open_modes(root, &format!("Required table {table}"))?;
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(version, VERSION, "{statement}");
+    assert_eq!(schema_objects(&connection)?, expected, "{statement}");
     Ok(())
 }
 

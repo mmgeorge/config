@@ -250,7 +250,7 @@ mod tests {
         })
     }
 
-    /// Return both drafts when Stop overtakes them before the owner claims either one.
+    /// Stop returns the opening draft and discards a queued follow-up before either is claimed.
     #[tokio::test]
     async fn restoring_cancel_drains_unclaimed_submissions() -> Result<()> {
         let fixture = tempfile::tempdir()?;
@@ -282,6 +282,7 @@ mod tests {
             .execute_identified(request, messages)
             .await?;
         let snapshot = controller.coordinator.submissions.snapshot()?;
+        assert_eq!(snapshot.messages.len(), 1);
         assert!(
             snapshot
                 .messages
@@ -293,16 +294,7 @@ mod tests {
                 .restored_stop_drafts("cancel-unclaimed")
                 .map(|message| (message.id.as_str(), message.text.as_str()))
                 .collect::<Vec<_>>(),
-            [
-                (
-                    "stop-draft:16:cancel-unclaimed:unclaimed",
-                    "Write a long story"
-                ),
-                (
-                    "stop-draft:16:cancel-unclaimed:follow-up",
-                    "Then summarize it"
-                )
-            ]
+            [("stop-draft:16:cancel-unclaimed:unclaimed", "Write a long story")]
         );
         Ok(())
     }

@@ -27,8 +27,8 @@ fn plan_invocations_keep_scope_and_order() -> Result<()> {
     std::fs::write(
         workspace.path().join(".forge.json"),
         r#"{"checks":[
-        {"name":"unit","builtin":"rust-nextest"},
-        {"name":"build","command":{"type":"build","run":{"select":[{"type":"all","argv":["unused"]}]}}}
+        {"name":"unit","builtin":"rust-nextest","serial_group":"cargo"},
+        {"name":"build","serial_group":"cargo","command":{"type":"build","run":{"select":[{"type":"all","argv":["unused"]}]}}}
     ]}"#,
     )?;
     let runner = make_runner(workspace.path(), data.path());
@@ -53,6 +53,12 @@ fn plan_invocations_keep_scope_and_order() -> Result<()> {
         },
         &requests,
     )?;
+    let first = serial_group::Ticket::register(workspace.path(), &run, Arc::default()).unwrap();
+    let second = serial_group::Ticket::register(workspace.path(), &run, Arc::default()).unwrap();
+    assert!(first.ready());
+    assert!(!second.ready());
+    drop(first);
+    assert!(second.ready());
     let restored: CheckRun = serde_json::from_value(serde_json::to_value(run.into_record())?)?;
     assert_eq!(restored.context.as_ref().unwrap().snapshot, snapshot);
     let selected: Vec<_> = restored

@@ -3,6 +3,8 @@ import { createConnection } from "node:net"
 import { isAbsolute, relative, resolve, sep } from "node:path"
 
 export default class ForgeVitestReporter {
+  #ids
+  #selectedModules
   #socket
   #failure
   #finished = new Set()
@@ -10,6 +12,10 @@ export default class ForgeVitestReporter {
   #planned = false
   #workspace = process.env.FORGE_VITEST_WORKSPACE
   #file = process.env.FORGE_VITEST_FILE
+
+  constructor(ids) {
+    this.#ids = ids instanceof Set ? ids : undefined
+  }
 
   async onInit(vitest) {
     this.#vitest = vitest
@@ -23,7 +29,21 @@ export default class ForgeVitestReporter {
     await this.#send({ event: "phase", name: "discover" })
   }
 
+  async selectionFailed(error) {
+    await this.#send({ event: "error", message: error.message ?? String(error) })
+    await this.#end()
+  }
+
+  selectModules(modules) {
+    this.#selectedModules = modules
+  }
+
   async onTestRunStart(specifications) {
+    if (this.#selectedModules) {
+      for (const module of this.#selectedModules) await this.#announceModule(module)
+      await this.#beginExecution()
+      return
+    }
     // Vitest's CLI treats file arguments as substrings. Reject any widened selection before it runs.
     if (this.#file && specifications.some((spec) => resolve(spec.moduleId) !== this.#file)) {
       const message = `Vitest's file filter selected files other than ${this.#file}`
@@ -68,6 +88,7 @@ export default class ForgeVitestReporter {
     const parent = `module:${module.id}`
     const items = [{ id: parent, label: path ?? module.relativeModuleId, path }]
     for (const test of module.children.allTests()) {
+      if (this.#ids && !this.#ids.has(`case:${test.id}`)) continue
       items.push({
         id: `case:${test.id}`,
         parent,
@@ -83,12 +104,20 @@ export default class ForgeVitestReporter {
 
   async onTestCaseReady(test) {
     const id = `case:${test.id}`
+    if (this.#ids && !this.#ids.has(id)) {
+      if (test.result().state === "skipped") return
+      throw new Error(`Unexpected Vitest case: ${id}`)
+    }
     if (this.#finished.has(id) || test.result().state === "skipped") return
     await this.#send({ event: "started", id })
   }
 
   async onTestCaseResult(test) {
     const id = `case:${test.id}`
+    if (this.#ids && !this.#ids.has(id)) {
+      if (test.result().state === "skipped" || test.result().state === "pending") return
+      throw new Error(`Unexpected Vitest result: ${id}`)
+    }
     const result = test.result()
     if (result.state === "pending" || this.#finished.has(id)) return
     this.#finished.add(id)

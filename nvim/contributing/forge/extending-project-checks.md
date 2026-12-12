@@ -6,6 +6,10 @@ command category and its selectors, or use `builtin: "rust-nextest"` or
 command checks, the check runner owns the child process, log, exit status, and
 cancellation. No stdin or JSONL adapter protocol is required.
 
+Set `serial_group` on each definition that uses a shared exclusive resource.
+Verify that a second request waits and an unrelated verifier can still start.
+Exercise cancellation both before launch and during process collection.
+
 ### Single-file commands
 
 A file mapping must consume `{path}` and must not run or modify the rest of the
@@ -36,7 +40,9 @@ two specs, with a slow test followed by a failure in the selected file. Verify
 that a fixed total appears while the first test is running, the other file does not
 run, and the final case report records the failure. Run a file outside the
 configured suite to check that no match fails rather than falling back to
-the whole suite.
+the whole suite. Select two case IDs from different files in one request.
+Verify only those tests execute, and that adding an unknown ID fails before
+any test runs. Every builtin test adapter must implement this exact selection.
 
 ## Source map
 

@@ -1111,17 +1111,13 @@ pub(crate) mod test {
         let mut newer = session("newer", "D:/work");
         newer.created_at_ms = 20;
         newer.updated_at_ms = 30;
-        let mut answer = session("answer", "D:/work");
-        answer.created_at_ms = 40;
-        answer.updated_at_ms = 50;
-        for session in [&older, &newer, &answer] {
+        let mut background = session("background", "D:/work");
+        background.background = true;
+        background.created_at_ms = 40;
+        background.updated_at_ms = 50;
+        for session in [&older, &newer, &background] {
             store.save_session(session)?;
         }
-
-        store.connection.execute_batch(
-            "UPDATE session SET session_type = 3, parent_id = 'older' WHERE id = 'answer';
-             INSERT INTO fork (session_id, state) VALUES ('answer', 0);",
-        )?;
 
         for (id, session_id, state) in [
             ("accepted", "older", crate::plan::PlanState::Accepted),
@@ -1129,7 +1125,7 @@ pub(crate) mod test {
             ("cancelled", "older", crate::plan::PlanState::Cancelled),
             ("rejected", "older", crate::plan::PlanState::Rejected),
             ("draft", "older", crate::plan::PlanState::Generating),
-            ("answer-plan", "answer", crate::plan::PlanState::Accepted),
+            ("hidden-plan", "background", crate::plan::PlanState::Accepted),
         ] {
             store.connection.execute(
                 "INSERT INTO plan (id, session_id, title, state, draft_revision)

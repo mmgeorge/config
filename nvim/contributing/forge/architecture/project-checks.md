@@ -38,6 +38,18 @@ Plan and exchange checkpoints belong to their respective owners.
 
 ## Configuration and process ownership
 
+The session owner registers each accepted tool run against the serial groups
+in its frozen definitions. The host keeps FIFO tickets keyed by workspace and
+group name. A batch registers all its groups under one lock. Session queues
+retain the requests and publish waiting status. A blocked verifier can yield
+to unrelated verifiers, while a source preparation remains a barrier.
+
+Only the head of every requested group can launch. The supervisor transfers
+the ticket into the worker before running setup and releases it after process
+collection and result publication. Dropping a queued ticket or failing to
+launch also releases the place and wakes the next session. Group admission
+precedes repository access so waiting checks hold no source reservation.
+
 `check_definition_edit` resolves the top-level `.forge` directory before write
 authorization and shows the shared target in review. Publication rechecks the
 directory and takes a configuration lock keyed by its resolved path so aliases
@@ -116,7 +128,9 @@ The validated definition selects a fixed CLI template or a builtin test adapter.
 Test command definitions advertise their own filter semantics. The nextest builtin
 lists matching compiled cases before execution, rejects incomplete exact-ID
 selections, and translates a name filter as literal text rather than a raw
-nextest expression.
+nextest expression. Forge compresses a complete binary or module into one
+predicate only after verifying the selection against eligible cases in that
+binary. Partial modules retain exact case names.
 
 The Vitest builtin starts pnpm in the configured package directory. The host
 supplies a bundled JavaScript reporter and creates an endpoint for each run,
@@ -125,6 +139,11 @@ authenticates with a per-run token and sends JSON Lines independently of
 stdout and stderr. The host drains both channels while the CLI runs. The
 reporter verifies the resolved file selection before tests run because Vitest's
 positional filter matches substrings.
+
+Exact Vitest requests use a bundled Node entry point in the same package
+context. It collects test modules, validates every requested reporter ID,
+and creates one specification per selected module with Vitest's `testIds`.
+The reporter reuses that collection and publishes only selected cases.
 
 Vitest normally interleaves collection and execution across modules. For a
 multi-module selection, the reporter requests runtime collection of the selected
@@ -143,8 +162,8 @@ The cancellation handle covers both the queue wait and process execution. The
 worker acquires its repository reservation at launch.
 Verification runs share read access and can run concurrently without a
 per-session run limit. Preparation requires exclusive write access.
-The owner starts queued runs in order and waits for earlier tool workers to be
-collected when their reservations conflict. A queued run remains attached to its
+The owner starts eligible verifiers in group order and waits for earlier tool
+workers to be collected before preparation. A queued run remains attached to its
 requesting exchange if the provider finishes the turn. A launch error settles
 the retained run with its error, and cancellation can settle a queued run before
 it acquires repository access. Status shows queued and running checks together.

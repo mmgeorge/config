@@ -19,6 +19,7 @@ mod preview;
 mod publication;
 mod queue;
 mod reservation;
+mod serial_group;
 mod response;
 mod review;
 mod selection;

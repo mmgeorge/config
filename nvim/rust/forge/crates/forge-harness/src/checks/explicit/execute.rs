@@ -173,6 +173,9 @@ impl CheckAdapter for BuiltinAdapter<'_> {
         request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError> {
         let selection = match (&self.1, &request.select) {
+            (BuiltinRunner::Vitest(_), Selector::Case(super::CaseAddress::Ids { ids })) => {
+                VitestAdapter::cases(ids)?
+            }
             (BuiltinRunner::Nextest(_), Selector::Filter { .. })
             | (BuiltinRunner::Vitest(_), _) => Default::default(),
             (BuiltinRunner::Nextest(_), selector) => selector.nextest_selection()?,
@@ -195,7 +198,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                     }
                     BuiltinRunner::Vitest(adapter) => {
                         let file = match &request.select {
-                            Selector::All => None,
+                            Selector::All | Selector::Case(super::CaseAddress::Ids { .. }) => None,
                             Selector::File { path } => Some(
                                 super::confined(context.adapter.workspace, path, true).map_err(
                                     |error| AdapterError::Selection(format!("{error:#}")),
@@ -203,14 +206,14 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                             ),
                             Selector::Package { .. }
                             | Selector::Filter { .. }
-                            | Selector::Case(_) => {
+                            | Selector::Case(super::CaseAddress::InFile { .. }) => {
                                 return Err(AdapterError::Selection(
-                                    "vitest supports run.all and run.file".into(),
+                                    "unsupported Vitest selector".into(),
                                 ));
                             }
                         };
                         adapter
-                            .run_file(&context.adapter, file.as_deref(), &mut events)
+                            .run_selected(&context.adapter, file.as_deref(), &selection, &mut events)
                             .await
                     }
                 }

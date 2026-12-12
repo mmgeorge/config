@@ -217,7 +217,7 @@ impl ExchangeDriver {
                 self.shutdown_retry_wake(env, state, step, foreground_status, closed)
                     .await
             }
-            DriverWake::BrokerAvailable => WakeEnd::Finished,
+            DriverWake::BrokerAvailable | DriverWake::CheckGroupReady => WakeEnd::Finished,
             DriverWake::Publication => WakeEnd::Finished,
             DriverWake::PublicationRetry => WakeEnd::Finished,
             DriverWake::PublicationStoreRetry => WakeEnd::Finished,
@@ -327,6 +327,7 @@ impl ExchangeDriver {
             runtime.trace_wait(trace, session_id, step, snapshot)
         });
         {
+            let group_ready = check_runs.group_ready.clone();
             let wake = tokio::select! {
                 _ = async {
                     match wait_reminder_at {
@@ -381,6 +382,7 @@ impl ExchangeDriver {
                 collected = input_cleanup.join_next(), if !input_cleanup.is_empty() => DriverWake::InputCollected(collected),
                 receipt = self.input_receipts.next() => DriverWake::InputReceipt(receipt),
                 event = check_events.recv(), if !closed => DriverWake::CheckEvent(event),
+                _ = group_ready.notified() => DriverWake::CheckGroupReady,
                 completed = check_runs.next(), if !check_runs.is_empty() => DriverWake::CheckCollected(completed),
                 update = tool_check_updates.recv() => DriverWake::ToolCheckUpdate(update),
                 event = async {
