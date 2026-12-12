@@ -989,7 +989,7 @@ mod test {
         };
         for refused in [
             invoke("plan_submit", json!({"plan_id":"plan","reason":"Revise"})),
-            invoke("plan_complete", json!({"summary":"Done"})),
+            invoke("plan_complete", json!({})),
         ] {
             let name = refused.name.clone();
             let error = runtime.invoke(refused).await.unwrap_err().to_string();
@@ -1083,7 +1083,7 @@ mod test {
             arguments: arguments.into(),
         };
         let refused = runtime
-            .invoke(invoke("plan_complete", json!({"summary":"Done"})))
+            .invoke(invoke("plan_complete", json!({})))
             .await
             .unwrap_err()
             .to_string();

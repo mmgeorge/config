@@ -282,7 +282,9 @@ impl PlanExecutionRecord {
          define the required verification. Do not treat older revisions, checkpoint summaries, \
          or suggested commands as additional completion requirements. Fix required check \
          failures and report what you ran or did not run. Once the accepted work and its \
-         required verification are ready, call plan_complete even if no files needed changing. \
+         required verification are ready, write implementation.md and call plan_complete with no arguments. \
+         Fix unintended differences. Explain intentional deviations by calling plan_complete again \
+         with the returned IDs grouped by reason. You may edit the report before retrying. \
          Report any blocker the tool returns. If the contract should change, edit the supplied \
          plan directory and call plan_submit with a reason. The current revision still applies \
          until the amendment is accepted."
@@ -313,7 +315,8 @@ impl PlanExecutionRecord {
 /// Carries an execution control operation back to the broker that owns persistence.
 pub enum ExecutionOperation {
     Complete {
-        summary: String,
+        markdown: String,
+        explanations: Vec<super::implementation_report::Explanation>,
     },
     Submit {
         baseline: Box<PlanDocument>,

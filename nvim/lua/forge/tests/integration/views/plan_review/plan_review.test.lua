@@ -1268,7 +1268,7 @@ T["accepted_plan_completes_in_implement"] = function()
   local request, state = fixture.request, fixture.state
   local source = vim.fs.joinpath(fixture.workspace, "src", "change.rs")
   local function complete()
-    return { kind = "tool_call", name = "plan_complete", arguments = { summary = "Implemented the requested declaration." } }
+    return { kind = "tool_call", name = "plan_complete", arguments = vim.empty_dict() }
   end
   request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     complete(),
@@ -1293,7 +1293,12 @@ T["accepted_plan_completes_in_implement"] = function()
     return task and task.kind == "implement"
   end, "accepted task did not enter Implement", { errors = fixture.errors })
   vim.fn.mkdir(vim.fs.dirname(source), "p")
-  vim.fn.writefile({ "pub fn requested_change() {}", "fn private_helper() {}" }, source)
+  vim.fn.writefile({ "pub fn requested_change() {}" }, source)
+  local reports = vim.fn.glob(vim.fs.joinpath(fixture.started.data, "**", "plan-workspaces",
+    state.session.id, "executions", "*"), true, true)
+  MiniTest.expect.equality(#reports, 1)
+  vim.fn.writefile({ "## Summary", "", "Implemented the requested declaration." },
+    vim.fs.joinpath(reports[1], "implementation.md"))
   request("session.active.provider.mock_response", { operation = "release", id = "repair-implement" })
   wait_until(function()
     return buffer.find_row(state.transcript_buf, "Plan complete")
@@ -1301,6 +1306,17 @@ T["accepted_plan_completes_in_implement"] = function()
   wait_until(function()
     return not state.session.active_task or state.session.active_task == vim.NIL
   end, "completed Implement task remained active", { errors = fixture.errors })
+
+  local row = assert(buffer.find_row(state.transcript_buf, "Execution report"))
+  vim.api.nvim_set_current_win(state.transcript_win)
+  vim.api.nvim_win_set_cursor(state.transcript_win, { row, 0 })
+  require("forge.views.harness.controller").open_timeline_entry()
+  wait_until(function()
+    return state.plan_review and state.plan_review.plan.state == "execution_report" and state.plan_review.owner.ready
+  end, "execution report did not open in PlanReview", { errors = fixture.errors })
+  local report = state.plan_review.buf
+  MiniTest.expect.equality(buffer.find_row(report, "Plan deviations") ~= nil, true)
+  MiniTest.expect.equality(buffer.find_row(report, "requested_change"), nil)
 end
 
 return T

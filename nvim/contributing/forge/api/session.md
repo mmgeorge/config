@@ -985,7 +985,9 @@ Requires `plan_id` and nonempty new `name`. Supply either `symbol` for a declara
 
 ## `session.plan.get`
 
-Read a selected saved plan.
+Read a selected saved plan or the execution report linked from a timeline row.
+
+For an `execution-report-<exchange_id>` target, omit `revision`. The host resolves the saved report through the session's visible exchange notice. The response has `state: "execution_report"`, the target ID, session ID, title, working path, document version, model revision and review digest. Both version fields refer to the accepted revision. The report has its own annotations and cannot receive plan decisions.
 
 - **Context:** Explicit existing session; coordinator handles control methods.
 - **Input:** plan_id and optional revision.

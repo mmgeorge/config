@@ -235,6 +235,12 @@ pub(crate) struct ExecutionControlReportJob {
     report: ImplementationReportJob,
 }
 
+/// Keep an explanation request editable until every current deviation is covered.
+pub(super) enum ReportDecision {
+    Explain(Value),
+    Ready(Box<PendingExecutionPhase>),
+}
+
 pub(crate) struct ExecutionControlReport {
     proposal: Box<ExecutionControlProposal>,
     report: ImplementationReportResult,
@@ -841,14 +847,17 @@ impl HarnessBroker {
             }
             ExecutionControlStage::Report(job) => {
                 let captured = job.run().await?;
-                if captured.proposal.phase_completion {
+                let pending = match self.defer_execution_control_report(captured)? {
+                    ReportDecision::Explain(response) => return Ok(response),
+                    ReportDecision::Ready(pending) => pending,
+                };
+                if pending.proposal.phase_completion {
                     self.store.record_terminal_request(
                         &self.session.id,
-                        &captured.proposal.request_id,
-                        &captured.proposal,
+                        &pending.proposal.request_id,
+                        &pending.proposal,
                     )?;
                 }
-                let pending = self.defer_execution_control_report(captured);
                 let workspace = self
                     .prepare_plan_completion_workspace(&pending)?
                     .run()
@@ -922,6 +931,7 @@ impl HarnessBroker {
         let now_ms = self.clock.now_ms();
         let title;
         let phase_completion = matches!(operation.as_ref(), ExecutionOperation::Complete { .. });
+        let mut report = None;
         match *operation {
             ExecutionOperation::Submit {
                 baseline,
@@ -998,29 +1008,27 @@ impl HarnessBroker {
                 title = "Plan revision awaiting review";
                 execution.generation += 1;
             }
-            ExecutionOperation::Complete { summary } => {
-                anyhow::ensure!(!summary.trim().is_empty(), "completion requires a summary");
-                if !progress.conforms() {
-                    let unavailable = !progress.unverified.is_empty();
+            ExecutionOperation::Complete { markdown, explanations } => {
+                anyhow::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
+                if !progress.unverified.is_empty() {
+                    let detail = progress.unverified.join("\n");
                     execution.findings = progress.findings();
-                    for change in &progress.declaration_changes {
-                        execution.findings.push(change.diff.clone());
-                    }
-                    let detail = execution.findings.join("\n");
                     execution.progress = progress;
                     self.task_controller.apply(
-                        &mut self.store,
-                        task_permit,
-                        crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
-                        now_ms,
+                        &mut self.store, task_permit,
+                        crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)), now_ms,
                     )?;
-                    if unavailable {
-                        anyhow::bail!("Comparison unavailable. {detail}");
-                    }
-                    anyhow::bail!(
-                        "{detail}\nImplement remains active. Fix the difference or submit an intentional revision for review."
-                    );
+                    anyhow::bail!("Comparison unavailable. {detail}");
                 }
+                let mut job = self.prepare_implementation_report(
+                    &execution,
+                    baseline.clone(),
+                    files.0.keys().cloned().collect(),
+                )?;
+                let review = job.report.review.as_mut().context("missing execution report")?;
+                review.markdown = markdown;
+                review.explanations = explanations;
+                report = Some(job);
                 execution.progress = progress;
                 execution.findings.clear();
                 execution.completed_at_ms = Some(now_ms);
@@ -1030,19 +1038,6 @@ impl HarnessBroker {
             }
         }
         plan.updated_at_ms = now_ms;
-        let report = if phase_completion
-            && matches!(
-                execution.state,
-                PlanExecutionState::Complete | PlanExecutionState::Blocked
-            ) {
-            Some(self.prepare_implementation_report(
-                &execution,
-                baseline.clone(),
-                files.0.keys().cloned().collect(),
-            )?)
-        } else {
-            None
-        };
         let proposal = ExecutionControlProposal {
             request_id: uuid::Uuid::new_v4().to_string(),
             execution_id: execution_id.to_owned(),
@@ -1081,13 +1076,41 @@ impl HarnessBroker {
 
     /// Retain a report-backed phase request without publishing its proposed outcome.
     pub(super) fn defer_execution_control_report(
-        &self,
+        &mut self,
         captured: ExecutionControlReport,
-    ) -> PendingExecutionPhase {
-        PendingExecutionPhase {
-            proposal: captured.proposal,
-            report: Some(captured.report),
+    ) -> Result<ReportDecision> {
+        let ExecutionControlReport { proposal, report } = captured;
+        let review = report.report.review.as_ref().context("missing execution report")?;
+        let progress = &proposal.execution.progress;
+        for (path, digest) in &progress.source_digest {
+            anyhow::ensure!(report.digests.get(path) == Some(digest),
+                "{path}: source changed while comparing the report. Retry plan_complete");
         }
+        anyhow::ensure!(progress.conforms() || !review.deviations.is_empty(),
+            "Comparison unavailable. {}", progress.findings().join("\n"));
+        if let Err(reason) = review.validate() {
+            let mut execution = self.current_execution()?.context("execution is missing")?;
+            let differences = review.deviations.iter().zip(&report.report.file)
+                .map(|(change, file)| json!({
+                    "id":change.id, "path":change.path, "changes":file.contract,
+                    "internal":file.internal,
+                })).collect::<Vec<_>>();
+            let detail = json!({
+                "status":"explanations_required", "reason":reason.to_string(),
+                "deviations":differences,
+            });
+            execution.findings = vec![detail.to_string()];
+            execution.progress = progress.clone();
+            self.task_controller.apply(
+                &mut self.store, &proposal.permit,
+                crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)), proposal.now_ms,
+            )?;
+            return Ok(ReportDecision::Explain(detail));
+        }
+        Ok(ReportDecision::Ready(Box::new(PendingExecutionPhase {
+            proposal,
+            report: Some(report),
+        })))
     }
 
     /// Check the requested result and prepare its report without changing task state.
@@ -1493,17 +1516,18 @@ impl HarnessBroker {
             .read_submitted_document(
                 &self.session.id,
                 &execution.plan_id,
-                execution.original_revision,
+                execution.revision,
             )?
             .design
-            .context("original accepted design is missing")?;
+            .context("accepted design is missing")?;
+        let report = crate::plan::implementation_report::ImplementationReport::new(execution);
         Ok(ImplementationReportJob {
             original,
             initial,
             workspace: PathBuf::from(&self.session.workspace),
             objects: self.store.objects.clone(),
             paths,
-            report: crate::plan::implementation_report::ImplementationReport::new(execution),
+            report,
         })
     }
 
@@ -1514,7 +1538,7 @@ impl HarnessBroker {
         exchange_id: &str,
         captured: ImplementationReportResult,
     ) -> Result<ExchangeNode> {
-        let ImplementationReportResult { report, digests } = captured;
+        let ImplementationReportResult { mut report, digests } = captured;
         for (path, digest) in &digests {
             let source = crate::plan::workspace_source(Path::new(&self.session.workspace), path)?;
             let actual = source.as_deref().map_or_else(
@@ -1539,6 +1563,19 @@ impl HarnessBroker {
                 || !self.turn_cancellation.is_requested(),
             "execution interrupted while capturing implementation report"
         );
+        if let Some(review) = &mut report.review {
+            let runs = self.store.execution_checks(&self.session.id, execution.created_at_ms)?;
+            for run in runs {
+                for command in run.commands.iter().filter(|command| command.selected) {
+                    let label = command.context.as_ref()
+                        .map(|context| context.label())
+                        .unwrap_or_else(|| command.command.clone());
+                    review.checks.push(format!(
+                        "- `{label}` · {:?} (run `{}`)", command.state, run.id
+                    ));
+                }
+            }
+        }
         let reference = report.save(
             &self.store.objects,
             execution.state != PlanExecutionState::Complete,
@@ -1589,6 +1626,7 @@ impl HarnessBroker {
             &self.session.id,
             &execution.plan_id,
             execution.revision,
+            &execution.id,
             baseline,
             self.session.access.write_access,
         )
@@ -1647,7 +1685,12 @@ impl HarnessBroker {
                     .display()
                     .to_string(),
                 revision: execution.revision.into(),
-                instructions: execution.instructions(),
+                instructions: format!(
+                    "{}\nWrite the editable Markdown execution report to {}. Describe what changed, important decisions, manual verification and limitations. Harness adds recorded checks and the plan deviations. End with a brief completion notice.",
+                    execution.instructions(),
+                    self.plan_file.report_directory(&self.session.id, &execution.id)
+                        .join("implementation.md").display()
+                ),
                 findings: execution.findings.clone(),
                 approval_comments: execution.approval_comments.clone(),
                 design: accepted.execution_json()?,

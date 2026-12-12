@@ -1989,7 +1989,15 @@ revision whose acceptance is already decided, such as the one a saved comment
 produces under automatic acceptance, goes straight from `plan · draft` to
 `exec · implement`. Resuming Check runs Harness checks locally rather than
 starting a model response. Plan acceptance keeps the same task identity as it
-starts Implement. The implementer runs relevant checks and uses `plan_complete` to request semantic conformance.
+starts Implement. The implementer runs relevant checks, writes `implementation.md`
+and calls `plan_complete`. Forge asks the implementer to fix or explain any
+deviations. Explanations leave the accepted plan unchanged.
+
+Open **Execution report** in the timeline to read the summary and check results.
+The **Plan deviations** section in PlanReview shows only differences from the
+accepted plan. Walkthrough threads explain each affected file. Use `S` and `U`
+to move files between Viewed and Unviewed, `A` to ask a question and `C` to
+leave feedback. The report tracks viewed files separately from the plan.
 
 Automatic continuation stops after five consecutive exchanges without
 observable progress or the configured total allowance, which defaults to 20 exchanges.

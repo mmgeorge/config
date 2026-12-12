@@ -1954,7 +1954,8 @@ pub(in crate::storage::event_store) fn render_notice(
                 *artifact_id,
             ),
         }),
-        NoticeKind::Status(_) | NoticeKind::ImplementationReport(_) => None,
+        NoticeKind::ImplementationReport(_) => exchange_id.map(crate::plan::implementation_report::review_action),
+        NoticeKind::Status(_) => None,
     };
     if let Some(action) = action {
         retained_row_action(&mut entry, action);

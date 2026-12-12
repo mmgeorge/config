@@ -9369,7 +9369,10 @@ impl HarnessBroker {
                         transaction.pending_execution_phase.is_none(),
                         "a phase request is already pending"
                     );
-                    let pending = self.defer_execution_control_report(report);
+                    let pending = match self.defer_execution_control_report(report)? {
+                        execution::ReportDecision::Explain(detail) => return Ok(detail),
+                        execution::ReportDecision::Ready(pending) => pending,
+                    };
                     let acknowledgement = pending.acknowledgement();
                     let authority = transaction
                         .task_authority
@@ -9383,7 +9386,7 @@ impl HarnessBroker {
                             &pending,
                             None,
                         )?;
-                        transaction.pending_execution_phase = Some(Box::new(pending));
+                        transaction.pending_execution_phase = Some(pending);
                         Ok(())
                     })?;
                     Ok(acknowledgement)
@@ -13604,7 +13607,11 @@ impl HarnessBroker {
             if mode != PromptMode::ExecutePlan {
                 request.access.effective_write_roots = Some(Arc::new(vec![directory.clone()]));
             }
-            request.access.effective_read_roots = Some(Arc::new(vec![directory, baseline]));
+            let mut roots = vec![directory, baseline];
+            if let Some(report) = authoring.report_directory() {
+                roots.push(report.display().to_string());
+            }
+            request.access.effective_read_roots = Some(Arc::new(roots));
         }
         if let Some(selection) = &self.question_model {
             let model = selection

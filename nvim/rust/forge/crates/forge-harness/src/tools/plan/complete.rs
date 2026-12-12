@@ -9,8 +9,17 @@ pub(super) const NAME: &str = "plan_complete";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Request completion of the accepted plan after implementation. Available only during Implement. Returns any semantic differences that still need to be resolved.",
-        input_schema: strict_object_input_schema(vec![("summary", string_schema())], &["summary"]),
+        description: "Submit the required implementation.md execution report. Call with no arguments first. If Harness returns plan deviations, fix them or retry with explanations grouping the current IDs by reason. End the turn after success.",
+        input_schema: strict_object_input_schema(
+            vec![("explanations", serde_json::json!({
+                "type": "array",
+                "items": strict_object_input_schema(vec![
+                    ("ids", serde_json::json!({"type":"array","items":string_schema(),"minItems":1})),
+                    ("reason", string_schema()),
+                ], &["ids", "reason"])
+            }))],
+            &[],
+        ),
     }
 }
 
@@ -27,9 +36,25 @@ pub(super) async fn execute(
         .execution
         .as_ref()
         .context("plan completion requires an active Implement task")?;
-    let summary = invocation.arguments["summary"]
-        .as_str()
-        .context("completion requires a summary")?;
+    let path = runtime.context.plan_authoring.as_ref()
+        .and_then(|scope| scope.report_directory())
+        .context("the execution has no report directory")?
+        .join("implementation.md");
+    super::capture::authorize(
+        runtime,
+        vec![forge_provider_api::permissions::PermissionTarget::Read {
+            path: path.display().to_string(),
+        }],
+        "Read the implementation report",
+    ).await?;
+    let markdown = String::from_utf8(
+        crate::plan::review_source::read_source(&path)
+            .with_context(|| format!("Write the required report at {}", path.display()))?,
+    ).map_err(anyhow::Error::from).context("implementation.md must be UTF-8")?;
+    crate::tools::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
+    let explanations = invocation.arguments.get("explanations")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()?.unwrap_or_default();
     let scope = runtime
         .context
         .question_invocation
@@ -39,13 +64,20 @@ pub(super) async fn execute(
         .send(
             scope,
             crate::plan::execution::ExecutionOperation::Complete {
-                summary: summary.into(),
+                markdown,
+                explanations,
             },
         )
         .await?;
+    if response["status"] == "explanations_required" {
+        return Ok(crate::tools::ControlToolResult {
+            invocation: None,
+            message: response.to_string(),
+        });
+    }
     runtime.terminal = true;
     let message = format!(
-        "Conformance matched revision {}. End this turn so Harness can finalize.",
+        "Execution report received for revision {}. End this turn so Harness can finalize.",
         response["revision"]
     );
     runtime.completion = Some((identity, message.clone()));

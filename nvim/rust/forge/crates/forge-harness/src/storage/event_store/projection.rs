@@ -610,6 +610,9 @@ fn implementation_report_markdown(
         "Original revision {} · accepted revision {}\n",
         report.original_revision, report.accepted_revision,
     );
+    if let Some(review) = &report.review {
+        let _ = writeln!(text, "\n{}", review.narrative());
+    }
     for revision in &report.revisions {
         let _ = writeln!(
             text,

@@ -68,6 +68,7 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
         let report = ImplementationReport {
             original_revision: 1,
             accepted_revision: revision,
+            review: None,
             revisions: Vec::new(),
             file: Vec::new(),
             unavailable: Vec::new(),

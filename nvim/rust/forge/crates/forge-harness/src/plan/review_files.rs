@@ -33,7 +33,12 @@ impl ReviewFiles {
         let mut result = Self::default();
         let parsed = design.parsed()?;
         let line_count = rendered.markdown.lines().count();
-        let mut end = super::design_review::test_source_range(rendered)?.0 as u32;
+        let mut end = if super::implementation_report::report_exchange(&rendered.navigation.plan_id).is_some() {
+            // Reports end after Changes and the canonical walkthrough anchors.
+            u32::try_from(line_count - design.document.walkthrough.len())?
+        } else {
+            super::design_review::test_source_range(rendered)?.0 as u32
+        };
         // The blank separator immediately before Tests belongs to the section, not its last file.
         for anchor in rendered.navigation.anchor.iter().rev() {
             let PlanReviewTarget::File { path } = &anchor.target else {

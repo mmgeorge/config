@@ -14,7 +14,7 @@ These scopes authorize the operations a provider reports. They do not sandbox ev
 
 Filesystem planning adds an invocation-only `effective_write_roots` restriction for its authoring directory, without changing saved user access preferences. Directory evaluation rejects reported writes outside that root even under Full or Allow, and write-off still rejects capture and ordinary file writes. Baselines and host snapshots remain outside the writable root; read access does not make them editable.
 
-During an active Implement turn, `WorkflowPolicy` supplies the revision's amendment scope. `DirectoryPolicy` resolves current user grants first and then adds that scope to workspace writes for the invocation. The provider sandbox and permissions section use the same projection. Refreshing settings can revoke user grants without losing the amendment directory. Forge never saves that directory as a user grant. Explicit denials and write-off still win.
+During an active Implement turn, `WorkflowPolicy` supplies the revision's amendment directory and the execution's report directory. `DirectoryPolicy` resolves current user grants first and then adds both directories to workspace writes for the invocation. The provider sandbox and permissions section use the same projection. Settings refreshes keep both directories available without saving either as a user grant. Explicit denials and write-off still win.
 
 `PermissionChange` resolves the permission commands through the task transition coordinator. `/yolo` selects full reads and writes, Allow, and sandbox off together, and repeating it switches back to Ask and re-enables the sandbox where the provider supports it.
 

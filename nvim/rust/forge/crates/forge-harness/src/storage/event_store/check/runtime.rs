@@ -225,6 +225,11 @@ impl SqliteStore {
             .map(Some)
     }
 
+    /// Restrict report reads to attempts admitted since implementation started.
+    pub(crate) fn execution_checks(&self, session_id: &str, since: i64) -> Result<Vec<CheckRun>> {
+        self.read_snapshot(|| history_since(&self.connection, &self.objects, session_id, since))
+    }
+
     /// Read committed tool receipts for the session or a single authenticated exchange.
     pub(crate) fn event_check_tool_receipts(
         &self,
@@ -546,12 +551,22 @@ pub(super) fn history(
     objects: &ObjectStore,
     session_id: &str,
 ) -> Result<Vec<CheckRun>> {
+    history_since(connection, objects, session_id, i64::MIN)
+}
+
+fn history_since(
+    connection: &Connection,
+    objects: &ObjectStore,
+    session_id: &str,
+    since: i64,
+) -> Result<Vec<CheckRun>> {
     let mut query = connection.prepare(
         "SELECT CAST(run.exchange_id AS TEXT), run.id FROM \"check\" AS run
          JOIN exchange ON exchange.id = run.exchange_id
-         WHERE exchange.session_id = ?1 ORDER BY run.admitted_at_ms, run.id",
+         WHERE exchange.session_id = ?1 AND run.admitted_at_ms >= ?2
+         ORDER BY run.admitted_at_ms, run.id",
     )?;
-    let identities = query.query_map([session_id], |row| {
+    let identities = query.query_map(params![session_id, since], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut history = Vec::new();

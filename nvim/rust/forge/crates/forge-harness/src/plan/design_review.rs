@@ -736,6 +736,7 @@ fn rows(
         .as_ref()
         .context("declaration review has no design")?;
     let parsed = design.parsed()?;
+    let report = super::implementation_report::report_exchange(&document.plan_id).is_some();
     let mut block = Vec::new();
     let mut display_row = HashMap::<(String, String, usize), usize>::new();
     let mut navigation = PlanNavigationIndex {
@@ -893,8 +894,8 @@ fn rows(
                 (SourceSide::New, Some(source))
             });
         let (walkthrough_anchors, walkthrough_visible) = match walkthrough_source {
-            Some(source) => walkthrough_rows(&destination, source, steps)?,
-            None => Default::default(),
+            Some(source) if !report => walkthrough_rows(&destination, source, steps)?,
+            _ => Default::default(),
         };
         let mut walkthrough_context: Vec<_> = walkthrough_anchors
             .iter()
@@ -1060,6 +1061,10 @@ fn rows(
             })
         };
         block[start].metadata.change_scope = scope(diff.changes.file());
+        // A file-level explanation also covers removed declarations and configuration changes.
+        if inspection && report && !steps.is_empty() {
+            walkthrough.after.insert(block[start].id.clone(), steps.iter().map(|(index, _)| *index).collect());
+        }
         navigation.anchor.push(PlanNavigationAnchor {
             columns: None,
             line: block.len() as u32,
@@ -1450,8 +1455,11 @@ fn rows(
         block.push(forge_diff::projection::header(
             BlockId("plan:design:empty".into()),
             vec![TextChunk {
-                text: "No declaration changes. Implementation bodies are outside this design view."
-                    .into(),
+                text: if report {
+                    "No plan deviations.".into()
+                } else {
+                    "No declaration changes. Implementation bodies are outside this design view.".into()
+                },
                 capture: "Comment".into(),
             }],
             0,
@@ -1483,10 +1491,11 @@ fn rows(
             continue;
         }
         if section == super::PlanSection::Tests {
+            let changes_title = if report { "Plan deviations" } else { "Changes" };
             let changes_start = overview.len();
             overview.push(section_header(
                 BlockId("plan:section:changes".into()),
-                "Changes",
+                changes_title,
             )?);
             overview.push(BufferBlock {
                 id: BlockId("plan:section:changes:spacing".into()),
@@ -1505,7 +1514,7 @@ fn rows(
                 },
                 json_path: "/design".into(),
                 path: None,
-                label: "Changes".into(),
+                label: changes_title.into(),
             });
             overview.append(&mut block);
             fold(
@@ -1519,6 +1528,9 @@ fn rows(
                 text: BufferText::from_rows([""])?,
                 metadata: BlockMetadata::default(),
             });
+            if report {
+                continue;
+            }
             let offset = overview.len() as u32;
             let (mut tests, mut anchors) =
                 test_inventory(design, inspection, files, &mut skipped, None)?;

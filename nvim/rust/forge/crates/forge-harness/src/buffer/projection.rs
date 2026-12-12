@@ -3734,9 +3734,14 @@ impl<'profile> TimelineRenderer<'profile> {
                     reference,
                     report,
                 } => {
-                    self.literal(id, &format!("▸ {}", reference.summary()), None)?;
+                    let action = id.strip_suffix(":implementation-report")
+                        .map(crate::plan::implementation_report::review_action);
+                    self.literal(id, &format!("▸ {}", reference.summary()), action)?;
                     let section = self.begin_section(2);
                     if let Some(report) = report {
+                        if let Some(review) = &report.review {
+                            self.markdown(&format!("{id}:report"), &review.narrative(), MarkdownRole::Detail)?;
+                        }
                         self.markdown(
                             &format!("{id}:revisions"),
                             &format!(

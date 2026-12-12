@@ -704,7 +704,7 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
                             },
                             TestPromptStep::ToolCall {
                                 name: "plan_complete".into(),
-                                arguments: json!({"summary":"Added the owner"}),
+                                arguments: json!({}),
                             },
                             TestPromptStep::CollectionBarrier {
                                 id: TestHoldId::new("implement-collected")?,
@@ -754,6 +754,13 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
         )
         .await??;
         let before = controller.task_controller.current()?.unwrap();
+        let crate::task::WorkflowSnapshot::Implement { execution } = &before.workflow else {
+            anyhow::bail!("expected implementation");
+        };
+        std::fs::write(
+            files.report_directory(&session_id, &execution.record.id).join("implementation.md"),
+            "Added the owner",
+        )?;
         let Command::Task(TaskCommand::ExecutePlan(original)) = &repeated_command.command else {
             unreachable!()
         };

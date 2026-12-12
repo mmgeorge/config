@@ -252,7 +252,7 @@ impl PlanReviewStore {
             .get_mut(id)
             .context("plan review document is closed")?;
         admission.check()?;
-        document.editable()?.save_annotations(digest, annotation)
+        document.save_annotations(digest, annotation)
     }
 
     pub(crate) fn submission(&self, input: DocumentInput) -> Result<serde_json::Value> {
@@ -730,37 +730,40 @@ impl<'target> TryFrom<&'target PlanNavigationAnchor> for ProposedReviewTarget<'t
     }
 }
 
-impl EditablePlanReview<'_> {
-    fn save_annotations(self, digest: &str, annotation: Vec<ReviewAnnotation>) -> Result<()> {
-        let document = self.0;
+impl ReadOnlyPlanReview {
+    /// Working plans and frozen execution reports own feedback independently of source edits.
+    fn save_annotations(&mut self, digest: &str, annotation: Vec<ReviewAnnotation>) -> Result<()> {
+        ensure!(!self.source.is_historical(), "historical plan revisions are read-only");
         ensure!(
-            digest == document.source.saved_digest,
+            digest == self.source.saved_digest,
             "saved plan source changed"
         );
         let mut captured = annotation;
         for annotation in &mut captured {
-            let start = document
+            let start = self
                 .source
                 .rendered
                 .navigation
                 .resolve_line(annotation.source.start_line)
                 .context("annotation start has no saved target")?;
-            let end = document
+            let end = self
                 .source
                 .rendered
                 .navigation
                 .resolve_line(annotation.source.end_line)
                 .context("annotation end has no saved target")?;
-            annotation.anchor = document.source.document.design.as_ref().map(|_| {
+            annotation.anchor = self.source.document.design.as_ref().map(|_| {
                 super::review_annotation::ReviewAnnotationAnchor {
                     start: start.target.clone(),
                     end: end.target.clone(),
                 }
             });
         }
-        document.annotation.replace(captured)
+        self.annotation.replace(captured)
     }
+}
 
+impl EditablePlanReview<'_> {
     fn submission(self, input: DocumentInput) -> Result<serde_json::Value> {
         let document = self.0;
         document.validate_input(&input)?;
@@ -1267,8 +1270,8 @@ impl EditablePlanReview<'_> {
 impl ReadOnlyPlanReview {
     fn editable(&mut self) -> Result<EditablePlanReview<'_>> {
         ensure!(
-            !self.source.is_historical(),
-            "historical plan revisions are read-only"
+            matches!(self.source, PlanReviewSource::Working(_)),
+            "historical plan revisions and execution reports are read-only"
         );
         Ok(EditablePlanReview(self))
     }
@@ -2288,7 +2291,7 @@ impl ReadOnlyPlanReview {
         })
     }
 
-    /// Find the declaration row immediately before the cards that follow it.
+    /// Find the declaration or report file heading that owns the walkthrough.
     fn walkthrough_declaration(&self, card: &BlockId) -> Result<BlockAnchor> {
         let start = self
             .document
@@ -2304,7 +2307,10 @@ impl ReadOnlyPlanReview {
                 continue;
             }
             ensure!(
-                self.change_file(&row.id) == self.change_file(card) && row.id.0.contains(":row:"),
+                self.change_file(&row.id) == self.change_file(card)
+                    && (row.id.0.contains(":row:")
+                        || (matches!(self.source, PlanReviewSource::Report(_))
+                            && self.change_file(card) == Some(row.id.0.as_str()))),
                 "walkthrough card does not follow its declaration"
             );
             return Ok(BlockAnchor {

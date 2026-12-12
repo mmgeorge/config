@@ -120,6 +120,8 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
         .event_check_history(&exchange.session_id)?
         .context("missing check history")?;
     assert_eq!(history[0].state, CheckState::Failed);
+    assert_eq!(store.execution_checks(&exchange.session_id, 30)?[0].id, run.id);
+    assert!(store.execution_checks(&exchange.session_id, 31)?.is_empty());
     assert_eq!(
         crate::storage::pending_messages::load_for_recipient(
             &store.connection,

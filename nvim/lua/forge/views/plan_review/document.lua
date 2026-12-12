@@ -461,7 +461,6 @@ function M.attach(options, callback)
     if mark_phase then mark_phase("source_layout_ms") end
     owner.comment_state = comments.attach(options.buffer, options.window, source_lines, annotation, {
       heading = "Feedback",
-      source_label = function(item) return diff_selection.plan_label(item.source_line, item.end_source_line) end,
       source_provider = function() return owner.optimistic_source or source end, after_render = paint,
       source_message = source_message,
       baseline = recovered and baseline or nil,
@@ -893,7 +892,9 @@ function M.attach(options, callback)
             end
           end
           return { file = type(scope) == "table" and scope.file or path, path = path,
-            comparison = "plan revision " .. owner.version, text = row.text,
+            comparison = options.plan.state == "execution_report"
+              and ("deviations from plan revision " .. owner.version) or ("plan revision " .. owner.version),
+            text = row.text,
             before = before, after = after, marker = marker }
         end)
       end

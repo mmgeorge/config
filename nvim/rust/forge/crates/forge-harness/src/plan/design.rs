@@ -483,22 +483,28 @@ impl DeclarationDesign {
         crate::declaration::DeclarationValidationError::ensure_empty(
             report.diagnostic.iter().cloned().chain(authored).collect(),
         )?;
-        let destinations = design.moved.values().collect::<BTreeSet<_>>();
-        let parsed = design.parsed()?;
+        design.summarize_files()?;
+        Ok(ValidatedDesign { design, report })
+    }
+
+    /// Generate the same per-file change counts for plan and report comparisons.
+    pub(super) fn summarize_files(&mut self) -> Result<()> {
+        let destinations = self.moved.values().collect::<BTreeSet<_>>();
+        let parsed = self.parsed()?;
         let mut summaries = BTreeMap::new();
-        for before in design.changed_paths() {
+        for before in self.changed_paths() {
             if destinations.contains(&before) {
                 continue;
             }
             super::resolution_deadline::ResolutionDeadline::check()?;
-            let after = design.moved.get(&before).unwrap_or(&before);
+            let after = self.moved.get(&before).unwrap_or(&before);
             summaries.insert(
                 after.clone(),
-                PlanFileSummary::compare(&design, parsed, &before, after),
+                PlanFileSummary::compare(self, parsed, &before, after),
             );
         }
-        design.parsed_mut()?.file_summary = summaries;
-        Ok(ValidatedDesign { design, report })
+        self.parsed_mut()?.file_summary = summaries;
+        Ok(())
     }
 
     /// Identifies only the planned inputs that determine check selection.

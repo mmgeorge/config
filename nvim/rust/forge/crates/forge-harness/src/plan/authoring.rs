@@ -26,6 +26,11 @@ pub(crate) fn authoring_edit_label(path: &str, session_id: &str) -> Option<Strin
     let session = authoring_suffix(&normalized)?
         .strip_prefix(session_id)?
         .strip_prefix('/')?;
+    if let Some(report) = session.strip_prefix("executions/") {
+        let (id, name) = report.split_once('/')?;
+        return (!id.is_empty() && name == "implementation.md")
+            .then(|| format!("<session>/{name}"));
+    }
     let plan = match session.strip_prefix("amendments/") {
         Some(amendment) => amendment.split_once('/')?.1,
         None => session,
@@ -49,6 +54,7 @@ fn authoring_suffix(path: &str) -> Option<&str> {
 #[derive(Clone)]
 pub(crate) struct PlanAuthoringScope {
     files: Arc<PlanFileStore>,
+    report_directory: Option<PathBuf>,
     session_id: String,
     plan_id: String,
     write_scope: crate::session::WriteScope,
@@ -85,6 +91,7 @@ impl PlanAuthoringScope {
     ) -> Self {
         Self {
             files,
+            report_directory: None,
             session_id,
             plan_id,
             write_scope,
@@ -98,6 +105,7 @@ impl PlanAuthoringScope {
         session_id: &str,
         plan_id: &str,
         revision: u32,
+        execution_id: &str,
         baseline: Option<(
             crate::checkpoint::CheckpointRecord,
             crate::storage::objects::ObjectStore,
@@ -117,7 +125,10 @@ impl PlanAuthoringScope {
             files.write_working_document_locked(&namespace, plan_id, &document)?;
             files.authoring_create(&namespace, &document)?;
         }
+        let report = files.report_directory(session_id, execution_id);
+        fs::create_dir_all(&report)?;
         let mut scope = Self::new(files, namespace, plan_id.into(), write_scope);
+        scope.report_directory = Some(report);
         scope.baseline = baseline.map(Arc::new);
         Ok(scope)
     }
@@ -128,14 +139,21 @@ impl PlanAuthoringScope {
             .authoring_directory(&self.session_id, &self.plan_id)
     }
 
+    /// Locate the report independently of the revision's amendment draft.
+    pub(crate) fn report_directory(&self) -> Option<&Path> {
+        self.report_directory.as_deref()
+    }
+
     /// Include this amendment in a resolved workspace policy without altering saved grants.
     pub(crate) fn include_amendment(&self, access: &mut crate::session::AccessPolicy) {
         if access.write_access == crate::session::WriteScope::Workspace
             && access.effective_write_roots.is_none()
         {
-            let directory = self.directory().display().to_string();
-            if !access.writable_directory.contains(&directory) {
-                access.writable_directory.push(directory);
+            for path in std::iter::once(self.directory()).chain(self.report_directory.clone()) {
+                let directory = path.display().to_string();
+                if !access.writable_directory.contains(&directory) {
+                    access.writable_directory.push(directory);
+                }
             }
         }
     }
@@ -469,6 +487,11 @@ impl PlanFileStore {
                 .join("capture-ledger.json"),
             &ledger,
         )
+    }
+
+    /// Locate the writable report draft for a single execution across its amendments.
+    pub(crate) fn report_directory(&self, session_id: &str, execution_id: &str) -> PathBuf {
+        self.authoring_directory(session_id, "executions").join(execution_id)
     }
 
     /// Get the authoring root, which contains no host-owned metadata or snapshots.

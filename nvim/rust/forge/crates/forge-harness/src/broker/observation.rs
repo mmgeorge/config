@@ -1178,6 +1178,11 @@ impl BrokerObserver {
             !plan_id.is_empty() && plan_id.len() <= 256,
             "invalid plan identity"
         );
+        if crate::plan::implementation_report::report_exchange(plan_id).is_some() {
+            let source = self.plan_file.capture_report(&store, &self.session_id, plan_id)?;
+            anyhow::ensure!(source.saved_digest == expected_digest, "execution report changed");
+            return Ok(source);
+        }
         let plan = store
             .load_plan(plan_id)?
             .context("plan review record is missing")?;

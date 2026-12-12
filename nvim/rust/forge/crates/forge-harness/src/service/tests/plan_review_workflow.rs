@@ -25,6 +25,105 @@ struct ReviewFixture {
 }
 
 impl ReviewFixture {
+    /// Author the report outside the revision-specific amendment.
+    fn write_report(&self, text: &str) -> Result<()> {
+        let task = self.task()?;
+        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
+            anyhow::bail!("expected implementation task");
+        };
+        let files = crate::plan::PlanFileStore::new(&self.controller.data_root, self.root.path())?;
+        let directory = files.report_directory(&self.session_id, &execution.record.id);
+        std::fs::write(directory.join("implementation.md"), text)?;
+        Ok(())
+    }
+
+    /// Prepare the mock's reply for the declaration added to the accepted callable.
+    fn helper_explanation(&self, plan_id: &str, revision: u32) -> Result<Value> {
+        let files = crate::plan::PlanFileStore::new(&self.controller.data_root, self.root.path())?;
+        let plan = files.read_submitted_document(&self.session_id, plan_id, 1)?;
+        let path = "src/change.rs";
+        let accepted = plan.design.as_ref().unwrap().parsed()?.proposed.get(path).unwrap();
+        let actual = forge_diff::syntax::DeclarationOverview::extract(
+            path, "pub fn requested_change() {}\nfn private_helper() {}\n",
+        ).unwrap();
+        let id = crate::plan::digest(&serde_json::to_vec(&(revision, path, accepted, actual))?);
+        Ok(json!({"explanations":[{"ids":[&id[..16]],"reason":"Factor out the private helper."}]}))
+    }
+
+    /// Reopen the frozen comparison through the same document and viewed actions as PlanReview.
+    async fn review_report(&self, exchange_id: &str) -> Result<()> {
+        use crate::buffer::session::PresentationRequest;
+        use forge_buffer::identity::{DocumentId, ViewId};
+        use forge_buffer::patch::BufferSnapshot;
+        let plan_id = format!("execution-report-{exchange_id}");
+        self.dispatch(81, "session.plan.get", json!({"plan_id":plan_id})).await?;
+        let response = self.response(81).await?;
+        let digest = response["result"]["review_digest"].as_str()
+            .with_context(|| format!("missing report digest {response}"))?;
+        let file = format!("plan:design:file:{}", crate::plan::digest(b"src/change.rs"));
+        for (name, action) in [("report", "viewed"), ("report-reopened", "unviewed")] {
+            let opened = self.service.document(
+                Some(self.session_id.clone()),
+                PresentationRequest::PlanOpen {
+                    document: DocumentId(name.into()),
+                    view: ViewId("report".into()),
+                    plan_id: plan_id.clone(),
+                    digest: digest.into(),
+                    revision: None,
+                    width: Default::default(),
+                    expanded_files: [file.clone()].into(),
+                    focused_annotation: None,
+                    saved_source_digest: None,
+                },
+                &self.sink,
+            ).await?;
+            let snapshot: BufferSnapshot = serde_json::from_value(opened["snapshot"].clone())?;
+            let rows = snapshot.block.iter().flat_map(|block| block.text.rows())
+                .collect::<Vec<_>>().join("\n");
+            assert!(rows.contains("Plan deviations") && rows.contains("private_helper"), "{rows}");
+            assert!(!rows.contains("later_edit"));
+            assert!(!rows.contains("requested_change"), "{rows}");
+            assert!(opened["source_edit"].to_string().contains("Factor out the private helper."));
+            assert!(snapshot.block.iter().any(|block| block.id.0 == "plan:walkthrough:1"));
+            let index = snapshot.block.iter().position(|block| block.id.0 == file).unwrap();
+            let viewed = snapshot.block.iter().position(|block| block.id.0 == "plan:section:changes:viewed").unwrap();
+            assert_eq!(index > viewed, action == "unviewed");
+            if action == "viewed" {
+                let feedback = PresentationRequest::PlanSaveAnnotations {
+                    document: DocumentId(name.into()),
+                    saved_source_digest: digest.into(),
+                    annotation: serde_json::from_value(json!([{
+                        "id":"report-note",
+                        "source":{"start_line":1, "end_line":1, "body":"Explain the cache."}
+                    }]))?,
+                };
+                self.service.document(Some(self.session_id.clone()), feedback, &self.sink).await?;
+            } else {
+                assert_eq!(opened["annotation"][0]["source"]["body"], "Explain the cache.");
+            }
+            let heading = &snapshot.block[index];
+            let target = &heading.metadata.target[0];
+            let walk = serde_json::from_value(json!({
+                "document":name, "view":"report", "revision":snapshot.revision,
+                "sequence":1, "action":"walkthrough_next", "block":heading.id,
+                "position":target.range.start, "target":target.id
+            }))?;
+            let jumped = self.service.document(Some(self.session_id.clone()), PresentationRequest::PlanAction {
+                input: walk, selected_blocks: None,
+            }, &self.sink).await?;
+            assert_eq!(jumped["jump"]["block"], "plan:walkthrough:1");
+            let input = serde_json::from_value(json!({
+                "document":name, "view":"report", "revision":snapshot.revision,
+                "sequence":2, "action":action, "block":heading.id,
+                "position":target.range.start, "target":target.id
+            }))?;
+            self.service.document(Some(self.session_id.clone()), PresentationRequest::PlanAction {
+                input, selected_blocks: None,
+            }, &self.sink).await?;
+        }
+        Ok(())
+    }
+
     /// Check for refusal as well as successful completion while awaiting a requested close.
     fn completion_committed(&self) -> Result<bool> {
         if let Some(error) = self
@@ -2973,9 +3072,10 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
-    let complete = || TestPromptStep::ToolCall {
+    let explained = fixture.helper_explanation(&plan.id, 2)?;
+    let complete = |arguments| TestPromptStep::ToolCall {
         name: "plan_complete".into(),
-        arguments: json!({"summary":"Implemented the requested change. Checks and manual actions were not run."}),
+        arguments,
     };
     control
         .dispatch(
@@ -2984,11 +3084,15 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
                 script: TestPromptScript {
                     acceptance: Default::default(),
                     steps: vec![
-                        complete(),
+                        complete(json!({})),
+                        TestPromptStep::Barrier {
+                            id: TestHoldId::new("write-report")?,
+                        },
+                        complete(json!({})),
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("after-mismatch")?,
                         },
-                        complete(),
+                        complete(explained),
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("before-settlement")?,
                         },
@@ -2999,6 +3103,13 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         )
         .await?;
     fixture.accept_implementation(20).await?;
+    control.dispatch(&fixture.session_id, MockResponseCommand::Wait {
+        id: "write-report".into(),
+    }).await?;
+    fixture.write_report("Initial report")?;
+    control.dispatch(&fixture.session_id, MockResponseCommand::Release {
+        id: "write-report".into(),
+    }).await?;
     tokio::time::timeout(
         Duration::from_secs(2),
         control.dispatch(
@@ -3032,6 +3143,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         .store()?
         .load_plan(&plan.id)?
         .context("accepted plan missing")?;
+    fixture.write_report("## Summary\n\nImplemented the requested change.")?;
     let revision = accepted
         .accepted_revision
         .context("accepted revision missing")?;
@@ -3131,6 +3243,13 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     assert_eq!(after[0].state, crate::plan::PlanExecutionState::Complete);
     assert_eq!(after[0].revision, revision);
     assert!(after[0].implementation_report.is_some());
+    let report = fixture.store()?.execution_report(&fixture.session_id, &exchange.id)?;
+    let review = report.review.context("no execution review")?;
+    assert_eq!(review.markdown, "## Summary\n\nImplemented the requested change.");
+    assert_eq!(review.deviations.len(), 1);
+    assert_eq!(review.deviations[0].path, "src/change.rs");
+    std::fs::write(&source, "pub fn later_edit() {}\n")?;
+    fixture.review_report(&exchange.id).await?;
     let closed = fixture
         .store()?
         .load_exchange(&exchange.id)?
@@ -3386,6 +3505,7 @@ async fn automatic_amendment_close(completes_normally: bool) -> Result<()> {
         }));
         return fixture.finish().await;
     }
+    fixture.write_report("Implemented the amended callable.")?;
     control
         .dispatch(
             &fixture.session_id,
@@ -3394,7 +3514,7 @@ async fn automatic_amendment_close(completes_normally: bool) -> Result<()> {
                     acceptance: Default::default(),
                     steps: vec![TestPromptStep::ToolCall {
                         name: "plan_complete".into(),
-                        arguments: json!({"summary":"Implemented the amended callable."}),
+                        arguments: json!({}),
                     }],
                     terminal: TestPromptTerminal::Completed,
                 },
@@ -3516,6 +3636,7 @@ async fn accept_amendment_in_new_exchange(paused: bool) -> Result<()> {
     if paused {
         fixture.pause()?;
     }
+    fixture.write_report("Implemented the amended callable.")?;
     control
         .dispatch(
             &fixture.session_id,
@@ -3524,7 +3645,7 @@ async fn accept_amendment_in_new_exchange(paused: bool) -> Result<()> {
                     acceptance: Default::default(),
                     steps: vec![TestPromptStep::ToolCall {
                         name: "plan_complete".into(),
-                        arguments: json!({"summary":"Implemented the amended callable."}),
+                        arguments: json!({}),
                     }],
                     terminal: TestPromptTerminal::Completed,
                 },
@@ -3587,9 +3708,10 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
+    let explained = fixture.helper_explanation(&plan.id, 1)?;
     let complete = || TestPromptStep::ToolCall {
         name: "plan_complete".into(),
-        arguments: json!({"summary":"Implemented the accepted callable."}),
+        arguments: explained.clone(),
     };
     let submit = |arguments| TestPromptStep::ToolCall {
         name: "plan_submit".into(),
@@ -3647,6 +3769,7 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
         }
     };
     wait_for("amendment-created").await?;
+    fixture.write_report("Implemented the accepted callable.")?;
     std::fs::write(
         &amendment,
         "/// Apply the requested behavior.\npub fn apply_change();\n",

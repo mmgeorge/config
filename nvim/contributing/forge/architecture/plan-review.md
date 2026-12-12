@@ -46,6 +46,12 @@ The plan's `working_path` still identifies the host-owned rendered review, not t
 
 A review opened or reopened in a new tab draws no number, sign, fold, or status column of its own window (`open_review_tab` in `native_controller.lua`). `tabnew` copies the window it runs in, usually a Harness transcript or composer whose columns belong to that view, and showing the review buffer again restores the columns of the last window that showed it, so a review reopened with `op` once drew the transcript's two-cell sign column and sat two columns to the right of where it first opened.
 
+## Execution reports
+
+The Execution report row opens PlanReview with the captured Markdown and recorded checks. **Plan deviations** compares the accepted declarations and configuration with the implementation. It omits conforming files and uses the execution checkpoint for paths outside the plan. Each affected file carries the implementer's reason as a walkthrough thread, including for deletions. A shared reason appears on each file it covers.
+
+The host reconstructs the document from the committed object. The usual diff renderer, walkthrough navigation, folds, viewed state, discussions and feedback apply. Report annotations and viewed markers belong to the report's own digest. Editing the source, deciding the plan and changing check selections are unavailable.
+
 ## Navigation
 
 The PlanReview winbar shows visibility filters and read-only or unavailable states. The document counts draft and saved review comments as it renders annotations, so folding a thread does not change the count. The winbar puts a positive count just left of `? help`. The help popup reads the registered commands and configured bindings. Walkthrough progress stays on the cards. The review buffer routes the shared Harness effort commands to the session that owns the plan without showing the model in the winbar. Question editors bind the shared prompt controls to Ask. Feedback and decision editors bind them to the planner.

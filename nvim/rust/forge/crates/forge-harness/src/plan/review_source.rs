@@ -68,6 +68,7 @@ impl ReviewSyntaxCache {
 pub(crate) enum PlanReviewSource {
     Working(EditableReviewSource),
     Historical(ReviewSourceData),
+    Report(ReviewSourceData),
 }
 
 pub(crate) struct ReviewSourceData {
@@ -136,6 +137,7 @@ impl TryFrom<PlanReviewSource> for EditableReviewSource {
     fn try_from(source: PlanReviewSource) -> Result<Self> {
         match source {
             PlanReviewSource::Working(source) => Ok(source),
+            PlanReviewSource::Report(_) => anyhow::bail!("execution reports are immutable"),
             PlanReviewSource::Historical(_) => {
                 anyhow::bail!("historical plan revisions are read-only")
             }
@@ -198,7 +200,7 @@ impl PlanReviewSource {
     pub(crate) fn into_data(self) -> ReviewSourceData {
         match self {
             Self::Working(source) => source.0,
-            Self::Historical(source) => source,
+            Self::Historical(source) | Self::Report(source) => source,
         }
     }
 
@@ -213,7 +215,7 @@ impl std::ops::Deref for PlanReviewSource {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Working(source) => &source.0,
-            Self::Historical(source) => source,
+            Self::Historical(source) | Self::Report(source) => source,
         }
     }
 }
@@ -222,7 +224,7 @@ impl std::ops::DerefMut for PlanReviewSource {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Working(source) => &mut source.0,
-            Self::Historical(source) => source,
+            Self::Historical(source) | Self::Report(source) => source,
         }
     }
 }
@@ -246,6 +248,42 @@ impl ReviewTrace {
 }
 
 impl PlanFileStore {
+    /// Recreate a review only from the session's committed report, never the live checkout.
+    pub(crate) fn capture_report(
+        &self,
+        store: &crate::storage::SqliteStore,
+        session: &str,
+        id: &str,
+    ) -> Result<PlanReviewSource> {
+        let exchange = super::implementation_report::report_exchange(id)
+            .context("missing report exchange")?;
+        let report = store.execution_report(session, exchange)?;
+        let document = report.review_document(id)?;
+        let rendered = super::design_review::render(&document)?;
+        let bytes = super::codec::to_vec(&document)?;
+        let checksum = digest(&bytes);
+        let directory = self.state_root.join("execution-reviews").join(session).join(&checksum);
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join("working.md");
+        // Annotation saves verify the source digest against this read-only projection.
+        super::write_bytes_atomically(&path.with_extension("json"), &bytes)?;
+        super::write_text_atomically(&path, &rendered.markdown)?;
+        Ok(PlanReviewSource::Report(ReviewSourceData {
+            files: None,
+            trace: None,
+            execution_review: None,
+            resolver: Default::default(),
+            filter: forge_diff::syntax::DeclarationFilter::ALL,
+            viewed_files: Default::default(),
+            collapse: Default::default(),
+            revealed: Default::default(),
+            path,
+            workspace: self.workspace.clone(),
+            revision: PlanReviewRevision::from_saved(document, rendered, checksum)?,
+            syntax: Default::default(),
+        }))
+    }
+
     /// Capture a submitted revision independently of the mutable working document.
     pub(crate) fn capture_revision_source(
         &self,
@@ -350,7 +388,7 @@ impl PlanFileStore {
     }
 }
 
-pub(super) fn read_source(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_source(path: &Path) -> Result<Vec<u8>> {
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspect physical plan source {}", path.display()))?;
     anyhow::ensure!(

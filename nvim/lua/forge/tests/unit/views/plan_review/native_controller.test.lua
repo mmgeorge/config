@@ -223,8 +223,9 @@ T["controller"] = function()
     local decision_buf = vim.api.nvim_win_get_buf(decision_win)
     buffer_support.set(decision_buf, comment)
     local mapping = keymap.get(key)
-    if mapping.buffer == 1 and mapping.callback then mapping.callback() return end
-    error("missing decision mapping " .. key)
+    assert(mapping.buffer == 1 and mapping.callback, "missing decision mapping " .. key)
+    mapping.callback()
+    wait_until(function() return not vim.api.nvim_win_is_valid(decision_win) end, "Decision did not settle")
   end
   assert(closed("plan:design:file:abc") and closed("plan:tests:file:abc"), "files did not start closed")
   assert(not closed("plan:section:foundation"), "stage hid task headings")
@@ -408,6 +409,7 @@ T["submission_close"] = function()
     local decision_mapping = keymap.get("<CR>", { buffer = decision_buf }).callback
     assert(decision_mapping, "decision popup did not bind Enter")
     decision_mapping()
+    wait_until(function() return vim.fn.bufwinid(decision_buf) == -1 end, "Decision did not settle")
   end
   -- A paused plan whose acceptance raised questions: the questions come first, so the decision
   -- reply sends no one to /task resume.

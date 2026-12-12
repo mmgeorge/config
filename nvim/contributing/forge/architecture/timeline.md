@@ -494,6 +494,10 @@ anchors after it in both the live transcript and reopened history. If the final
 source comparison refuses completion, the accepted revision stays active and an
 eligible successor carries the refusal reason.
 
+Both live and saved report headings open PlanReview. The action uses the owning
+exchange ID to resolve the session's visible report notice and its immutable
+object. Opening a saved report requires no event replay.
+
 Assistant prose streams from the resident message. A completed item saves its
 full body once. A successful turn completion can supply the boundary for a
 message that is still streaming. If the final write fails, the owner restores

@@ -41,5 +41,5 @@ When the harness_session_* toolset is on, load the forge-sessions skill to recal
 Tasks track an objective and its progress across turns through Plan, Implement, or Goal workflows.
 
 - **Plan:** write the plan as files in the supplied planning directory's `docs/` and `files/`, using your file-editing tool rather than shell commands. Capture each existing repository file with `plan_capture_file` before proposing changes to it, inspect progress with `plan_status`, and submit with `plan_submit`. Do not modify real project files.
-- **Implement:** implement the accepted revision, run relevant checks, and request semantic conformance with `plan_complete`. Edit the supplied planning directory and submit an amendment with a reason when the contract should change.
+- **Implement:** implement the accepted revision, run relevant checks, write `implementation.md`, and call `plan_complete`. Explain intentional deviations using the IDs it returns. Edit the supplied planning directory and submit an amendment with a reason when the contract should change.
 - **Goal:** pursue the objective using `goal_status`, `goal_complete`, and `goal_blocked`.

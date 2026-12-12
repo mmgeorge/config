@@ -250,6 +250,15 @@ impl SavedReads<'_> {
     /// Reads a submitted plan without selecting or resuming its owning task.
     fn plan(&self, params: Value) -> Result<Value> {
         let plan_id = required_text(&params, "plan_id")?;
+        if crate::plan::implementation_report::report_exchange(&plan_id).is_some() {
+            let source = self.plan_files()?.capture_report(self.store, &self.session.id, &plan_id)?;
+            return Ok(json!({
+                "id": plan_id, "state": "execution_report", "title": source.document.title,
+                "session_id": self.session.id, "working_path": source.path,
+                "document_version": source.document.version, "model_revision": source.document.version,
+                "review_digest": source.saved_digest,
+            }));
+        }
         let plan = self.load_plan(&plan_id)?;
         anyhow::ensure!(plan.review_digest.is_some(), "plan has no submitted review");
         if let Some(revision) = params.get("revision").filter(|value| !value.is_null()) {

@@ -138,7 +138,8 @@ local function refresh_winbar(review)
   if not review.command_set or not vim.api.nvim_win_is_valid(review.win)
     or vim.api.nvim_win_get_buf(review.win) ~= review.buf then return end
   local plan = review.plan
-  local state = plan.historical_revision and ("Revision " .. plan.historical_revision .. " • historical • read-only")
+  local state = plan.state == "execution_report" and ("Execution report • Plan deviations from revision " .. plan.model_revision)
+    or plan.historical_revision and ("Revision " .. plan.historical_revision .. " • historical • read-only")
     or plan.state == "accepted" and "Accepted plan • read-only projection"
     or plan.state ~= "awaiting_review" and ("Revision " .. tostring(plan.model_revision or "?") .. " • "
       .. tostring(plan.state or "unavailable"):gsub("_", " ") .. " • decisions unavailable")
@@ -295,7 +296,7 @@ local function action(review, name)
 end
 
 local function submit(review, method, params, settle)
-  if review.plan.historical_revision then return end
+  if review.plan.historical_revision or review.plan.state == "execution_report" then return end
   local submitted_state = session.harness
   local controller = require("forge.views.harness.controller")
   controller.refresh_winbar()
@@ -379,7 +380,7 @@ local function delete_tests(review)
 end
 
 local function decision_view(review)
-  if review.plan.historical_revision or review.owner.closed then return end
+  if review.plan.historical_revision or review.plan.state == "execution_report" or review.owner.closed then return end
   if review.approval_pending or review.owner.submission_pending then return end
   if review.plan.state ~= "awaiting_review" then
     -- A revision in progress replaces this document, so a decision here would
@@ -514,6 +515,11 @@ local function commands(review)
   command_set.register(set, "effort_up", function() change_effort(1) end)
   command_set.register(set, "close", function() close_review(review) end)
   command_set.register(set, "help", function() keymaps.show_view_help("plan_review", set, "PlanReview") end)
+  if review.plan.state == "execution_report" then
+    for _, name in ipairs({ "accept", "abort_plan", "request_changes", "rename_entity", "delete_tests", "checks" }) do
+      command_set.unregister(set, name)
+    end
+  end
   return set
 end
 

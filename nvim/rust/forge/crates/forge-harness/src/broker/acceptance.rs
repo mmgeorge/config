@@ -2037,7 +2037,7 @@ mod tests {
         std::fs::create_dir_all(fixture._workspace.path().join("src"))?;
         std::fs::write(
             fixture._workspace.path().join("src/owner.rs"),
-            "pub struct Owner;\nfn helper() {}\n",
+            "pub struct Owner;\n",
         )?;
         let broker = &mut fixture.broker;
         let address = start_indexed_review_turn(broker, &mut fixture.exchange, 3)?;
@@ -2049,7 +2049,8 @@ mod tests {
                 execution.generation,
                 &task.permit(),
                 ExecutionOperation::Complete {
-                    summary: "Implementation is ready".into(),
+                    markdown: "Implementation is ready".into(),
+                    explanations: Vec::new(),
                 },
                 &fixture.exchange,
                 &address.scope,
@@ -2061,7 +2062,11 @@ mod tests {
         else {
             anyhow::bail!("matched completion must capture a report");
         };
-        let pending = Box::new(broker.defer_execution_control_report(job.run().await?));
+        let crate::broker::execution::ReportDecision::Ready(pending) =
+            broker.defer_execution_control_report(job.run().await?)?
+        else {
+            anyhow::bail!("matched completion requires no explanations");
+        };
         assert_eq!(pending.acknowledgement()["result"], "requested");
         let current = broker.current_execution()?.unwrap();
         assert_eq!(current.state, PlanExecutionState::Active);
