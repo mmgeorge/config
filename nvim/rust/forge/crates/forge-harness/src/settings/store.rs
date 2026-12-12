@@ -269,7 +269,7 @@ pub struct SettingsSnapshot {
     pub revision: u64,
     /// Contains the resolved global, workspace, and session preferences.
     pub desired: PortableSettings,
-    /// Contains only this provider's model and tuning choices.
+    /// Contains this provider's model, tuning choices and native feature overrides.
     pub provider: Value,
     /// Identifies the settings revision at which the global provider defaults were last saved
     /// explicitly, or none for defaults saved before saves recorded it.
@@ -472,6 +472,20 @@ impl SettingsStore {
                  END;",
             )?;
         Ok(Self { connection })
+    }
+
+    /// Read switches and their edit revision together without resolving a session or catalog.
+    pub(crate) fn provider_features(&self) -> Result<(u64, super::ProviderFeatures)> {
+        let (revision, payload) = self.connection.query_row(
+            "SELECT revision,
+                (SELECT json_group_object(identity, json_extract(payload, '$.features'))
+                 FROM setting_layer WHERE scope='provider' AND json_type(payload, '$.features') IS NOT NULL)
+             FROM setting_revision WHERE id=1",
+            [],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let features = serde_json::from_str(&payload).context("decode provider features")?;
+        Ok((revision, features))
     }
 
     /// Register the physical dotfiles root without importing native preference state.
@@ -1265,7 +1279,15 @@ impl SettingsStore {
             .as_object_mut()
             .context("saved provider preferences must be an object")?;
         for (field, value) in field_map {
-            if value.is_null() {
+            if field == "features" {
+                let features = destination
+                    .entry(field)
+                    .or_insert_with(|| serde_json::json!({}));
+                features
+                    .as_object_mut()
+                    .context("invalid provider features")?
+                    .extend(value.as_object().context("expected feature map")?.clone());
+            } else if value.is_null() {
                 destination.remove(field);
             } else {
                 destination.insert(field.clone(), value.clone());
@@ -1275,8 +1297,11 @@ impl SettingsStore {
             .checked_add(1)
             .context("settings revision exhausted")?;
         // An explicit edit of the main model defaults is newer than every workspace's earlier
-        // choice; the Ask model is not a main model default and leaves that order alone.
-        if field_map.keys().any(|field| field != "ask_model") {
+        // choice. Ask and native feature edits leave that order alone.
+        if field_map
+            .keys()
+            .any(|field| !matches!(field.as_str(), "ask_model" | "features"))
+        {
             destination.insert(PROVIDER_REVISION_FIELD.into(), next.into());
         }
         transaction.execute(

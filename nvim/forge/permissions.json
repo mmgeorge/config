@@ -8,6 +8,8 @@
       "= claude --help": "allow",
       "= claude --version": "allow",
       "= codex --version": "allow",
+      "= codex app-server --help": "allow",
+      "= codex features list": "allow",
       "= copilot --help": "allow",
       "= copilot --version": "allow",
       "= git --version": "allow",

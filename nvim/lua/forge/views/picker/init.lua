@@ -812,6 +812,7 @@ local function field_action(instance, action, direction)
   local context = selection_context(instance)
   local field, option = context.field, context.option
   if not field or not option then return false end
+  if field.read_only then return true end
   if action == "toggle" and field.kind ~= "toggle" then return true end
   if action == "change" and field.kind ~= "choice" and field.kind ~= "input" then return true end
   if action == "activate" and field.kind == "toggle" then

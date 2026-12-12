@@ -15,6 +15,8 @@ struct ProviderDefaults {
     service_tier: Option<crate::provider::ServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ask_model: Option<crate::settings::AskModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    features: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 pub(super) fn save(
@@ -24,6 +26,16 @@ pub(super) fn save(
     value: &Value,
 ) -> Result<()> {
     let patch: ProviderDefaults = serde_json::from_value(value.clone())?;
+    if let Some(features) = &patch.features {
+        for key in features.keys() {
+            ensure!(
+                forge_providers::registry::features(provider)
+                    .iter()
+                    .any(|feature| feature.configure.is_some() && feature.id == key),
+                "unknown or managed feature {provider}.{key}"
+            );
+        }
+    }
     for value in [&patch.model, &patch.effort, &patch.context_window]
         .into_iter()
         .flatten()

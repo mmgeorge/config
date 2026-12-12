@@ -31,7 +31,8 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field read_only? boolean Present rows as scrollable content without selection or confirmation.
 ---@field right_aligned_columns? table<integer, boolean> Columns aligned to their right edge.
 ---@field fixed_column? {index: integer, width_ratio: number} Column sized as a share of the page width.
----@field field_descriptions? boolean Show focused-field help beneath the list. Defaults to true.
+---@field field_descriptions? boolean Show focused-field help. Defaults to true.
+---@field field_details_pane? boolean Place help beside the fields when both panes fit.
 ---@field field_description_height? integer Reserve this many rows for focused-field help, clipping overflow with an ellipsis.
 ---@field toggle_on_confirm? boolean Also toggle boolean fields with the confirm command.
 ---@field confirm_description? string Explain the page's confirmation behavior in shared key help.

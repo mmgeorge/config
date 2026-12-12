@@ -149,12 +149,35 @@ fn create_provider(
     Ok(RegisteredProvider::new(metadata, provider, test_control))
 }
 
+/// A native switch and its Forge launch policy, advertised without starting the CLI.
+pub struct ProviderFeature {
+    /// Stable native preference key within the provider.
+    pub id: &'static str,
+    /// Short picker label.
+    pub label: &'static str,
+    /// Behavior and ownership of the native feature.
+    pub description: &'static str,
+    /// Launch value in the absence of an explicit preference.
+    pub enabled: bool,
+    /// Only editable switches supply an adapter-owned launch handler.
+    pub configure: Option<fn(&mut Vec<String>, &str, bool)>,
+}
+
+/// Return only features supported by the registered adapter.
+pub fn features(provider: &str) -> &'static [ProviderFeature] {
+    REGISTRATIONS
+        .iter()
+        .find(|entry| entry.id == provider)
+        .map_or(&[], |entry| entry.features)
+}
+
 struct RegistryEntry {
     id: &'static str,
     label: &'static str,
     detail: &'static str,
     selectable: bool,
     aliases: &'static [&'static str],
+    features: &'static [ProviderFeature],
     command: &'static [&'static str],
     background_generation: Option<BackgroundGenerationDefaults>,
 }
@@ -167,6 +190,7 @@ impl RegistryEntry {
             detail,
             selectable,
             aliases: _,
+            features: _,
             command,
             background_generation,
         } = self;
@@ -185,6 +209,7 @@ impl RegistryEntry {
 const REGISTRATIONS: &[RegistryEntry] = &[
     RegistryEntry {
         id: "codex",
+        features: crate::codex::features::FEATURES,
         label: "Codex CLI",
         detail: "OpenAI Codex app-server",
         selectable: true,
@@ -197,6 +222,7 @@ const REGISTRATIONS: &[RegistryEntry] = &[
     },
     RegistryEntry {
         id: "copilot",
+        features: crate::copilot::features::FEATURES,
         label: "Copilot CLI",
         detail: "GitHub Copilot SDK",
         selectable: true,
@@ -209,6 +235,7 @@ const REGISTRATIONS: &[RegistryEntry] = &[
     },
     RegistryEntry {
         id: "claude",
+        features: crate::claude::features::FEATURES,
         label: "Claude Code",
         detail: "Claude Code stream-json CLI",
         selectable: true,
@@ -221,6 +248,7 @@ const REGISTRATIONS: &[RegistryEntry] = &[
     },
     RegistryEntry {
         id: "antigravity",
+        features: crate::acp::features::FEATURES,
         label: "Antigravity",
         detail: "Bundled Antigravity CLI ACP server",
         selectable: true,
@@ -230,6 +258,7 @@ const REGISTRATIONS: &[RegistryEntry] = &[
     },
     RegistryEntry {
         id: "mock",
+        features: &[],
         label: "Mock",
         detail: "Harness test provider",
         selectable: false,

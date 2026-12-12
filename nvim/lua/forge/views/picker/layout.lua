@@ -248,6 +248,11 @@ function PickerLayout.build(page, selected_index, width, options)
   local content_end = #lines
   if #(page.content_list or {}) > 0 and #page.option_list > 0 then lines[#lines + 1] = "" end
 
+  local divider, details
+  if page.field_details_pane and width >= 104 then
+    divider = math.floor(width * 0.55)
+    usable_width = divider - 2
+  end
   local column_width = {}
   for column, heading in ipairs(page.column_headers or {}) do
     column_width[column] = vim.fn.strdisplaywidth(heading)
@@ -465,7 +470,12 @@ function PickerLayout.build(page, selected_index, width, options)
       if candidate.id == selected_id then field = candidate break end
     end
     local description = options.field_message or field and (field.disabled_reason or field.description)
-    if description or page.field_description_height then
+    if divider then
+      local detail_width = width - divider - 3
+      details = wrap(option and option.label or "", detail_width, "  ")
+      details[#details + 1] = ""
+      append(details, wrap(description or "", detail_width, "  "))
+    elseif description or page.field_description_height then
       lines[#lines + 1] = ""
       local first = #lines + 1
       local description_lines = wrap(description or "", usable_width, "  ")
@@ -488,6 +498,8 @@ function PickerLayout.build(page, selected_index, width, options)
   return {
     lines = lines,
     header_height = page.read_only and body_end or header_height,
+    divider = divider,
+    details = details,
     body_end = body_end,
     option_range = page.read_only and {} or option_range,
     primary_range = primary_range,
@@ -620,6 +632,26 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
   end
   if first_visible and (first_visible > 1 or last_visible < option_count) then
     projected.option_overflow = { first = first_visible, last = last_visible, count = option_count }
+  end
+  -- Compose after scrolling so the focused description stays at the top of the body.
+  if frame.details then
+    for index = 1, fill_height and capacity or body_rows do
+      local line = visible_header_height + index
+      local left = projected.lines[line]
+      local prefix = left .. string.rep(" ", math.max(0, frame.divider - vim.fn.strdisplaywidth(left)))
+      local text = prefix .. "│" .. (frame.details[index] or "")
+      projected.lines[line] = text
+      local spans = projected.content_span_list
+      spans[#spans + 1] = {
+        line = line, first = #prefix, last = #prefix + #"│", group = "ForgePickerHint",
+      }
+      if #text > #prefix + #"│" then
+        spans[#spans + 1] = {
+          line = line, first = #prefix + #"│", last = #text,
+          group = index == 1 and "ForgePickerSection" or "ForgePickerText",
+        }
+      end
+    end
   end
   projected.viewport_top = top
   projected.option_offset = option_offset

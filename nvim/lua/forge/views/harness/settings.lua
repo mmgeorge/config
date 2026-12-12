@@ -16,6 +16,7 @@ local configuration_category_list = {
   { id = "workflow", title = "Workflow" },
   { id = "permissions", title = "Permissions" },
   { id = "tools", title = "Tools" },
+  { id = "providers", title = "Providers" },
   { id = "system", title = "System" },
 }
 
@@ -65,14 +66,15 @@ local configuration_field_description = {
 
 --- Partition settings into category pages, keeping only compound values in one row.
 ---@param row_list table[]
+---@param provider_features ForgeProviderFeatureController
 ---@return ForgePickerPage[]
-local function configuration_pages(row_list)
+local function configuration_pages(row_list, provider_features)
   local page_list, page_by_category = {}, {}
   for _, category in ipairs(configuration_category_list) do
     local page = {
       id = category.id, title = category.title, option_list = {},
       field_navigation = true, field_description_height = 2, highlight_selected_text = false,
-      wrap_selection = false, toggle_on_confirm = true,
+      wrap_selection = false, toggle_on_confirm = true, field_details_pane = true,
     }
     page_list[#page_list + 1] = page
     page_by_category[category.id] = page
@@ -94,6 +96,7 @@ local function configuration_pages(row_list)
       end
     end
   end
+  provider_features.populate(page_by_category.providers)
   return page_list
 end
 
@@ -665,6 +668,9 @@ function M.open(state, host, resume_state, defaults)
         and state.session ~= nil and state.session.id == session_id
         and (not defaults or defaults.current())
     end
+    local provider_features = require("forge.views.harness.provider_features").new(current, function()
+      if picker.is_open("harness-config") then picker.update(build_spec()) end
+    end)
     local function model_descriptor()
       local model = active.model == "default" and active.resolved_model or active.model
       return model_options.find(main_catalog.model_list, model)
@@ -945,7 +951,7 @@ function M.open(state, host, resume_state, defaults)
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),
             }),
-        }),
+        }, provider_features),
         on_field_submit = function(context, value, complete)
           if not current() then complete("This session is no longer active.") return end
           if pending then complete("Another setting is being saved. Try again.") return end
@@ -966,7 +972,8 @@ function M.open(state, host, resume_state, defaults)
         on_field_action = function(context, action, direction)
           if not current() or pending then return end
           local id = context.field.id
-          if action == "activate" then activate(id)
+          if context.page and context.page.id == "providers" then provider_features.toggle(id)
+          elseif action == "activate" then activate(id)
           elseif id == "compact-threshold" then
             local policy = vim.deepcopy(active.auto_compaction or { enabled = false, threshold_tokens = 128000 })
             policy.threshold_tokens = threshold.change(policy.threshold_tokens, direction,
@@ -1005,6 +1012,7 @@ function M.open(state, host, resume_state, defaults)
       reopen = reopen,
     })
     picker.open(build_spec())
+    provider_features.load()
   end)
 end
 

@@ -5,6 +5,42 @@ use forge_protocol::message::Request;
 use serde_json::json;
 use std::time::Duration;
 
+#[test]
+fn provider_features_are_validated_and_frozen_until_restart() -> Result<()> {
+    use crate::settings::SettingsStore;
+
+    let fixture = tempfile::tempdir()?;
+    let mut settings = SettingsStore::open(fixture.path())?;
+    let (_, startup) = settings.provider_features()?;
+    let save = super::super::settings_defaults::save;
+    let patch = json!({"features":{"async_compaction":true}});
+    assert!(save(&mut settings, 0, "copilot", &patch).is_err());
+    assert!(save(&mut settings, 0, "codex", &json!({"features":{"goals":true}})).is_err());
+    save(&mut settings, 0, "codex", &patch)?;
+    assert_eq!(settings.get("", "", "codex")?.provider_revision, None);
+    let (revision, saved) = settings.provider_features()?;
+    assert_eq!(revision, 1);
+    let mut launch = crate::provider::ProviderLaunch {
+        kind: forge_providers::registry::select("codex")?,
+        command: vec!["custom".into(), "app-server".into()],
+    };
+    let mut original = launch.clone();
+    startup.apply(&mut original);
+    saved.apply(&mut launch);
+    assert_eq!(original.command[2], "--disable");
+    assert_eq!(
+        launch.command,
+        ["custom", "app-server", "--enable", "async_compaction"]
+    );
+    let rows = saved.rows(&startup);
+    let mut pending = rows.iter().filter(|row| row["saved"] != row["running"]);
+    assert_eq!(pending.next().unwrap()["feature"]["id"], "async_compaction");
+    assert!(pending.next().is_none());
+    let restarted = saved.rows(&saved);
+    assert!(restarted.iter().all(|row| row["saved"] == row["running"]));
+    Ok(())
+}
+
 #[tokio::test]
 async fn global_defaults_do_not_create_or_modify_sessions() -> Result<()> {
     let fixture = tempfile::tempdir()?;

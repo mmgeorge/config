@@ -233,12 +233,14 @@ tab labels do not displace highlights or input overlays.
 Configuration uses one row per setting. Its `size_ratio = 0.8` and
 `width_ratio = 1` fix the bordered window to the host's full width and 80% of its
 height, anchored to the bottom-left.
-Short categories pad the list area so
-switching categories does not move the window or its bottom help area.
-Its pages set `field_description_height = 2` to reserve two help
-rows above the key hints. The selected field's description or disabled reason
-wraps within those rows, with an ellipsis for overflow. Empty help still reserves
-the same space, so selection changes do not resize the popup. Configuration preserves
+Short categories pad the list area so switching categories keeps the window fixed.
+Configuration opts into `field_details_pane`. At 104 content columns or more, the
+field grid uses the left 55% and the right pane describes the focused field.
+The viewport appends details after scrolling, measuring padding in display cells
+and highlights in bytes. Narrow windows reserve two help rows below the list
+with an ellipsis for overflow. A field with `read_only` keeps focus and help
+while the picker suppresses field actions. Its optional `suffix` follows the value.
+Configuration preserves
 caller-supplied field descriptions and uses its static description table only as a
 fallback. Sandbox fields compute their text from the current mode, access scope,
 and provider capability on every rebuild. Sandbox preferences use muted styling

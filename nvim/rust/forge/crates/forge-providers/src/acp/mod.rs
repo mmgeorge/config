@@ -1,4 +1,5 @@
 mod attachments;
+pub(crate) mod features;
 mod connection;
 mod kind;
 mod resources;

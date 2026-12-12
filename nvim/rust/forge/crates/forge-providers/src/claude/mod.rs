@@ -5,6 +5,7 @@
 //! native event stream into provider events.
 
 mod conversation;
+pub(crate) mod features;
 mod host_tools;
 mod process;
 mod profile;

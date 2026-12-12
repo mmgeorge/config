@@ -1198,6 +1198,7 @@ T["navigation"] = function()
       models = { fixture_alpha = { model = "first", thinking = "low" } } }
     client.request = function(request, callback)
       if request.method == "host.trace.status" then callback({ level = "none", path = vim.fn.tempname() })
+      elseif request.method == "settings.get" then callback({ provider_features = {} })
       elseif request.method == "session.active.provider.model.list" then callback({
         { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
         { id = "second", reasoning = { "low", "high" }, default_reasoning = "low",

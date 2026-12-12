@@ -22,6 +22,8 @@ end
 ---@field description? string
 ---@field disabled_reason? string
 ---@field muted? boolean
+---@field read_only? boolean Keep focus and help without accepting field actions.
+---@field suffix? string Annotation following the rendered value.
 ---@field join_previous? boolean Share the previous field column while retaining separate focus.
 ---@field input? {kind: 'integer'|'text'|'choice', minimum?: number, maximum?: number, values?: string[], initial?: string} Input validation or ordered choices, defaulting to text.
 
@@ -36,7 +38,7 @@ function PickerField.text(field, active)
   local value = field.kind == "toggle" and ((field.value and "● " or "○ ") .. (field.label or (field.value and "Enabled" or "Disabled")))
     or ((field.label and (field.label .. ": ") or "") .. text)
   if field.kind == "choice" then return assert(PickerField.render(value, active)) end
-  return "  " .. value .. "  "
+  return "  " .. value .. (field.suffix or "") .. "  "
 end
 
 ---@param option { label: string, fields: ForgePickerField[], inline_fields?: boolean }

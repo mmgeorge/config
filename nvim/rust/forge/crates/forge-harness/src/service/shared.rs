@@ -387,6 +387,17 @@ async fn settings(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
     if method == RuntimeMethod::SettingsGet {
+        if request.params["provider_features_only"] == true {
+            let (revision, saved) = settings.provider_features()?;
+            let features = saved.rows(&registry.runtime.provider_features);
+            message_sink
+                .send_response(Response::success(
+                    request.id,
+                    json!({"revision":revision, "provider_features":features}),
+                )?)
+                .await?;
+            return Ok(());
+        }
         let snapshot = settings.catalog(&workspace, session_key, provider)?;
         let mut value = serde_json::to_value(snapshot.settings)?;
         value["selected_provider"] = json!(provider);

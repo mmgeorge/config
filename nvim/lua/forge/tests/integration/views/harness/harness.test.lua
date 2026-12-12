@@ -521,6 +521,14 @@ T["editor_prompts_create_an_active_timeline_and_show_its_live_status"] = functio
   local client = host.start({ config = true }).client
   local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   require("plugins.forge")[1].config(nil, { harness = { provider = "mock" } })
+  -- Mock is the initialized host default and cannot be selected explicitly.
+  local create = client.session_create
+  stub(client, "session_create", function(options, callback)
+    eq(options.provider, "mock")
+    local request = vim.deepcopy(options)
+    request.provider = nil
+    create(request, callback)
+  end)
   local session = require("forge.session")
   local harness = require("forge.views.harness")
   local statusline
@@ -594,7 +602,8 @@ T["editor_prompts_create_an_active_timeline_and_show_its_live_status"] = functio
   end, "the completed prompt did not clear live status and publish its answer", { errors = diagnostics })
   exchanges = request("session.exchange.list")
   eq(#exchanges, 2)
-  eq(exchanges[2].prompt:find("Location: lines 1–2\n\n    local value = 42\n    return value", 1, true) ~= nil, true)
+  local excerpt = "Location: lines 1–2\n\n```lua source.lua#L1-L2\nlocal value = 42\nreturn value\n```"
+  assert(exchanges[2].prompt:find(excerpt, 1, true), exchanges[2].prompt)
   eq(host.stop(), true)
 end
 
@@ -641,6 +650,7 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
     { kind = "message_delta", item = "excerpt", text = "\n```" },
     { kind = "barrier", id = "closed-fence" },
     { kind = "message_delta", item = "excerpt", text = "\n\n```rust source%20excerpt.rs#L2-L2\n    different();\n```" },
+    { kind = "barrier", id = "second-fence" },
     { kind = "message_completion", item = "excerpt", content = "response" },
   }, terminal = "completed" } })
   request("session.active.prompt.submit", { text = "Show references" })
@@ -662,6 +672,11 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
     return result
   end)
   request("session.active.provider.mock_response", { operation = "release", id = "closed-fence" })
+  request("session.active.provider.mock_response", { operation = "wait", id = "second-fence" })
+  wait_until(function() return buffer.find_row(state.transcript_buf, "different();") end,
+    "the second fence did not stream before completion")
+  eq(lost_context, false)
+  request("session.active.provider.mock_response", { operation = "release", id = "second-fence" })
   wait_until(function()
     return buffer.find_row(state.transcript_buf, "Rust reference") and state.status.kind == "idle"
   end, "Harness did not render the mock response")
@@ -1490,6 +1505,11 @@ T["rejected_tool_expands_reason_with_orange_marker"] = function()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
     "Harness did not start", { timeout_ms = 4000 })
+  local enabled, enable_error
+  client.request({ session_id = state.session.id, method = "session.active.check.editing.set",
+    params = { enabled = true } }, function(_, problem) enabled, enable_error = true, problem end)
+  wait_until(function() return enabled end, "check editing was not enabled")
+  eq(enable_error, nil)
   local completed, failure
   client.request({ session_id = state.session.id, method = "session.active.provider.mock_response", params = {
     operation = "script", script = {
@@ -1687,6 +1707,58 @@ T["opening_commands_use_tabs_and_clear_replaces_session"] = function()
   eq(first.session.id ~= second.session.id, true)
   eq(vim.api.nvim_win_get_buf(origin_window), origin_buffer)
   failures:assert_none()
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["provider_features_apply_on_host_restart"] = function()
+  vim.o.columns, vim.o.lines = 140, 55
+  local client = host.start({ config = true }).client
+  require("forge").setup({ harness = { provider = "mock" } })
+  for _, purpose in ipairs({ "background", "commit" }) do
+    stub(require("forge.integrations." .. purpose .. "_settings"), "request", function(_, _, callback)
+      callback({ revision = 0, settings = { provider = "mock", models = { mock = { model = "mock-model" } },
+        auto_compaction = { enabled = true, threshold_tokens = 128000 } } })
+    end)
+  end
+  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local picker = require("forge.views.picker")
+  local function providers()
+    local instance = picker._state_for_test()
+    if not instance then return end
+    for index, page in ipairs(instance.spec.page_list) do
+      if page.id == "providers" and #page.option_list > 0 then return page, index end
+    end
+  end
+  local function open()
+    require("forge.views.harness.global_settings").open({ control_win = vim.api.nvim_get_current_win() })
+    wait_until(function() return providers() ~= nil end, "provider settings did not load", { errors = errors })
+    local page, index = providers()
+    local instance = picker._state_for_test()
+    instance.state.page_index = index
+    picker.update(instance.spec)
+    eq(page.option_list[1].id, "codex.async_compaction")
+    return page
+  end
+  local page = open()
+  eq(page.option_list[1].fields[1].value, false)
+  eq(page.content_list, nil)
+  keymap.invoke("<Space>", { buffer = picker._state_for_test().buf })
+  wait_until(function() return providers().content_list ~= nil end, "provider change did not save", { errors = errors })
+  eq(providers().content_list[1].group, "ForgeHarnessOption")
+  picker.close()
+  wait_until(function() return next(client._client.pending) == nil end, "catalog requests did not finish")
+  local stopped = false
+  client.host_stop(nil, function() stopped = true end)
+  wait_until(function() return stopped end, "host shutdown did not finish", { errors = errors })
+  -- The next settings request starts a fresh process with the same saved preferences.
+  page = open()
+  eq(page.option_list[1].fields[1].value, true)
+  eq(page.content_list, nil)
+  wait_until(function() return next(client._client.pending) == nil end, "reopened catalog did not finish")
+  picker.close()
+  errors:assert_none()
   eq(host.stop(), true)
 end
 
@@ -2202,6 +2274,7 @@ do
   end
   mock_client.respond({
     ["host.trace.status"] = { level = "none" },
+    ["settings.get"] = { provider_features = {} },
     ["background.settings"] = function(spec, callback) callback({ revision = 0, settings = spec.params.defaults }) end,
     ["session.active.provider.model.list"] = {},
   })
@@ -2274,8 +2347,7 @@ do
   assert(not picker.is_open() and reported == "catalog unavailable",
     "failed effort discovery left a permanent loading picker")
   controller.configure = original_configure
-  -- The session owner's FIFO orders configuration against active work, so Lua sends each
-  -- change immediately and completes it from that change's own acknowledgement.
+  -- Send the first change immediately. The next batch waits for its acknowledgement.
   local configuration_request = {}
   mock_client.respond({ ["session.active.configure"] = function(spec, callback)
     assert(spec.session_id == state.session.id)
@@ -2293,10 +2365,14 @@ do
   local first_applied, second_applied
   controller.configure({ shell = "system" }, function(result) first_applied = result end)
   controller.configure({ plan_compact = true }, function(result) second_applied = result end)
-  assert(#configuration_request == 2 and second_applied == nil)
+  eq(#configuration_request, 1)
+  eq(configuration_request[1].params, { shell = "system" })
+  assert(first_applied == nil and second_applied == nil)
   state.session.shell = "system"
   configuration_request[1].callback({})
-  assert(#configuration_request == 2, "Lua delayed an explicit configuration")
+  eq(#configuration_request, 2)
+  eq(configuration_request[2].params, { plan_compact = true })
+  assert(first_applied == true and second_applied == nil)
   state.session.plan_compact = true
   configuration_request[2].callback({})
   assert(first_applied == true and second_applied == true,
@@ -2773,10 +2849,13 @@ do
   eq(vim.api.nvim_buf_line_count(state.transcript_buf), #timeline_source)
   controller.configure({ status_thoughts = true })
   controller.configure({ status_thoughts = false })
+  eq(#status_thought_request, 1)
+  eq(status_thought_request[1].params, { status_thoughts = true })
+  status_thought_request[1].callback({ status_thoughts = true })
   assert(#status_thought_request == 2 and #goal_request == 0,
     "status thought configuration entered the task-transition path")
+  eq(status_thought_request[2].params, { status_thoughts = false })
   status_thought_request[2].callback({ status_thoughts = false })
-  status_thought_request[1].callback({ status_thoughts = true })
   assert(state.status_thoughts == false and require("forge.views.harness.activity").busy(state),
     "a superseded status thought response changed the preference or interrupted work")
   state.session.model, state.session.resolved_model = "default", nil
@@ -3850,6 +3929,7 @@ local saved = 0
 local deferred, pending_save
 mock_client.respond({
   ["host.trace.status"] = { level = "none" },
+  ["settings.get"] = { provider_features = {} },
   ["session.active.provider.model.list"] = {},
   ["background.settings"] = function(spec, callback) callback({ revision = 0, settings = spec.params.defaults }) end,
 })
@@ -6315,6 +6395,14 @@ end
 -- An acknowledged steer has reached the provider but not the model. MockProvider consumes
 -- steering only when its held response begins, so until then the message belongs in the
 -- "Steering active turn" status section, and the transcript row appears at consumption.
+-- Saved exchange metadata records acceptance. The live status tracks consumption.
+local function has_saved_steer(exchange, text)
+  for _, node in ipairs(exchange.node_list or {}) do
+    if node.kind == "exchange_input" and node.prompt.text == text then return true end
+  end
+  return false
+end
+
 -- requires-forge-host
 T["steering_waits_for_consumption"] = function()
   local workspace = temp.directory("steering-consumption")
@@ -6380,15 +6468,7 @@ T["steering_waits_for_consumption"] = function()
   buffer.set(state.composer_buf, { steer_text })
   controller.steer_submit()
   wait_until(function()
-    if not waiting_in_status() then return false end
-    -- The status row can appear before the provider has received the steer.
-    for _, exchange in ipairs(request("session.exchange.list", {})) do
-      for _, node in ipairs(exchange.node_list or {}) do
-        if node.kind == "exchange_input" and node.prompt.text == steer_text
-          and type(node.prompt.consumption) == "table" and node.prompt.consumption.awaiting_consumption then return true end
-      end
-    end
-    return false
+    return waiting_in_status() and has_saved_steer(request("session.exchange.list", {})[1], steer_text)
   end, "the provider did not acknowledge the steer before consumption", wait_options)
   local status = status_text()
   eq(assert(status:find("Steering active turn", 1, true)) < assert(status:find("Working", 1, true)), true)
@@ -6497,6 +6577,7 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   controller.steer_submit()
   wait_until(function()
     return #state.pending_steer == 0 and status_text():find("Then apply this clarification", 1, true)
+      and has_saved_steer(exchanges()[1], "Then apply this clarification")
   end, "the second steer did not reach the status view")
   buffer.set(state.composer_buf, { "Keep my unsent draft" })
 
@@ -6551,6 +6632,7 @@ end
 
 -- requires-forge-host
 T["cancel_during_steering_restart_prevents_replacement"] = function()
+  local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
   local workspace = temp.directory("cancel-steering-restart")
   vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
   local client = host.start({ config = true }).client
@@ -6574,19 +6656,18 @@ T["cancel_during_steering_restart_prevents_replacement"] = function()
   local function mock(params) return rpc("session.active.provider.mock_response", params) end
   mock({ operation = "script", script = { steps = {
     { kind = "collection_barrier", id = "collect" },
-    { kind = "message", content = "commentary", text = "Started the original request." },
-    { kind = "barrier", id = "running" },
   }, terminal = "completed" } })
+  -- The mock accepts steering only before its first response step.
+  local hold = mock_provider.hold(state.session.id)
   buffer.set(state.composer_buf, { "Original request" })
   controller.submit()
-  mock({ operation = "wait", id = "running" })
-  wait_until(function() return buffer.text(state.transcript_buf):find("Started the original request.", 1, true) end,
-    "the opening turn did not publish commentary")
+  eq(hold:wait().prompt, "Original request")
   buffer.set(state.composer_buf, { "Pending clarification" })
   controller.steer_submit()
   wait_until(function()
     return state.activity and state.activity.foreground_id
       and #state.pending_steer == 0 and controller.can_interrupt_steering(state)
+      and has_saved_steer(rpc("session.exchange.list", {})[1], "Pending clarification")
   end, "the original foreground did not publish with acknowledged steering", { errors = diagnostics })
   buffer.set(state.composer_buf, { "My draft" })
   controller.interrupt_turn()
@@ -6599,7 +6680,12 @@ T["cancel_during_steering_restart_prevents_replacement"] = function()
   local history = rpc("session.exchange.list", {})
   eq(#history, 1)
   eq(history[1].state, "cancelled")
-  eq(buffer.text(state.composer_buf), "Pending clarification\n\nMy draft")
+  eq(buffer.text(state.composer_buf), "My draft")
+  -- Acknowledged steering belongs to the cancelled exchange, even without consumption.
+  wait_until(function() return buffer.find_row(state.transcript_buf, "Pending clarification") end,
+    "the cancelled exchange lost the acknowledged steer", { context = function()
+      return buffer.text(state.transcript_buf)
+    end })
   eq(host.stop(), true)
 end
 

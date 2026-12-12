@@ -60,11 +60,32 @@ T["settings"] = function()
     end
     callback({ revision = background_revision, settings = vim.deepcopy(commit_preferences) })
   end
+  local compact, feature_writes = false, 0
   client.request = function(request_specification, callback)
     local session_id = request_specification.session_id
     local method = request_specification.method
     local params = request_specification.params or {}
 
+    if method == "settings.get" then
+      eq(params.provider_features_only, true)
+      callback({ revision = feature_writes, provider_features = {
+        { provider = "codex", section = "Codex CLI", saved = compact, running = false,
+          feature = { id = "async_compaction", label = "Background compaction", editable = true,
+            description = "Summarize older context in the background." } },
+        { provider = "codex", section = "Codex CLI", saved = false, running = false,
+          feature = { id = "goals", label = "Native goals", editable = false,
+            description = "Forge tracks goals." } },
+      } })
+      return
+    elseif method == "settings.update" then
+      eq(session_id, nil)
+      eq(params.expected_revision, feature_writes)
+      eq(params.provider, "codex")
+      eq(params.provider_settings, { features = { async_compaction = not compact } })
+      compact, feature_writes = not compact, feature_writes + 1
+      callback({ revision = feature_writes })
+      return
+    end
     local context = require("forge.event_contract").method_policy(method).session_context
     assert(context == "required" and session_id == "settings-session"
       or context ~= "required" and (session_id == nil or session_id == "settings-session"))
@@ -187,11 +208,30 @@ T["settings"] = function()
     assert(window.col == bounds.left, "configuration is not anchored to the left")
     assert(window.row == bounds.bottom - window.height - 2, "configuration is not anchored to the bottom")
     assert(#current.frame.lines == window.height, "short category did not fill the fixed window")
-    local help = current.frame.content_range[#current.frame.content_range]
-    assert(help.last == window.height - 1 and help.last - help.first + 1 == 2, "description moved away from the footer gap")
+    if window.width >= 104 then
+      assert(buffer.text(current.buf):find("│", 1, true), "missing details pane")
+    else
+      local help = current.frame.content_range[#current.frame.content_range]
+      assert(help.last == window.height - 1 and help.last - help.first + 1 == 2, "missing narrow help")
+    end
   end
   assert_configuration_geometry()
-  assert(instance.spec.page_navigation == "tabs" and #instance.spec.page_list == 5)
+  assert(instance.spec.page_navigation == "tabs" and #instance.spec.page_list == 6)
+  key("codex.goals", "<Space>")
+  key("codex.goals", "<CR>")
+  eq(feature_writes, 0)
+  assert(buffer.text(instance.buf):find("○ Disabled (managed)", 1, true))
+  assert(buffer.text(instance.buf):find("│  Forge tracks goals.", 1, true))
+  local notice = "Changes apply after restarting the provider"
+  assert(not buffer.text(instance.buf):find(notice, 1, true))
+  key("codex.async_compaction", "<Space>")
+  eq(feature_writes, 1)
+  assert(buffer.text(instance.buf):find("● Enabled", 1, true))
+  assert(buffer.text(instance.buf):find(notice, 1, true))
+  eq(find("codex.async_compaction").fields[1].value, true)
+  key("codex.async_compaction", "<CR>")
+  eq(feature_writes, 2)
+  assert(not buffer.text(instance.buf):find(notice, 1, true))
   local space_mapping = keymap.get("<Space>", { buffer = instance.buf })
   assert(space_mapping.buffer == 1 and space_mapping.callback, "configuration lost the generic Space toggle binding")
   local footer = vim.api.nvim_win_get_config(instance.win).footer
@@ -199,7 +239,7 @@ T["settings"] = function()
     "configuration must show only the help shortcut")
   local row_count, row_id_set = 0, {}
   for page_index, page in ipairs(instance.spec.page_list) do
-    eq(page.id, ({ "models", "workflow", "permissions", "tools", "system" })[page_index])
+    eq(page.id, ({ "models", "workflow", "permissions", "tools", "providers", "system" })[page_index])
     for _, row in ipairs(page.option_list) do
       assert(not row_id_set[row.id], "setting row occurs in multiple categories")
       row_id_set[row.id] = true
@@ -355,8 +395,12 @@ T["settings"] = function()
   local last = rows[#rows]
   assert(last.id == "logging" and last.section == "Debug", "Debug must be the final category")
   key("subagent-tools", "<Tab>")
+  eq(picker._state_for_test().state.page_index, 5)
+  key("codex.goals", "<Tab>")
   assert(picker._state_for_test().spec.page_list[picker._state_for_test().state.page_index].id == "system",
     "Tab did not switch to the next category")
+  keymap.invoke("<S-Tab>", { buffer = picker._state_for_test().buf })
+  eq(picker._state_for_test().state.page_index, 5)
   keymap.invoke("<S-Tab>", { buffer = picker._state_for_test().buf })
   assert(picker._state_for_test().spec.page_list[picker._state_for_test().state.page_index].id == "tools",
     "Shift-Tab did not switch to the previous category")
@@ -501,7 +545,7 @@ T["settings"] = function()
   assert(picker.is_open("harness-config"), "Left opened an action")
   eq(find("main-provider").section, "Main model")
   assert(not pcall(find, "provider") and not pcall(find, "provider-setup"), "System kept provider rows")
-  local system_rows = vim.tbl_map(function(row) return row.id end, picker._state_for_test().spec.page_list[5].option_list)
+  local system_rows = vim.tbl_map(function(row) return row.id end, picker._state_for_test().spec.page_list[6].option_list)
   eq(system_rows, { "status-thoughts", "token-usage", "context-growth", "transcript-guides", "logging" })
   -- The Background provider is a saved preference of its own; changing it leaves the chat alone.
   eq(find("commit-provider").section, "Commit model")

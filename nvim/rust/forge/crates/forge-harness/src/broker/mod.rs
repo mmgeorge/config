@@ -2132,6 +2132,7 @@ pub struct BrokerRuntime {
     repositories: Arc<forge_git::store::RepositoryStore>,
     diff: Arc<forge_diff::engine::DiffEngine>,
     workspace_kind: WorkspaceKind,
+    pub(crate) provider_features: crate::settings::ProviderFeatures,
     provider_launch_by_id: HashMap<crate::provider::ProviderId, ProviderLaunch>,
     provider_by_id:
         std::sync::Mutex<HashMap<crate::provider::ProviderId, Arc<RootProviderRuntime>>>,
@@ -2270,6 +2271,9 @@ impl BrokerRuntime {
             repositories,
             diff,
             workspace_kind,
+            provider_features: crate::settings::SettingsStore::read_only(&data_root)?
+                .provider_features()?
+                .1,
             provider_launch_by_id,
             provider_by_id: Default::default(),
             data_root,
@@ -2305,8 +2309,10 @@ impl BrokerRuntime {
         if let Some(runtime) = providers.get(&launch.kind) {
             return Ok(runtime.clone());
         }
+        let mut configured = launch.clone();
+        self.provider_features.apply(&mut configured);
         let provider = crate::provider::build(
-            launch.clone(),
+            configured,
             self.permission_coordinator.clone(),
             self.trace.clone(),
             self.data_root.clone(),
@@ -3250,9 +3256,15 @@ impl HarnessBroker {
             store.list_agent_run(&session.id)?,
             store.list_agent_task(&session.id)?,
         )?;
+        let mut root_launch = request.provider.clone();
+        runtime.provider_features.apply(&mut root_launch);
+        let mut child_launches = request.provider_launch_by_provider.clone();
+        for launch in child_launches.values_mut() {
+            runtime.provider_features.apply(launch);
+        }
         let agent_provider_factory = crate::agent::AgentProviderFactory::new(
-            request.provider.clone(),
-            request.provider_launch_by_provider.clone(),
+            root_launch,
+            child_launches,
             permission_coordinator.clone(),
             trace.clone(),
             data_root.clone(),

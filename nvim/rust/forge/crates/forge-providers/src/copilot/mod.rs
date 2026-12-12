@@ -1,4 +1,5 @@
 mod catalog;
+pub(crate) mod features;
 mod client_generation;
 mod compaction;
 mod control;

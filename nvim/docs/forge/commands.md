@@ -1742,12 +1742,21 @@ directories, sandbox settings, Mode, and both timeouts. The tab shows the sessio
 effective values. A running session never follows a change another editor makes to the
 defaults; only sessions started afterwards begin from it.
 
-The picker opens five tabs: **Models**, **Workflow**, **Permissions**, **Tools**, and
-**System**. The window occupies the bottom 80% of the host at full width.
-Tab/Shift-Tab cycle through tabs; Up/Down select settings without wrapping.
+The picker groups settings under **Models**, **Workflow**, **Permissions**, **Tools**,
+**Providers**, and **System**. It fills the bottom 80% of the host at full width.
+Tab and Shift-Tab cycle through tabs. Up and Down select settings without wrapping.
 Enter activates a setting, Space also toggles booleans, and Left/Right cycle choices.
-Press `?` for the full key help. A fixed two-line area describes the selected setting.
-Category and field selection survive resizing, updates, and returns from child editors.
+Press `?` for the full key help. The right pane describes the selected setting.
+Narrow windows show help below the list. The picker keeps your selection through
+resizing, updates, and returns from child editors.
+
+**Providers** shows global settings for Codex CLI, Copilot CLI, Claude Code and
+Antigravity. Select a row marked `(managed)` to see why Forge controls it. Space and
+Enter leave that value unchanged. **Background compaction** lets Codex summarize
+older context while it continues working. This experimental switch is independent
+of the **Compact** switch and threshold under **Models**. When a saved choice
+differs from the running provider configuration, a red reminder appears below the
+tabs. Restart the Forge host to apply the change, or toggle back to undo it.
 
 **Models** contains Main, Ask, Commit, and Background model sections. Commit selects a
 provider from the full provider list and offers Model, Thinking, and Speed controls. Its
