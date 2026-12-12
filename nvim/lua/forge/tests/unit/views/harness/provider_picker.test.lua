@@ -183,6 +183,7 @@ T["provider_catalog"] = function()
   provider_catalog.clear()
 
   local input_buf = buffer.scratch()
+  require("forge.shared.prompt").attach(input_buf, { session = session.harness })
   vim.api.nvim_win_set_buf(0, input_buf)
   buffer.set(input_buf, { "$wa" })
   vim.api.nvim_win_set_cursor(0, { 1, 3 })

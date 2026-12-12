@@ -1082,7 +1082,8 @@ impl SessionPresentation {
                 }
                 let source_advanced = expanded
                     && (!more || open.sections.expansion(&request.node) != Some(false))
-                    && if more && render_indexed_text(open, &request.node, true)? {
+                    && if more && (advance_suggestion(open, &request.node)?
+                        || render_indexed_text(open, &request.node, true)?) {
                         true
                     } else {
                         render_indexed_summary(open, &self.session_id, &request.node, more)?
@@ -3072,8 +3073,17 @@ impl SessionPresentation {
         }
         open.syntax_in_flight.remove(job.target());
         match job {
-            super::syntax::TranscriptSyntax::Markdown(_) => {
-                open.syntax.remove(job.target());
+            super::syntax::TranscriptSyntax::Markdown(source) => {
+                // A partial suggestion still needs the authored reply to reflow the next page.
+                let partial = open.excerpts.suggestion.contains_key(&source.block)
+                    && open.transcript.document.block(&source.block).is_some_and(|block| {
+                        block.metadata.section.iter().any(|section| section.more && section.id.0 != source.block.0)
+                    });
+                if partial {
+                    open.syntax_done.insert(source.target.clone());
+                } else {
+                    open.syntax.remove(job.target());
+                }
             }
             super::syntax::TranscriptSyntax::Diff(_) => {
                 open.syntax_done.insert(job.target().clone());
@@ -3529,7 +3539,7 @@ fn syntax_pending(open: &OpenPresentation) -> bool {
             && !open.syntax_done.contains(target)
             && !open.diff.root.contains_key(target)
             && open.sections.expansion(&target.0) == Some(true)
-    }) || !open.syntax.is_empty()
+    }) || open.syntax.keys().any(|target| !open.syntax_done.contains(target))
 }
 
 fn entry_presentation(projected: &mut ProjectedEntry) -> EntryPresentation {
@@ -3985,6 +3995,33 @@ fn render_inline_output(
     }
     let _ = patches;
     Ok(())
+}
+
+/// Advance a reply's comparison without loading the surrounding exchange or consulting the worktree.
+fn advance_suggestion(open: &mut OpenPresentation, identity: &str) -> Result<bool> {
+    let Some(id) = open.sections.nodes.anchor(identity).cloned() else { return Ok(false) };
+    let Some(previous) = open.transcript.document.block(&id) else { return Ok(false) };
+    let Some(section) = previous.metadata.section.iter()
+        .find(|section| section.id.0 == identity && section.more && section.id.0 != id.0)
+    else { return Ok(false) };
+    if !open.excerpts.suggestion.contains_key(&id) {
+        return Ok(false);
+    }
+    let syntax = open.syntax.get(&TargetId(format!("{}:markdown-syntax", id.0)))
+        .context("missing suggestion source")?;
+    let message = syntax.message.as_deref().context("missing suggestion reply")?;
+    let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+    let extent = usize::try_from(section.revision)?.checked_add(1).context("suggestion extent overflow")?;
+    let prior = open.excerpts.suggestion_extent.insert(id.clone(), extent);
+    let result = super::projection::reproject_message(
+        previous, message, Some(syntax.role), syntax.indent, width, &open.excerpts,
+    ).and_then(|projected| install_indexed_body(open, projected, None));
+    if let Err(error) = result {
+        open.excerpts.suggestion_extent.insert(id.clone(), prior.unwrap_or(1));
+        open.excerpts.suggestion_stream.lock().unwrap().remove(&id);
+        return Err(error);
+    }
+    Ok(true)
 }
 
 fn render_indexed_text(open: &mut OpenPresentation, identity: &str, more: bool) -> Result<bool> {
@@ -7462,6 +7499,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["history-event:1", "newer"],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Result<()> {
+        use super::super::nodes::{NodeAction, NodeRequest};
+        let mut exchange: Exchange = serde_json::from_value(serde_json::json!({
+            "id":"suggest", "session_id":"session", "agent_id":"primary", "ordinal":1,
+            "prompt": "```lua a.lua#L1-L1\none\n```", "state":"running", "created_at_ms":0,
+            "attributed_matches_checkpoint":false, "node_list":[]
+        }))?;
+        exchange.resume(0)?;
+        let address = crate::turn::test_support::address(&exchange, "turn");
+        exchange.start_turn(address.clone(), 0)?;
+        let reply = format!("Before.\n\n```suggestion 1-1\n{}```\n\nAfter.", "two\n".repeat(260));
+        exchange.observe_event(&crate::turn::test_support::message(
+            &address, "answer", Some(forge_provider_api::AgentMessageRole::Response), &reply,
+        ), 1)?;
+        exchange.observe_event(&crate::turn::test_support::message_completed(
+            &address, "answer", &reply,
+        ), 2)?;
+        let mut owner = SessionPresentation::new(exchange.session_id.clone());
+        owner.update_live(Some(exchange), SessionPhase::Idle, false)?;
+        let document = DocumentId("suggestion".into());
+        let view = ViewId("suggestion-view".into());
+        let width = WidthProfile::default();
+        let mut frame = owner.open(document.clone(), view.clone(), width.clone())?.transcript;
+        for sequence in 1..=3 {
+            let block = frame.block.iter().find(|block| !block.metadata.gutter.is_empty())
+                .context("missing embedded suggestion")?;
+            assert_eq!(block.metadata.gutter.len(), (sequence * 128).min(261));
+            assert!(block.text.rows().any(|row| row.contains("After.")));
+            if sequence == 3 {
+                assert!(block.metadata.section.is_empty());
+                break;
+            }
+            let section = &block.metadata.section[0];
+            assert_eq!(section.revision, sequence as u64);
+            owner.dispatch(PresentationRequest::Node {
+                request: NodeRequest {
+                    document: document.clone(), view: view.clone(), sequence: sequence as u64,
+                    node: section.id.0.clone(), generation: block.metadata.node.as_ref().unwrap().generation,
+                    action: NodeAction::LoadMore, rows: 40, width: width.clone(),
+                },
+            })?;
+            let sync = owner.sync(&document, frame.revision)?;
+            assert!(sync.snapshot.is_none());
+            assert!(!sync.patch.is_empty());
+            frame = owner.snapshot(&document)?;
+        }
         Ok(())
     }
 

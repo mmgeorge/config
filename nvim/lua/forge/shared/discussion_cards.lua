@@ -10,7 +10,6 @@ local M = {}
 ---@field annotation? ForgeDraftComment
 ---@field head? ForgeDraftComment
 ---@field exchanges? ForgeInlineThreadExchange[]
----@field stop? fun()
 ---@field opening? string
 ---@field owns_annotation? boolean The renderer has no authored head at this placement.
 
@@ -27,14 +26,15 @@ local M = {}
 ---@return ForgeDiscussionCards
 function M.attach(notice)
   local owner = {}
+  local threads = require("forge.shared.thread_view").attach(notice, function(card)
+    discussions.present(card.annotation, card.exchanges, card.discussion.link.fork_session_id, card.head ~= nil)
+  end)
   ---@type table<string, ForgeDiscussionCard>
-  local cards = {}
+  local cards = threads.cards
   local scope, state, locate
   local closed = false
 
-  local function stop(card)
-    if card.stop then card.stop() card.stop = nil end
-  end
+  local stop = threads.stop
 
   local function remove_annotation(card)
     if not card.annotation then return end
@@ -49,15 +49,7 @@ function M.attach(notice)
   end
 
   local function watch(card)
-    if card.stop or not card.annotation then return end
-    card.stop = discussions.watch(card.discussion.link, function(exchanges, failure)
-      if closed or not card.annotation then return end
-      if failure then notice(failure) return end
-      if not exchanges or vim.deep_equal(card.exchanges, exchanges) then return end
-      card.exchanges = exchanges
-      discussions.present(card.annotation, exchanges, card.discussion.link.fork_session_id, card.head ~= nil)
-      comments.redraw(state)
-    end, function() return comments.thread_profile(state) end)
+    threads.observe(card, state, true)
   end
 
   local function place(card, collapsed)
@@ -71,7 +63,7 @@ function M.attach(notice)
     local previous = card.annotation
     local fold_choice = previous and state.folded_thread[tostring(previous.id)]
     remove_annotation(card)
-    for _, other in pairs(cards) do
+    for _, other in threads.each() do
       if head and other.annotation == head then
         local copy = vim.tbl_extend("force", {}, head, { id = id, transient = true })
         copy.walkthrough_step = nil
@@ -120,14 +112,18 @@ function M.attach(notice)
   function owner.project(next_scope, next_state, next_locate)
     local same_scope = vim.deep_equal(scope, next_scope)
     local same_projection = state == next_state
-    if same_scope and same_projection then return end
-    for _, card in pairs(cards) do
+    if same_scope and same_projection then
+      locate = next_locate
+      owner.reposition()
+      return
+    end
+    for _, card in threads.each() do
       stop(card)
       remove_annotation(card)
     end
-    if not same_scope then cards = {} end
+    if not same_scope then threads.clear() end
     scope, state, locate = next_scope, next_state, next_locate
-    for _, card in pairs(cards) do place(card, true) end
+    for _, card in threads.each() do place(card, true) end
     if not next_scope then comments.redraw(state) return end
     if same_scope then
       if next(cards) then comments.redraw(state) end
@@ -142,7 +138,7 @@ function M.attach(notice)
           local discussion = discussions.capture({ scope = next_scope, anchor = link.source_anchor,
             label = "Discussion" }, link.origin_session_id, link)
           local card = { discussion = discussion }
-          cards[id] = card
+          threads.insert(id, card)
           place(card, true)
         end
       end
@@ -152,7 +148,7 @@ function M.attach(notice)
 
   function owner.reposition()
     if closed or not state then return end
-    for _, card in pairs(cards) do place(card, true) end
+    for _, card in threads.each() do place(card, true) end
   end
 
   function owner.add(discussion, opening)
@@ -161,7 +157,7 @@ function M.attach(notice)
     local card = cards[id]
     if not card then
       card = { discussion = discussion, opening = opening }
-      cards[id] = card
+      threads.insert(id, card)
       place(card, false)
     end
     comments.redraw(state)
@@ -172,7 +168,7 @@ function M.attach(notice)
     if not annotation then return end
     local card = cards[tostring(annotation.id)]
     if card then return card end
-    for _, candidate in pairs(cards) do
+    for _, candidate in threads.each() do
       if candidate.annotation == annotation then return candidate end
     end
   end
@@ -185,7 +181,7 @@ function M.attach(notice)
 
   function owner.close()
     closed = true
-    for _, card in pairs(cards) do stop(card) end
+    threads.close()
   end
 
   return owner

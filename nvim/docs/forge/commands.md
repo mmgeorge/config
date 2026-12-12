@@ -168,8 +168,13 @@ their previous format.
 Agents may reply with a `suggestion START-END` fence when the request carries
 such a selection and a concrete replacement helps. The numbers are inclusive
 lines inside the linked fence. The fence body holds only the replacement lines,
-and an empty body deletes the span. Forge shows a valid suggestion as removed
-and added rows once the reply completes. A reply with more than one suggestion
+and an empty body deletes the span. When the reply completes, Forge compares the
+captured lines with the proposed result. The file heading shows the numbers
+of added and deleted lines. Hunk headings and gutters use the original file's
+line numbers. Press Tab on the file or hunk heading to fold just that part
+of the reply. Scroll towards the end of a long preview to load more rows.
+Enter still applies the complete proposed replacement after confirmation.
+A reply with more than one suggestion
 fence, or a malformed, reversed, or out-of-range one, shows the fence as code
 with a one-line reason.
 
@@ -190,8 +195,6 @@ preview in place.
 | `:ForgeBranchDiff <revision>` | One branch or revision | Compare the working tree against that revision |
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
-| `:ForgeDiffCompactPreview` | None | Preview the compacted working-tree diff |
-| `:ForgeDiffCompactPreview!` | Bang | Preview the compacted staged diff |
 
 `:ForgeStatus` opens in a new tab, preserving the invoking window and its buffer.
 In a new Status tab, the cursor starts on the first Unstaged or Staged heading

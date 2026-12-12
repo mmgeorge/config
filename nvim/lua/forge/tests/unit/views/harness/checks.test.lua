@@ -75,7 +75,8 @@ T["Space toggles whether the selected project check is ignored"] = function()
   end
   eq(marker_list(), { "● first", "○ second", "● third" })
   local buffer = picker._state_for_test().buf
-  local text = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n")
+  local footer = vim.api.nvim_win_get_config(picker._state_for_test().win).footer
+  local text = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, footer or {}))
   assert(text:find("<Space> toggle", 1, true), text)
   assert(text:find("J delete", 1, true), text)
   assert(text:find("<Tab> details", 1, true), text)

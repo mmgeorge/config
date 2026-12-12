@@ -498,7 +498,7 @@ T["comment_capitalization"] = function()
   MiniTest.expect.equality(fixture.exec("return text_errors"), {})
 end
 
-T["punctuation_keeps_spacing"] = function()
+T["punctuation_removes_spacing_until_rejection"] = function()
   local fixture = text_fixture.open()
   MiniTest.finally(fixture.close)
 
@@ -506,7 +506,7 @@ T["punctuation_keeps_spacing"] = function()
     fixture.type("<Esc>")
     fixture.exec([[vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Please recieve  " })]])
     fixture.type("A" .. punctuation)
-    fixture.wait("Please receive  " .. punctuation)
+    fixture.wait("Please receive" .. punctuation)
     fixture.type("<BS>")
     fixture.wait("Please recieve  ")
     fixture.type(punctuation)
@@ -515,7 +515,7 @@ T["punctuation_keeps_spacing"] = function()
   MiniTest.expect.equality(fixture.exec("return text_errors"), {})
 end
 
-T["trailing_slash_stays_literal"] = function()
+T["prose_slash_becomes_question_mark_and_paths_stay_literal"] = function()
   local fixture = text_fixture.open()
   MiniTest.finally(fixture.close)
 
@@ -526,15 +526,21 @@ T["trailing_slash_stays_literal"] = function()
 
   local eq = MiniTest.expect.equality
   for _, ending in ipairs({ { " ", " " }, { "<CR>", "\n" } }) do
+    begin("src/foo/")
+    fixture.type("A" .. ending[1])
+    fixture.wait("src/foo/" .. ending[2])
+  end
+  eq(fixture.exec("return #text_requests"), 0)
+  for _, ending in ipairs({ { " ", " " }, { "<CR>", "\n" } }) do
     begin("foo/")
     fixture.type("A" .. ending[1])
-    fixture.wait("foo/" .. ending[2])
+    fixture.wait("foo?" .. ending[2])
   end
 
   begin("Please recieve/")
   fixture.type("A ")
-  fixture.wait("Please recieve/ ")
-  eq(fixture.exec("return #text_requests"), 0)
+  fixture.wait("Please receive? ")
+  eq(fixture.exec("return #text_requests"), 3)
   fixture.type("<BS>")
   fixture.wait("Please recieve/")
   fixture.type(" teh ")

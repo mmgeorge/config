@@ -40,6 +40,8 @@ function M.attach(options, callback)
   local plan_key = options.session_id .. "\0" .. options.plan.id
   local owner = { document = "plan:review:" .. vim.uv.hrtime(), generation = client.host_get_generation(), views = {}, pending_operation = {},
     public_only = false, show_tests = false, show_imports = false }
+  local diff_view = require("forge.shared.diff_view")
+  local controller = diff_view.attach()
   local cards = discussion_cards.attach(options.notice or function() end)
   local diagrams
   local function update_view_state(result)
@@ -207,6 +209,7 @@ function M.attach(options, callback)
     end
     if not drafts_recovered and vim.api.nvim_buf_is_valid(options.buffer) and vim.bo[options.buffer].modified then return true end
     owner.closed = true
+    controller:close()
     cards.close()
     if diagrams then diagrams.close() end
     comments.detach(options.buffer, false)
@@ -343,6 +346,7 @@ function M.attach(options, callback)
     comments.discard_empty(options.buffer)
     enqueue_operation({ capture = comments.capture(options.buffer) })
   end
+  local publish_body
   local function attach_projection(opened, source_document, focused_id, mark_phase)
     owner.optimistic_source = nil
     if options.rebase and options.recovery then
@@ -381,22 +385,21 @@ function M.attach(options, callback)
     end
     node_owner.source = source_document
     owner.replica.projection = node_owner
-    local function project_source()
+    local function project_source(skip_render)
       local _, mapping = node_projection.render(node_owner)
       node_owner.mapping = mapping
       for _, row in ipairs(source) do row.hidden = not node_projection.contains(node_owner, row.block, row.position.row) end
-      if owner.comment_state then comments.update(options.buffer, {}) end
+      if not skip_render and owner.comment_state then comments.update(options.buffer, {}) end
       return true
     end
-    owner.replica.project_source = project_source
+    owner.replica.project_source = function() return project_source(false) end
     project_source()
     if mark_phase then mark_phase("fold_projection_ms") end
     local source_lines = {}
     local source_message = {}
-    for _, row in ipairs(source) do
+    local function layout_row(row)
       local node = source_document.sequence.node[row.block]
       row.display_indent = node and require("forge.content_layout").leading_width(node.entry, row.position.row) or 0
-      source_lines[#source_lines + 1] = row.text
       local anchored = (row.source_line or 0) > 0
       local note = row.walkthrough_note
       row.annotation_anchor = anchored and (note ~= nil or row.target ~= nil and row.target ~= vim.NIL)
@@ -413,6 +416,10 @@ function M.attach(options, callback)
           break
         end
       end
+    end
+    for _, row in ipairs(source) do
+      layout_row(row)
+      source_lines[#source_lines + 1] = row.text
     end
     local namespace = vim.api.nvim_create_namespace("ForgePlanDraftSource" .. options.buffer)
     local function paint(_, _, projection)
@@ -475,12 +482,12 @@ function M.attach(options, callback)
     if mark_phase then mark_phase("source_paint_ms") end
     require("forge.draft_source").attach(owner.replica, owner.comment_state, source)
     local scope = { kind = "plan_review", plan = options.plan.id, revision = opened.saved_source_digest or owner.saved_source_digest }
-    local anchor_row = {}
+    local placements = require("forge.shared.thread_view").placements()
     for _, row in ipairs(source) do
-      if row.annotation_anchor then anchor_row[row.source_line] = row end
+      if row.annotation_anchor then placements.insert(row.source_line, row.source_line, row) end
     end
     cards.project(scope, owner.comment_state, function(anchor)
-      local row = anchor_row[anchor.source_line]
+      local _, row = placements.resolve(anchor.source_line)
       if not row then return end
       if type(anchor.walkthrough) == "table" then
         if anchor.walkthrough.version ~= scope.revision
@@ -489,6 +496,33 @@ function M.attach(options, callback)
       end
       if not row.walkthrough_note then return row.source_line end
     end)
+    -- A body patch has the same plan revision, feedback owners and composer.
+    -- Retain them while replacing the source index and painting the new fold once.
+    publish_body = function(result)
+      local view = require("forge.buffer_view")
+      local retained
+      local _, rows, fragment, prepared = require("forge.views.plan_review.delivery").apply(delivery, result,
+        function(candidate)
+          retained = view.capture(owner.replica, function(id) return not candidate.retired[id] end)
+        end)
+      if not prepared then return { kind = "Applied" } end
+      local replica = owner.replica
+      replica.sequence, replica.block, replica.region_owner = fragment.sequence, fragment.block, fragment.region_owner
+      replica.row_count = fragment.row_count
+      source, owner.source = rows, rows
+      placements = require("forge.shared.thread_view").placements()
+      for _, row in ipairs(rows) do
+        if row.annotation_anchor == nil then layout_row(row) end
+        if row.annotation_anchor then placements.insert(row.source_line, row.source_line, row) end
+      end
+      project_source(true)
+      cards.reposition()
+      require("forge.draft_source").attach(replica, owner.comment_state, source)
+      comments.update(options.buffer, {})
+      buffer.commit_source_patch(replica, fragment, prepared)
+      view.restore(replica, retained)
+      return { kind = "Applied", revision = replica.revision }
+    end
     if mark_phase then mark_phase("answer_layout_ms") end
   end
   ---@param selected ForgePlanTestSelection[]
@@ -625,41 +659,30 @@ function M.attach(options, callback)
   owner.replica = buffer.open(owner.document, { buffer = options.buffer, filetype = "ForgePlan", generated = true, preserve_view = true, source_projected = true,
     expected_changedtick = vim.api.nvim_buf_get_changedtick(options.buffer), notice = options.notice })
   owner.replica.projection_owns_row_marks = true
-  ---@type table<string, {digest: string, open_on_arrival: boolean}>
-  local loading_files = {}
-  local function demand_file(id, toggle_expansion)
+  local function demand_file(id, command)
     local digest = owner.saved_source_digest
-    local pending = loading_files[id]
-    if pending and pending.digest == digest then
-      if toggle_expansion then pending.open_on_arrival = not pending.open_on_arrival end
-      return
-    end
-    pending = { digest = digest, open_on_arrival = toggle_expansion == true }
-    loading_files[id] = pending
+    local pending = controller:request(id, digest, command or "load")
+    if not pending then return end
     request({ operation = "plan_body", document = owner.document, saved_source_digest = digest, file = id }, function(result, failure)
-      if loading_files[id] ~= pending then return end
-      loading_files[id] = nil
-      if not alive() or owner.saved_source_digest ~= digest then return end
+      if not controller:finish(pending) or not alive() or owner.saved_source_digest ~= digest then return end
       if not failure and result and result.patch and result.patch ~= vim.NIL then
-        if vim.bo[options.buffer].modified then options.recovery = { annotation = comments.capture(options.buffer) } end
-        local applied = apply_projection(result)
-        if applied.kind ~= "Applied" then
-          failure = applied.reason or applied.kind
-        elseif pending.open_on_arrival and not owner.replica.block[id .. ":hunk:deferred"] then
-          buffer.set_expansion(owner.replica, id, true)
+        local function publish()
+          local ok, applied = pcall(publish_body, result)
+          if not ok then return buffer.fail_apply(owner.replica, applied) end
+          return applied
         end
+        local applied = pending.explicit and diff_view.publish(pending, owner.replica.projection, publish) or publish()
+        if applied.kind ~= "Applied" then failure = applied.reason or applied.kind end
         owner.sync_editability()
       end
       if failure and options.notice then options.notice(failure) end
     end)
   end
-  owner.replica.node_action = function(id, expanded)
-    if expanded and owner.replica.block[id .. ":hunk:deferred"] then
-      demand_file(id, true)
+  owner.replica.node_action = function(id, expanded, _, command)
+    if owner.replica.block[id .. ":hunk:deferred"] then
+      demand_file(id, command or (expanded and "open" or "close"))
       return true
     end
-    local pending = loading_files[id]
-    if pending and not expanded then pending.open_on_arrival = false end
     return buffer.set_expansion(owner.replica, id, expanded)
   end
   local function request_view(view, width, done)

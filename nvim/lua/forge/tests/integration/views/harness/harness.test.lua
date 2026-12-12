@@ -987,9 +987,8 @@ T["composer_arrows_prioritize_completion"] = function()
   eq(state.prompt_history_index, 0)
 end
 
--- requires-forge-host
-T["exchange_keeps_one_response_across_empty_yields"] = function()
-  local workspace = temp.directory("exchange-response")
+local function mock_exchange(name)
+  local workspace = temp.directory(name)
   local started = host.start({ config = true })
   vim.fn.chdir(workspace)
   require("forge").setup({ harness = { provider = "mock" } })
@@ -1008,6 +1007,84 @@ T["exchange_keeps_one_response_across_empty_yields"] = function()
   wait_until(function() return initialized or failure end, "Harness did not initialize")
   eq(failure, nil)
   session_id = initialized.session.id
+  return request
+end
+
+-- requires-forge-host
+T["discussion_card_pages_keep_the_complete_suggestion"] = function()
+  host.start({ config = true })
+  require("forge").setup({ harness = { provider = "mock" } })
+  local preview = require("forge.markdown_preview")
+  local context = { request = "```lua a.lua#L5-L5\ncall()\n```" }
+  local source = "```suggestion 5-5\n" .. ("new()\n"):rep(260) .. "```"
+  for page, rows in ipairs({ 128, 256, 261 }) do
+    local result, failure
+    preview.request("discussion", source, { columns = 120, tabstop = 4 }, function(value, err)
+      result, failure = value, err
+    end, nil, context)
+    wait_until(function() return result or failure end, "missing card page " .. page)
+    eq(failure, nil)
+    eq(#result.block.metadata.gutter, rows)
+    eq(#result.suggestion.edit.replacement, 260)
+    if page < 3 then
+      local section = result.block.metadata.section[1]
+      eq(section.id, result.suggestion.target)
+      context.base, context.pages = result.generation, section.revision + 1
+    else
+      eq(#(result.block.metadata.section or {}), 0)
+    end
+  end
+  preview.invalidate("discussion")
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["suggestion_pages_in_live_and_reopened_documents"] = function()
+  local request = mock_exchange("suggestion-pages")
+  local width = { columns = 120, tabstop = 4 }
+  local prompt = "```lua a.lua#L5-L5\ncall()\n```"
+  local reply = "Before.\n\n```suggestion 5-5\n" .. ("new()\n"):rep(260) .. "```\n\nAfter."
+  local function document(operation, id)
+    return request("session.active.document", { operation = operation, document = id })
+  end
+  for _, id in ipairs({ "live", "reopened" }) do
+    local view = id .. "-view"
+    request("session.active.document", { operation = "open", document = id, view = view, width = width })
+    if id == "live" then
+      request("session.active.provider.mock_response", { operation = "script", script = { steps = {
+        { kind = "message", content = "response", text = reply },
+      }, terminal = "completed" } })
+      request("session.active.prompt.submit", { text = prompt })
+    end
+    for page, rows in ipairs({ 128, 256, 261 }) do
+      local preview
+      wait_until(function()
+        for _, block in ipairs(document("snapshot", id).block) do
+          if #(block.metadata.gutter or {}) == rows and table.concat(block.text):find("After.", 1, true) then
+            preview = block
+            return true
+          end
+        end
+      end, id .. " suggestion missing page " .. page)
+      if page < 3 then
+        local section = preview.metadata.section[1]
+        eq(section.revision, page)
+        request("session.active.document", {
+          operation = "node", document = id, view = view, sequence = page, node = section.id,
+          generation = preview.metadata.node.generation, action = "load_more", rows = 40, width = width,
+        })
+      else
+        eq(#(preview.metadata.section or {}), 0)
+      end
+    end
+    document("close", id)
+  end
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["exchange_keeps_one_response_across_empty_yields"] = function()
+  local request = mock_exchange("exchange-response")
   request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "message", content = "response", text = "Initial progress" },
     { kind = "barrier", id = "first-answer" },

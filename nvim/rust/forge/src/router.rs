@@ -668,11 +668,17 @@ impl HostRouter {
                 send_completed_result(sink, request.id, self.host.cache_usage().await).await?;
             }
             RoutedMethod::MarkdownPreview => {
-                let params = serde_json::from_value(request.params)?;
-                let result =
-                    crate::runtime::markdown_preview::render(&self.host, sink, request.id, params)
-                        .await?;
-                send_completed_result(sink, request.id, result).await?;
+                use crate::runtime::markdown_preview::{self, Operation};
+                match serde_json::from_value(request.params)? {
+                    Operation::Render(params) => {
+                        let result = markdown_preview::render(&self.host, sink, request.id, params).await?;
+                        send_completed_result(sink, request.id, result).await?;
+                    }
+                    Operation::Release(params) => {
+                        self.host.previews.release(params);
+                        send_completed_result(sink, request.id, ()).await?;
+                    }
+                }
             }
             RoutedMethod::MarkdownSourceStyle => {
                 let params = serde_json::from_value(request.params)?;

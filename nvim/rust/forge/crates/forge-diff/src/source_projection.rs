@@ -66,7 +66,7 @@ struct SourceSection {
 #[derive(Clone)]
 struct SourcePage {
     cursor: SourceViewCursor,
-    row: Arc<Vec<Arc<DisplayRow>>>,
+    row: RetainedRows,
     more: bool,
     demanded: bool,
 }
@@ -550,6 +550,7 @@ impl SourceDiffProjection {
             let mut block = self.render_page(
                 prefix,
                 self.full.as_ref().expect("prepared Full cursor"),
+                0,
                 None,
                 &mut decorate,
             )?;
@@ -612,7 +613,7 @@ impl SourceDiffProjection {
             if self.expanded.contains(&signature.identity)
                 && let Some(page) = &section.page
             {
-                block.extend(self.render_page(prefix, page, Some(&id), &mut decorate)?);
+                block.extend(self.render_page(prefix, page, 0, Some(&id), &mut decorate)?);
                 if page.more {
                     let mut continuation = BufferBlock {
                         id: BlockId(format!("{}:more", id.0)),
@@ -639,7 +640,7 @@ impl SourceDiffProjection {
                 text: BufferText::from_rows(["Unclassified source changes"])?,
                 metadata: BlockMetadata::default(),
             });
-            block.extend(self.render_page(prefix, page, None, &mut decorate)?);
+            block.extend(self.render_page(prefix, page, 0, None, &mut decorate)?);
         }
         if block.is_empty() && !self.more() {
             block.push(BufferBlock {
@@ -651,10 +652,44 @@ impl SourceDiffProjection {
         Ok(block)
     }
 
+    /// Get the retained prefix eligible for a direct append on the next demand.
+    pub fn append_start(&self) -> usize {
+        match self.options.presentation {
+            DiffPresentation::Full => self.retained_source_rows(),
+            DiffPresentation::Semantic => 0,
+        }
+    }
+
+    /// Render the successor of an unchanged prefix. A continuing hunk supplies its
+    /// existing heading to the adapter to restore group context, then drops that
+    /// heading and replaces only the previous exclusive end marker.
+    pub fn render_from(
+        &self,
+        prefix: &str,
+        start: usize,
+        mut decorate: impl FnMut(SourceDiffElement<'_>, &mut BufferBlock) -> Result<(), ContractError>,
+    ) -> Result<(usize, Vec<BufferBlock>), ContractError> {
+        if start == 0 {
+            return Ok((0, self.render(prefix, decorate)?));
+        }
+        let page = self.full.as_ref()
+            .filter(|page| self.options.presentation == DiffPresentation::Full && start <= page.row.len())
+            .ok_or(ContractError("invalid source continuation"))?;
+        let continues = page.row.get(start).is_some_and(|row| {
+            page.row.get(start - 1).is_some_and(|previous| row.group_index == previous.group_index)
+        });
+        let mut blocks = self.render_page(prefix, page, start, None, &mut decorate)?;
+        if continues {
+            blocks.remove(0);
+        }
+        Ok((usize::from(continues), blocks))
+    }
+
     fn render_page(
         &self,
         prefix: &str,
         page: &SourcePage,
+        start: usize,
         owner: Option<&FoldId>,
         decorate: &mut impl FnMut(SourceDiffElement<'_>, &mut BufferBlock) -> Result<(), ContractError>,
     ) -> Result<Vec<BufferBlock>, ContractError> {
@@ -662,7 +697,7 @@ impl SourceDiffProjection {
         let navigation_scope = self.navigation_scope(prefix);
         let mut block = Vec::new();
         let mut opening = None;
-        for (index, row) in page.row.iter().enumerate() {
+        for (index, row) in (start..).zip(page.row.from(start)) {
             let group = page
                 .cursor
                 .group(row.group_index)
@@ -818,29 +853,52 @@ impl SourcePage {
         let chunk = self.cursor.next_rows(limits);
         self.more = chunk.state == DisplayState::More;
         if !chunk.rows.is_empty() {
-            Arc::make_mut(&mut self.row).extend(chunk.rows.into_iter().map(Arc::new));
+            self.row.push(chunk.rows);
         }
     }
 
     fn retain_visible(&mut self, comparison: &SourceComparison, visibility: DiffVisibility) {
-        let Some(first_hidden) = self
-            .row
-            .iter()
-            .position(|row| !comparison.visible_row(row, visibility))
-        else {
-            return;
-        };
-        let (prefix, remainder) = self.row.split_at(first_hidden);
-        self.row = Arc::new(
-            prefix
-                .iter()
-                .chain(
-                    remainder[1..]
-                        .iter()
-                        .filter(|row| comparison.visible_row(row, visibility)),
-                )
-                .cloned()
-                .collect(),
-        );
+        let mut retained = RetainedRows::default();
+        for (_, page) in &self.row.pages {
+            let rows = page.iter().filter(|row| comparison.visible_row(row, visibility));
+            retained.push(rows.cloned().collect());
+        }
+        self.row = retained;
+    }
+}
+
+/// Share completed page allocations between a published view and its successor.
+#[derive(Clone, Default)]
+struct RetainedRows {
+    pages: Vec<(usize, Arc<[DisplayRow]>)>,
+    count: usize,
+}
+
+impl RetainedRows {
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn push(&mut self, rows: Vec<DisplayRow>) {
+        if !rows.is_empty() {
+            let start = self.count;
+            self.count += rows.len();
+            self.pages.push((start, rows.into()));
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&DisplayRow> {
+        self.from(index).next()
+    }
+
+    fn from(&self, index: usize) -> impl Iterator<Item = &DisplayRow> {
+        let first = self.pages.partition_point(|(start, rows)| start + rows.len() <= index);
+        self.pages[first..].iter().flat_map(move |(start, rows)| {
+            rows[index.saturating_sub(*start)..].iter()
+        })
     }
 }

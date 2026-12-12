@@ -427,12 +427,9 @@ local function visible_demand(state)
     end
     local question_file = state.diff_questions and state.diff_questions.demand(state.done)
     if question_file then return file_demand(question_file) end
-    local bounds = vim.api.nvim_win_call(window, function()
-      return { vim.fn.line("w0") - 1, vim.fn.line("w$") - 1, vim.api.nvim_win_get_height(window) }
-    end)
-    local last_row = vim.api.nvim_buf_line_count(state.replica.buffer) - 1
-    local last = state.fold_open and last_row or math.min(last_row, bounds[2] + bounds[3])
-    local row = bounds[1]
+    local first, limit = require("forge.shared.diff_view").viewport(window)
+    local last = state.fold_open and vim.api.nvim_buf_line_count(state.replica.buffer) - 1 or limit - 1
+    local row = first - 1
     while row <= last do
       local record = require("forge.nodes").at(state.replica, row)
       local folded = record and require("forge.nodes").closed(state.replica, record.fold.id) and row + 1 or -1
@@ -578,7 +575,6 @@ function M.demand(state)
       if state.pending_expansion and state.pending_expansion[result.file] == result.generation then
         if model and model.body then
           state.pending_expansion[result.file] = nil
-          require("forge.buffer").set_expansion(state.replica, "file:" .. tostring(result.file), true)
         elseif result.state and result.state.state == "failed" then
           state.pending_expansion[result.file] = nil
         end
@@ -1225,14 +1221,14 @@ function M.open(options)
         return
       end
       refresh_position.prune(state.replica, state.refresh_position)
-      local applied = buffer.apply_body(state.replica, result)
+      local opening = state.pending_expansion and state.pending_expansion[file] == generation
+      local applied = buffer.apply_body(state.replica, result, opening or nil)
       if applied.kind ~= "Applied" then return end
       local model = state.replica.file[file]
       if model and model.record.generation == generation then
         model.recovering = nil
         if model.body and state.pending_expansion and state.pending_expansion[file] == generation then
           state.pending_expansion[file] = nil
-          require("forge.buffer").set_expansion(state.replica, "file:" .. tostring(file), true)
         end
       end
       refresh_position.deliver(state.replica, state.refresh_position, file, generation)
@@ -1327,15 +1323,15 @@ function M.open(options)
   handler.effort_down = function() change_effort(-1) end
   handler.effort_up = function() change_effort(1) end
   local function bind_commands()
-  state.replica.node_action = function(id, expanded)
+  state.replica.node_action = function(id, expanded, _, command)
     local entry = state.replica.source_entry[id]
     local location = entry and entry.location
     local model = location and location.kind == "file" and state.replica.file[location.id]
     if model then
       state.pending_expansion = state.pending_expansion or {}
       if expanded and not model.body then
-        if state.pending_expansion[location.id] then
-          state.pending_expansion[location.id] = nil
+        if state.pending_expansion[location.id] == model.record.generation then
+          if command == "toggle" then state.pending_expansion[location.id] = nil end
         else
           state.done[location.id] = nil
           state.pending_expansion[location.id] = model.record.generation

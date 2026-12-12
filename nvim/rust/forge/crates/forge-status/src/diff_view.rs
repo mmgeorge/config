@@ -8,7 +8,6 @@ use forge_buffer::{
 };
 use forge_diff::{
     cache::AnalysisHandle,
-    display::ChunkLimits,
     raw::RawHunkId,
     source::{SourceCoordinate, SourceSide},
     source_projection::{SourceDiffElement, SourceDiffProjection},
@@ -59,6 +58,7 @@ struct PreparedSource {
     source: HashMap<BlockId, Vec<Option<SourceCoordinate>>>,
     changed_row: HashMap<BlockId, (RawHunkId, SourceCoordinate)>,
     retained: usize,
+    append: bool,
 }
 
 struct DiffOwner {
@@ -463,10 +463,9 @@ impl SourcePreparation {
         let mut projection = self.projection.unwrap_or_else(|| {
             SourceDiffProjection::new(self.analysis, self.old, self.new, Default::default())
         });
-        let limits = ChunkLimits {
-            rows: 128,
-            ..Default::default()
-        };
+        let limits = forge_diff::view::page_limits();
+        use forge_diff::view::projection::PageCursor;
+        let mut start = 0;
         let restored_rows = match &change {
             SourceViewChange::Restore { rows, .. } => *rows,
             _ => 0,
@@ -478,7 +477,12 @@ impl SourcePreparation {
                     projection.demand(limits)?;
                 }
             }
-            SourceViewChange::Demand => projection.demand(limits)?,
+            SourceViewChange::Demand => {
+                let page = projection.prepare(limits)?;
+                if self.body.block_count() > 0 {
+                    start = page.start;
+                }
+            }
             SourceViewChange::Declaration { identity, expanded } => {
                 projection.declaration(&identity, expanded, limits)?
             }
@@ -517,7 +521,8 @@ impl SourcePreparation {
         let mut group_action = None;
         let mut declaration = HashMap::new();
         let prefix = format!("status:{file}");
-        let mut blocks = projection.render(&prefix, |element, block| {
+        let mut group_index = if start == 0 { 0 } else { self.group_target.len() };
+        let (overlap, mut blocks) = projection.render_from(&prefix, start, |element, block| {
             let group_heading = matches!(&element, SourceDiffElement::Hunk(_));
             let raw_identity = match &element {
                 SourceDiffElement::Row(row) => row.raw_id,
@@ -551,6 +556,9 @@ impl SourcePreparation {
                 .cloned();
             let (raw, scope, coordinate) = match element {
                 SourceDiffElement::Hunk(display) => {
+                    if start > 0 && projected_group.is_empty() && self.group_target.contains_key(&display.raw_ids) {
+                        group_index = group_index.saturating_sub(1);
+                    }
                     let (added, removed) = display
                         .raw_ids
                         .iter()
@@ -649,12 +657,13 @@ impl SourcePreparation {
                 if group_heading {
                     group_action = Some(target.clone());
                     projected_group.insert(
-                        projected_group.len(),
+                        group_index,
                         DisplayGroupTarget {
                             header: block.id.clone(),
                             target: target.clone(),
                         },
                     );
+                    group_index += 1;
                 }
 
                 hunk.insert(
@@ -689,7 +698,7 @@ impl SourcePreparation {
             );
             Ok(())
         })?;
-        if let Some(first) = blocks.first_mut() {
+        if start == 0 && let Some(first) = blocks.first_mut() {
             use sha2::{Digest, Sha256};
             let mut digest = Sha256::new();
             for identity in [
@@ -710,6 +719,7 @@ impl SourcePreparation {
                 }
             }
         }
+        const BLOCK_OVERHEAD: usize = 256;
         let retained = blocks
             .iter()
             .map(|block| {
@@ -725,12 +735,16 @@ impl SourcePreparation {
                         + block.metadata.fold.len())
                         * 192
                     + block.metadata.gutter.len() * 128
-                    + 256
+                    + BLOCK_OVERHEAD
             })
             .sum::<usize>();
         let mut body = self.body;
         let count = body.block_count();
-        let patch = body.splice(0..count, blocks)?;
+        let patch = if start > 0 {
+            body.edit(count - overlap..count, blocks)?
+        } else {
+            body.splice(0..count, blocks)?
+        };
         let first = self.base.is_none() || self.base == Some(DocumentRevision(0));
         let more = projection.more();
         let delivery = BodyDelivery {
@@ -760,7 +774,8 @@ impl SourcePreparation {
             group: projected_group,
             source,
             changed_row,
-            retained,
+            retained: retained.saturating_sub(overlap * BLOCK_OVERHEAD),
+            append: start > 0,
         })
     }
 }
@@ -791,28 +806,36 @@ impl PreparedSource {
     }
 
     fn adopt_file(mut self, document: &mut StatusDocument, file: &mut FileTarget) -> BodyDelivery {
-        document.retained_bytes =
-            document.retained_bytes.saturating_sub(file.retained_bytes) + self.retained;
-        file.retained_bytes = self.retained;
         file.body = Some(self.body);
         file.source_view = Some(self.projection);
-        file.source_row = self.source;
-        file.changed_row = Arc::new(self.changed_row);
         file.hunk = self.raw_target;
-        file.group = self.group;
+        if self.append {
+            file.retained_bytes += self.retained;
+            document.retained_bytes += self.retained;
+            file.source_row.extend(self.source);
+            Arc::make_mut(&mut file.changed_row).extend(self.changed_row);
+            file.group.extend(self.group);
+        } else {
+            document.retained_bytes =
+                document.retained_bytes.saturating_sub(file.retained_bytes) + self.retained;
+            file.retained_bytes = self.retained;
+            file.source_row = self.source;
+            file.changed_row = Arc::new(self.changed_row);
+            file.group = self.group;
+        }
         if let crate::document::SourceProjection::Loaded { complete, .. } = &mut file.projection {
             *complete = !self.delivery.more;
         }
-        for id in file.published_targets.drain(..) {
-            if document
-                .hunk
-                .get(&id)
-                .is_some_and(|hunk| hunk.file == self.target)
-            {
-                document.hunk.remove(&id);
+        if !self.append {
+            for id in file.published_targets.drain(..) {
+                if document.hunk.get(&id).is_some_and(|hunk| hunk.file == self.target) {
+                    document.hunk.remove(&id);
+                }
             }
         }
-        file.published_targets.extend(self.hunk.keys().cloned());
+        file.published_targets.extend(
+            self.hunk.keys().filter(|id| !document.hunk.contains_key(*id)).cloned(),
+        );
         document.hunk.extend(self.hunk);
         if self.delivery.snapshot.is_some() && file.source_statistics.is_some() {
             self.delivery.file_record = Some(file.semantic());

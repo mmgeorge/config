@@ -4561,7 +4561,14 @@ impl<'profile> TimelineRenderer<'profile> {
             .take()
             .or_else(|| self.excerpts.suggestion.get(&rendered.block.id).cloned());
         if let Some(target) = suggestion_target {
-            forge_buffer::suggestion::project(&mut rendered, &target)?;
+            let key = rendered.block.id.clone();
+            let extent = self.excerpts.suggestion_extent.get(&key).copied().unwrap_or(1);
+            let retained = self.excerpts.suggestion_stream.lock().unwrap().get(&key).cloned();
+            if let Some(stream) = forge_diff::view::suggestion::project(
+                &mut rendered, &target, retained.as_ref(), extent,
+            )? && (extent > 1 || !rendered.block.metadata.section.is_empty()) {
+                self.excerpts.suggestion_stream.lock().unwrap().insert(key, stream);
+            }
             self.suggestion.insert(rendered.block.id.clone(), target);
         }
         super::source_excerpt::project(&mut rendered, self.excerpts)?;
@@ -4608,7 +4615,8 @@ impl<'profile> TimelineRenderer<'profile> {
             .into_iter()
             .filter(|formula| math.is_none_or(|output| !output.contains_key(&formula.expression)))
             .collect();
-        if !rendered.code.is_empty() || !rendered.linked_fence.is_empty() || !math.is_empty() {
+        let paged = rendered.suggestion.is_some() && !rendered.block.metadata.section.is_empty();
+        if paged || !rendered.code.is_empty() || !rendered.linked_fence.is_empty() || !math.is_empty() {
             let target = TargetId(format!("{id}:markdown-syntax"));
             self.syntax.insert(
                 target.clone(),
@@ -4618,7 +4626,7 @@ impl<'profile> TimelineRenderer<'profile> {
                     block: rendered.block.id.clone(),
                     text: rendered.block.text.clone(),
                     code: Arc::new(rendered.code),
-                    message: (!rendered.linked_fence.is_empty() || !math.is_empty())
+                    message: (paged || !rendered.linked_fence.is_empty() || !math.is_empty())
                         .then(|| Arc::from(text)),
                     linked_fence: Arc::new(rendered.linked_fence),
                     math: Arc::new(math),
@@ -7177,6 +7185,19 @@ pub(crate) mod tests {
         let projected = project_exchange_at(&suggestion_exchange(prompt, true)?, 3)?;
         assert_eq!(suggestion_actions(&projected), 1);
         assert_eq!(projected.suggestion.len(), 1);
+        let mut block = projected.entry.block.iter()
+            .find(|block| projected.suggestion.contains_key(&block.id)).unwrap().clone();
+        let file = block.metadata.fold.iter()
+            .find(|fold| fold.id.0.ends_with(":suggestion")).unwrap().id.clone();
+        let mut nodes = super::super::nodes::NodeMap::default();
+        nodes.register(&block)?;
+        assert_eq!(nodes.file_owner(&file.0), block.metadata.node.as_ref().unwrap().id.0);
+        assert!(nodes.generation(&file.0).is_some());
+        forge_buffer::region::project_children(&mut block, |id| (id == file.0).then_some(false))?;
+        assert!(block.metadata.gutter.is_empty());
+        assert!(block.text.rows().any(|row| row.contains("a.lua +1 -1")));
+        assert!(!block.text.rows().any(|row| row.contains("TWO")));
+        assert!(block.metadata.target.iter().any(|target| target.id.0 == file.0));
         Ok(())
     }
 

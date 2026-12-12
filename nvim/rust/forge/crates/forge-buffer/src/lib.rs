@@ -14,6 +14,7 @@ pub mod input;
 pub mod markdown;
 pub mod node;
 pub mod patch;
+pub mod region;
 pub mod sequence;
 pub mod suggestion;
 pub mod text;

@@ -113,7 +113,6 @@ end
 ---@field caption? string
 ---@field matched? boolean
 ---@field display_line? integer Zero-based fallback from the resolved anchor.
----@field close? fun()
 ---@field change? ForgeStatusChangeLink
 ---@field handoffs? ForgeStatusChangeLink[]
 ---@field discussion? ForgeInlineThread
@@ -272,8 +271,12 @@ function M.attach(replica)
   ---@field demand fun(done: table<integer|string, boolean>): integer|string?
   ---@field sync fun(window: integer, ready: fun())
   local owner = {}
+  local present_discussion
+  local threads = require("forge.shared.thread_view").attach(function(message)
+    notifications.error(message, "Forge discussion")
+  end, function(card) present_discussion(card) end)
   ---@type table<string, ForgeStatusQuestionCard>
-  local cards = {}
+  local cards = threads.cards
   local source = {}
   local state
   local buf = replica.buffer
@@ -334,7 +337,7 @@ function M.attach(replica)
     end
   end
 
-  local function present_discussion(card)
+  present_discussion = function(card)
     local discussion_id = card.discussion.link.fork_session_id
     local exchanges = card.exchanges or {}
     discussions.present(card.annotation, exchanges, discussion_id)
@@ -355,16 +358,7 @@ function M.attach(replica)
   end
 
   local function watch_discussion(card, collapsed)
-    if card.close then card.close() card.close = nil end
-    if collapsed or not card.discussion then return end
-    card.close = discussions.watch(card.discussion.link, function(exchanges, failure)
-      if closed then return end
-      if failure then notifications.error(failure, "Forge discussion") return end
-      if vim.deep_equal(exchanges, card.exchanges) then return end
-      card.exchanges = exchanges
-      present_discussion(card)
-      comments.redraw(state)
-    end, function() return comments.thread_profile(state) end)
+    threads.observe(card, state, not collapsed)
   end
 
   local function mount(window)
@@ -374,7 +368,7 @@ function M.attach(replica)
       outer_commit = replica.applying
       retained = not outer_commit and state and buffer_view.capture(replica, function() return true end)
       replica.applying = true
-      for _, card in pairs(cards) do
+      for _, card in threads.each() do
         local row, matched = locate_card(card)
         card.matched = matched
         local line = row and row + 1 or #source + 1
@@ -433,7 +427,7 @@ function M.attach(replica)
       source_line = #source + 1, heading = "Diff" }
     local card = { anchor = anchor, annotation = annotation, discussion = discussion, context = "",
       excerpt = {}, caption = anchor.path }
-    cards[id] = card
+    threads.insert(id, card)
     state.folded_thread[id] = collapsed
     state.annotation_list[#state.annotation_list + 1] = annotation
     return card
@@ -467,7 +461,7 @@ function M.attach(replica)
         anchor = { path = change.source.path, fingerprint = change.source.fingerprint,
           line_range = first and { tonumber(first), tonumber(last or first) } or nil, scope = scope },
         context = "", excerpt = {} }
-      cards[change.input_id] = card
+      threads.insert(change.input_id, card)
       state.annotation_list[#state.annotation_list + 1] = annotation
       state.folded_thread[change.input_id] = collapsed
     end
@@ -495,7 +489,8 @@ function M.attach(replica)
           local card = cards[annotation.id]
           if card and vim.deep_equal(card.anchor.scope, scope) then
             if card.change and not retained[card.change.input_id] then
-              pending_change[card.change.input_id], cards[annotation.id] = nil, nil
+              pending_change[card.change.input_id] = nil
+              threads.remove(annotation.id)
               state.folded_thread[annotation.id] = nil
               table.remove(state.annotation_list, index)
             elseif card.handoffs then
@@ -535,7 +530,7 @@ function M.attach(replica)
   -- When only a hunk moves, both sections keep the path and the destination can
   -- be folded. Load its diff without changing the user's fold choices.
   function owner.demand(done)
-    for _, card in pairs(cards) do
+    for _, card in threads.each() do
       if not card.matched and not card.anchor.commit
         and (card.anchor.fingerprint or card.anchor.before or card.anchor.after)
         and (not card.anchor.scope or matches_scope(card.anchor.scope)) then
@@ -553,7 +548,7 @@ function M.attach(replica)
     local key = scope and vim.json.encode({ scope.workspace, scope.base })
     local generation = client.host_get_generation()
     if key == scope_key and host_generation == generation then return end
-    for _, card in pairs(cards) do
+    for _, card in threads.each() do
       if card.discussion then watch_discussion(card, true) end
     end
     scope_key, host_generation = key, generation
@@ -725,7 +720,7 @@ function M.attach(replica)
   function owner.close()
     closed = true
     unsubscribe()
-    for _, card in pairs(cards) do if card.close then card.close() end end
+    threads.close()
     if state then
       comments.detach(buf, false)
     end

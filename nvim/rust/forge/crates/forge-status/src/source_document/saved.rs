@@ -8,7 +8,6 @@ use forge_buffer::{
     patch::BufferPatch,
 };
 use forge_diff::{
-    display::ChunkLimits,
     engine::DiffEngine,
     saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     saved_source::SavedDiffSource,
@@ -29,6 +28,7 @@ pub(super) struct SavedDocument {
 }
 
 enum SavedChange {
+    Open,
     Options(DiffViewOptions),
     Demand(Option<String>),
     Section(SavedDiffTarget, bool),
@@ -47,6 +47,7 @@ enum SavedOpening {
 }
 
 struct PreparedSaved {
+    file: Option<String>,
     model: SavedDiffProjection,
     target: BTreeMap<TargetId, SavedDiffTarget>,
     blocks: Vec<BufferBlock>,
@@ -97,7 +98,7 @@ impl SourceDocumentService {
                 })
                 .await?;
                 let mut buffer = BufferDocument::new(document_id, Vec::new())?;
-                let prepared = prepare_saved(model, SavedChange::Demand(None), diff, syntax)
+                let prepared = prepare_saved(model, SavedChange::Open, diff, syntax)
                     .await
                     .and_then(|mut prepared| {
                         buffer.splice(0..0, std::mem::take(&mut prepared.blocks))?;
@@ -341,8 +342,16 @@ impl SourceDocumentService {
                     document.saved.is_some(),
                     "saved source projection disappeared"
                 );
-                let count = document.buffer.block_count();
-                let patch = document.buffer.splice(0..count, prepared.blocks)?;
+                let range = if prepared.file.is_some() {
+                    let first = prepared.blocks.first().context("missing saved heading")?;
+                    let last = prepared.blocks.last().context("missing saved boundary")?;
+                    let start = document.buffer.block_index(&first.id).context("saved heading retired")?;
+                    let end = document.buffer.block_index(&last.id).context("saved boundary retired")?;
+                    start..end + 1
+                } else {
+                    0..document.buffer.block_count()
+                };
+                let patch = document.buffer.splice(range, prepared.blocks)?;
                 if let Some(request) = request {
                     let view = document
                         .diff_view
@@ -352,7 +361,12 @@ impl SourceDocumentService {
                 }
                 let saved = document.saved.as_mut().expect("validated saved projection");
                 saved.model = prepared.model;
-                saved.target = prepared.target;
+                if let Some(file) = prepared.file {
+                    saved.target.retain(|_, target| target.file != file);
+                    saved.target.extend(prepared.target);
+                } else {
+                    saved.target = prepared.target;
+                }
                 let more = saved.model.more();
                 document.state = if more {
                     BodyState::Partial
@@ -394,9 +408,15 @@ async fn prepare_saved(
     syntax: Arc<SourceAnalysis>,
 ) -> Result<PreparedSaved> {
     let key = match &change {
+        SavedChange::Open => model.next_file().map(str::to_owned),
         SavedChange::Options(_) | SavedChange::Section(_, false) => None,
         SavedChange::Demand(key) => key.clone().or_else(|| model.next_file().map(str::to_owned)),
         SavedChange::Section(target, true) => Some(target.file.clone()),
+    };
+    let file = match &change {
+        SavedChange::Open | SavedChange::Options(_) => None,
+        SavedChange::Section(target, _) => Some(target.file.clone()),
+        SavedChange::Demand(_) => key.clone(),
     };
     let prepared_source = match &key {
         Some(key) => model
@@ -409,21 +429,22 @@ async fn prepare_saved(
         if let Some(analysis) = prepared_source {
             model.install(&analysis.key, analysis.projection, analysis.diagnostic)?;
         }
-        let limits = ChunkLimits {
-            rows: 128,
-            ..Default::default()
-        };
+        let limits = forge_diff::view::page_limits();
         match change {
             SavedChange::Options(options) => model = model.into_reconfigured(options, limits)?,
-            SavedChange::Demand(_) => {
+            SavedChange::Open | SavedChange::Demand(_) => {
                 if let Some(key) = key {
                     model.demand(&key, limits)?;
                 }
             }
             SavedChange::Section(target, expanded) => model.section(&target, expanded, limits)?,
         }
-        let frame = model.render("saved")?;
+        let frame = match &file {
+            Some(key) => model.render_file("saved", key)?,
+            None => model.render("saved")?,
+        };
         Ok(PreparedSaved {
+            file,
             model,
             target: frame.target,
             blocks: frame.block,

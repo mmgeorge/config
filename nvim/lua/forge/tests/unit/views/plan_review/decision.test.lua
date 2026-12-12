@@ -52,7 +52,7 @@ T["enter_submits_once_and_leaves_insert_mode"] = function()
   ]])
   child.type_keys("Tighten the boundary", "<CR>")
   wait_until(function() return #child.lua_get("_G.submitted") == 1 end, "Enter did not submit the decision")
-  eq(child.lua_get("_G.submitted"), { "Tighten the boundary" })
+  eq(child.lua_get("_G.submitted"), { { text = "Tighten the boundary", attachments = {} } })
   eq(child.lua_get("_G.transcript_enter"), 0)
   -- The Enter is read once, in the popup's Insert mode; no later key reaches the transcript.
   local observed = child.lua_get("_G.observed")
@@ -124,7 +124,8 @@ T["keys typed right after opening are discarded until typing stops"] = function(
   -- A headless case leaves the popup's startinsert pending between fed keys, so the comment is
   -- typed from Normal mode either way.
   type_keys("<C-Bslash><C-n>aShip it<CR>")
-  eq(submitted, { "Ship it" })
+  wait_until(function() return #submitted == 1 end, "Settled decision did not submit")
+  eq(submitted, { { text = "Ship it", attachments = {} } })
 end
 
 return T

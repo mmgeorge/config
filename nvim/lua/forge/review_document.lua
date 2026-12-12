@@ -2,6 +2,7 @@ local M = {}
 local buffer = require("forge.buffer")
 local editable = require("forge.editable")
 local input = require("forge.input")
+local diff_view = require("forge.shared.diff_view")
 local effects = require("forge.effects")
 local log = require("forge.startup_log")
 local accepted_completion = require("forge.shared.accepted_completion")
@@ -605,7 +606,59 @@ local function open_compose_effect(state, delivery)
   end
 end
 
-function M.activate(state, action)
+---Request a continuation only at a published boundary in an open file.
+local function observe_pages(state)
+  if state.page_scheduled then return end
+  state.page_scheduled = true
+  vim.schedule(function()
+    state.page_scheduled = false
+    if not state.active or not state.shown or not state.view_ready or state.action_running
+      or state.rendering or state.resizing or state.refresh_pending or state.snapshot_required
+      or state.pending_operation or state.activation_pending or state.saving or state.rebinding
+      or state.replica.status ~= "Applied" or state.replica.update_pending then return end
+    for _, window in ipairs(vim.fn.win_findbuf(state.replica.buffer)) do
+      local first, last = diff_view.viewport(window)
+      for row = first, last do
+        local location = buffer.locate(state.replica, row - 1, 0)
+        local id = location and location.block
+        if id and location.target and (id:match("^section:Files:[^:]+:more$") or id:match("^commit:[^:]+:more:"))
+          and (not state.page_attempt or state.page_attempt[id] ~= state.replica.revision) then
+          state.page_attempt = state.page_attempt or {}
+          state.page_attempt[id] = state.replica.revision
+          M.activate(state, "expand", nil, location)
+          return
+        end
+      end
+    end
+  end)
+end
+
+---Keep a cold heading closed until the host supplies its first page.
+local function toggle_file(state, id, opening)
+  local replica = state.replica
+  local projection = replica.projection
+  local record = projection and projection.source.fold.record[id]
+  local prefix = record and record.owner:match("^(section:Files:.*):title$")
+  if not prefix then return false end
+  local sequence = projection.source.sequence
+  local index = sequence:position(record.owner)
+  if index + 1 >= sequence:count() or sequence:at(index + 1).id ~= prefix .. ":deferred" then
+    return false
+  end
+  if not opening then return false end
+  local controller = state.diff_controller
+  if controller.pending[id] then
+    controller:request(id, state.document, "toggle")
+    return true
+  end
+  if state.action_running or state.activation_pending or not state.view_ready or state.rendering
+    or state.resizing or state.refresh_pending then return true end
+  local intent = controller:request(id, state.document, "toggle")
+  if intent and not M.activate(state, "expand", intent) then controller:finish(intent) end
+  return true
+end
+
+function M.activate(state, action, intent, location)
   if not state.active or not state.view or state.action_running then return false end
   action = action or (state.activation_pending and state.activation_pending.action) or "activate"
   if action == "open" and state.local_comment_view then
@@ -625,18 +678,25 @@ function M.activate(state, action)
   local pending = state.activation_pending
   state.activation_pending = nil
   if not vim.deep_equal(pending.cursor, vim.api.nvim_win_get_cursor(state.window)) then return false end
-  local captured, failure = input.capture(state.replica, state.view, pending.action or "activate")
+  local captured, failure = input.capture(state.replica, state.view, pending.action or "activate", location)
   if not captured then if failure then failed(state, failure) end return false end
   if not captured.target and captured.action ~= "browse" and not captured.action:match("^toggle_") and not captured.action:match("^source_") then return false end
   state.action_running = true
   local action_started = vim.uv.hrtime()
   request(state, "github.review.document.input.apply", { input = captured, directory = state.directory }, function(delivery, action_failure)
     state.action_running = false
+    if intent and not state.diff_controller:finish(intent) then return end
     if action_failure or type(delivery) ~= "table" or type(delivery.patch) ~= "table" then
       if action_failure == "review input revision is stale" then defer_projection(state) end
       failed(state, action_failure or "Missing native review action delivery") settled(state) return
     end
-    if not apply_patches(state, delivery.patch, delivery.inline_anchor) then return end
+    if intent and #delivery.patch > 0 then
+      local result = diff_view.publish(intent, state.replica.projection, function()
+        if not apply_patches(state, delivery.patch, delivery.inline_anchor) then return { kind = "Failed" } end
+        return { kind = state.snapshot_required and "Deferred" or "Applied" }
+      end)
+      if result.kind == "Failed" then return end
+    elseif not apply_patches(state, delivery.patch, delivery.inline_anchor) then return end
     if #delivery.patch > 0 and type(delivery.timing) == "table" then
       state.diff_redraw = { started = action_started, revision = delivery.patch[#delivery.patch].next,
         path = delivery.timing.path, commit = delivery.timing.commit }
@@ -652,8 +712,18 @@ function M.activate(state, action)
     if delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment, true) end
     if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then failed(state, delivery.diagnostic) end
     if delivery.refresh == true then M.read_section(state, "overview") end
-    if state.mode == "batched" and (delivery.diff_view or captured.action == "expand" or captured.action == "activate"
-      or captured.action:match("^source_")) then M.refresh(state) end
+    local regroup = false
+    if state.mode == "batched" and delivery.diff_view and state.replica.projection then
+      for id in pairs(state.replica.projection.source.fold.record) do
+        if id:match(":review%-viewed$") then regroup = true break end
+      end
+    end
+    if regroup or state.mode == "batched" and #delivery.patch == 0
+      and (intent or captured.action:match("^source_") or location or captured.action == "expand") then
+      M.refresh(state)
+    elseif #delivery.patch > 0 then
+      observe_pages(state)
+    end
     M.sync_editing(state)
     M.sync_dirty(state)
     M.sync_markdown(state)
@@ -1510,6 +1580,7 @@ end
 function M.close(state)
   if not state.active or state.closing then return end
   state.closing = true
+  if state.diff_controller then state.diff_controller:close() end
   finish_close(state)
 end
 
@@ -1605,6 +1676,8 @@ function M.rebind(state, callback)
           require("forge.review_comments").detach(state)
           buffer.invalidate(state.replica)
           state.document, state.generation = candidate.document, candidate.generation
+          if state.diff_controller then state.diff_controller:close() end
+          state.diff_controller, state.page_attempt = diff_view.attach(), nil
           if state.pending_operation and state.pending_operation.params then
             state.pending_operation.params.document = state.document
           end
@@ -1860,9 +1933,13 @@ function M.open(options)
       local windows = event.event == "WinResized" and vim.v.event.windows
       if not windows or vim.tbl_contains(windows, state.window) then M.resize(state) end
     end })
+    vim.api.nvim_create_autocmd({ "WinScrolled", "WinResized" }, {
+      group = state.group, callback = function() observe_pages(state) end,
+    })
     state.bind_commands = function()
     if state.commands then state.commands.close() end
     local batched = state.mode == "batched"
+    state.diff_controller = state.diff_controller or diff_view.attach()
     local function titled(title)
       local status = require("forge.review_walkthrough").status(state)
       return status and title .. " • " .. status or title
@@ -1876,6 +1953,7 @@ function M.open(options)
       toggle_thread = function()
         return require("forge.draft_comments").toggle_thread_fold(state.replica.buffer, state.window)
       end,
+      before_toggle = function(id, opening) return toggle_file(state, id, opening) end,
       changed = function(identity, closed)
         local cursor = vim.api.nvim_win_get_cursor(state.window)
         local location = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
@@ -1884,6 +1962,8 @@ function M.open(options)
         if owner and owner ~= vim.NIL and (not identity or owner == identity) then
           if closed == nil then closed = require("forge.nodes").closed(state.replica, owner) end
           M.activate(state, closed and "source_collapse" or "source_expand")
+        elseif identity and location and location.block:match("^section:Files:.*:title$") then
+          if not closed then observe_pages(state) end
         elseif location and location.target and closed ~= true then M.activate(state, "expand") end
       end,
       handler = {

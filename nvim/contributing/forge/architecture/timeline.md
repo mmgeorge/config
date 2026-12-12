@@ -635,10 +635,19 @@ live projection decides this, because only it knows the message state. It
 resolves the target only when the message's exchange prompt contains exactly
 one linked fence, and it reads the prompt that the reply answered. A reply
 whose prompt has no such fence, or has more than one, keeps the `suggestion`
-fence as ordinary code. `markdown_block` applies `forge_buffer::suggestion`
-to the reply and maps the valid result to `TranscriptAction::Suggestion`, which
-carries the preview rows and an activation target. A malformed, reversed,
+fence as ordinary code. `markdown_block` calls `forge_diff::view::suggestion`
+after Markdown rendering. The presenter compares the captured excerpt with
+the replacement in place. File and hunk folds share the message's generation
+and have separate choices. The section projection translates decorations,
+gutters and targets together when hiding child rows. The activation target
+routes to `TranscriptAction::Suggestion` with the original edit. A malformed, reversed,
 out-of-range, or repeated fence shows as code with a one-line reason.
+
+The reply owns its comparison cursor. A partial preview advertises a section
+at the file fold with the current page count. A load request checks the
+parent generation and replaces the owning Markdown block, including the
+translated positions of any prose following the fence. The nested folds
+keep their own expansion choices.
 
 `ExcerptCache.suggestion` keeps each projected preview by block, so a
 reprojection after a resize or fold reapplies it without recomputing the

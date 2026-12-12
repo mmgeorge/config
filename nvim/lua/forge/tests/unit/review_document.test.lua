@@ -1116,6 +1116,56 @@ T["PR description renders Markdown only in Overview"] = function()
   wait_until(function() return detached[2] == attached[2] end, "disposing the document did not release the renderer")
 end
 
+T["a second Tab cancels a cold PR opening and keeps the delivered body for reuse"] = function()
+  stub_description_markdown()
+  local adapter = require("forge.review_document")
+  local document, prefix = "cold-review", "section:Files:abc"
+  local id = "review:item:" .. prefix
+  local first, last = { row = 0, column = 0 }, { row = 1, column = 0 }
+  local title = { id = prefix .. ":title", text = { "first.ts" }, metadata = {
+    target = { { id = "file:first", range = { start = first, ["end"] = last } } },
+    fold = { { id = id, start = first, closed = true,
+      ["end"] = { block = prefix .. ":deferred", position = last } } },
+    decoration = {}, editable_region = {},
+  } }
+  local empty = { target = {}, decoration = {}, editable_region = {} }
+  local endpoint = { id = prefix .. ":deferred", text = { "" }, metadata = empty }
+  local reply, requests, renders = nil, 0, 0
+  adapter._set_runner_for_test(function(method, params, callback)
+    if method == "github.review.document.open" then callback({ document = document, field = {} })
+    elseif method == "github.review.document.render" then
+      renders = renders + 1
+      callback({ snapshot = { document = document, revision = 1, block = { title, endpoint } },
+        field = {}, comment = {}, inline_anchor = {} })
+    elseif method == "github.review.document.input.apply" then
+      eq(params.input.target, "file:first")
+      eq(params.input.action, "expand")
+      reply, requests = callback, requests + 1
+    elseif method == "github.review.document.view.set" then callback(vim.NIL)
+    else callback({}) end
+  end)
+  local state = adapter.open({ directory = vim.fn.getcwd(), target = { number = 9 }, on_error = error })
+  wait_until(function() return state.view_ready and state.initial_sections_complete and not state.rendering end,
+    "review did not open")
+  local initial = renders
+  local tab = keymap.get("<Tab>").callback
+  tab()
+  wait_until(function() return reply ~= nil end, "first page was not requested")
+  eq(buffer.lines(state.replica.buffer), { "first.ts" })
+  tab()
+  reply({ patch = { { document = document, base = 1, next = 2, base_rows = 2, next_rows = 3,
+    base_blocks = 2, next_blocks = 3,
+    text_edit = { { start_row = 1, removed_rows = 0, text = { "loaded" } } },
+    block_edit = { { start_block = 1, removed_blocks = 0, inserted = { "row" } } },
+    metadata_edit = { { block = "row", row_count = 1, metadata = empty } }, removed_block = {},
+  } }, inline_anchor = {} })
+  wait_until(function() return state.replica.revision == 2 end, "cold file patch did not settle")
+  eq(buffer.lines(state.replica.buffer), { "first.ts" })
+  tab()
+  wait_until(function() return buffer.find_row(state.replica.buffer, "loaded") end, "cached file did not reopen")
+  eq({ requests, renders }, { 1, initial })
+end
+
 T["file expansion preserves the newest multiline draft"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.markdown_preview"), "request", function() end)

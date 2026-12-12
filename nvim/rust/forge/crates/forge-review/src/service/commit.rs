@@ -454,7 +454,10 @@ fn render_commit_file(file: &mut RetainedFile, status: &str) -> Result<()> {
             source_indent: 0,
         });
     }
-    rows.insert(0, file_block(commit, &file.summary.path, status)?);
+    let retained = file.rows.retained_prefix;
+    if retained == 0 {
+        rows.insert(0, file_block(commit, &file.summary.path, status)?);
+    }
     if file.summary.more {
         let id = format!("commit:{commit}:more:{}", file.summary.path);
         let target = TargetId(id.clone());
@@ -482,6 +485,7 @@ fn render_commit_file(file: &mut RetainedFile, status: &str) -> Result<()> {
         });
     }
     file.rows.prepare(rows);
+    file.rows.retained_prefix = retained;
     Ok(())
 }
 
@@ -510,7 +514,8 @@ fn commit_splices(
         let body = file.rows_mut();
         let end = position + body.published_count;
         if let Some(rows) = body.take_pending() {
-            body.publish(rows.len());
+            position += body.retained_prefix;
+            body.publish(body.retained_prefix + rows.len());
             if let Some((range, retained)) = splices.last_mut()
                 && range.end == position
             {

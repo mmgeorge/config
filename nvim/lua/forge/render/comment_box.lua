@@ -145,17 +145,36 @@ function M.build_box_lines(desc, win_width, style)
   local inner_width = M.inner_width(tonumber(win_width) or 80)
   local content_width = math.max(1, inner_width - 2)
 
-  ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
+  ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, gutter_width?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
   local content = {}
   local function append_body(lines, preview)
-    if preview and vim.iter(preview.block.text):any(function(line)
+    if preview and not preview.suggestion and vim.iter(preview.block.text):any(function(line)
       return vim.fn.strdisplaywidth(line, body_column) > content_width
     end) then
       preview = nil
     end
     local wrapped = M.wrap_body(lines, content_width, preview)
+    local hidden_until, heading, width = 0, {}, {}
+    if preview and preview.suggestion then
+      for _, fold in ipairs(preview.block.metadata.fold or {}) do
+        heading[fold.start.row] = fold
+        width[fold.start.row] = 2
+      end
+      for _, gutter in ipairs(preview.block.metadata.gutter or {}) do
+        local row = gutter.position.row
+        for _, chunk in ipairs(gutter.chunk) do
+          width[row] = (width[row] or 0) + vim.fn.strdisplaywidth(chunk.text)
+        end
+      end
+    end
     for index, line in ipairs(wrapped) do
-      content[#content + 1] = { text = line, hl = style.body, source_row = index - 1, preview = preview }
+      local row = index - 1
+      if row >= hidden_until then
+        content[#content + 1] = { text = line, hl = style.body, source_row = row, preview = preview,
+          gutter_width = width[row] }
+        local fold = heading[row]
+        if fold and fold.closed then hidden_until = fold["end"].position.row end
+      end
     end
   end
   append_body(desc.body_lines or {}, desc.preview)
@@ -203,7 +222,7 @@ function M.build_box_lines(desc, win_width, style)
         { "─┤", style.border },
       }
     else
-      local row_width = vim.fn.strdisplaywidth(row.text, body_column)
+      local row_width = vim.fn.strdisplaywidth(row.text, body_column) + (row.gutter_width or 0)
       local fill = (" "):rep(math.max(inner_width - row_width - 2, 0))
       if row.source_row then
         box_lines.body_rows[#box_lines + 1] = {

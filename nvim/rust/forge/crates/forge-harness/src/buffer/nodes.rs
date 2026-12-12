@@ -58,6 +58,7 @@ pub(super) struct NodeMap {
     /// Formatted source byte windows retained for explicitly opened tools.
     pub tool_limit: HashMap<String, usize>,
     settling_choice: HashSet<String>,
+    embedded: HashMap<String, String>,
     state: HashMap<String, NodeState>,
     text: HashMap<String, forge_buffer::text::BufferText>,
     generation: u64,
@@ -86,6 +87,7 @@ impl NodeMap {
         self.child.remove(id);
         self.text.remove(id);
         self.anchor.remove(id);
+        self.embedded.remove(id);
     }
 
     pub(super) fn keep_expansion_on_settlement(&mut self, id: String) {
@@ -114,6 +116,11 @@ impl NodeMap {
         let Some(source) = &block.metadata.node else {
             return Ok(());
         };
+        for fold in &block.metadata.fold {
+            if fold.heading_marker && fold.end.block == block.id && fold.id != source.id {
+                self.embedded.insert(fold.id.0.clone(), source.id.0.clone());
+            }
+        }
         self.anchor.insert(source.id.0.clone(), block.id.clone());
         let previous = self.state.get(&source.id.0);
         // Activity folds at settlement by default. Adopting an indexed entry can carry a
@@ -200,6 +207,9 @@ impl NodeMap {
 
     /// Finds the enclosing file whose shared viewport budget governs a hunk.
     pub fn file_owner<'a>(&'a self, id: &'a str) -> &'a str {
+        if let Some(owner) = self.embedded.get(id) {
+            return owner;
+        }
         let mut current = id;
         while let Some(state) = self.state.get(current) {
             if state.kind == forge_buffer::node::NodeKind::File {
@@ -222,9 +232,14 @@ impl NodeMap {
         self.state.get(id).map(|state| state.lifecycle)
     }
 
+    pub(super) fn state(&self, id: &str) -> Option<&NodeState> {
+        self.state.get(id)
+    }
+
     /// Returns the current incarnation for stale-action validation.
     pub fn generation(&self, id: &str) -> Option<u64> {
-        self.state.get(id).map(|state| state.generation)
+        let owner = self.embedded.get(id).map_or(id, String::as_str);
+        self.state.get(owner).map(|state| state.generation)
     }
 
     /// Publishes metadata with the content that the same revision materializes.

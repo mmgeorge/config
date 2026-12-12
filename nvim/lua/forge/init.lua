@@ -21,8 +21,6 @@
 ---       Diff a single file against a branch or revision.
 ---   :ForgeFileRevision <file> <rev>
 ---       Open a file read-only as it existed at a git revision.
----   :ForgeDiffCompactPreview[!]
----       Preview the compacted unified diff (with `!`, the staged diff).
 ---   :ForgeHarness / :ForgeHarnessNew
 ---       Open the AI interaction tree/composer or start a fresh durable Harness session.
 ---
@@ -39,7 +37,6 @@
 ---   open()                      Open the :ForgeStatus working-tree review buffer.
 ---   open_branch_diff(rev, opts) Branch diff; opts.file scopes it to one file.
 ---   open_file_revision(f, rev)  Read-only view of file `f` at revision `rev`.
----   open_compact_preview(opts)  Compacted diff preview (opts.staged for cached).
 ---   open_pr(pr, opts)           PR overview for an already-resolved PR object.
 ---   open_pr_number(num, opts)   PR overview fetched by number.
 ---   open_review(pr, opts)       Batched review mode for a PR.
@@ -60,12 +57,10 @@
 ---     "you/forge",                      -- or `dir = vim.fn.stdpath("config")` for a local plugin
 ---     cmd = {                                  -- lazy-load on these user commands
 ---       "ForgeStatus", "ForgeBranchDiff", "ForgeBranchDiffFile",
----       "ForgeFileRevision", "ForgeDiffCompactPreview",
+---       "ForgeFileRevision",
 ---     },
 ---     keys = {                                 -- your keys to LAUNCH a view
 ---       { "<leader>gs", "<cmd>ForgeStatus<cr>", desc = "Git status review" },
----       { "<leader>gd", function() require("forge").open_compact_preview() end,
----         desc = "Compact diff preview" },
 ---     },
 ---     opts = {
 ---       about_auto_generate = false,           -- a few common options (see infra/config.lua defaults)
@@ -237,7 +232,6 @@ M.open_pr_number = commands.open_pr_number
 M.open_review = commands.open_review
 M.open_branch_diff = commands.open_branch_diff
 M.open_file_revision = commands.open_file_revision
-M.open_compact_preview = commands.open_compact_preview
 M.open_harness = function() require("forge.views.harness").open() end
 M.open_background_timeline = function(session_id) require("forge.views.background").open(session_id) end
 ---@class ForgeNewSessionSelection

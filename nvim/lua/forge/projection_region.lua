@@ -19,14 +19,14 @@ end
 
 -- Repoint enclosing folds ending at the region's old last block. Its owner
 -- can be far from the file, but the reverse endpoint index identifies it.
-local function endpoints(owner, patch, before, after, inside)
+local function endpoints(owner, patch, before, after, inside, destinations)
   local updated = {}
-  local last = after[#after]
-  if not last then return updated end
+  if not after[#after] then return updated end
   for _, block in ipairs(before) do
     for id in pairs(owner.fold.endpoint[block.id] or {}) do
       local record = owner.fold.record[id]
       if not inside[record.owner] and record.fold["end"].block == block.id then
+        local last = destinations and destinations[id] or after[#after]
         local dest = record.fold["end"]
         if dest.block ~= last.id or dest.position.row ~= #last.text then
           local entry = owner.block[record.owner]
@@ -48,7 +48,7 @@ end
 
 ---Replace a leading, trailing or explicitly indexed file region in a folded view.
 ---Keep source and displayed revisions unchanged: this is an editor presentation update.
-function M.replace(session, before, after, trailing, file, retained_source)
+function M.replace(session, before, after, trailing, file, retained_source, continuing)
   local owner = session.projection
   local source = owner.source
   local first = file and source.sequence:position(file) or trailing and source.sequence:count() - #before or 0
@@ -72,8 +72,21 @@ function M.replace(session, before, after, trailing, file, retained_source)
   local physical_patch = region_patch(session, first_visible, previous_visible, visible.block)
   local source_changes, visible_changes = {}, {}
   if file then
-    if source_patch then source_changes = endpoints(source, source_patch, before, after, previous_id) end
-    if not hidden then visible_changes = endpoints(session, physical_patch, previous_visible, visible.block, previous_id) end
+    local source_end, visible_end = {}, {}
+    if continuing then
+      -- An open hunk keeps its exclusive marker even when the page also starts another hunk.
+      -- Its visible endpoint is the preceding row because zero-row markers have no display block.
+      local prior = {}
+      for _, block in ipairs(after) do
+        if continuing[block.id] then
+          local id = continuing[block.id]
+          source_end[id], visible_end[id] = block, prior
+        end
+        if local_owner.cache[block.id] then prior = local_owner.cache[block.id].block end
+      end
+    end
+    if source_patch then source_changes = endpoints(source, source_patch, before, after, previous_id, source_end) end
+    if not hidden then visible_changes = endpoints(session, physical_patch, previous_visible, visible.block, previous_id, visible_end) end
   end
 
   -- Preflight temporarily installs the candidate sequence. The replacement owns

@@ -4,6 +4,11 @@ local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+-- The receiver's optional second argument is timing data, not JSON options.
+local function decode(line)
+  return vim.json.decode(line)
+end
+
 T["queue"] = function()
   local receive = require("forge.receive")
   local scheduled = {}
@@ -33,7 +38,7 @@ T["queue"] = function()
   local failures = {}
   local function new_receiver()
     return receive.new({
-      decode = vim.json.decode, dispatch = function() error("invalid data reached dispatch") end,
+      decode = decode, dispatch = function() error("invalid data reached dispatch") end,
       failed = function(message) failures[#failures + 1] = message end,
     })
   end
@@ -72,12 +77,12 @@ T["queue"] = function()
   assert(state.closed and #failures == 4)
 
   local value
-  state = receive.new({ decode = vim.json.decode, dispatch = function(message) value = message end })
+  state = receive.new({ decode = decode, dispatch = function(message) value = message end })
   local encoded = vim.json.encode({ text = "λ🙂" }) .. "\n"
   for index = 1, #encoded do assert(receive.push(state, encoded:sub(index, index))) end
   run_one()
   assert(value.text == "λ🙂" and state.bytes == 0)
-  state = receive.new({ active = function() return false end, decode = vim.json.decode,
+  state = receive.new({ active = function() return false end, decode = decode,
     dispatch = function() error("old process frame dispatched") end })
   receive.push(state, "1\n")
   run_one()
@@ -99,12 +104,14 @@ T["time_budget"] = function()
   local now = 0
   vim.uv.hrtime = function() return now end
   local dispatched = 0
-  local state = receive.new({ decode = vim.json.decode, dispatch = function()
+  local state = receive.new({ decode = decode, dispatch = function()
     dispatched = dispatched + 1
     now = now + 3 * 1000 * 1000
   end })
   for sequence = 1, 5 do assert(receive.push(state, tostring(sequence) .. "\n")) end
+  MiniTest.expect.equality(#scheduled, 1)
   table.remove(scheduled, 1)()
+  MiniTest.expect.equality(state.failure, nil)
   MiniTest.expect.equality(dispatched, 2)
   MiniTest.expect.equality(#scheduled, 1)
   MiniTest.expect.equality(deferred, 1)

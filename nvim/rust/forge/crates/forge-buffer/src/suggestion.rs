@@ -163,6 +163,7 @@ pub struct RenderedSuggestion {
 pub fn project(
     rendered: &mut RenderedMarkdown,
     target: &SuggestionTarget,
+    project_edit: impl FnOnce(&SuggestionEdit, &TargetId) -> Result<Vec<crate::block::BufferBlock>, ContractError>,
 ) -> Result<(), ContractError> {
     let edit = match interpret(&rendered.suggestion_fence, target) {
         SuggestionOutcome::Absent => return Ok(()),
@@ -170,7 +171,15 @@ pub fn project(
             let after = rendered.suggestion_fence.iter().map(|fence| fence.rows.end).max();
             let at = after.unwrap_or(rendered.block.text.row_count());
             let note = format!("Forge cannot apply this suggestion: {reason}.");
-            replace_rows(rendered, at..at, vec![(note, "Comment")]);
+            replace_rows(rendered, at..at, vec![note])?;
+            rendered.block.metadata.decoration.push(Decoration {
+                range: TextRange {
+                    start: TextPosition { row: at, column: 0 },
+                    end: TextPosition { row: at + 1, column: 0 },
+                },
+                capture: "Comment".into(),
+                priority: 80,
+            });
             return Ok(());
         }
         SuggestionOutcome::Proposed(edit) => edit,
@@ -189,39 +198,27 @@ pub fn project(
         })
         .unwrap_or("")
         .to_owned();
-    let skip = (edit.start_line - edit.first_line) as usize;
-    let take = (edit.end_line - edit.start_line + 1) as usize;
-    let mut rows: Vec<(String, &'static str)> = edit.original[skip..skip + take]
-        .iter()
-        .map(|line| (format!("{prefix}{line}"), "ForgeDeleteBg"))
-        .collect();
-    rows.extend(
-        edit.replacement
-            .iter()
-            .map(|line| (format!("{prefix}{line}"), "ForgeAddBg")),
-    );
-    let code_rows: Vec<MarkdownCodeRow> = rows
-        .iter()
-        .enumerate()
-        .map(|(offset, (text, _))| MarkdownCodeRow {
-            position: TextPosition {
-                row: fence.rows.start + offset,
-                column: prefix.len(),
-            },
-            text: text[prefix.len()..].to_owned(),
-        })
-        .collect();
+    let id = TargetId(format!("{}:suggestion", rendered.block.id.0));
+    let mut region = crate::region::EmbeddedRegion::default();
+    for block in project_edit(&edit, &id)? {
+        region.append(block, fence.rows.start, &prefix);
+    }
+    let (rows, metadata) = region.into_parts();
     let count = rows.len();
-    rendered
-        .code
-        .retain(|code| !code.row.iter().any(|row| fence.rows.contains(&row.position.row)));
-    replace_rows(rendered, fence.rows.clone(), rows);
+    let code_rows = metadata.gutter.iter().map(|gutter| MarkdownCodeRow {
+        position: gutter.position,
+        text: rows[gutter.position.row - fence.rows.start][prefix.len()..].to_owned(),
+    }).collect();
+    rendered.code.retain(|code| !code.row.iter().any(|row| fence.rows.contains(&row.position.row)));
+    replace_rows(rendered, fence.rows.clone(), rows)?;
+    rendered.block.metadata.gutter.extend(metadata.gutter);
+    rendered.block.metadata.decoration.extend(metadata.decoration);
+    rendered.block.metadata.visible_decoration.extend(metadata.visible_decoration);
     let preview = fence.rows.start..fence.rows.start + count;
     rendered.code.push(MarkdownCode {
         language: target.language.clone(),
         row: code_rows,
     });
-    let id = TargetId(format!("{}:suggestion", rendered.block.id.0));
     rendered.block.metadata.target.insert(
         0,
         TargetRange {
@@ -240,13 +237,12 @@ pub fn project(
     Ok(())
 }
 
-/// Replace `removed` rows with `added` rows, giving each new row a full-line
-/// background, and shift every later row-addressed field.
+/// Splice preview text and translate the following Markdown coordinates.
 fn replace_rows(
     rendered: &mut RenderedMarkdown,
-    removed: std::ops::Range<usize>,
-    added: Vec<(String, &'static str)>,
-) {
+    removed: Range<usize>,
+    added: Vec<String>,
+) -> Result<(), ContractError> {
     let count = added.len();
     let map = |row: usize| {
         if row < removed.start {
@@ -258,26 +254,21 @@ fn replace_rows(
         }
     };
     let mut text: Vec<String> = rendered.block.text.rows().map(str::to_owned).collect();
-    let mut background = Vec::with_capacity(count);
-    for (offset, (_, capture)) in added.iter().enumerate() {
-        let row = removed.start + offset;
-        background.push(Decoration {
-            range: TextRange {
-                start: TextPosition { row, column: 0 },
-                end: TextPosition { row: row + 1, column: 0 },
-            },
-            capture: (*capture).into(),
-            priority: 80,
-        });
-    }
     let end = removed.end.min(text.len());
     let start = removed.start.min(end);
-    text.splice(start..end, added.into_iter().map(|(row, _)| row));
+    text.splice(start..end, added);
+    let rows = BufferText::from_rows(text)?;
     let metadata = &mut rendered.block.metadata;
     let translate = |range: &mut TextRange| {
         range.start.row = map(range.start.row);
         range.end.row = map(range.end.row);
     };
+    // Fence-local byte columns no longer name the text in the projected region.
+    metadata.markdown_segment.retain(|item| !removed.contains(&item.display.start.row));
+    metadata.decoration.retain(|item| !removed.contains(&item.range.start.row));
+    metadata.visible_decoration.retain(|item| !removed.contains(&item.range.start.row));
+    metadata.gutter.retain(|item| !removed.contains(&item.position.row));
+    metadata.target.retain(|item| !removed.contains(&item.range.start.row));
     metadata.target.iter_mut().for_each(|target| translate(&mut target.range));
     metadata.decoration.iter_mut().for_each(|span| translate(&mut span.range));
     metadata
@@ -288,7 +279,9 @@ fn replace_rows(
         .visible_decoration
         .iter_mut()
         .for_each(|span| translate(&mut span.range));
-    metadata.decoration.extend(background);
+    for gutter in &mut metadata.gutter {
+        gutter.position.row = map(gutter.position.row);
+    }
     for item in &mut rendered.source {
         item.output = map(item.output.start)..map(item.output.end);
     }
@@ -300,9 +293,8 @@ fn replace_rows(
     for fence in &mut rendered.linked_fence {
         fence.first_row = map(fence.first_row);
     }
-    if let Ok(rows) = BufferText::from_rows(text) {
-        rendered.block.text = rows;
-    }
+    rendered.block.text = rows;
+    Ok(())
 }
 
 /// Read `START-END` from a `suggestion` info string.
@@ -435,46 +427,11 @@ mod tests {
     }
 
     #[test]
-    fn projects_preview_rows_and_target() {
-        let mut rendered = render("Fix it.\n\n```suggestion 4-4\nTWO\n```\n\nAfter.\n");
-        let fence_rows = rendered.suggestion_fence[0].rows.clone();
-        let after_row = rendered.block.text.row_count() - 1;
-        project(&mut rendered, &target()).unwrap();
-        let preview = rendered.suggestion.clone().expect("rendered suggestion");
-        assert_eq!(preview.rows, fence_rows.start..fence_rows.start + 2);
-        let rows: Vec<_> = rendered.block.text.rows().collect();
-        assert!(rows[preview.rows.start].ends_with("two"));
-        assert!(rows[preview.rows.start + 1].ends_with("TWO"));
-        assert_eq!(rendered.block.text.row_count() - 1, after_row + 1);
-        let captures: Vec<_> = rendered
-            .block
-            .metadata
-            .decoration
-            .iter()
-            .filter(|span| span.range.start.row >= preview.rows.start && span.range.start.row < preview.rows.end)
-            .map(|span| span.capture.as_str())
-            .collect();
-        assert!(captures.contains(&"ForgeDeleteBg") && captures.contains(&"ForgeAddBg"));
-        assert!(rendered.code.iter().any(|code| code.language == "lua"));
-        let target_range = rendered
-            .block
-            .metadata
-            .target
-            .iter()
-            .find(|target| target.id == preview.target)
-            .expect("activation target");
-        assert_eq!(
-            (target_range.range.start.row, target_range.range.end.row),
-            (preview.rows.start, preview.rows.end)
-        );
-    }
-
-    #[test]
     fn rejected_fence_keeps_code_and_adds_reason() {
         let source = "```suggestion 3-3\na\n```\n\n```suggestion 4-4\nb\n```\n";
         let mut rendered = render(source);
         let before = rendered.block.text.row_count();
-        project(&mut rendered, &target()).unwrap();
+        project(&mut rendered, &target(), |_, _| unreachable!()).unwrap();
         assert!(rendered.suggestion.is_none());
         assert_eq!(rendered.block.text.row_count(), before + 1);
         assert!(rendered

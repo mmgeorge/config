@@ -376,6 +376,42 @@ function Sequence:begin()
   self.undo = {}
 end
 
+---Read base text while validating a tentative splice. Only changed tree paths
+---need an overlay, and an undo record distinguishes an absent child from a new one.
+---@return fun(row: integer): string
+function Sequence:base_reader()
+  local original = {}
+  for _, change in ipairs(self.undo or {}) do
+    local fields = original[change.owner]
+    if not fields then fields = {} original[change.owner] = fields end
+    if not fields[change.key] then fields[change.key] = change end
+  end
+  local function base(owner, key)
+    local fields = original[owner]
+    local change = fields and fields[key]
+    if change then return change.value end
+    return owner[key]
+  end
+  return function(row)
+    local node = base(self, "root")
+    while node do
+      self.visits = self.visits + 1
+      local left = base(node, "left")
+      local preceding = left and base(left, "rows") or 0
+      local entry = base(node, "entry")
+      if row < preceding then
+        node = left
+      elseif row < preceding + entry.row_count then
+        return assert(entry.text[row - preceding + 1], "source row is missing")
+      else
+        row = row - preceding - entry.row_count
+        node = base(node, "right")
+      end
+    end
+    error("source row is missing")
+  end
+end
+
 function Sequence:rollback()
   local undo = assert(self.undo, "no block transaction")
   self.undo = nil

@@ -21,6 +21,8 @@ pub(super) struct ExcerptCache {
     pub(super) math: HashMap<BlockId, HashMap<String, String>>,
     /// Suggestion targets for settled response blocks, resolved from the prompt
     /// of the exchange that owns each response.
+    pub(super) suggestion_extent: HashMap<BlockId, usize>,
+    pub(super) suggestion_stream: std::sync::Mutex<HashMap<BlockId, forge_diff::view::suggestion::SuggestionPages>>,
     pub(super) suggestion: HashMap<BlockId, Arc<forge_buffer::suggestion::SuggestionTarget>>,
 }
 
@@ -177,6 +179,18 @@ pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> 
         range.start.row = original_row[range.start.row];
         range.end.row = original_row[range.end.row];
     };
+    for gutter in &mut block.metadata.gutter {
+        gutter.position.row = original_row[gutter.position.row];
+    }
+    for fold in &mut block.metadata.fold {
+        fold.start.row = original_row[fold.start.row];
+        if fold.end.block == block.id {
+            fold.end.position.row = original_row[fold.end.position.row];
+        }
+    }
+    if let Some(preview) = &mut rendered.suggestion {
+        preview.rows = original_row[preview.rows.start]..original_row[preview.rows.end];
+    }
     for target in &mut block.metadata.target {
         translate(&mut target.range);
     }

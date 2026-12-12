@@ -170,6 +170,12 @@ function M.attach(session, options)
       if options.toggle_thread and options.toggle_thread() then return end
       local notified = false
       require("forge.nodes").toggle_heading(session, vim.api.nvim_get_current_win(), {
+        before_toggle = function(identity, opening)
+          if options.before_toggle and options.before_toggle(identity, opening) then
+            notified = true
+            return false
+          end
+        end,
         on_toggled = function(identity, closed)
           notified = true
           if options.changed then options.changed(identity, closed) end

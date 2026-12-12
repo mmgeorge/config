@@ -19,6 +19,10 @@ T["document_host_generation"] = function()
   package.loaded["forge.client"] = {
     host_get_generation = function() return generation end,
     host_is_accepting = function() return accepting end,
+    session_events_subscribe = function(callback)
+      subscription[callback] = true
+      return function() subscription[callback] = nil end
+    end,
     document_events_subscribe = function(document, callback)
       subscription[document] = callback
       return function() subscription[document] = nil end
@@ -53,7 +57,9 @@ T["document_host_generation"] = function()
   source.close(child)
   wait_until(function() return vim.api.nvim_get_current_buf() == parent.replica.buffer end,
     "closing the source did not redisplay the status document")
-  vim.wait(30, function() return false end, 5)
+  local settled = false
+  vim.schedule(function() settled = true end)
+  wait_until(function() return settled end, "source close did not settle")
   assert(#requests == before, "source close or status redisplay contacted a dead host")
   notices:assert_none()
   generation, accepting = 2, true

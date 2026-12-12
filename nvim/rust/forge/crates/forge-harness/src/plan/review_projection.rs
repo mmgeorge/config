@@ -75,8 +75,8 @@ pub(super) fn group_changes(
             .map(|anchor| anchor.line)
     });
     use forge_diff::presentation::file_review::FileReviewSection;
-    let mut sections = [Vec::new(), Vec::new()];
-    for mut file in files {
+    use forge_diff::view::grouping::{Partition, ReviewGrouping, review_body};
+    let grouping = ReviewGrouping(|mut file: Vec<BufferBlock>| {
         let identity = file[0].id.0.clone();
         for block in &mut file {
             block
@@ -87,16 +87,9 @@ pub(super) fn group_changes(
                     target: forge_buffer::change::ChangeTarget::Context,
                 });
         }
-        for (section, fragment) in sections.iter_mut().zip(viewed.split(&identity, file)) {
-            if !fragment.is_empty() {
-                section.push(fragment);
-            }
-        }
-    }
-    for (section, files) in [FileReviewSection::Unviewed, FileReviewSection::Viewed]
-        .into_iter()
-        .zip(sections)
-    {
+        review_body(viewed, &identity, file)
+    });
+    for (section, files) in grouping.sections(files) {
         let id = match section {
             FileReviewSection::Unviewed => UNVIEWED_GROUP,
             FileReviewSection::Viewed => {

@@ -100,7 +100,9 @@ T["file expansion waits for the body and a second toggle cancels it"] = function
     end
 
     vim.api.nvim_win_set_cursor(window, { 2, 3 })
+    local comments = owner.comment_state
     requests[2].callback(delivery(1, body, "fn example() {}"))
+    eq(owner.comment_state == comments, true)
     eq(buffer_support.lines(buffer), cancel_expansion and collapsed or expanded)
     eq(vim.api.nvim_win_get_cursor(window), { cancel_expansion and 2 or 3, 3 })
     if cancel_expansion then

@@ -520,22 +520,16 @@ async fn stop_discards_queued_drafts(scenario: StopDrafts) -> Result<()> {
         assert!(!controller.coordinator.submissions.has_pending()?.1);
     }
     if scenario == StopDrafts::LateEcho {
+        // The echo can be recorded before the native interrupt has settled.
+        // Keep the sink connected until the owner finishes the interrupted exchange.
+        tokio::time::timeout(BOUND, settle_exchanges(&controller, &session, 1))
+            .await
+            .context("the interrupted exchange did not settle")??;
         let history = crate::storage::HistoryReader::current(&controller.data_root)?;
-        tokio::time::timeout(BOUND, async {
-            loop {
-                let exchanges = history.list_exchange(&session)?;
-                if exchanges
-                    .last()
-                    .and_then(|exchange| exchange.input_node("unread-steer"))
-                    .is_some_and(|input| input.consumption.is_consumed())
-                {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("late echo was not recorded in the interrupted exchange")??;
+        assert!(history.list_exchange(&session)?.last()
+            .and_then(|exchange| exchange.input_node("unread-steer"))
+            .is_some_and(|input| input.consumption.is_consumed()),
+            "late echo was not recorded in the interrupted exchange");
     }
     // Disconnect without acknowledging the drafts, then end the owner that could update them.
     drop(frames);

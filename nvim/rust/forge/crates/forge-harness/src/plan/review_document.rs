@@ -527,13 +527,13 @@ impl PlanReviewStore {
             document.validate_input(&input)?;
             let mut files = document.source.read_viewed_files()?;
             let previous = files.clone();
-            files.apply_blocks(
-                &document.document,
-                selected_blocks.unwrap_or_else(|| std::slice::from_ref(&input.block)),
-                selected_blocks.is_some(),
-                action == "viewed",
-                "plan:section:changes:viewed",
-            )?;
+            use forge_diff::view::action::{BlockSelection, ReviewCommands};
+            files.execute(BlockSelection {
+                document: &document.document,
+                blocks: selected_blocks.unwrap_or_else(|| std::slice::from_ref(&input.block)),
+                visual: selected_blocks.is_some(),
+                boundary: "plan:section:changes:viewed",
+            }, action == "viewed")?;
             if previous != files {
                 super::write_json_atomically(&document.source.viewed_path()?, &files)?;
             }

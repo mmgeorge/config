@@ -20,6 +20,7 @@ pub(crate) mod repository_write;
 /// Owns shared repository resources for one host without opening a repository at construction.
 pub struct ForgeRuntime {
     pub(crate) markdown_math: Arc<MarkdownMath>,
+    pub(crate) previews: markdown_preview::PreviewStore,
     pub(crate) writes: repository_write::RepositoryWriteGateway,
     pub(crate) generation: commit_message::GenerationService,
     pub(crate) text: forge_text::TextCorrectionService,
@@ -86,6 +87,7 @@ impl ForgeRuntime {
         let github_remote = Arc::new(GithubClient::new("gh".into())?);
         Ok(Self {
             markdown_math,
+            previews: Default::default(),
             writes,
             generation,
             text: forge_text::TextCorrectionService::new(),

@@ -68,10 +68,11 @@ end
 T["watcher_follows_view_and_level_lifecycle"] = function()
   local perf = require("forge.infra.perf")
   local active, callback = 0, nil
-  vim.uv.new_timer = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local new_timer = stub(vim.uv, "new_timer", function()
     return { start = function(_, _, _, run) active = active + 1 callback = run end,
       stop = function() active = active - 1 end, close = function() end }
-  end
+  end)
   perf.setup({ harness = { info = true } })
   eq(active, 0)
   local buf = vim.api.nvim_get_current_buf()
@@ -81,6 +82,7 @@ T["watcher_follows_view_and_level_lifecycle"] = function()
   eq(active, 0)
   perf.setup({ harness = { info = true } })
   eq(active, 1)
+  vim.uv.new_timer = new_timer
   vim.api.nvim_set_current_buf(vim.api.nvim_create_buf(false, true))
   vim.wait(20, function() return active == 0 end)
   eq(active, 0)

@@ -115,11 +115,15 @@ any difference between the captured text and the buffer.
 Cards render answers through `markdown.preview`. An answer that contains a
 `suggestion` fence attaches a suggestion context holding that answer's prompt
 and, when known, the discussion's opening context, so the host can resolve the
-target and return a preview. Other card surfaces, such as pull request review,
+target and return a preview. The card keeps the source row for each displayed
+line. Tab on a suggestion heading changes its nested fold while preserving
+the parent discussion. Other card surfaces, such as pull request review,
 pass no context. Pressing Enter on a preview row calls
 `forge.shared.suggestion.confirm_apply` with the Status workspace, which asks
 `Replace code?` and applies only after `y`. Enter on a preview checks that
-suggestion before link handling. The preview stays available after a refused
+suggestion before link handling. A partial suggestion keeps the complete edit. The card
+requests another page near its last visible row and releases its preview
+generation when invalidated. The preview stays available after a refused
 apply.
 
 The Status host fingerprints the removed and added bytes of each raw hunk and

@@ -9,13 +9,14 @@ use forge_buffer::{
     node::{NodeDisplay, NodeKind, NodeState},
 };
 use forge_diff::{
-    display::ChunkLimits,
     engine::DiffEngine,
     saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     syntax::SourceAnalysis,
     view::{
         DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewRequest, DiffViewState,
         DiffVisibility,
+        controller::{ExpansionState, OpenIntent},
+        model::NodeRef,
     },
     workers::{AnalysisPool, WorkBudget, WorkPriority},
 };
@@ -31,7 +32,16 @@ const UNNESTED_INDENT: usize = 2;
 pub(super) struct TimelineDiffStore {
     pub view: DiffViewState,
     pub(super) root: BTreeMap<TargetId, RetainedDiff>,
+    expansion: ExpansionState,
     operation: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn intent(request: &NodeRequest) -> OpenIntent {
+    OpenIntent {
+        generation: request.generation,
+        sequence: forge_buffer::identity::InputSequence(request.sequence),
+        open: !matches!(request.action, NodeAction::SetExpansion { expanded: false }),
+    }
 }
 
 enum CapturedDiff {
@@ -76,6 +86,7 @@ impl Default for TimelineDiffStore {
         Self {
             view: DiffViewState::new(DiffCapabilities::Source, DiffVisibility::All),
             root: BTreeMap::new(),
+            expansion: ExpansionState::default(),
             operation: Arc::default(),
         }
     }
@@ -244,10 +255,16 @@ pub(crate) async fn update(
                             .is_some_and(|history| history.entries.contains(owner))
                     })
                 {
+                    open.diff.expansion.retire(&NodeRef { id: FoldId(request.node.clone()), generation: request.generation });
                     release_indexed_root(open, request, &root)?;
                     return Ok(Some(
                         serde_json::json!({"diff_view":open.diff.view.committed()}),
                     ));
+                }
+                let node = open.sections.nodes.state(&request.node).context("diff node retired")?;
+                open.diff.expansion.request(node, intent(request));
+                if !open.diff.expansion.current(&node.id, intent(request)) {
+                    return Ok(Some(serde_json::json!({})));
                 }
                 (
                     request.document.clone(),
@@ -312,6 +329,9 @@ pub(crate) async fn update(
                         request.options
                     }
                     Transition::Node(request, _, _) => {
+                        if !open.diff.expansion.current(&FoldId(request.node.clone()), intent(request)) {
+                            return Ok(serde_json::json!({}));
+                        }
                         ensure!(
                             open.sections.nodes.generation(&request.node)
                                 == Some(request.generation),
@@ -390,12 +410,13 @@ pub(crate) async fn update(
                 return Ok(serde_json::json!({"diff_view":open.diff.view.committed()}));
             }
             if let Transition::Node(request, _, _) = &transition
-                && !open.sections.admit(
+                && (!open.diff.expansion.current(&FoldId(request.node.clone()), intent(request))
+                    || !open.sections.admit(
                     &request.view,
                     request.sequence,
                     &request.node,
                     request.generation,
-                )?
+                )?)
             {
                 return Ok(serde_json::json!({}));
             }
@@ -523,15 +544,19 @@ pub(crate) async fn update(
             Ok(serde_json::json!({"diff_view":open.diff.view.committed()}))
         }
         .await;
-        if result.is_err()
-            && let Transition::Control(request) = transition
-            && let Ok(mut presentation) = presentation.lock()
+        if let Ok(mut presentation) = presentation.lock()
             && let Some(open) = presentation
                 .open
                 .as_mut()
                 .filter(|open| open.transcript_id == document)
         {
-            open.diff.view.fail(request);
+            match transition {
+                Transition::Control(request) if result.is_err() => { open.diff.view.fail(request); }
+                Transition::Node(request, _, _) => {
+                    open.diff.expansion.settle(&NodeRef { id: FoldId(request.node.clone()), generation: request.generation }, intent(&request).sequence);
+                }
+                _ => {}
+            }
         }
         let _ = sender.send(result);
     });
@@ -681,10 +706,7 @@ async fn prepare_diff(
         for analysis in analysis {
             model.install(&analysis.key, analysis.projection, analysis.diagnostic)?;
         }
-        let limits = ChunkLimits {
-            rows: 128,
-            ..Default::default()
-        };
+        let limits = forge_diff::view::page_limits();
         if model.options() != options {
             model = model.into_reconfigured(options, limits)?;
         }

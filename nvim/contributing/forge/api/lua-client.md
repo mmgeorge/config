@@ -106,12 +106,18 @@ end)
 
 ### Markdown previews
 
-`forge.markdown_preview.request(id, source, width, apply, progress)` requests a read-only
+`forge.markdown_preview.request(id, source, width, apply, progress, suggestion)` requests a read-only
 render of editor-owned Markdown. Pass a stable preview ID and a width profile
 from `forge.width.capture(window)`. The callback receives the result with
 `block`, `link`, and `source` fields. The optional `progress` callback receives
 readable formula source while the host converts it. A terminal failure calls
 `apply(nil, failure)`.
+
+A discussion card can supply `suggestion = { request = prompt, opening = first_prompt }`.
+When the returned block has a section matching `result.suggestion.target`
+with `more` set, request the same source and context with `base = result.generation`
+and `pages = section.revision + 1` inside the suggestion table. Invalidation
+also releases the retained comparison.
 
 Request again with the same ID when the text or width changes. Call
 `forge.markdown_preview.invalidate(id)` to discard pending callbacks when the

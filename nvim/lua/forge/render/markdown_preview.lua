@@ -23,6 +23,20 @@ function M.marks(result, source_row, row, prefix)
     if mark then marks[#marks + 1] = mark end
     if padding then marks[#marks + 1] = padding end
   end
+  for _, fold in ipairs(metadata.fold or {}) do
+    if fold.heading_marker and fold.start.row == source_row then
+      marks[#marks + 1] = { column = prefix, options = { priority = 200, virt_text_pos = "inline",
+        virt_text = { { fold.closed and "▸ " or "▾ ", "Normal" } } } }
+    end
+  end
+  for _, gutter in ipairs(metadata.gutter or {}) do
+    if gutter.position.row == source_row then
+      local chunks = {}
+      for _, chunk in ipairs(gutter.chunk) do chunks[#chunks + 1] = { chunk.text, chunk.capture } end
+      marks[#marks + 1] = { column = prefix + gutter.position.column,
+        options = { virt_text = chunks, virt_text_pos = "inline", priority = gutter.priority } }
+    end
+  end
   local destination = {}
   for _, link in ipairs(result.link or {}) do destination[link.target] = link.destination end
   for _, target in ipairs(metadata.target or {}) do

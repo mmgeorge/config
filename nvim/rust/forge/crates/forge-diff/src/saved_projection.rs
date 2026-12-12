@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -52,6 +52,14 @@ struct SavedFileProjection {
     expansion: Option<SourceExpansionState>,
     restore_rows: usize,
     content: Arc<SavedFileContent>,
+    formatted: Arc<Mutex<SavedSourceRows>>,
+}
+
+#[derive(Default)]
+struct SavedSourceRows {
+    key: Option<(String, DiffViewOptions)>,
+    rows: usize,
+    blocks: Vec<BufferBlock>,
 }
 
 #[derive(Clone)]
@@ -101,6 +109,7 @@ struct SavedPatchHunk {
     display: Arc<SavedPatchHunkDisplay>,
     visible_rows: usize,
     syntax: SavedPatchSyntax,
+    formatted: Arc<Mutex<Vec<BufferBlock>>>,
 }
 
 struct SavedPatchHunkDisplay {
@@ -125,6 +134,34 @@ pub struct SavedFileAnalysis {
     pub key: String,
     pub projection: SourceDiffProjection,
     pub diagnostic: Option<String>,
+}
+
+impl crate::view::source::ComparisonSource for SavedDiffProjection {
+    type Key = str;
+    type Error = std::convert::Infallible;
+
+    fn content(&self, key: &str) -> Result<Option<crate::view::source::Comparison>, Self::Error> {
+        let Some(file) = self.file.iter().find(|file| file.key == key) else {
+            return Ok(None);
+        };
+        Ok(match file.content.as_ref() {
+            SavedFileContent::Source { source, projection: None, .. } => {
+                Some(crate::view::source::Comparison { source: source.clone(), line_offset: 0,
+                    language: None, matching: crate::view::source::Matching::Lines })
+            }
+            _ => None,
+        })
+    }
+}
+
+impl crate::view::anchor::EvidenceLookup for SavedDiffProjection {
+    type Anchor = str;
+    type Target = str;
+
+    fn resolve(&self, path: &str) -> crate::view::anchor::UniqueMatch<&str> {
+        crate::view::anchor::UniqueMatch::unique(self.file.iter()
+            .filter(|file| file.path == path).map(|file| file.key.as_str()))
+    }
 }
 
 impl SavedDiffProjection {
@@ -239,6 +276,7 @@ impl SavedDiffProjection {
                 expanded: true,
                 expansion: None,
                 restore_rows: 0,
+                formatted: Default::default(),
                 content: Arc::new(content),
             }));
         }
@@ -330,20 +368,9 @@ impl SavedDiffProjection {
 
     /// Return immutable source input only until its native analysis has been installed.
     pub fn pending_source(&self, key: &str) -> Option<SourcePair> {
-        match self
-            .file
-            .iter()
-            .find(|file| file.key == key)?
-            .content
-            .as_ref()
-        {
-            SavedFileContent::Source {
-                source,
-                projection: None,
-                ..
-            } => Some(source.clone()),
-            _ => None,
-        }
+        use crate::view::source::ComparisonSource;
+        let Ok(content) = self.content(key);
+        content.map(|comparison| comparison.source)
     }
 
     pub fn path(&self, key: &str) -> Option<&str> {
@@ -355,9 +382,11 @@ impl SavedDiffProjection {
 
     /// Resolve an unambiguous captured file path when adopting an existing timeline heading.
     pub fn key_for_path(&self, path: &str) -> Option<&str> {
-        let mut matching = self.file.iter().filter(|file| file.path == path);
-        let file = matching.next()?;
-        matching.next().is_none().then_some(file.key.as_str())
+        use crate::view::anchor::{EvidenceLookup, UniqueMatch};
+        match self.resolve(path) {
+            UniqueMatch::Attached(key) => Some(key),
+            _ => None,
+        }
     }
 
     /// Acquire cached diff and syntax analysis for one immutable file outside document locks.
@@ -437,6 +466,7 @@ impl SavedDiffProjection {
         let source = source.clone();
         let file = Arc::make_mut(file);
         file.expansion = None;
+        file.formatted = Default::default();
         file.content = Arc::new(SavedFileContent::Source {
             source,
             projection: Some(Box::new(projection)),
@@ -511,12 +541,13 @@ impl SavedDiffProjection {
                 if projection.options() != self.options {
                     **projection = projection.reconfigure(self.options)?;
                 }
-                projection.demand(limits)?;
+                use crate::view::projection::PageCursor;
+                let mut page = projection.prepare(limits)?;
                 while file.restore_rows != 0
-                    && projection.more()
+                    && page.more
                     && projection.retained_source_rows() < file.restore_rows
                 {
-                    projection.demand(limits)?;
+                    page = projection.prepare(limits)?;
                 }
                 file.restore_rows = 0;
                 Ok(())
@@ -646,6 +677,7 @@ impl SavedDiffProjection {
                 .take_while(|hunk| hunk.visible_rows > 0)
             {
                 if let SavedPatchSyntax::Pending(source) = &hunk.syntax {
+                    hunk.formatted = Default::default();
                     hunk.syntax = match source.analyze(engine, deadline).await {
                         Ok(syntax) => SavedPatchSyntax::Loaded(syntax),
                         Err(_) => SavedPatchSyntax::Unavailable,
@@ -658,12 +690,23 @@ impl SavedDiffProjection {
     /// Render shared headings and folds, retaining targets for native on-demand expansion.
     /// Closed files emit their heading and boundary without formatting cached source bodies.
     pub fn render(&self, prefix: &str) -> Result<SavedDiffFrame, ContractError> {
+        self.render_files(prefix, &self.file)
+    }
+
+    /// Project the region between a single saved file heading and its exclusive end.
+    pub fn render_file(&self, prefix: &str, key: &str) -> Result<SavedDiffFrame, ContractError> {
+        let file = self.file.iter().find(|file| file.key == key)
+            .ok_or(ContractError("saved source file disappeared"))?;
+        self.render_files(prefix, std::slice::from_ref(file))
+    }
+
+    fn render_files(&self, prefix: &str, files: &[Arc<SavedFileProjection>]) -> Result<SavedDiffFrame, ContractError> {
         let presenter = DiffPresenter::new(PresentationOptions::default());
         let mut frame = SavedDiffFrame {
             block: Vec::new(),
             target: BTreeMap::new(),
         };
-        for file in &self.file {
+        for file in files {
             let prefix = format!("{prefix}:file:{}", file.key);
             let identity = FoldId(prefix.clone());
             let start = frame.block.len();
@@ -720,9 +763,10 @@ impl SavedDiffProjection {
                                 metadata: BlockMetadata::default(),
                             });
                         }
-                        frame
-                            .block
-                            .extend(projection.render(&prefix, |element, block| {
+                        if projection.options().presentation == crate::view::DiffPresentation::Full {
+                            file.append_source(&prefix, projection, &mut frame.block)?;
+                        } else {
+                            frame.block.extend(projection.render(&prefix, |element, block| {
                                 if let SourceDiffElement::Declaration(signature) = element {
                                     attach_target_map(
                                         &mut frame.target,
@@ -735,6 +779,7 @@ impl SavedDiffProjection {
                                 }
                                 Ok(())
                             })?);
+                        }
                     }
                     SavedFileContent::Source {
                         projection: None, ..
@@ -820,6 +865,32 @@ impl SavedDiffProjection {
 }
 
 impl SavedFileProjection {
+    /// Cloned candidates share only deterministic formatting of the same immutable evidence.
+    /// A shorter extent or changed layout cannot reuse a later candidate's rows.
+    fn append_source(
+        &self,
+        prefix: &str,
+        projection: &SourceDiffProjection,
+        output: &mut Vec<BufferBlock>,
+    ) -> Result<(), ContractError> {
+        let key = (prefix.to_owned(), projection.options());
+        let rows = projection.append_start();
+        let mut cache = self.formatted.lock().unwrap();
+        if cache.key.as_ref() != Some(&key) || cache.rows > rows {
+            *cache = SavedSourceRows { key: Some(key), ..Default::default() };
+        }
+        if cache.rows != rows || cache.blocks.is_empty() {
+            let (overlap, blocks) = projection.render_from(prefix, cache.rows, |_, _| Ok(()))?;
+            let retained = cache.blocks.len().checked_sub(overlap)
+                .ok_or(ContractError("missing saved hunk boundary"))?;
+            cache.blocks.truncate(retained);
+            cache.blocks.extend(blocks);
+            cache.rows = rows;
+        }
+        output.extend(cache.blocks.iter().cloned());
+        Ok(())
+    }
+
     fn more(&self) -> bool {
         match self.content.as_ref() {
             SavedFileContent::Source { projection, .. } => projection
@@ -865,6 +936,7 @@ impl SavedPatchBody {
                         rows,
                     }),
                     visible_rows: 0,
+                    formatted: Default::default(),
                     syntax,
                 });
             }
@@ -908,12 +980,20 @@ impl SavedPatchBody {
                 &hunk.display.group,
                 HunkHeading::Saved(&hunk.display.header),
             )?);
+            let mut formatted = hunk.formatted.lock().unwrap();
             for (index, rows) in hunk.display.rows[..hunk.visible_rows]
                 .chunks(128)
                 .enumerate()
             {
+                let identity = BlockId(format!("{id}:rows:{index}"));
+                if let Some(cached) = formatted.get(index)
+                    && cached.id == identity && cached.text.row_count() == rows.len()
+                {
+                    block.push(cached.clone());
+                    continue;
+                }
                 let mut batch = presenter.rows(
-                    BlockId(format!("{id}:rows:{index}")),
+                    identity,
                     rows,
                     &hunk.display.group,
                     None,
@@ -931,6 +1011,8 @@ impl SavedPatchBody {
                         }
                     }
                 }
+                formatted.truncate(index);
+                formatted.push(batch.clone());
                 block.push(batch);
             }
         }

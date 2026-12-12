@@ -188,8 +188,9 @@ function M.attach(state, delivery, recovery)
   node_owner.source = retained_source
   replica.projection = node_owner
   source = source_rows(retained_source, inline_region, state.inline_anchor)
-  local previous_hidden
+  local previous_hidden, placements
   local function update_visibility()
+    placements = nil
     local rendered, mapping = projection.render(node_owner)
     node_owner.mapping = mapping
     local projected = {}
@@ -326,6 +327,7 @@ function M.attach(state, delivery, recovery)
       -- A walkthrough card follows whichever diff row now shows its declaration, so every
       -- render places the cards again on the rows it is about to draw.
       walkthrough.sync(local_state.annotation_list, state.walkthrough, source, retained_source)
+      if replacing then placements = nil end
       ai_cards.reposition()
     end
   end
@@ -417,25 +419,31 @@ function M.attach(state, delivery, recovery)
   state.local_comment_view = local_state
   state.discussion_projection = function()
     local scope = discussion_scope(state)
+    placements = nil
+    local function key(anchor)
+      if type(anchor.walkthrough) == "table" then
+        return vim.json.encode({ anchor.walkthrough.version, anchor.walkthrough.step })
+      end
+      return vim.json.encode({ anchor.path, anchor.side, anchor.line })
+    end
     ai_cards.project(scope, local_state, function(anchor)
       if not scope or not vim.deep_equal(scope, discussion_scope(state)) then return end
-      if type(anchor.walkthrough) == "table" then
+      if not placements then
+        placements = require("forge.shared.thread_view").placements()
         for _, note in ipairs(local_state.annotation_list) do
-          if note.walkthrough_step == anchor.walkthrough.step and note.walkthrough_version == anchor.walkthrough.version then
-            return note.source_line, note
+          if note.walkthrough_step then
+            placements.insert(key({ walkthrough = { version = note.walkthrough_version, step = note.walkthrough_step } }),
+              note.source_line, note)
           end
         end
-        return
-      end
-      for _, row in ipairs(source) do
-        local native_anchor = row.target and state.inline_anchor[row.target]
-        if native_anchor and native_anchor.revision == scope.head then
-          local position = discussion_anchor(native_anchor)
-          if position.path == anchor.path and position.side == anchor.side and position.line == anchor.line then
-            return row.source_line
+        for _, row in ipairs(source) do
+          local native = row.target and state.inline_anchor[row.target]
+          if native and native.revision == scope.head then
+            placements.insert(key(discussion_anchor(native)), row.source_line)
           end
         end
       end
+      return placements.resolve(key(anchor))
     end)
   end
   state.discussion_projection()

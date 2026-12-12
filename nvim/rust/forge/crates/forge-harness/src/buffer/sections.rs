@@ -277,6 +277,7 @@ impl SectionProjection {
             }
             let mut rendered =
                 super::message::project(block, node, self.nodes.choice.get(&node.id.0).copied())?;
+            forge_buffer::region::project_children(&mut rendered, |id| self.nodes.choice.get(id).copied())?;
             if rendered.text == block.text {
                 self.complete.insert(id);
             }
@@ -414,7 +415,9 @@ impl SectionProjection {
             if let Some(node) = &current.metadata.node
                 && node.kind == forge_buffer::node::NodeKind::Message
             {
-                if current.metadata.fold.is_empty() != previous.metadata.fold.is_empty() {
+                if current.metadata.fold.iter().any(|fold| fold.heading_marker && fold.id != node.id)
+                    || current.metadata.fold.is_empty() != previous.metadata.fold.is_empty()
+                {
                     source.dirty.insert(owner.to_owned());
                     continue;
                 }
@@ -782,21 +785,20 @@ impl SectionProjection {
             node,
             self.nodes.choice.get(&node.id.0).copied(),
         )?;
+        forge_buffer::region::project_children(&mut response, |id| self.nodes.choice.get(id).copied())?;
         self.nodes.project(&mut response);
         self.complete.remove(&change.response);
         if response.text == canonical_response.text {
             self.complete.insert(change.response.clone());
         }
         let ids = self.entry_sections.entry(owner.clone()).or_default();
-        if canonical_response
-            .metadata
-            .fold
-            .iter()
-            .any(|fold| fold.id == node.id)
+        for fold in &canonical_response.metadata.fold {
+            self.owner.insert(fold.id.0.clone(), owner.clone());
+            ids.insert(fold.id.0.clone());
+        }
+        if !canonical_response.metadata.fold.iter().any(|fold| fold.id == node.id)
+            && self.owner.get(&node.id.0) == Some(owner)
         {
-            self.owner.insert(node.id.0.clone(), owner.clone());
-            ids.insert(node.id.0.clone());
-        } else if self.owner.get(&node.id.0) == Some(owner) {
             self.owner.remove(&node.id.0);
             self.quota.remove(&node.id.0);
             self.pending.remove(&node.id.0);
@@ -1603,6 +1605,7 @@ fn render(
         {
             let id = &node.id.0;
             let mut block = super::message::project(source_block, node, intent.get(id).copied())?;
+            forge_buffer::region::project_children(&mut block, |child| intent.get(child).copied())?;
             let more = node.more
                 && block
                     .metadata

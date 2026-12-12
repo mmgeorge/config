@@ -1236,23 +1236,10 @@ end
 ---@param patch table
 ---@return table
 function M.prepare_fragment_patch(fragment, patch)
-  local original = {}
-  for index = 0, fragment.sequence:count() - 1 do
-    local node = fragment.sequence:at(index)
-    local _, start = fragment.sequence:position(node.id)
-    original[#original + 1] = { start = start, entry = node.entry }
-    if index % 64 == 0 then cooperative.checkpoint(64) end
-  end
+  local read_base
   local function retained_row(row)
-    local low, high = 1, #original
-    while low <= high do
-      local middle = math.floor((low + high) / 2)
-      local item = original[middle]
-      if row < item.start then high = middle - 1
-      elseif row >= item.start + item.entry.row_count then low = middle + 1
-      else return item.entry.text[row-item.start+1] end
-    end
-    error("source row is missing")
+    read_base = read_base or fragment.sequence:base_reader()
+    return read_base(row)
   end
   local function read_row(row)
     return read_patched_row(patch, retained_row, row)

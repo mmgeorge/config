@@ -669,13 +669,13 @@ impl ReviewDocument {
                     projection.revision() == *revision && self.projection_comparison == comparison,
                     "review selection expired"
                 );
-                progress.apply_blocks(
-                    projection,
-                    selected_blocks,
-                    *visual,
-                    viewed,
-                    "section:Files:Viewed:heading",
-                )?;
+                use forge_diff::view::action::{BlockSelection, ReviewCommands};
+                progress.execute(BlockSelection {
+                    document: projection,
+                    blocks: selected_blocks,
+                    visual: *visual,
+                    boundary: "section:Files:Viewed:heading",
+                }, viewed)?;
                 for path in progress.partial_files().cloned().collect::<Vec<_>>() {
                     if let Some(file) = self.file.get(&path) {
                         progress.normalize(

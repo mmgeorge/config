@@ -103,6 +103,12 @@ Navigation selects the step in Lua and asks `github.review.document.walkthrough.
 
 ## Commit details
 
+Opening an unloaded PR file keeps the heading closed until the first patch
+arrives. The editor applies a file patch through the attached comment renderer
+so unrelated drafts survive expansion. For a split file the host resolves both placements
+against the same document revision and commits their edits together. The editor requests another page
+when a continuation enters the visible area or the following window.
+
 Commit detail reads resolve a full SHA to its first parent, and expansion compares those two commits. A root commit shows an explicit unavailable state. `CommitDiffStore` keeps at most 64 records and 16 MiB for reuse, and a larger diff still renders completely from its response.
 
 Commit details retain each file's range and action targets separately. An expansion replaces only the selected file's range. Diff option changes prepare affected files together, then apply their ranges to a staged document before adopting the new options.

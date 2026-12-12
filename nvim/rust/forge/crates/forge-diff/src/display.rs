@@ -313,14 +313,36 @@ impl DisplayCursor {
     /// Groups nearby changes and emits shared scope boundaries once per file.
     /// Context coordinates and byte ranges must address this cursor's source pair.
     pub fn with_context(
-        mut self,
+        self,
         context_at: impl Fn(SourceSide, usize) -> Option<HunkContext>,
+    ) -> Self {
+        self.with_context_plan(|diff, group| ContextPlan::collect(diff, group, &context_at))
+    }
+
+    /// Include unchanged rows inside the padded hunk ranges for a captured excerpt.
+    pub fn with_line_context(self) -> Self {
+        self.with_context_plan(|diff, group| {
+            let first = &diff.hunks()[group.raw_range.start];
+            let last = &diff.hunks()[group.raw_range.end - 1];
+            let before = (group.old_lines.start..first.old_lines.start)
+                .zip(group.new_lines.start..first.new_lines.start);
+            let after = (last.old_lines.end..group.old_lines.end)
+                .zip(last.new_lines.end..group.new_lines.end);
+            let mut plan = ContextPlan::default();
+            plan.selected.extend(before.chain(after));
+            plan
+        })
+    }
+
+    fn with_context_plan(
+        mut self,
+        plan_for: impl Fn(&RawDiff, &DisplayHunk) -> ContextPlan,
     ) -> Self {
         let old_offset = source_offsets(self.diff.source().old.bytes());
         let new_offset = source_offsets(self.diff.source().new.bytes());
         let mut grouped: Vec<(DisplayHunk, ContextPlan)> = Vec::new();
         for next in Arc::unwrap_or_clone(std::mem::take(&mut self.group)) {
-            let context = ContextPlan::collect(&self.diff, &next, &context_at);
+            let context = plan_for(&self.diff, &next);
             if let Some((previous, previous_context)) = grouped.last_mut()
                 && next.old_lines.start.saturating_sub(previous.old_lines.end)
                     <= self.context.saturating_mul(2)

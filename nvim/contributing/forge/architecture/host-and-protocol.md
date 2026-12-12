@@ -64,6 +64,13 @@ activity immediately. After collection and any early rewind,
 `restored_draft_ids`, which let the editor remove the saved copies after
 it merges them into the composer.
 
+Wire version 77 extends `markdown.preview` with optional suggestion page
+demand and a release operation. A continuation supplies the previous
+generation in `suggestion.base` and the next extent in `suggestion.pages`.
+The host consumes the previous generation once, after validating the edit
+and preparing the result. A release sends only `id` and `release_generation`.
+Older hosts reject these fields. Saved session records are unchanged.
+
 Wire version 76 adds an optional `suggestion` parameter to the host-scoped
 `markdown.preview` request. It carries `request` and `opening` context, which
 are the prompt bodies that hold the linked source fence. The host resolves a

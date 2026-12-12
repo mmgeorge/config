@@ -850,4 +850,40 @@ T["semantic"] = function()
   render.close(replica)
 end
 
+T["continuation retains the prefix and updates the visible hunk endpoint"] = function()
+  local render = require("forge.status_render")
+  local replica = render.open("paged-file", { notice = function() end })
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  eq(render.apply_snapshot(replica, fixture.snapshot(replica.document)).kind, "Applied")
+  local delivery = fixture.body(replica.document, { "@@" }, { block = "group", more = true })
+  local blocks = delivery.snapshot.block
+  blocks[1].metadata.fold = { { id = "group", start = { row = 0, column = 0 },
+    ["end"] = { block = "end", position = { row = 0, column = 0 } }, closed = false } }
+  for index = 1, 128 do
+    blocks[#blocks + 1] = { id = "row" .. index, text = { tostring(index) }, metadata = fixture.metadata() }
+  end
+  local marker = fixture.metadata()
+  marker.content_node = "group"
+  blocks[#blocks + 1] = { id = "end", text = {}, metadata = marker }
+  eq(render.apply_body(replica, delivery, true).kind, "Applied")
+  local prefix = replica.projection.cache.row1
+  for page = 1, 4 do
+    local last = 128 + page
+    local id = "row" .. last
+    local result = render.apply_body(replica, { document = replica.document, file = 1, generation = 1,
+      patch = { document = "body:1:1", base = page, next = page + 1, base_rows = last, next_rows = last + 1,
+        base_blocks = last + 1, next_blocks = last + 2,
+        text_edit = { { start_row = last, removed_rows = 0, text = { tostring(last) } } },
+        block_edit = { { start_block = last, removed_blocks = 1, inserted = { id, "end" } } },
+        metadata_edit = { { block = id, row_count = 1, metadata = fixture.metadata() },
+          { block = "end", row_count = 0, metadata = marker } }, removed_block = {} } })
+    eq(result.diagnostic, nil)
+    eq(result.kind, "Applied")
+    eq(replica.projection.cache.row1 == prefix, true)
+    eq(replica.fold.record.group.fold["end"].block, id)
+    eq(replica.fold.record["file:1"].fold["end"].block, id)
+    eq(replica.projection.source.fold.record.group.fold["end"].block, "end")
+  end
+end
+
 return T

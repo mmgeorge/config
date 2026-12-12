@@ -238,9 +238,8 @@ function M.demand(state)
     position_requested(state)
     for _, window in ipairs(vim.fn.win_findbuf(state.replica.buffer)) do
       local view = view_for(state, window)
-      local last = vim.api.nvim_win_call(window, function() return vim.fn.line("w$") + vim.api.nvim_win_get_height(window) end)
+      local first, last = require("forge.shared.diff_view").viewport(window)
       if state.native_sections then
-        local first = vim.api.nvim_win_call(window, function() return vim.fn.line("w0") end)
         for row = first, math.min(last, state.replica.row_count) do
           local location = buffer.locate(state.replica, row - 1, 0)
           local node = location and state.replica.sequence.node[location.block]

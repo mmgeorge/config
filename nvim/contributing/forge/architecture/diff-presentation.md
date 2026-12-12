@@ -14,6 +14,35 @@ Plan Review and PR Review fit file headings to the width of the owning view. The
 
 Removed rows use the old source's highlights. Added and context rows use the new source's highlights. The presenter preserves each capture's language and query priority and restores Tree-sitter's capture order after looking up a row. At equal priority, nested tokens can therefore supply their own foreground inside a highlighted declaration.
 
+## Expansion and continuation
+
+The editor controller in `forge.shared.diff_view` keeps pending choices by
+heading and generation. A second Tab reverses the outstanding choice. The
+editor stages the latest choice with the body and restores the previous one
+if publication fails. Visible continuation markers request up to one more
+window of lookahead. The timeline host checks the sequence and generation
+again after preparing a comparison outside the presentation lock.
+
+`forge_diff::view::projection` advances a private projection before publication.
+Full source pages share immutable row batches. Status and ordinary PR files
+format from the retained extent. A page that continues a hunk replaces the
+exclusive end marker and keeps the published heading. Layout changes and
+semantic regrouping can require a new projection.
+
+Suggestion previews use line matching with a captured line offset. Both the
+timeline and Status cards embed the first page in the reply. Later requests
+advance the retained comparison and replace the containing Markdown block.
+The surrounding prose and complete edit travel with that block. The region retains source coordinates and an activation
+target for the validated edit. A saved patch without verified source keeps
+its original patch coordinates.
+
+The continuation fixture in `forge-diff/tests/semantic_display.rs` compares a
+321-line addition at extents 128, 256 and 321 with a full render at each
+extent. The page renderer visits 321 source rows in total and the full
+renderer visits 705. The test also compares serialized block bytes and
+checks each resulting frame for equality. This measures the source renderer
+only. Embedded Markdown replacements include additional data.
+
 ## Views of a comparison
 
 `DiffViewState` holds independent All/Public visibility and Full/Semantic presentation per document, bound to `ov` and `ox`. Source views start Full/All, and PlanReview is Semantic-only and starts Public. `SourceDiffProjection` keeps one exact comparison with separate Full, semantic-heading, and declaration-body cursors. `SourceComparison` matches declarations and classifies raw edits against them.
@@ -26,7 +55,7 @@ Saved diff option changes reuse the loaded file bodies and prepare new cursors f
 
 ## Compact rows
 
-`DisplayCursor` keeps changed rows, context between grouped edits, and enclosing structural boundaries, and omits ordinary context outside each group. Each delivery targets 256 source rows and 128 KiB of text, but a single long line always makes progress and is never split. No file size or line count disables expansion.
+`DisplayCursor` keeps changed rows, context between grouped edits, and enclosing structural boundaries, and omits ordinary context outside each group. DiffView requests 128 source rows per delivery and 128 KiB of text, but a single long line always makes progress and is never split. No file size or line count disables expansion.
 
 Intraline emphasis compares at most 64 paired lines, 16 KiB, and 256 spans per replacement. Larger or unpaired replacements fall back to base added and removed styles.
 

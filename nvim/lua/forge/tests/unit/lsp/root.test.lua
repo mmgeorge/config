@@ -31,15 +31,17 @@ end
 
 T["root_timeout_is_explicit_and_deterministic"] = function()
   local expire, failure
-  stub(vim.uv, "new_timer", function()
+  local buffer = vim.api.nvim_create_buf(false, true)
+  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, buffer, { force = true }) end)
+  local resolve = require("forge.lsp.root").resolve
+  local new_timer = stub(vim.uv, "new_timer", function()
     local closed = false
     return { start = function(_, delay, _, callback) eq(delay, 300000) expire = callback end, stop = function() end,
       close = function() closed = true end, is_closing = function() return closed end }
   end)
-  local buffer = vim.api.nvim_create_buf(false, true)
-  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, buffer, { force = true }) end)
-  require("forge.lsp.root").resolve({ name = "lua", root_dir = function() end }, "/project/init.lua", buffer,
+  resolve({ name = "lua", root_dir = function() end }, "/project/init.lua", buffer,
     function(_, message) failure = message end)
+  vim.uv.new_timer = new_timer
   expire()
   vim.wait(0, function() return failure ~= nil end)
   eq(failure, "timeout: selected LSP root resolution exceeded 300 seconds")

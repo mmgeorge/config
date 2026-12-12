@@ -242,6 +242,46 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
     assert!(!unknown.more());
 }
 
+#[tokio::test]
+async fn continuation_visits_only_appended_source_rows_and_preserves_folds() {
+    use forge_diff::source_projection::{SourceDiffElement, SourceDiffProjection};
+    let source = "call();\n".repeat(321);
+    let (diff, _, _) = analysis(SyntaxLanguage::Rust, "", &source).await;
+    let mut projection = SourceDiffProjection::new(diff, None, None, Default::default());
+    let mut blocks = Vec::new();
+    let mut visited = 0;
+    let mut baseline = 0;
+    let mut page_bytes = 0;
+    let mut baseline_bytes = 0;
+    let mut extents = Vec::new();
+    while projection.more() {
+        let start = projection.append_start();
+        projection.demand(forge_diff::view::page_limits()).unwrap();
+        let (overlap, page) = projection.render_from("source", start, |element, _| {
+            if matches!(element, SourceDiffElement::Row(_)) {
+                visited += 1;
+            }
+            Ok(())
+        }).unwrap();
+        page_bytes += serde_json::to_vec(&page).unwrap().len();
+        let reference = projection.render("source", |element, _| {
+            if matches!(element, SourceDiffElement::Row(_)) {
+                baseline += 1;
+            }
+            Ok(())
+        }).unwrap();
+        baseline_bytes += serde_json::to_vec(&reference).unwrap().len();
+        extents.push(visited);
+        blocks.truncate(blocks.len() - overlap);
+        blocks.extend(page);
+        assert_eq!(blocks, reference);
+        assert_eq!(visited, projection.retained_source_rows());
+    }
+    assert_eq!(extents, [128, 256, 321]);
+    assert_eq!((visited, baseline), (321, 705));
+    assert!(page_bytes < baseline_bytes);
+}
+
 fn source_frame(
     projection: &forge_diff::source_projection::SourceDiffProjection,
 ) -> Vec<forge_buffer::block::BufferBlock> {

@@ -181,17 +181,9 @@ return {
     "ForgeBranchDiff",
     "ForgeBranchDiffFile",
     "ForgeFileRevision",
-    "ForgeDiffCompactPreview",
   },
   keys = {
     { "<leader>gs", "<cmd>ForgeStatus<cr>", desc = "Git status review" },
-    {
-      "<leader>gd",
-      function()
-        require("forge").open_compact_preview()
-      end,
-      desc = "Compact diff preview",
-    },
   },
   opts = {
     about_auto_generate = false,

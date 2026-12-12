@@ -84,7 +84,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field blank_cursor? {window: integer, virtualedit: string}
 ---@field popup_input boolean
 ---@field markdown boolean
----@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview}>
+---@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview, controller?: ForgeDiffController, loading?: boolean, failed?: boolean}>
 ---@field preview_redraw boolean?
 ---@field preview_row? table<integer, {id: string, source_row: integer}> Rebuilt each render; zero-based buffer row to preview row.
 ---@field sync_editability? fun() Preserve the embedding document's edit and modified state.
@@ -446,12 +446,27 @@ local function preview_body(state, annotation, part, source, profile, width, use
     and vim.deep_equal(previous.suggestion, suggestion) then
     return previous.result
   end
-  local pending = { source = source, profile = profile, suggestion = suggestion }
+  if previous and previous.controller then previous.controller:close() end
+  local pending = { source = source, profile = profile, suggestion = suggestion, loading = true }
   state.preview[id] = pending
   local function publish(result, failure)
     vim.schedule(function()
       if state_by_buf[state.buf] ~= state or state.preview[id] ~= pending then return end
-      if failure then notifications.error(failure, "Forge comment preview") return end
+      pending.loading = false
+      if failure then
+        pending.failed = true
+        notifications.error(failure, "Forge comment preview")
+        return
+      end
+      if pending.result and result then
+        local choices = {}
+        for _, fold in ipairs(pending.result.block.metadata.fold or {}) do
+          if fold.id then choices[fold.id] = fold.closed end
+        end
+        for _, fold in ipairs(result.block.metadata.fold or {}) do
+          if choices[fold.id] ~= nil then fold.closed = choices[fold.id] end
+        end
+      end
       pending.result = result
       if not state.preview_redraw then
         state.preview_redraw = true
@@ -462,7 +477,62 @@ local function preview_body(state, annotation, part, source, profile, width, use
       end
     end)
   end
+  if suggestion then
+    local sequence = 0
+    pending.controller = require("forge.shared.diff_view").attach({
+      document = id, instance_id = id, buffer = state.buf,
+      revision = function() return pending.result and pending.result.generation or 0 end,
+      next_sequence = function() sequence = sequence + 1 return sequence end,
+      detach = function() markdown_preview.invalidate(id) end,
+      recover = function() pending.failed = true end,
+      send = function(input, done)
+        local function receive(result, failure)
+          publish(result, failure)
+          vim.schedule(function()
+            done({ sequence = input.sequence, revision = result and result.generation or input.revision, failure = failure })
+          end)
+        end
+        local preview = pending.result.suggestion
+        for _, section in ipairs(pending.result.block.metadata.section or {}) do
+          if preview and section.id == preview.target and section.more then
+            pending.loading = true
+            local context = vim.tbl_extend("force", suggestion, { pages = section.revision + 1, base = pending.result.generation })
+            markdown_preview.request(id, source, profile, receive, nil, context)
+            return
+          end
+        end
+        done({ sequence = input.sequence, revision = input.revision })
+      end,
+    })
+  end
   markdown_preview.request(id, source, profile, publish, publish, suggestion)
+end
+
+local function release_previews(state)
+  for id, entry in pairs(state.preview) do
+    if entry.controller then entry.controller:close() else markdown_preview.invalidate(id) end
+  end
+end
+
+---Demand only visible or nearby boundaries. All windows share the card's pending request.
+local function observe_previews(state)
+  if state_by_buf[state.buf] ~= state or not state.preview_row or state.rendering then return end
+  local diff = require("forge.shared.diff_view")
+  for _, window in ipairs(vim.fn.win_findbuf(state.buf)) do
+    local first, last = diff.viewport(window)
+    for row = first - 1, last - 1 do
+      local mapped = state.preview_row[row]
+      local entry = mapped and state.preview[mapped.id]
+      local result = entry and entry.result
+      if result and result.suggestion and entry.controller and not entry.loading and not entry.failed
+        and mapped.source_row == result.suggestion.rows["end"] - 1
+        and diff.boundary(result.block.metadata, result.suggestion.target) == mapped.source_row then
+        entry.controller:viewport(window, { { kind = "demand",
+          node = { id = result.suggestion.target, generation = result.generation },
+          loaded_rows = result.suggestion.rows["end"] - result.suggestion.rows.start } })
+      end
+    end
+  end
 end
 
 ---@param state ForgeDraftCommentState
@@ -727,8 +797,9 @@ local function build_projection(state, width, window)
   end
   for id in pairs(state.preview) do
     if not used_preview[id] then
+      local entry = state.preview[id]
       state.preview[id] = nil
-      markdown_preview.invalidate(id)
+      if entry.controller then entry.controller:close() else markdown_preview.invalidate(id) end
     end
   end
   state.preview_row = projection.preview_row
@@ -956,6 +1027,7 @@ local function render(state, target, mark_phase)
   sync_cursor_modifiable(state, win)
   align_blank_cursor(state)
   state.rendering = false
+  if next(state.preview) then vim.schedule(function() observe_previews(state) end) end
   if state.reposition_input then state.reposition_input() end
   if state.guard and state.guard.native then editable.applying(state.guard, false) end
 end
@@ -1052,6 +1124,10 @@ local function install_autocmd(state)
       end
     end,
   })
+  vim.api.nvim_create_autocmd({ "WinScrolled", "WinResized" }, {
+    group = group,
+    callback = function() observe_previews(state) end,
+  })
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = group,
     callback = function(event)
@@ -1072,7 +1148,7 @@ local function install_autocmd(state)
     buffer = state.buf,
     callback = function()
       release_blank_cursor(state)
-      for id in pairs(state.preview) do markdown_preview.invalidate(id) end
+      release_previews(state)
       state_by_buf[state.buf] = nil
       pcall(vim.api.nvim_del_augroup_by_id, group)
     end,
@@ -1090,7 +1166,7 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
   opts = opts or {}
   local previous = state_by_buf[buf]
   if previous then
-    for id in pairs(previous.preview) do markdown_preview.invalidate(id) end
+    release_previews(previous)
     release_blank_cursor(previous)
     pcall(vim.api.nvim_del_augroup_by_id, previous.group)
     if previous.guard then editable.detach(previous.guard) end
@@ -1242,8 +1318,27 @@ end
 ---@return boolean handled
 function M.toggle_thread_fold(buf, win)
   local state = state_by_buf[buf]
-  if not state or not (state.popup_input or state.thread_fold_changed) then return false end
-  local annotation = annotation_at_row(state, vim.api.nvim_win_get_cursor(win)[1] - 1)
+  if not state then return false end
+  local row = vim.api.nvim_win_get_cursor(win)[1] - 1
+  local mapped = state.preview_row and state.preview_row[row]
+  local entry = mapped and state.preview[mapped.id]
+  local preview = entry and entry.result
+  if preview and preview.suggestion then
+    for _, fold in ipairs(preview.block.metadata.fold or {}) do
+      if fold.start.row == mapped.source_row then
+        sync_focused_body(state)
+        fold.closed = not fold.closed
+        if not fold.closed and entry.failed then
+          entry.failed = false
+          entry.controller:retire({ id = preview.suggestion.target, generation = preview.generation })
+        end
+        render(state, { preserve_window = win })
+        return true
+      end
+    end
+  end
+  if not (state.popup_input or state.thread_fold_changed) then return false end
+  local annotation = annotation_at_row(state, row)
   if not annotation or not state.popup_input and not annotation.transient then return false end
   sync_focused_body(state)
   local root = thread_root(state, annotation)
@@ -1662,7 +1757,7 @@ end
 function M.detach(buf, restore_source)
   local state = state_by_buf[buf]
   if not state then return end
-  for id in pairs(state.preview) do markdown_preview.invalidate(id) end
+  release_previews(state)
   sync_focused_body(state)
   release_blank_cursor(state)
   if state.guard then editable.detach(state.guard) end

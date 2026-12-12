@@ -50,6 +50,10 @@ The plan's `working_path` still identifies the host-owned rendered review, not t
 
 A review opened or reopened in a new tab draws no number, sign, fold, or status column of its own window (`open_review_tab` in `native_controller.lua`). `tabnew` copies the window it runs in, usually a Harness transcript or composer whose columns belong to that view, and showing the review buffer again restores the columns of the last window that showed it, so a review reopened with `op` once drew the transcript's two-cell sign column and sat two columns to the right of where it first opened.
 
+A body patch keeps the current annotation editor attached. The editor
+projects changed blocks, reuses the retained rows and resolves discussion
+placements against the new anchors before restoring the current selection.
+
 ## Execution reports
 
 The Execution report row opens PlanReview with the captured Markdown and recorded checks. **Plan deviations** compares the accepted declarations and configuration with the implementation. It omits conforming files and uses the execution checkpoint for paths outside the plan. Each affected file carries the implementer's reason as a walkthrough thread, including for deletions. A shared reason appears on each file it covers.
@@ -132,7 +136,10 @@ source range or the selected file and diff coordinates. The host supplies the
 file path even before the diff loads. The generated walkthrough text is
 included when the discussion starts on that card. Subsequent prompts use the fork's
 native conversation. The Harness history owns those prompts and responses,
-and the editor fetches their saved bodies on expansion.
+and the editor fetches their saved bodies on expansion. Pending fold choices
+belong to the review digest. A second toggle can keep the file closed when
+the response arrives. Plan and execution report changes share the review
+partition order and selection handling with pull requests.
 
 `C` adds feedback to the reviewed revision. When the cursor is in an AI
 discussion, the feedback captures the rendered discussion through the

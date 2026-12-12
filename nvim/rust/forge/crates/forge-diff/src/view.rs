@@ -1,5 +1,22 @@
 //! Document-owned diff controls with atomic publication of prepared presentations.
 
+pub mod action;
+pub mod anchor;
+pub mod controller;
+pub mod grouping;
+pub mod model;
+pub mod projection;
+pub mod source;
+pub mod suggestion;
+
+/// Get the common delivery budget for one interactive file page.
+pub fn page_limits() -> crate::display::ChunkLimits {
+    crate::display::ChunkLimits {
+        rows: 128,
+        ..Default::default()
+    }
+}
+
 /// Declaration selection, independent of body presentation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -318,9 +318,9 @@ function M.at(session, row, include_body)
   return selected
 end
 
-function M.set_open(session, window, id, opening)
+function M.set_open(session, window, id, opening, command)
   if session.status ~= "Applied" or session.applying or session.update_pending then return false end
-  if session.node_action then return session.node_action(id, opening, window) end
+  if session.node_action then return session.node_action(id, opening, window, command or (opening and "open" or "close")) end
   return require("forge.buffer").set_expansion(session, id, opening)
 end
 
@@ -337,7 +337,7 @@ function M.toggle_heading(session, window, options)
   if not record then return false end
   local opening = M.closed(session, record.fold.id)
   if options and options.before_toggle and options.before_toggle(record.fold.id, opening) == false then return true end
-  local result = M.set_open(session, window, record.fold.id, opening)
+  local result = M.set_open(session, window, record.fold.id, opening, "toggle")
   if result and options and options.on_toggled then options.on_toggled(record.fold.id, not opening) end
   return result
 end

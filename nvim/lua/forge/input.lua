@@ -117,10 +117,11 @@ end
 ---@param session table
 ---@param view ForgeInputView
 ---@param action string
+---@param location? table Published target for passive demand without moving the cursor.
 ---@return ForgeDocumentInput?
 ---@return string?
 ---@overload fun(session: ForgeStatusReplica, view: ForgeInputView, action: string): ForgeStatusInput?, string?
-function M.capture(session, view, action)
+function M.capture(session, view, action, location)
   if session.capture then return session.capture(view, action) end
   if session.status ~= "Applied" or session.applying or session.update_pending or not view.active or view.document ~= session.document
     or not vim.api.nvim_win_is_valid(view.window) or vim.api.nvim_win_get_buf(view.window) ~= session.buffer
@@ -131,7 +132,7 @@ function M.capture(session, view, action)
   assert(type(action) == "string" and #action > 0 and #action <= 256 and not action:find("%c"), "invalid input action")
   assert(view.sequence < MAX_COUNTER, "input sequence exhausted")
   local cursor = vim.api.nvim_win_get_cursor(view.window)
-  local location = buffer.locate(session, cursor[1] - 1, cursor[2])
+  location = location or buffer.locate(session, cursor[1] - 1, cursor[2])
   if not location then return nil, "input has no document block" end
   view.sequence = view.sequence + 1
   view.cursor = cursor

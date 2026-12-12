@@ -18,7 +18,8 @@ pub mod transfer;
 /// rendered-mode marks for editor-owned Markdown source.
 /// Wire version 76 adds the optional `suggestion` context and result to
 /// `markdown.preview` and the `suggestion` transcript action.
-pub const WIRE_VERSION: u32 = 76;
+/// Wire version 77 adds scoped suggestion continuations and release to Markdown previews.
+pub const WIRE_VERSION: u32 = 77;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVE_REQUESTS: usize = 256;

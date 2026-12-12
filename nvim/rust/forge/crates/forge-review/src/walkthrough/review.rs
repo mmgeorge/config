@@ -263,10 +263,8 @@ impl WalkthroughService {
                     let prepared = (|| -> Result<_> {
                         if let Some(projection) = &excerpt.projection {
                             let mut projection = projection.reconfigure(options)?;
-                            let limits = ChunkLimits {
-                                rows: 128,
-                                ..Default::default()
-                            };
+                            use forge_diff::view::projection::PageCursor;
+                            let limits = forge_diff::view::page_limits();
                             if let Some(identity) = identity {
                                 projection.declaration(
                                     &identity,
@@ -274,7 +272,7 @@ impl WalkthroughService {
                                     limits,
                                 )?;
                             } else if !projection.materialized() || action == "demand" {
-                                projection.demand(limits)?;
+                                projection.prepare(limits)?;
                             }
                             excerpt.projection = Some(projection);
                         }

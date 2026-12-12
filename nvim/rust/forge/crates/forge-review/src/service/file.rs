@@ -93,12 +93,14 @@ pub(crate) struct RetainedFile {
 #[derive(Clone, Default)]
 pub(super) struct ReviewRows {
     pending: Option<Arc<Vec<BufferBlock>>>,
+    pub(super) retained_prefix: usize,
     pub(super) published_count: usize,
 }
 
 impl ReviewRows {
     /// Keep newly rendered rows until the canonical document accepts them.
     pub(super) fn prepare(&mut self, rows: Vec<BufferBlock>) {
+        self.retained_prefix = 0;
         self.pending = Some(Arc::new(rows));
     }
 
@@ -116,6 +118,7 @@ impl ReviewRows {
     /// Record the newly published range and release any independent preparation rows.
     pub(super) fn publish(&mut self, count: usize) {
         self.pending = None;
+        self.retained_prefix = 0;
         self.published_count = count;
     }
 
@@ -171,10 +174,7 @@ pub(super) async fn prepare_file_view(
                     Arc::make_mut(projection).declaration(
                         &identity,
                         expanded,
-                        forge_diff::display::ChunkLimits {
-                            rows: 128,
-                            ..Default::default()
-                        },
+                        forge_diff::view::page_limits(),
                     )?;
                     project_current(&mut file)?;
                 }
@@ -185,10 +185,7 @@ pub(super) async fn prepare_file_view(
                         .context("source projection is missing")?
                         .reconfigure(options)?;
                     if !projection.materialized() {
-                        projection.demand(forge_diff::display::ChunkLimits {
-                            rows: 128,
-                            ..Default::default()
-                        })?;
+                        projection.demand(forge_diff::view::page_limits())?;
                     }
                     file.source_projection = Some(Arc::new(projection));
                     project_current(&mut file)?;
@@ -220,13 +217,17 @@ pub(super) fn publish_file(
         .file
         .get(&path)
         .map_or(0, |file| file.rows.published_count);
-    let split = document
-        .projected_viewed_progress()
-        .is_some_and(|progress| progress.partial(&path));
+    let split = document.projected_viewed_progress()
+        .filter(|progress| progress.partial(&path)).cloned();
     let batched = document.mode == crate::review::ReviewMode::Batched;
-    let patch = match document.projection.as_mut().filter(|_| !split) {
-        Some(projection) => file_patch(projection, &mut file, previous, batched)?,
-        None => None,
+    if file.rows.retained_prefix > 0 && (split.is_some() || document.projection.as_ref()
+        .is_none_or(|view| view.block_index(&file_anchor(&path)).is_none())) {
+        project_current(&mut file)?;
+    }
+    let patch = match (document.projection.as_mut(), split) {
+        (Some(projection), Some(progress)) => split_patch(projection, &file, &progress)?,
+        (Some(projection), None) => file_patch(projection, &mut file, previous, batched)?,
+        (None, _) => None,
     };
     let summary = file.summary.clone();
     publish_file_targets(document, file);
@@ -257,6 +258,50 @@ pub(super) fn publish_file_targets(
     );
 }
 
+/// Update both placements in one revision without touching draft regions between them.
+/// Keep the unsplit rows on the file for later progress changes.
+fn split_patch(
+    projection: &mut BufferDocument,
+    file: &RetainedFile,
+    progress: &forge_diff::presentation::file_review::ReviewProgress,
+) -> Result<Option<forge_buffer::patch::BufferPatch>> {
+    let path = &file.summary.path;
+    let prefix = section_prefix(path);
+    let mut rows = file.rows.capture(None, None)?;
+    for block in &mut rows {
+        block.metadata.change_scope = file.changes.get(&block.id).cloned();
+    }
+    use forge_buffer::region::{BlockSpan, Boundary, RegionEdit};
+    let mut edits = Vec::new();
+    for (suffix, block) in ["", ":review-viewed"].into_iter().zip(progress.split(path, rows)) {
+        let Some(heading) = projection.block_index(&BlockId(format!("{prefix}{suffix}:title"))) else {
+            return Ok(None);
+        };
+        let Some(end) = projection.block_index(&BlockId(format!("{prefix}{suffix}:deferred"))) else {
+            return Ok(None);
+        };
+        let start = heading + 1;
+        let retained = projection.blocks(projection.revision(), start..end)?
+            .zip(&block).take_while(|(old, new)| old == new).count();
+        if retained < end - start || retained < block.len() {
+            let region = BlockSpan {
+                start: Boundary::After(BlockId(format!("{prefix}{suffix}:title"))),
+                end: Boundary::Before(BlockId(format!("{prefix}{suffix}:deferred"))),
+            };
+            let first = if retained == 0 {
+                region.start.clone()
+            } else {
+                Boundary::After(block[retained - 1].id.clone())
+            };
+            edits.extend(region.edits(projection, vec![RegionEdit {
+                replace: BlockSpan { start: first, end: region.end.clone() },
+                insert: block.into_iter().skip(retained).collect(),
+            }])?);
+        }
+    }
+    Ok(projection.edit_many(edits)?)
+}
+
 pub(super) fn file_patch(
     projection: &mut forge_buffer::document::BufferDocument,
     file: &mut RetainedFile,
@@ -277,8 +322,10 @@ pub(super) fn file_patch(
             block.metadata.change_scope = file.changes.get(&block.id).cloned();
         }
     }
-    let count = changed.len();
-    let patch = projection.splice(anchor + 1..anchor + 1 + previous, changed)?;
+    let retained = file.rows.retained_prefix;
+    ensure!(retained <= previous, "review continuation lost its published prefix");
+    let count = retained + changed.len();
+    let patch = projection.splice(anchor + 1 + retained..anchor + 1 + previous, changed)?;
     file.rows.publish(count);
     Ok(patch)
 }
@@ -706,14 +753,22 @@ fn project_next(file: &mut RetainedFile) -> Result<()> {
         .source_projection
         .as_mut()
         .expect("initialized source projection");
-    Arc::make_mut(projection).demand(forge_diff::display::ChunkLimits {
-        rows: 128,
-        ..Default::default()
-    })?;
-    project_current(file)
+    use forge_diff::view::projection::PageCursor;
+    let page = Arc::make_mut(projection).prepare(forge_diff::view::page_limits())?;
+    let start = if file.rows.published_count > 0 || file.rows.pending.is_some() && file.commit.is_none() {
+        page.start
+    } else {
+        0
+    };
+    project_rows(file, start)
 }
 
 pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
+    project_rows(file, 0)
+}
+
+/// Extend the published file for an ordinary page or rebuild it after a layout change.
+fn project_rows(file: &mut RetainedFile, start: usize) -> Result<()> {
     use forge_diff::source_projection::SourceDiffElement;
     let revision = file.identity.head_commit.clone();
     let path = file.summary.path.clone();
@@ -728,7 +783,7 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
     let mut target = std::collections::BTreeMap::new();
     let changes = forge_diff::presentation::file_review::RawChangeIndex::new(&file.diff);
     let mut scopes = std::collections::HashMap::new();
-    let mut block = projection.render(&prefix, |element, block| {
+    let (overlap, mut block) = projection.render_from(&prefix, start, |element, block| {
         if file.commit.is_none() {
             use forge_buffer::change::{ChangeScope, ChangeTarget};
             scopes.insert(
@@ -804,17 +859,37 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
         .view_revision
         .checked_add(1)
         .context("review source presentation revision exhausted")?;
-    if file.commit.is_none() {
-        file.source_anchor = Arc::new(
-            block
-                .iter()
-                .filter_map(|block| block.metadata.source_anchor.clone())
-                .collect(),
-        );
+    let anchors = block.iter().filter_map(|block| block.metadata.source_anchor.clone());
+    if start == 0 {
+        if file.commit.is_none() {
+            file.source_anchor = Arc::new(anchors.collect());
+        }
+        file.rows.prepare(block);
+        file.target = Arc::new(target);
+        file.changes = Arc::new(scopes);
+    } else {
+        Arc::make_mut(&mut file.source_anchor).extend(anchors);
+        if let Some(rows) = file.rows.pending.as_mut() {
+            let retained = rows.len().checked_sub(1 + overlap)
+                .context("missing detached continuation boundary")?;
+            let rows = Arc::make_mut(rows);
+            rows.truncate(retained);
+            rows.extend(block);
+        } else {
+            let retained = file.rows.published_count.checked_sub(1 + overlap)
+                .context("missing review continuation boundary")?;
+            file.rows.prepare(block);
+            file.rows.retained_prefix = retained;
+        }
+        let existing = Arc::make_mut(&mut file.target);
+        let boundary = match &file.commit {
+            Some(commit) => format!("commit:{commit}:more:{}", file.summary.path),
+            None => format!("{}:more", section_prefix(&file.summary.path)),
+        };
+        existing.remove(&TargetId(boundary));
+        existing.extend(target);
+        Arc::make_mut(&mut file.changes).extend(scopes);
     }
-    file.rows.prepare(block);
-    file.target = Arc::new(target);
-    file.changes = Arc::new(scopes);
     Ok(())
 }
 

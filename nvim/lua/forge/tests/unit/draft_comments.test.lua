@@ -408,15 +408,66 @@ T["suggestion_at_cursor_returns_edit_on_preview_rows"] = function()
   }, { markdown = true, popup_input = true })
   local request = requests[#requests]
   request.callback({ generation = request.spec.params.generation, block = {
-    id = request.spec.params.id, text = { "Answer prose", "old", "new", "tail" }, metadata = {},
-  }, suggestion = { target = "suggestion", rows = { start = 1, ["end"] = 3 }, edit = edit } })
+    id = request.spec.params.id, text = { "Answer prose", "a.lua +1 -1", "old", "new", "tail" },
+    metadata = { fold = { { start = { row = 1 }, ["end"] = { position = { row = 4 } },
+      closed = false, heading_marker = true } } },
+  }, suggestion = { target = "suggestion", rows = { start = 1, ["end"] = 4 }, edit = edit } })
   wait_until(function() return buffer_support.find_row(buf, "tail") end, "suggestion preview was not rendered")
+  vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "a.lua")), 0 })
+  MiniTest.expect.equality(comments.toggle_thread_fold(buf, win), true)
+  MiniTest.expect.equality(buffer_support.find_row(buf, "old"), nil)
+  MiniTest.expect.equality(comments.suggestion_at_cursor(win), edit)
+  MiniTest.expect.equality(comments.toggle_thread_fold(buf, win), true)
   vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "old")), 0 })
   MiniTest.expect.equality(comments.suggestion_at_cursor(win), edit)
   vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "Answer prose")), 0 })
   MiniTest.expect.equality(comments.suggestion_at_cursor(win), nil)
   vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "tail")), 0 })
   MiniTest.expect.equality(comments.suggestion_at_cursor(win), nil)
+end
+
+T["suggestion continuation keeps the complete edit and respects a later close"] = function()
+  local comments = require("forge.draft_comments")
+  local requests = mock_client.record()
+  local buf = buffer_support.scratch()
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  local edit = { path = "a.lua", first_line = 1, original = { "old" }, start_line = 1, end_line = 1,
+    replacement = { "first line", "second line" } }
+  comments.attach(buf, win, { "Source" }, {
+    { id = "draft", source_line = 1, end_source_line = 1, body = "Question", replies = {
+      { heading = "Answer", body_lines = { "Answer" }, suggestion = { request = "Question" } },
+    } },
+  }, { markdown = true, popup_input = true })
+  local function deliver(request, more)
+    local last = more and 2 or 3
+    local params = request.spec.params
+    request.callback({ generation = params.generation, block = {
+      id = params.id, text = more and { "a.lua +2 -1", "first line", "tail" }
+        or { "a.lua +2 -1", "first line", "second line", "tail" },
+      metadata = {
+        section = more and { { id = "proposal", revision = 1, more = true } } or {},
+        fold = { { id = "proposal", start = { row = 0 }, ["end"] = { position = { row = last } },
+          closed = false, heading_marker = true } },
+      },
+    }, suggestion = { target = "proposal", rows = { start = 0, ["end"] = last }, edit = edit } })
+  end
+  local count = #requests
+  deliver(requests[count], true)
+  wait_until(function() return #requests > count end, "nearby suggestion did not request its second page")
+  MiniTest.expect.equality(requests[count + 1].spec.params.suggestion.pages, 2)
+  MiniTest.expect.equality(requests[count + 1].spec.params.suggestion.base, requests[count].spec.params.generation)
+  vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "a.lua")), 0 })
+  MiniTest.expect.equality(comments.suggestion_at_cursor(win), edit)
+  MiniTest.expect.equality(comments.toggle_thread_fold(buf, win), true)
+  deliver(requests[count + 1], false)
+  local drained = false
+  vim.schedule(function() vim.schedule(function() drained = true end) end)
+  wait_until(function() return drained end, "preview delivery did not settle")
+  MiniTest.expect.equality(buffer_support.find_row(buf, "second line"), nil)
+  MiniTest.expect.equality(comments.toggle_thread_fold(buf, win), true)
+  MiniTest.expect.equality(buffer_support.find_row(buf, "second line") ~= nil, true)
+  MiniTest.expect.equality(#requests, count + 1)
 end
 
 return T

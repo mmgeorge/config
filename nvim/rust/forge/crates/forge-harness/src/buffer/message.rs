@@ -289,7 +289,13 @@ fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Opti
         }
     }
     if let Some((start, stable)) = boundary {
-        block.metadata.fold.push(FoldRange {
+        // Keep a nested comparison wholly inside or outside the message preview.
+        let start = block.metadata.fold.iter()
+            .filter(|fold| fold.end.block == block.id && fold.start <= start && start < fold.end.position)
+            .map(|fold| TextPosition { row: fold.start.row.max(1), column: 0 })
+            .min()
+            .unwrap_or(start);
+        block.metadata.fold.insert(0, FoldRange {
             id: identity,
             start,
             end: BlockAnchor {
@@ -322,12 +328,10 @@ pub(super) fn settle(block: &mut BufferBlock) {
         && node.lifecycle == NodeLifecycle::Live
     {
         node.lifecycle = NodeLifecycle::Settled;
-        if !block.metadata.fold.is_empty() {
+        if let Some(fold) = block.metadata.fold.iter_mut().find(|fold| fold.id == node.id) {
             node.default_display = NodeDisplay::Preview;
             node.resolve(None);
-            for fold in &mut block.metadata.fold {
-                fold.closed = true;
-            }
+            fold.closed = true;
         }
     }
 }
@@ -343,7 +347,7 @@ pub(super) fn project(
     let mut node = node.clone();
     node.resolve(expanded);
     let metadata = &source.metadata;
-    let (text, end) = match metadata.fold.first() {
+    let (text, end) = match metadata.fold.iter().find(|fold| fold.id == node.id) {
         Some(fold) if node.display != NodeDisplay::Full => {
             let (text, end) = preview_text(source, fold.start)?;
             node.loaded_rows = text.row_count();
@@ -357,6 +361,7 @@ pub(super) fn project(
     // Build the projected metadata once, after the visible range is known.
     let mut fold = metadata.fold.clone();
     if end.is_some() {
+        fold.retain(|range| range.id == node.id);
         fold[0].start = TextPosition { row: 0, column: 0 };
         fold[0].end.position = TextPosition {
             row: text.row_count(),

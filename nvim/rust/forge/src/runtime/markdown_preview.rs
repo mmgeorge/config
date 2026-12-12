@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use std::{collections::HashMap, sync::Mutex, time::{Duration, Instant}};
+use forge_diff::view::suggestion::SuggestionPages;
 
 use anyhow::{Result, ensure};
 use forge_buffer::block::BufferBlock;
@@ -15,6 +16,30 @@ use forge_protocol::outbound::MessageSender;
 use serde::{Deserialize, Serialize};
 
 use super::ForgeRuntime;
+
+/// Only partial previews retain a cursor. Its parent generation is a single-use lease.
+#[derive(Default)]
+pub(crate) struct PreviewStore(Mutex<HashMap<(BlockId, u64), SuggestionPages>>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Operation {
+    Render(PreviewRequest),
+    Release(Release),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Release {
+    id: BlockId,
+    release_generation: u64,
+}
+
+impl PreviewStore {
+    pub(crate) fn release(&self, request: Release) {
+        self.0.lock().unwrap().remove(&(request.id, request.release_generation));
+    }
+}
 
 /// Source and layout belonging to one editor preview generation.
 #[derive(Deserialize)]
@@ -39,6 +64,11 @@ pub(crate) struct SuggestionContext {
     /// Opening request of the same discussion, consulted when `request` has no linked fence.
     #[serde(default)]
     opening: Option<String>,
+    /// Number of comparison pages requested by this card generation.
+    #[serde(default)]
+    pages: usize,
+    #[serde(default)]
+    base: Option<u64>,
 }
 
 /// One immutable render and the editor generation that requested it.
@@ -58,16 +88,20 @@ pub(crate) struct PreviewResult {
 fn apply_suggestion(
     rendered: &mut RenderedMarkdown,
     context: Option<&SuggestionContext>,
-) -> Result<()> {
-    let Some(context) = context else {
-        return Ok(());
-    };
-    if let Some(target) =
-        SuggestionTarget::resolve(&context.request, context.opening.as_deref())
-    {
-        forge_buffer::suggestion::project(rendered, &target)?;
-    }
-    Ok(())
+    retained: Option<&SuggestionPages>,
+) -> Result<Option<SuggestionPages>> {
+    let Some(context) = context else { return Ok(None) };
+    ensure!(context.base.is_some() == retained.is_some(), "expired suggestion generation");
+    let Some(target) = SuggestionTarget::resolve(&context.request, context.opening.as_deref())
+        else {
+            ensure!(retained.is_none(), "suggestion target changed");
+            return Ok(None);
+        };
+    let pages = context.pages.max(1);
+    ensure!(pages == retained.map_or(1, |stream| stream.pages() + 1), "stale suggestion extent");
+    let next = forge_diff::view::suggestion::project(rendered, &target, retained, pages)?;
+    ensure!(retained.is_none() || next.is_some(), "suggestion fence changed");
+    Ok(next.filter(|_| !rendered.block.metadata.section.is_empty()))
 }
 
 /// Project editor-owned source without opening a session or persisting a document.
@@ -117,7 +151,11 @@ pub(crate) async fn render(
     if !output.is_empty() {
         rendered = MarkdownRenderer::render_with_math(id, &source, &width, &output)?;
     }
-    apply_suggestion(&mut rendered, suggestion.as_ref())?;
+    let previous = suggestion.as_ref().and_then(|context| context.base);
+    let retained = previous.and_then(|base|
+        host.previews.0.lock().unwrap().get(&(rendered.block.id.clone(), base)).cloned()
+    );
+    let stream = apply_suggestion(&mut rendered, suggestion.as_ref(), retained.as_ref())?;
     let syntax_deadline = Instant::now() + Duration::from_secs(10);
     if let Err(error) = markdown_code_decorate(
         &mut rendered.block,
@@ -128,6 +166,18 @@ pub(crate) async fn render(
     .await
     {
         tracing::warn!(%error, "Markdown preview syntax analysis failed");
+    }
+    {
+        let mut previews = host.previews.0.lock().unwrap();
+        if let Some(base) = previous {
+            ensure!(
+                previews.remove(&(rendered.block.id.clone(), base)).is_some(),
+                "suggestion generation retired during render"
+            );
+        }
+        if let Some(stream) = stream {
+            previews.insert((rendered.block.id.clone(), generation), stream);
+        }
     }
     let RenderedMarkdown {
         block,
@@ -152,16 +202,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn suggestion_continuation_requires_original_edit_and_generation() {
+        let mut context = SuggestionContext {
+            request: "```lua a.lua#L5-L5\ncall()\n```".into(),
+            opening: None,
+            pages: 1,
+            base: None,
+        };
+        let render = |line: &str| {
+            let source = format!("```suggestion 5-5\n{}```", line.repeat(260));
+            MarkdownRenderer::render(BlockId("card".into()), &source, &WidthProfile::default()).unwrap()
+        };
+        let mut original = render("new()\n");
+        let stream = apply_suggestion(&mut original, Some(&context), None).unwrap().unwrap();
+        context.pages = 2;
+        context.base = Some(1);
+        assert!(apply_suggestion(&mut render("new()\n"), Some(&context), None).is_err());
+        assert!(apply_suggestion(&mut render("other()\n"), Some(&context), Some(&stream)).is_err());
+        let next = apply_suggestion(&mut render("new()\n"), Some(&context), Some(&stream)).unwrap().unwrap();
+        assert_eq!(next.pages(), 2);
+    }
+
+    #[test]
     fn preview_with_suggestion_context_returns_edit() {
         let reply = "Rename it.\n\n```suggestion 2-2\nTWO\n```\n";
         let context = SuggestionContext {
+            pages: 1,
+            base: None,
             request: "Can this be clearer?".into(),
             opening: Some("```lua a.lua#L1-L3\none\ntwo\nthree\n```".into()),
         };
         let mut rendered =
             MarkdownRenderer::render(BlockId("card".into()), reply, &WidthProfile::default())
                 .unwrap();
-        apply_suggestion(&mut rendered, Some(&context)).unwrap();
+        apply_suggestion(&mut rendered, Some(&context), None).unwrap();
         let suggestion = rendered.suggestion.expect("suggestion result");
         assert_eq!((suggestion.edit.start_line, suggestion.edit.end_line), (2, 2));
         assert_eq!(suggestion.edit.replacement, ["TWO"]);
@@ -169,7 +243,7 @@ mod tests {
         let mut plain =
             MarkdownRenderer::render(BlockId("card".into()), reply, &WidthProfile::default())
                 .unwrap();
-        apply_suggestion(&mut plain, None).unwrap();
+        apply_suggestion(&mut plain, None, None).unwrap();
         assert!(plain.suggestion.is_none());
     }
 }

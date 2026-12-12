@@ -19,12 +19,30 @@ local M = {}
 ---@field edit ForgeSuggestionEdit
 
 ---@class ForgeSuggestionContext
+---@field base? integer Published generation containing the preceding page.
+---@field pages? integer Requested comparison extent, including the first page.
 ---@field request string Prompt the reply answers.
 ---@field opening? string Opening request of the discussion, used when `request` has no source fence.
 
 ---@type table<string, integer>
 local pending = {}
 local generation = 0
+local partial = {}
+
+local function release(id, base)
+  if not base then return end
+  local client = require("forge.client")
+  if client.host_is_accepting() then
+    client.request({ method = "markdown.preview", params = { id = id, release_generation = base } }, function() end)
+  end
+end
+
+local function has_more(result)
+  for _, section in ipairs(result.block.metadata.section or {}) do
+    if result.suggestion and section.id == result.suggestion.target and section.more then return true end
+  end
+  return false
+end
 
 --- Request rendered rows for an editor-owned surface.
 --- A newer request for the same id or an invalidation discards older replies.
@@ -38,6 +56,10 @@ function M.request(id, source, width, apply, progress, suggestion)
   generation = generation + 1
   local requested = generation
   pending[id] = requested
+  if partial[id] and (not suggestion or suggestion.base ~= partial[id]) then
+    release(id, partial[id])
+    partial[id] = nil
+  end
 
   local function accept(result)
     return type(result) == "table" and result.generation == requested
@@ -49,11 +71,15 @@ function M.request(id, source, width, apply, progress, suggestion)
     method = "markdown.preview",
     params = { id = id, generation = requested, source = source, width = width, suggestion = suggestion },
   }, function(result, failure)
-    if pending[id] ~= requested then return end
+    if pending[id] ~= requested then
+      if accept(result) and has_more(result) then release(id, requested) end
+      return
+    end
     pending[id] = nil
     if failure then
       apply(nil, failure)
     elseif accept(result) then
+      partial[id] = has_more(result) and requested or nil
       apply(result, nil)
     else
       apply(nil, "Invalid Forge Markdown preview response")
@@ -66,7 +92,8 @@ end
 --- Discard replies after the owning surface closes or changes context.
 ---@param id string
 function M.invalidate(id)
-  pending[id] = nil
+  release(id, partial[id])
+  pending[id], partial[id] = nil, nil
 end
 
 return M

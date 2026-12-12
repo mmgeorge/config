@@ -400,6 +400,10 @@ function M.open(options, callback)
 
   local function section_state(id)
     local header = owner.transcript.node_owner[id]
+    if not header then
+      local record = owner.transcript.fold.record[id]
+      if record and record.fold.heading_marker then header = record.owner end
+    end
     local block = header and owner.transcript.block[header]
     local node = block and block.metadata.node
     if node and node ~= vim.NIL then return node, header end
@@ -420,7 +424,18 @@ function M.open(options, callback)
   local function page_boundary(id)
     local boundary_id = id .. ":deferred-body"
     local block = owner.transcript.block[boundary_id]
-    if not block then return nil end
+    if not block then
+      local node, header = section_state(id)
+      local parent = header and owner.transcript.block[header]
+      if node and parent and node.id ~= id then
+        for _, section in ipairs(parent.metadata.section or {}) do
+          if section.id == id and section.more then
+            return table.concat({ node.generation, id, section.revision }, ":")
+          end
+        end
+      end
+      return nil
+    end
     local revision
     for _, section in ipairs(block.metadata.section or {}) do
       if section.id == id and section.more then revision = section.revision break end
@@ -808,18 +823,9 @@ function M.open(options, callback)
     for window, view in pairs(owner.views) do
       if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == options.transcript_buffer then
         vim.api.nvim_win_call(window, function()
-          local first, last = vim.fn.line("w0"), vim.fn.line("w$")
-          local height = vim.api.nvim_win_get_height(window)
-          local count = vim.api.nvim_buf_line_count(owner.transcript.buffer)
+          local first, last = require("forge.shared.diff_view").viewport(window)
           local row, visited = first, {}
-          while row <= count do
-            if row > last then
-              local distance = vim.api.nvim_win_text_height(window, {
-                start_row = last - 1, end_row = row - 1,
-              }).all
-              if distance > height + 1 then break end
-            end
-            local closed = -1
+          while row <= last do
             local located = replica.locate(owner.transcript, row - 1, 0)
             local block = located and owner.transcript.block[located.block]
             if located and block and not visited[located.block] then
@@ -836,9 +842,14 @@ function M.open(options, callback)
                   failed = false
                 end
                 if not active and not (loading and loading[section.id]) then
-                  local expanded = closed == -1
                   local node = section_state(section.id)
-                  if expanded and section.more and node and node.display ~= "heading"
+                  local visible = true
+                  if node and node.id ~= section.id and block.metadata.node == node then
+                    local boundary = require("forge.shared.diff_view").boundary(block.metadata, section.id)
+                    local _, start = owner.transcript.sequence:position(located.block)
+                    visible = boundary and start + boundary + 1 >= first and start + boundary + 1 <= last
+                  end
+                  if visible and section.more and node and node.display ~= "heading"
                     and not failed
                     and owner.section_page[section.id] ~= page_boundary(section.id) then
                     owner.section_page[section.id] = page_boundary(section.id)
@@ -871,6 +882,15 @@ function M.open(options, callback)
     end
     local view = view_for(window)
     if not view then return false end
+    for _, fold in ipairs(block.metadata.fold or {}) do
+      if fold.heading_marker and fold.id ~= node.id and fold.start.row == location.position.row then
+        local desired = fold.closed
+        local intent = owner.section_intent and owner.section_intent[view.id]
+        if section_pending(fold.id) and intent and intent[fold.id] ~= nil then desired = not intent[fold.id] end
+        owner.set_section(fold.id, desired, false, view)
+        return true
+      end
+    end
     local desired = node.display ~= "full"
     if section_pending(node.id) then
       local intent = owner.section_intent and owner.section_intent[view.id]

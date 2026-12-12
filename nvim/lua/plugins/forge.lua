@@ -12,7 +12,7 @@ return {
       end, desc = "Open the active Harness session" },
     },
     cmd = {
-      "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision", "ForgeDiffCompactPreview",
+      "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision",
       "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePermissions", "ForgeStartupLog",
       "ForgeInline", "ForgeAsk",
       "ForgeGitConfigCacheReset",
@@ -187,9 +187,6 @@ return {
         end,
         desc = "Open a file read-only as it exists at a git revision",
       })
-      vim.api.nvim_create_user_command("ForgeDiffCompactPreview", function(command)
-        forge.open_compact_preview({ staged = command.bang })
-      end, { bang = true, desc = "Preview compacted git diff; use bang for staged diff" })
     end,
   },
 }

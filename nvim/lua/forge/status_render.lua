@@ -562,7 +562,57 @@ local function file_local(session)
   return session.projection and session.status == "Applied" and not session.render_folded
 end
 
-local function publish_file(session, key, model, expanded, fold_id)
+-- A continuation replaces at most the preceding exclusive marker. Include the last
+-- visible row so the reverse endpoint index can move enclosing headings atomically.
+local function publish_suffix(session, key, model, patch)
+  local body, id = model.body, file_key(key)
+  if not patch or #patch.block_edit ~= 1 or patch.base_blocks == 0 or nodes.closed(session, id)
+    or not session.sequence.node[id] or not vim.deep_equal(model.header.text, session.file[key].header.text)
+    or not vim.deep_equal(model.header.chunk, session.file[key].header.chunk) then return end
+  local edit = patch.block_edit[1]
+  if edit.start_block + edit.removed_blocks ~= patch.base_blocks or edit.removed_blocks > 1
+    or patch.next_blocks <= patch.base_blocks or #patch.metadata_edit ~= #edit.inserted then return end
+  local source = session.projection.source
+  local first = source.sequence:position(id) + 1
+  local tail = source.sequence:at(first + patch.base_blocks - 1)
+  local offset = patch.base_blocks - 1
+  local continuing = {}
+  if tail.entry.row_count == 0 then
+    local hunk = tail.entry.metadata.content_node
+    if not hunk or not body.block[tail.id] or nodes.closed(session, hunk) then return end
+    continuing[tail.id] = hunk
+    offset = offset - 1
+  elseif edit.removed_blocks > 0 then return end
+  if offset < 0 then return end
+  local before, after = {}, {}
+  for index = offset, patch.base_blocks - 1 do
+    local old = source.sequence:at(first + index)
+    if next(old.entry.metadata.fold or {}) then return end
+    before[#before + 1] = session.source_block_cache[old.id].block
+  end
+  if not session.sequence.node[before[1].id] then return end
+  for index = offset, patch.next_blocks - 1 do
+    local node = body.sequence:at(index)
+    local entry = node.entry
+    after[#after + 1] = { id = node.id, text = entry.text, metadata = entry.metadata }
+  end
+  if before[1].id ~= after[1].id then return end
+  require("forge.projection_region").replace(session, before, after, false, before[1].id, nil, continuing)
+  model.region = nil
+  for _, block in ipairs(after) do
+    local entry = body.block[block.id]
+    session.source_entry[block.id], session.body_owner[block.id] = entry, key
+    session.source_block_cache[block.id] = { entry = entry, base = entry.metadata, block = block }
+    for _, fold in ipairs(block.metadata.fold or {}) do
+      session.source_fold.record[fold.id] = body.fold.record[fold.id]
+    end
+  end
+  session.source_entry[id] = model.header
+  session.source_fold.record[id].fold["end"].position.row = model.header.row_count
+  return #after
+end
+
+local function publish_file(session, key, model, expanded, fold_id, patch)
   local started = vim.uv.hrtime()
   local id = file_key(key)
   local owner, body = session.projection, model.body
@@ -577,42 +627,46 @@ local function publish_file(session, key, model, expanded, fold_id)
     trace(session, "status.file.applied", { file = key, blocks = #retained.blocks, elapsed_us = elapsed(started), cached = true })
     return { kind = "Applied", revision = session.revision }
   end
-  local first = owner.source.sequence:position(id)
-  local previous_fold = owner.source.fold.record[id]
-  local last = previous_fold and owner.source.sequence:position(previous_fold.fold["end"].block) or first
-  local before = {}
-  for index = first, last do
-    before[#before + 1] = session.source_block_cache[owner.source.sequence:at(index).id].block
-  end
+  local suffix = expanded == nil and publish_suffix(session, key, model, patch)
   local header = model.header
-  if header.compact then
-    header = file_header(model.record, body, key, model.display_path, session.width)
-    model.header = header
+  if not suffix then
+    local first = owner.source.sequence:position(id)
+    local previous_fold = owner.source.fold.record[id]
+    local last = previous_fold and owner.source.sequence:position(previous_fold.fold["end"].block) or first
+    local before = {}
+    for index = first, last do
+      before[#before + 1] = session.source_block_cache[owner.source.sequence:at(index).id].block
+    end
+    if header.compact then
+      header = file_header(model.record, body, key, model.display_path, session.width)
+      model.header = header
+    end
+    local outer = { owner = id, fold = { id = id, start = { row = 0, column = 0 },
+      ["end"] = { block = id, position = { row = header.row_count, column = 0 } }, closed = true } }
+    local records = body and vim.tbl_extend("force", {}, body.fold.record) or {}
+    records[id] = outer
+    local entries = { { id = id, entry = header } }
+    local source, source_entry, cache = source_blocks(session, {
+      entries = entries, root = Sequence.from(entries), file = { [key] = model }, fold = { record = records },
+      inventory = session.inventory,
+    })
+    fold_id = fold_id or id
+    local previous_choice = owner.choice[fold_id]
+    if expanded ~= nil then owner.choice[fold_id] = not expanded end
+    local ok, fragment = pcall(require("forge.projection_region").replace, session, before, source.block, false, id)
+    if not ok then owner.choice[fold_id] = previous_choice error(fragment, 0) end
+    model.region = { source = fragment, blocks = source.block }
+    for _, block in ipairs(before) do
+      session.source_entry[block.id], session.source_block_cache[block.id], session.body_owner[block.id] = nil, nil, nil
+      for _, fold in ipairs(block.metadata.fold or {}) do session.source_fold.record[fold.id] = nil end
+    end
+    for _, block in ipairs(source.block) do
+      session.source_entry[block.id], session.source_block_cache[block.id] = source_entry[block.id], cache[block.id]
+      if body and body.block[block.id] then session.body_owner[block.id] = key end
+    end
+    for identity, record in pairs(records) do session.source_fold.record[identity] = record end
+    suffix = #source.block
   end
-  local outer = { owner = id, fold = { id = id, start = { row = 0, column = 0 },
-    ["end"] = { block = id, position = { row = header.row_count, column = 0 } }, closed = true } }
-  local records = body and vim.tbl_extend("force", {}, body.fold.record) or {}
-  records[id] = outer
-  local entries = { { id = id, entry = header } }
-  local source, source_entry, cache = source_blocks(session, {
-    entries = entries, root = Sequence.from(entries), file = { [key] = model }, fold = { record = records },
-    inventory = session.inventory,
-  })
-  fold_id = fold_id or id
-  local previous_choice = owner.choice[fold_id]
-  if expanded ~= nil then owner.choice[fold_id] = not expanded end
-  local ok, fragment = pcall(require("forge.projection_region").replace, session, before, source.block, false, id)
-  if not ok then owner.choice[fold_id] = previous_choice error(fragment, 0) end
-  model.region = { source = fragment, blocks = source.block }
-  for _, block in ipairs(before) do
-    session.source_entry[block.id], session.source_block_cache[block.id], session.body_owner[block.id] = nil, nil, nil
-    for _, fold in ipairs(block.metadata.fold or {}) do session.source_fold.record[fold.id] = nil end
-  end
-  for _, block in ipairs(source.block) do
-    session.source_entry[block.id], session.source_block_cache[block.id] = source_entry[block.id], cache[block.id]
-    if body and body.block[block.id] then session.body_owner[block.id] = key end
-  end
-  for identity, record in pairs(records) do session.source_fold.record[identity] = record end
   session.root:update(id, header)
   for identity, point in pairs(session.root.node[id].boundary or {}) do
     if point.delta < 0 then
@@ -624,7 +678,7 @@ local function publish_file(session, key, model, expanded, fold_id)
   if model.owner and session.presentation_regions then session.presentation_regions.tail_stale = true end
   session.publication_revision = session.publication_revision + 1
   if session.issues_editor then session.issues_editor.sync() end
-  trace(session, "status.file.applied", { file = key, blocks = #source.block, elapsed_us = elapsed(started) })
+  trace(session, "status.file.applied", { file = key, blocks = suffix, elapsed_us = elapsed(started) })
   return { kind = "Applied", revision = session.revision }
 end
 
@@ -1071,7 +1125,7 @@ function M.apply_body(session, delivery, expanded)
     model.header = file_header(model.record, body, delivery.file, model.display_path, session.width)
     if record and model.owner then model.owner.snapshot.file[model.comparison_ordinal] = record end
     if file_local(session) then
-      local applied = publish_file(session, delivery.file, model, expanded)
+      local applied = publish_file(session, delivery.file, model, expanded, nil, optional(delivery.patch))
       if record and model.ordinal and rawget(session.inventory, "file") then
         session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record
       end
@@ -1079,7 +1133,13 @@ function M.apply_body(session, delivery, expanded)
     end
     session.file[delivery.file] = model
     if record and model.ordinal then session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record end
-    return adopt(session, prepare(session, session.inventory))
+    local prepared = prepare(session, session.inventory)
+    if expanded ~= nil and session.projection then
+      return require("forge.shared.diff_view").publish({
+        id = file_key(delivery.file), generation = delivery.generation, expanded = expanded, explicit = true,
+      }, session.projection, function() return adopt(session, prepared) end)
+    end
+    return adopt(session, prepared)
   end)
   if not ok then
     session.status = "Desynchronized"

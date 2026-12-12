@@ -163,24 +163,13 @@ impl ReviewSectionState {
             bytes,
             charge,
         } = self;
-        let mut viewed_item = Vec::new();
-        let mut unviewed_item = Vec::new();
-        for item in item {
-            if item
-                .source
-                .as_ref()
-                .is_some_and(|s| viewed_file.includes(&s.path, true))
-            {
-                viewed_item.push(item.clone());
-            }
-            if item
-                .source
-                .as_ref()
-                .is_none_or(|s| viewed_file.includes(&s.path, false))
-            {
-                unviewed_item.push(item);
-            }
-        }
+        use forge_diff::view::grouping::{Partition, ReviewGrouping, review_heading};
+        let grouping = ReviewGrouping(|item| {
+            review_heading(viewed_file, item, |item: &Arc<ReviewSectionItem>| {
+                item.source.as_ref().map(|source| source.path.as_str())
+            })
+        });
+        let [(_, unviewed_item), (_, viewed_item)] = grouping.sections(item);
         let viewed = Self {
             timing: timing.clone(),
             item: viewed_item,
