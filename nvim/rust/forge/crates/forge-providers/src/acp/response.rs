@@ -27,9 +27,14 @@ impl NativePromptUsage {
     fn parse(value: &Value) -> Option<Self> {
         let usage = value.get("usage")?;
         let count = |field: &str| usage.get(field).and_then(Value::as_u64);
+        // Antigravity 1.5 reports uncached input, but already includes thoughts in output.
+        // Keep an unreported or unrepresentable total unknown.
+        let cached_input = count("cachedReadTokens");
+        let input = count("inputTokens")
+            .and_then(|fresh| fresh.checked_add(cached_input.unwrap_or_default()));
         let parsed = Self {
-            input: count("inputTokens"),
-            cached_input: count("cachedReadTokens"),
+            input,
+            cached_input,
             output: count("outputTokens"),
             reasoning: count("thoughtTokens"),
         };
@@ -126,6 +131,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The cache can account for more tokens than all the new input combined.
+    #[test]
+    fn cached_reads_are_included_once_in_turn_input() {
+        let usage = super::NativePromptUsage::parse(&json!({"usage":{
+            "inputTokens":110731,"cachedReadTokens":265687,"outputTokens":4494,
+            "thoughtTokens":2587,"totalTokens":380912
+        }})).unwrap().tokens();
+        assert_eq!(usage.input, Some(376418));
+        assert_eq!(usage.cached_input, Some(265687));
+        assert_eq!(usage.output, Some(4494));
+    }
+
     /// Map Antigravity's turn-ending counts and treat a handoff reply as reporting none.
     #[test]
     fn prompt_reply_usage_maps_antigravity_counts() {
@@ -136,7 +153,7 @@ mod tests {
         assert_eq!(
             end.usage().map(NativePromptUsage::tokens),
             Some(forge_provider_api::usage::TokenUsage {
-                input: Some(16290),
+                input: Some(28775),
                 cached_input: Some(12485),
                 reasoning: Some(2467),
                 output: Some(3756),

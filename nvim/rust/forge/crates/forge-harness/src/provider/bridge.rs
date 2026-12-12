@@ -4262,6 +4262,8 @@ async fn relay_events(
                         event: forge_provider_api::ProviderConnectionEvent::Unavailable(unavailable),
                     } => {
                         tracing::error!(target: "forge::provider", event_name = "provider.unavailable",
+                        kind = ?unavailable.failure.kind(), phase = ?unavailable.failure.phase(),
+                        disposition = ?unavailable.failure.disposition(),
                         session_id = owner.session_id().as_str(), error = %unavailable.failure,
                         message = %unavailable.message)
                     }

@@ -26,6 +26,8 @@ async fn run_gated_command(
         PermissionTarget::Tool {
             target: "fixture-approval".into(),
         },
+        COMMAND_ITEM,
+        Some("fixture approval was not granted"),
     )
     .await
 }
@@ -35,8 +37,10 @@ async fn run_command_requesting(
     request: &forge_provider_api::PromptRequest,
     sink: &forge_provider_api::AdapterActivityWriter,
     target: PermissionTarget,
+    command_item: &str,
+    provider_denial: Option<&str>,
 ) -> std::result::Result<(), forge_provider_api::ProviderError> {
-    let item_id = forge_provider_api::ItemId::new(COMMAND_ITEM).expect("fixture item ID is valid");
+    let item_id = forge_provider_api::ItemId::new(command_item).expect("fixture item ID is valid");
     let tool_event = |event| forge_provider_api::AdapterActivity::Item {
         thread_id: request.thread_id.clone(),
         turn_id: request.turn_id.clone(),
@@ -68,7 +72,7 @@ async fn run_command_requesting(
         .authorize(
             &request.scope,
             PermissionRequest {
-                id: "fixture-approval".into(),
+                id: format!("fixture-approval-{}", request.turn_id),
                 provider: forge_providers::registry::nonselectable_id().unwrap(),
                 subject: PermissionSubject::Tool(item_id.clone()),
                 reason: None,
@@ -78,14 +82,17 @@ async fn run_command_requesting(
         .await;
     let outcome = match response {
         PermissionResponse::Allow => crate::provider::ToolOutcome::Succeeded,
-        PermissionResponse::Deny { .. } | PermissionResponse::Cancelled => {
+        PermissionResponse::Deny { reason } => {
             crate::provider::ToolOutcome::Denied {
                 reason: forge_provider_api::diagnostic::SanitizedMessage::new(
-                    "fixture approval was not granted",
+                    provider_denial
+                        .or(reason.as_deref())
+                        .unwrap_or("fixture approval was not granted"),
                 )
                 .expect("static diagnostic is valid"),
             }
         }
+        PermissionResponse::Cancelled => crate::provider::ToolOutcome::Cancelled,
     };
     sink.send_wait(tool_event(forge_provider_api::ItemEvent::Completed(
         forge_provider_api::ItemCompletion::CommandExecution(forge_provider_api::ToolCompletion {
@@ -1196,6 +1203,66 @@ async fn wait_for_watchdog_exchange(
     .await?
 }
 
+/// A denial can be the last thing Antigravity reports before a normal prompt reply.
+#[tokio::test(start_paused = true)]
+async fn antigravity_denial_continues_without_replaying_the_request() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let mut descriptor = forge_providers::registry::descriptor(
+        &forge_providers::registry::nonselectable_id().unwrap(),
+    )
+    .unwrap();
+    descriptor.kind = forge_provider_api::ProviderId::new("antigravity")?;
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let native = crate::provider::test_support::EventFixtureProvider::new(
+        descriptor,
+        move |request, sink, start, _cancelled| {
+            let sent = sent.clone();
+            async move {
+                start.observed(1).await?;
+                sent.send(crate::provider::test_support::input_text(&request.input))
+                    .unwrap();
+                run_command_requesting(
+                    &request,
+                    &sink,
+                    PermissionTarget::Command {
+                        command: "Set-Content notes.txt hello".into(),
+                        shell: Some(forge_shell::shell::CommandShell::PowerShell),
+                    },
+                    &format!("{COMMAND_ITEM}-{}", request.turn_id),
+                    None,
+                )
+                .await?;
+                completed_turn(&request, Vec::new())
+            }
+        },
+    );
+    let (controller, provider, sink, reader) = start_controller(&root, native).await?;
+    let scenario = async {
+        prompt::apply(
+            &controller,
+            Request {
+                id: 931,
+                method: "session.active.prompt.submit".into(),
+                params: json!({"operation_id":"denial","text":"Write the notes"}),
+            },
+            &sink,
+        )
+        .await?;
+        require_settled_history(&controller, &[], crate::exchange::ExchangeState::Complete).await?;
+        ensure!(received.try_recv()?.contains("Write the notes"));
+        let feedback = received.try_recv().context("missing denial continuation")?;
+        ensure!(!feedback.contains("Write the notes"));
+        ensure!(feedback.contains("writes files through the shell"), "{feedback}");
+        ensure!(received.try_recv().is_err(), "a repeated denial looped");
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let teardown = stop_controller(controller, provider, reader).await;
+    scenario?;
+    teardown
+}
+
 /// A command Harness refuses before asking anyone shows Harness's reason on its tool row.
 ///
 /// The shell-writer check answers the provider directly, so the host recorded no decision and
@@ -1220,6 +1287,8 @@ async fn harness_refusal_before_any_approval_shows_its_reason_on_the_tool_row() 
                     command: "Set-Content notes.txt hello".into(),
                     shell: Some(forge_shell::shell::CommandShell::PowerShell),
                 },
+                COMMAND_ITEM,
+                Some("fixture approval was not granted"),
             )
             .await?;
             completed_turn(&request, Vec::new())

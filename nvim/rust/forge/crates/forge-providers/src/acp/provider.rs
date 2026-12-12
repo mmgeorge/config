@@ -2675,6 +2675,8 @@ async fn settle_prompt(
     // Handoff replies end only the request a steer interrupted; the latest reply ends the turn.
     let native_end = steering_end.map_or(native_end, |end| native_end.latest(end));
     let completed_at_ms = native_end.completed_at_ms();
+    tracing::debug!(target: "forge::provider", event_name = "provider.acp.prompt_end",
+        turn_id = %request.turn_id, outcome = ?native_end.outcome());
     let outcome = match native_end.outcome() {
         super::PromptOutcome::Completed(reason) => {
             forge_provider_api::turn::TurnOutcome::Completed {
@@ -2736,7 +2738,17 @@ fn turn_usage(
                 Some(usage.tokens()),
                 None,
             )
-            .map_err(|_| protocol())
+            .map_err(|error| {
+                tracing::error!(target: "forge::provider", event_name = "provider.acp.accounting_failed",
+                    turn_id = %request.turn_id, error_code = ?error);
+                ProviderError::Explained {
+                    cause: Box::new(protocol()),
+                    explanation: forge_provider_api::diagnostic::SanitizedMessage::new(format!(
+                        "Antigravity turn accounting failed: {error}"
+                    ))
+                    .expect("accounting diagnostics are nonempty"),
+                }
+            })
         })
         .transpose()
 }

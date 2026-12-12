@@ -115,6 +115,8 @@ Remove any `harness.providers.antigravity.command` override that launches `agy_a
 
 After steering an Antigravity response, separate replies may first stream together. When the turn settles, Forge separates them if the CLI's saved transcript confirms the boundary. If you stop the later reply, a confirmed earlier reply stays visible.
 
+If Antigravity ends a prompt immediately after a denied tool call, Forge sends the decision and its reason once in the same conversation so the agent can finish permitted work. Forge leaves the original request and the denied command in history without resending them.
+
 Antigravity's `/skills` and `/mcp` show the current resource selection. Press `e` or `d` to enable or disable the selected resource for future conversations in its global or workspace scope. Forge applies those defaults the next time it opens a native binding.
 
 The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It keeps a compatible `settings.db` and permission rules in place. It moves incompatible settings databases and older provider selection, logging, and JSON subagent files to `retired-settings/` inside the Harness data directory for manual recovery. If the current settings database needs to be created, Forge starts with defaults for the archived choices. The next Harness start reports the cutover once, in one editor. Later clears preserve `retired-settings/` along with active settings. An unknown layout or corrupt canonical database reports an error.

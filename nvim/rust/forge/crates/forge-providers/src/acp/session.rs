@@ -130,6 +130,7 @@ struct ActiveOperation {
 struct AcpToolItem {
     item_id: ItemId,
     kind: ToolKind,
+    denial: Option<SanitizedMessage>,
 }
 
 /// Describe which visible fields a native tool patch changed.
@@ -980,7 +981,7 @@ impl AcpSessionState {
                     .await?;
             }
             let completion = ToolCompletion {
-                outcome: ToolOutcome::Interrupted,
+                outcome: self.tool_outcome(&key, ToolStatus::Interrupted).await,
                 descriptor: Some(descriptor),
                 output: None,
                 changes: Default::default(),
@@ -1137,7 +1138,20 @@ impl AcpSessionState {
             }
             let option_id = match resolution {
                 PermissionResponse::Allow => options.allow,
-                PermissionResponse::Deny { .. } => options.reject,
+                PermissionResponse::Deny { reason } => {
+                    // ACP returns only an option ID. Preserve the host decision before agy
+                    // reports the rejected operation as a generic failed tool.
+                    if let Some(item) = self.admitted_tool.lock().await.get_mut(&tool_key) {
+                        item.denial = Some(
+                            reason.and_then(|text| SanitizedMessage::new(text).ok())
+                                .unwrap_or_else(|| {
+                                    SanitizedMessage::new("Permission denied")
+                                        .expect("static denial is nonempty")
+                                }),
+                        );
+                    }
+                    options.reject
+                }
                 PermissionResponse::Cancelled => {
                     return Ok(json!({"outcome":{"outcome":"cancelled"}}));
                 }
@@ -1584,12 +1598,9 @@ impl AcpSessionState {
             ))
             .await?;
         }
-        if completing
-            && let Some(outcome) = tool_outcome(status)
-            && self.finished_tool.lock().await.insert(key)
-        {
+        if completing && self.finished_tool.lock().await.insert(key.clone()) {
             let completion = ToolCompletion {
-                outcome,
+                outcome: self.tool_outcome(&key, status).await,
                 descriptor,
                 output,
                 changes,
@@ -1607,6 +1618,17 @@ impl AcpSessionState {
             .await?;
         }
         Ok(())
+    }
+
+    /// A denial ends only this tool, even if the native prompt closes without a tool update.
+    async fn tool_outcome(&self, key: &(String, String), status: ToolStatus) -> ToolOutcome {
+        if status != ToolStatus::Succeeded
+            && let Some(reason) = self.admitted_tool.lock().await.get_mut(key)
+                .and_then(|item| item.denial.take())
+        {
+            return ToolOutcome::Denied { reason };
+        }
+        tool_outcome(status).expect("only terminal tools have an outcome")
     }
 
     /// Preserve the first admitted item category as native presentation metadata evolves.
@@ -1628,6 +1650,7 @@ impl AcpSessionState {
             AcpToolItem {
                 item_id: item_id.clone(),
                 kind: initial_kind,
+                denial: None,
             },
         );
         Ok((item_id, initial_kind, true))

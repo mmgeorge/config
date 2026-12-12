@@ -204,6 +204,9 @@ pub(crate) fn for_notice(notice: &Notice) -> String {
         Notice::TaskResumed { step } => for_kind(&TurnKind::TaskStep { step: step.clone() })
             .expect("every task step has instructions"),
         Notice::PermissionTimeout { feedback } => format!("{PERMISSION_TIMEOUT}\n{feedback}"),
+        Notice::PermissionDenied { reason } => format!(
+            "The last tool request was denied. Do not repeat it or bypass the decision. Continue with permitted work and explain any remaining blocker. Harness recorded this decision:\n{reason}"
+        ),
         Notice::HistoryRepaired => HISTORY_REPAIRED.into(),
         Notice::PlanAbandoned { title } => PLAN_ABANDONED.replace("{title}", title),
         Notice::TurnRestarted { reason } => format!("{TURN_RESTARTED} {reason}"),

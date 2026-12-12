@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct FixturePermissions {
     observed: Mutex<Vec<PermissionRequest>>,
+    rejection: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -19,6 +20,9 @@ impl ProviderPermissions for FixturePermissions {
         request: PermissionRequest,
     ) -> PermissionResponse {
         self.observed.lock().unwrap().push(request);
+        if let Some(reason) = self.rejection.lock().unwrap().take() {
+            return PermissionResponse::Deny { reason: Some(reason) };
+        }
         PermissionResponse::Allow
     }
 
@@ -725,6 +729,33 @@ async fn native_permission_callback_receives_a_normalized_target_and_once_choice
     assert!(
         matches!(observed[0].target_list.as_slice(), [forge_provider_api::permissions::PermissionTarget::Write { path }] if path == "src/main.rs")
     );
+}
+
+/// A failed command after reject_once was never executed. Keep its host reason.
+#[tokio::test]
+async fn antigravity_denial_keeps_the_host_reason() {
+    use forge_provider_api::{ItemCompletion, ItemEvent, ProviderEvent, ToolOutcome};
+
+    let (state, permissions, mut stream) = activate(AcpKind::Antigravity).await;
+    *permissions.rejection.lock().unwrap() = Some("Harness refused the command".into());
+    tool_update(&state, json!({
+        "sessionUpdate":"tool_call","toolCallId":"command","kind":"execute",
+        "title":"Run","rawInput":{"command":"echo sample"}
+    })).await;
+    let response = state.request("session/request_permission", json!({
+        "sessionId":"root","toolCall":{"toolCallId":"command"},
+        "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
+    })).await.unwrap();
+    assert_eq!(response["outcome"]["optionId"], "deny");
+    tool_update(&state, json!({
+        "sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed"
+    })).await;
+    assert!(drain(&mut stream).iter().any(|event| matches!(event,
+        ProviderEvent::Item {
+            event: ItemEvent::Completed(ItemCompletion::CommandExecution(tool)), ..
+        } if matches!(&tool.outcome, ToolOutcome::Denied { reason }
+            if reason.as_str() == "Harness refused the command")
+    )));
 }
 
 /// Catalog entries that were never launched cannot make a valid MCP tool name ambiguous.

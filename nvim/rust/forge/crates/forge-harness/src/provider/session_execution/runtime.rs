@@ -443,6 +443,8 @@ pub(crate) struct SessionExecution {
 
 /// Native completion preview and the exclusive token required for host settlement.
 pub(crate) struct NativeReady {
+    /// A normally completed invocation whose last tool was denied without a reply.
+    pub(crate) unanswered_denial: Option<forge_provider_api::diagnostic::SanitizedMessage>,
     /// Native outcome merged with a snapshot of retained host effects.
     pub(crate) outcome: Result<ProviderCompletion, ProviderError>,
     /// Commit only after all host prerequisites have completed.
@@ -1222,6 +1224,7 @@ struct Invocation {
     terminal: Option<Result<forge_provider_api::CompletedTurn, ProviderError>>,
     native_metadata: forge_provider_api::completion::ProviderCompletion,
     observed_output: bool,
+    last_tool: LastTool,
     host_collection: HostCollection,
     publication_failure: Option<ProviderError>,
     pending_controls: usize,
@@ -1229,6 +1232,60 @@ struct Invocation {
     ticket_outstanding: bool,
     ticket_nonce: u64,
     abandoned: Arc<AtomicBool>,
+}
+
+/// Only the latest tool can end a prompt at a denial. Late results for earlier tools
+/// cannot supersede a new call or answer, even when prompt settlement closes them.
+#[derive(Default)]
+enum LastTool {
+    #[default]
+    None,
+    Pending(forge_provider_api::ItemId),
+    Denied(forge_provider_api::diagnostic::SanitizedMessage),
+}
+
+impl LastTool {
+    fn observe(&mut self, id: &forge_provider_api::ItemId, event: &forge_provider_api::ItemEvent) {
+        use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, ToolOutcome};
+        match event {
+            ItemEvent::Started(
+                ItemStart::CommandExecution(_) | ItemStart::FileChange(_) | ItemStart::ToolCall(_),
+            ) => *self = Self::Pending(id.clone()),
+            ItemEvent::Started(ItemStart::AgentMessage(_) | ItemStart::UserMessage(_)) => {
+                *self = Self::None;
+            }
+            ItemEvent::Completed(
+                ItemCompletion::CommandExecution(tool)
+                | ItemCompletion::FileChange(tool)
+                | ItemCompletion::ToolCall(tool),
+            ) if matches!(self, Self::Pending(current) if current == id) => {
+                *self = match &tool.outcome {
+                    ToolOutcome::Denied { reason } => Self::Denied(reason.clone()),
+                    _ => Self::None,
+                };
+            }
+            ItemEvent::Started(ItemStart::Reasoning(_))
+            | ItemEvent::Completed(_)
+            | ItemEvent::Tool { .. }
+            | ItemEvent::Message { .. } => {}
+        }
+    }
+
+    fn unanswered_denial(
+        &self,
+        outcome: forge_provider_api::turn::TurnOutcome,
+    ) -> Option<forge_provider_api::diagnostic::SanitizedMessage> {
+        use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+        match (self, outcome) {
+            (
+                Self::Denied(reason),
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                },
+            ) => Some(reason.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Keep native settlement separate from host-owned callback and checkpoint collection.
@@ -3602,6 +3659,7 @@ impl Driver {
                             terminal: None,
                             native_metadata: Default::default(),
                             observed_output: false,
+                            last_tool: LastTool::default(),
                             host_collection: HostCollection::Pending,
                             publication_failure: None,
                             pending_controls: 0,
@@ -3639,6 +3697,7 @@ impl Driver {
                             terminal: None,
                             native_metadata: Default::default(),
                             observed_output: false,
+                            last_tool: LastTool::default(),
                             host_collection: HostCollection::Pending,
                             publication_failure: None,
                             pending_controls: 0,
@@ -4115,9 +4174,10 @@ impl Driver {
         // Accumulate retry-sensitive evidence while forwarding complete payloads to canonical reducers.
         if let HarnessEvent::Native { event, .. } = &event {
             match event.as_ref() {
-                NativeEvent::Item { event, .. } => {
+                NativeEvent::Item { item_id, event, .. } => {
                     use forge_provider_api::message::{ItemEvent, ItemStart};
                     invocation.observed_output |= has_model_output(event);
+                    invocation.last_tool.observe(item_id, event);
                     match event {
                         ItemEvent::Started(
                             ItemStart::CommandExecution(_)
@@ -4577,6 +4637,9 @@ impl Driver {
         self.next_ticket_nonce = nonce;
         invocation.ticket_nonce = nonce;
         let result = Ok(NativeReady {
+            unanswered_denial: terminal.as_ref().ok().and_then(|turn| {
+                invocation.last_tool.unanswered_denial(turn.result().outcome())
+            }),
             outcome,
             batches,
             ticket: SettlementTicket {
@@ -4964,6 +5027,40 @@ mod tests {
     use crate::provider::{PromptMode, ProviderLaunch};
     use anyhow::Context;
 
+    #[test]
+    fn antigravity_denial_needs_normal_completion_without_an_answer() -> anyhow::Result<()> {
+        use forge_provider_api::message::{AgentMessageStart, MessageClassification};
+        use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+        use forge_provider_api::{ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion, ToolOutcome};
+
+        let normal = TurnOutcome::Completed {
+            stop_reason: TurnCompletionReason::Normal,
+        };
+        let id = ItemId::new("refused")?;
+        let reason = forge_provider_api::diagnostic::SanitizedMessage::new("Denied")?;
+        let denial = ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+            outcome: ToolOutcome::Denied { reason: reason.clone() },
+            descriptor: None,
+            output: None,
+            changes: Default::default(),
+        }));
+        let mut tool = LastTool::Pending(id.clone());
+        tool.observe(&id, &denial);
+        assert_eq!(tool.unanswered_denial(normal), Some(reason));
+        assert_eq!(tool.unanswered_denial(TurnOutcome::Interrupted), None);
+        tool.observe(
+            &ItemId::new("answer")?,
+            &ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                text: Arc::new("I finished the other work.".into()),
+                classification: MessageClassification::Unclassified,
+            })),
+        );
+        assert_eq!(tool.unanswered_denial(normal), None);
+        tool.observe(&id, &denial);
+        assert_eq!(tool.unanswered_denial(normal), None);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn foreground_delivery_moves_original_observation() -> anyhow::Result<()> {
         use crate::provider::events::NativeEventSource;
@@ -5202,6 +5299,7 @@ mod tests {
                     terminal: Some(completed.ok_or(ProviderError::Cancelled)),
                     native_metadata: Default::default(),
                     observed_output: false,
+                    last_tool: LastTool::default(),
                     host_collection: HostCollection::Pending,
                     publication_failure: None,
                     pending_controls: 0,

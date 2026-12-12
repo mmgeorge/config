@@ -464,6 +464,8 @@ pub enum Notice {
     TaskResumed { step: TaskStep },
     /// Approval requests timed out during the previous turn.
     PermissionTimeout { feedback: String },
+    /// A rejected tool ended the previous turn before the model could answer.
+    PermissionDenied { reason: String },
     /// The provider removed an interrupted tool-call suffix from its history.
     HistoryRepaired,
     /// The user cancelled or rejected the previous plan in this conversation, so the new plan

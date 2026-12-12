@@ -723,7 +723,7 @@ async fn steer_is_accepted_when_the_interrupted_request_replies() {
     assert_eq!(
         end.usage().map(super::response::NativePromptUsage::tokens),
         Some(forge_provider_api::usage::TokenUsage {
-            input: Some(16290),
+            input: Some(28775),
             cached_input: Some(12485),
             reasoning: Some(2467),
             output: Some(3756),

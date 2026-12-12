@@ -806,6 +806,15 @@ Sessions and preferences decode at their current format versions. The version di
 
 ## Input delivery
 
+Antigravity can return a normal terminal reply immediately after refusing a tool.
+The session execution owner tracks the last unanswered denial per invocation.
+For foreground work, Harness sends one ContinueRequest with the decision in a
+PermissionDenied notice. This uses the existing settlement ticket and a fresh
+submission in the same exchange. A later reply, new work, Stop, or an abnormal
+terminal outcome prevents this continuation. A second denial cannot loop.
+The continuation consumes no network retry attempts and carries no original
+prompt, attachments or already delivered queue entries.
+
 The exchange owner reads pending task entry and continuation work directly from
 the current task revision. It admits at most one successor after the current
 exchange closes and revalidates that revision before dispatch. Pending direct

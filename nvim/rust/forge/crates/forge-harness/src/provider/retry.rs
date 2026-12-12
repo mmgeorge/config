@@ -182,6 +182,7 @@ pub(crate) enum RetryAttempt {
 #[derive(Default)]
 pub(crate) struct RetryState {
     attempt: usize,
+    denial_delivered: bool,
     pending: bool,
     address: Option<TurnAddress>,
 }
@@ -205,6 +206,7 @@ pub(crate) async fn execute_until_ready(
         pending: state.pending,
     };
     let mut address = state.address;
+    let mut denial_delivered = state.denial_delivered;
     loop {
         let ready = match retained.ticket() {
             Some(ticket) => {
@@ -221,6 +223,7 @@ pub(crate) async fn execute_until_ready(
                     super::session_execution::ContinuationAttempt::Stale(request) => {
                         let state = RetryState {
                             attempt: progress.attempt,
+                            denial_delivered,
                             pending: progress.pending,
                             address,
                         };
@@ -236,12 +239,37 @@ pub(crate) async fn execute_until_ready(
             }
         };
         let super::session_execution::NativeReady {
+            unanswered_denial,
             outcome,
             ticket,
             batches,
         } = ready;
         settlement.set_batches(batches)?;
         retained.replace(ticket);
+        // Antigravity can end a healthy prompt at reject_once. Give the model the host's
+        // decision once under a new receipt, without replaying any accepted prompt.
+        if !denial_delivered
+            && let Some(reason) = unanswered_denial
+            && engine.provider_id().as_str() == "antigravity"
+            && let Ok(output) = &outcome
+            && output.plan_submit.is_none()
+            && output.plan_question.is_none()
+            && output.goal_control.is_none()
+            && output.control_error.is_none()
+        {
+            use forge_provider_api::forge::{Notice, TaskStep, TurnInput, TurnKind};
+            let mut input = TurnInput::new(TurnKind::TaskStep {
+                step: TaskStep::ContinueRequest,
+            });
+            input.push_notice(Notice::PermissionDenied {
+                reason: reason.as_str().to_owned(),
+            });
+            replace_input(&mut request, super::ProviderInput::new(input));
+            request.submission =
+                Some(submission_store.prepare_continuation(&request, engine.provider_id())?);
+            denial_delivered = true;
+            continue;
+        }
         let failure = match &outcome {
             Err(super::ProviderError::Retryable(failure)) => failure,
             _ => {
@@ -429,9 +457,15 @@ fn retry_delay(attempt: usize, required: Option<Duration>) -> Option<Duration> {
 
 /// Author a new logical input while preserving effective configuration and existing task authority.
 fn author_continuation(request: &mut ProviderRequest) {
-    request.input = super::ProviderInput::kind(forge_provider_api::forge::TurnKind::TaskStep {
+    let input = super::ProviderInput::kind(forge_provider_api::forge::TurnKind::TaskStep {
         step: forge_provider_api::forge::TaskStep::RetryContinue,
     });
+    replace_input(request, input);
+}
+
+/// Remove all delivery state belonging to the preceding submission.
+fn replace_input(request: &mut ProviderRequest, input: super::ProviderInput) {
+    request.input = input;
     request.submission = None;
     request.dispatch = super::DispatchTracker::default();
     request.recovered_input = Default::default();
