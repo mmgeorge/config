@@ -385,6 +385,7 @@
       "rg *": "allow",
       "route": "allow",
       "route *": "allow",
+      "rulesync generate *": "allow",
       "rust-analyzer --version": "allow",
       "rustc --version": "allow",
       "rustup component list --installed": "allow",
