@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
+    exchange::rollback::ForkCheckpoints,
     session::{ForkCreation, HarnessPreference, HarnessSession, ProviderForkPoint},
     storage::{ListedSession, SqliteStore, configuration::ConfigurationIntent, preferences},
     task::Task,
@@ -116,6 +117,67 @@ impl SqliteStore {
                     })
                 })
                 .collect()
+        })
+    }
+
+    /// Read the fork picker's history in transcript order, including retained ancestor rows.
+    pub(crate) fn fork_exchanges(&self, id: &str) -> Result<Vec<crate::exchange::Exchange>> {
+        use crate::exchange::HistoryDisposition;
+
+        let mut exchanges = Vec::new();
+        for (_, exchange) in fork_lineage::inherited_exchanges(&self.connection, id)? {
+            exchanges.push(
+                self.load_exchange_metadata(&exchange.to_string())?
+                    .context("inherited exchange is missing")?,
+            );
+        }
+        exchanges.extend(
+            self.list_exchange_metadata(id)?
+                .into_iter()
+                .filter(|exchange| exchange.disposition() == HistoryDisposition::Current),
+        );
+        Ok(exchanges)
+    }
+
+    /// Check the original conversation, including compactions after the branch point.
+    pub(crate) fn fork_checkpoints(
+        &self,
+        id: &str,
+        provider: &str,
+        capability: &crate::provider::ProviderCapability,
+    ) -> Result<ForkCheckpoints> {
+        if !capability.native_fork {
+            return Ok(ForkCheckpoints::Unavailable(
+                "The current provider does not support session fork",
+            ));
+        }
+        let owner = self
+            .connection
+            .prepare_cached(
+                "SELECT provider, provider_thread_id IS NOT NULL FROM session
+                 WHERE id = ?1 AND deleted = 0",
+            )?
+            .query_row([id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })
+            .optional()?;
+        Ok(match owner {
+            None => {
+                ForkCheckpoints::Unavailable("The session that owns this exchange is unavailable")
+            }
+            Some((kind, _)) if kind != provider => {
+                ForkCheckpoints::Unavailable("This exchange uses a different provider")
+            }
+            Some((_, false)) => {
+                ForkCheckpoints::Unavailable("The selected turn has no recorded provider checkpoint")
+            }
+            Some((_, true)) => ForkCheckpoints::Available {
+                newest_compaction_ms: if capability.conversation_rewind_stops_at_compaction {
+                    fork::newest_compaction(&self.connection, id)?
+                } else {
+                    None
+                },
+            },
         })
     }
 

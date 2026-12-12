@@ -442,7 +442,7 @@ No parameter fields. Returns the selected session's saved exchange metadata as a
 
 ## `session.fork.turn.list`
 
-Read the final completed turn of each finished exchange in the explicit source session. Each row includes the exchange ID, final turn ID, and any `fork_unavailable` refusal. Pass both IDs to `session.fork`, which checks that the exchange is finished and the turn is still its final turn before admitting the child.
+Read the final completed turn of each finished exchange in transcript order, including inherited exchanges through each fork point. Each row includes the exchange ID, final turn ID, and any `fork_unavailable` refusal. Pass both IDs to `session.fork` in the same session. The host resolves the owner and rechecks the boundary during admission.
 
 ## `session.active.exchange.recovery`
 
@@ -529,14 +529,18 @@ Create a new session from an explicitly selected source session.
 
 Accepts optional source `session_id`, `name`, and `aside` in parameters, with required outer source-session context. The source must use the configured backend and support native fork. With `aside: true`, the child's snapshot includes `session.aside`, its primary agent receives the `<aside>` standing section, the session-history tools, and `origin_message`. Returns a child [BrokerSnapshot](runtime-schemas.md#brokersnapshot) with `fork_performance` containing `total_ms`, phase timings, and `provider_pending`. The host durably creates the child with its origin and fork state before the provider-native fork finishes. A `session_created` event identifies the child. Later provider-fork events resolve its readiness gate. Child provider work waits for that gate and can fail independently of the initial response. The child starts with an empty task slot and uses the source provider.
 
-A tip fork, and an aside, selects the source's last completed turn: the newest finished turn in visible history that saved a native checkpoint. A running source keeps running and its unfinished turn is never pinned or awaited, so native preparation starts at once from that checkpoint. When the provider's rewind stops at compaction and a compaction followed that turn, the fork is refused. A source with no completed turn starts the child on a fresh provider conversation with `provider_pending: false`, unless it holds copied native history; that inherited head has no checkpoint and is copied only while the source is idle, so a busy source refuses the fork until its first turn finishes. Running child agents never block a native fork; only a provider continuation (`session.new` with `fork: true`) requires them to finish.
+A tip fork or aside selects the newest completed local turn with a native checkpoint. A running source keeps running. If the provider cannot rewind past a later compaction, the host refuses the fork. Running child agents only block a provider continuation (`session.new` with `fork: true`).
+
+Before an ordinary fork records a local checkpoint, another ordinary fork can reuse its pinned source turn, even during native preparation. If the original checkpoint is unavailable or the copy needs to preserve an aside's immediate origin, the host can copy an already prepared conversation while it is idle. A source with no native history starts the child on a fresh provider conversation with `provider_pending: false`.
 
 A child saved by an earlier host in `waiting_for_turn` still resumes when its pinned turn commits, and reports `boundary_unavailable` if that turn cannot supply a native checkpoint. The next provider-bound request retries a failed native fork.
 
 Pass both `exchange_id` and `turn_id` from `session.fork.turn.list` for an exact
 historical boundary. Both IDs are decimal strings. The host checks that the
 turn belongs to the selected exchange in the source's visible history and that
-the provider can fork at that point. The first provider attempt and any retry
+the provider can fork at that point. For an inherited exchange, the child uses
+the issuing session's settings and the checkpoint owner's conversation. The
+first provider attempt and any retry
 use the same checkpoint.
 
 The child transcript starts with the completed ancestral exchanges through the

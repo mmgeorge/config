@@ -253,12 +253,43 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
 
     admission.acquire_session_lease("fork", "editor")?;
     admission.event_session_settle_fork("fork", "editor", &point, Ok("native-fork"), 4)?;
+    let overrides = PortableSettings {
+        lsp_tools: Some(false),
+        ..PortableSettings::default()
+    };
+    let transaction = admission.connection.transaction()?;
+    set_settings_overrides(&transaction, "fork", &overrides)?;
+    transaction.commit()?;
+    let idle = admission.event_session_fork(
+        "fork",
+        &session("idle", workspace),
+        crate::session::ForkCreation::Fork {
+            stops_at_compaction: false,
+        },
+        None,
+        || anyhow::bail!("the original checkpoint is available while the fork is idle"),
+    )?;
+    assert_eq!(
+        idle.provider_fork_state,
+        ProviderForkState::Preparing {
+            source_session_id: "source".into(),
+            point: point.clone(),
+        }
+    );
+    assert_eq!(
+        settings_overrides(&admission.connection, "idle")?.and_then(|settings| settings.lsp_tools),
+        Some(false)
+    );
     admission.connection.execute_batch(
         "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
          VALUES (4, 'fork', 1, 5, 0);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
                            started_at_ms, finished_at_ms)
          VALUES (2, 4, 'codex', 2, 5, 6, 7);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
+                           finished_at_ms, provider_boundary_id)
+         VALUES (3, 2, 'codex', 2, 2, 3, 'unrelated-checkpoint');
+         UPDATE exchange SET state = 3, closed_at_ms = 3 WHERE id = 2;
          UPDATE turn SET started_at_ms = 2 WHERE id = 1;",
     )?;
     let mut usage_owners = Vec::new();
@@ -275,7 +306,7 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
             crate::session::ForkCreation::Fork {
                 stops_at_compaction: false,
             },
-            Some(("1", "1", false)),
+            Some(("2", "3", false)),
             || anyhow::bail!("a foreign address must not reserve the native head"),
         )
         .unwrap_err();
@@ -284,6 +315,22 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
         "{error:#}"
     );
     assert!(admission.load_session("grandchild")?.is_none());
+    let nested = admission.event_session_fork(
+        "fork",
+        &grandchild,
+        crate::session::ForkCreation::Fork {
+            stops_at_compaction: false,
+        },
+        Some(("1", "1", false)),
+        || anyhow::bail!("an inherited checkpoint must not reserve live execution"),
+    )?;
+    assert_eq!(
+        nested.provider_fork_state,
+        ProviderForkState::Preparing {
+            source_session_id: "source".into(),
+            point,
+        }
+    );
     Ok(())
 }
 

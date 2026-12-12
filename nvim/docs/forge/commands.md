@@ -1010,9 +1010,12 @@ fork support, which Antigravity lacks.
 
 `/fork` forks at the source's last completed turn, so it never waits for a turn that
 is still running: the source keeps running, and the child's conversation ends
-before that turn. A source that has not completed a turn yet opens a child on a
-fresh provider conversation. A fork of a fork that has not completed a turn of
-its own is refused until that first turn finishes. Claude also refuses when its
+before that turn. You can fork a new fork immediately, even while its copy is
+preparing or its first turn is running. Forge reuses the original checkpoint
+until the new fork has a checkpoint of its own. Later work in the original
+chat stays out of the copy. If the original checkpoint is unavailable, Forge
+can still copy an idle fork that has finished preparing. A new chat with no
+history starts a fresh provider conversation. Claude refuses when its
 context was compacted after the last completed turn. Running child agents never
 block a fork. A refusal appears in the tab where you typed `/fork` and the command
 remains in the composer. An accepted fork opens in the foreground while you are
@@ -1021,7 +1024,9 @@ sent to a preparing child wait until it is ready. If native fork preparation
 fails, the child keeps its tab. Sending or retrying a message there attempts
 preparation again.
 
-`/fork-at` lists finished exchanges and starts on the newest one that can be forked.
+`/fork-at` lists finished exchanges in transcript order, including inherited
+exchanges through each branch point. It starts on the newest one that can be
+forked. You can select an earlier exchange without reopening the original chat.
 Moving the selection scrolls to and highlights that exchange. Press Enter to open
 a child whose provider conversation continues from the exchange's final turn.
 It works while the source is running and while it has running child agents.

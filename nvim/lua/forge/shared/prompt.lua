@@ -452,22 +452,30 @@ function M.attach(buffer, target, command_set)
   return editor
 end
 
+---Capture the visible draft before the next key, unless configuration is still pending.
+---@param editor ForgePrompt
+---@param publish fun(draft: ForgePromptDraft)
+function M.submit_current(editor, publish)
+  local current = M.capture_owner(editor)
+  if not current() then return end
+  local tick = vim.api.nvim_buf_get_changedtick(editor.buffer)
+  M.when_configured(editor, function()
+    if not current() or tick ~= vim.api.nvim_buf_get_changedtick(editor.buffer) then return end
+    if attachment.pending(editor.buffer) then
+      notifications.warn("Wait for the attachment selection to finish", "Forge prompt")
+      return
+    end
+    require("forge.text").invalidate(editor.buffer)
+    publish(attachment.capture(editor.buffer))
+  end)
+end
+
 ---@param editor ForgePrompt
 ---@param publish fun(draft: ForgePromptDraft)
 function M.submit(editor, publish)
   local current = M.capture_owner(editor)
   require("forge.views.harness.composer_draft").after_pending_paste(function() return editor.buffer end, function()
-    if not current() then return end
-    local tick = vim.api.nvim_buf_get_changedtick(editor.buffer)
-    M.when_configured(editor, function()
-      if not current() or tick ~= vim.api.nvim_buf_get_changedtick(editor.buffer) then return end
-      if attachment.pending(editor.buffer) then
-        notifications.warn("Wait for the attachment selection to finish", "Forge prompt")
-        return
-      end
-      require("forge.text").invalidate(editor.buffer)
-      publish(attachment.capture(editor.buffer))
-    end)
+    if current() then M.submit_current(editor, publish) end
   end)()
 end
 

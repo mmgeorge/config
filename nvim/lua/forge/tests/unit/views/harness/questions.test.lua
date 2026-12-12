@@ -182,10 +182,11 @@ T["questions"] = function()
   assert(vim.api.nvim_get_current_win() == instance.input_win, "incoming question stole input focus")
   assert(buffer.line(instance.input_buf, 1) == "Does this change existing sessions?", "incoming question discarded draft")
   picker.close()
-  eq(state.question_picker_resume.draft_by_page.second, "Does this change existing sessions?")
+  local clarification_draft = { text = "Does this change existing sessions?", attachments = {} }
+  eq(state.question_picker_resume.draft_by_page.second, clarification_draft)
   questions.open(state, host)
   instance = picker._state_for_test()
-  eq(instance.state.draft_by_page.second, "Does this change existing sessions?")
+  eq(instance.state.draft_by_page.second, clarification_draft)
   -- Older publication cannot undo newer state.
   questions.receive(state, { revision = 1, questions = {} })
   eq(questions.count(state), 2)

@@ -50,29 +50,33 @@ pub(crate) struct RewindProvider<'session> {
     pub(crate) newest_session_compaction_ms: Option<i64>,
 }
 
-impl RewindProvider<'_> {
+/// Describe the native checkpoints available from one owner in the fork picker.
+pub(crate) enum ForkCheckpoints {
+    Unavailable(&'static str),
+    Available { newest_compaction_ms: Option<i64> },
+}
+
+impl ForkCheckpoints {
     /// Get the reason this specific finished turn cannot supply a native fork boundary.
-    pub(crate) fn fork_turn_unavailable(
+    pub(crate) fn unavailable(
         &self,
-        exchanges: &[Exchange],
         exchange: &Exchange,
         turn: &crate::turn::Turn,
     ) -> Option<&'static str> {
-        if !self.capability.native_fork {
-            return Some("The current provider does not support session fork");
-        }
+        let newest_compaction_ms = match self {
+            Self::Unavailable(reason) => return Some(reason),
+            Self::Available { newest_compaction_ms } => newest_compaction_ms,
+        };
         if exchange.disposition() != HistoryDisposition::Current {
             return Some("This exchange is no longer current");
         }
         let Some(finished_at) = turn.completed_at_ms() else {
             return Some("The selected turn has not finished");
         };
-        if !self.native_history || turn.provider_boundary().is_none() {
+        if turn.provider_boundary().is_none() {
             return Some("The selected turn has no recorded provider checkpoint");
         }
-        if self.capability.conversation_rewind_stops_at_compaction
-            && compacted_after_time(exchanges, exchange, finished_at, self)
-        {
+        if newest_compaction_ms.is_some_and(|time| time >= finished_at) {
             return Some("The provider cannot fork before its context was compacted");
         }
         None

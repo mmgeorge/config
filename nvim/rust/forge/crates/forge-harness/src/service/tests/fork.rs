@@ -266,21 +266,13 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
                 .await?;
             settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
         }
-        // A fork holds the turns it inherited and records no checkpoint of its own until its
-        // first turn finishes. Forked again while idle, it leaves a child that expects its live
-        // conversation, and the first turn it then starts gives that child no checkpoint to read
-        // instead.
+        // An aside keeps its immediate origin, so this copy needs the idle source conversation.
         let (source, source_id) = fixture.fork().await?;
-        let interrupted =
-            { Some(interrupted_fork(&registry, &source_id, false, json!({})).await?) };
+        let (child, child_id) =
+            interrupted_fork(&registry, &source_id, false, json!({"aside": true})).await?;
         let hold = fixture
             .hold_turn(&source, &source_id, 30, "Start the forked work")
             .await?;
-        let (child, child_id) = match interrupted {
-            Some(child) => child,
-            None => interrupted_fork(&registry, &source_id, false, json!({})).await?,
-        };
-
         let submitted = submit_input(
             &fixture.service,
             &child,
@@ -364,17 +356,7 @@ struct RunningSourceFixture {
 async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
-        fixture.service.dispatch(
-            Some(fixture.session_id.clone()),
-            Request {
-                id: 21,
-                method: "session.fork.turn.list".into(),
-                params: json!({}),
-            },
-            &fixture.sink,
-        ).await?;
-        let listed = tokio::time::timeout(Duration::from_secs(4), fixture.response(21)).await?;
-        let options = listed["result"].as_array().with_context(|| format!("missing fork options: {listed}"))?;
+        let options = fixture.fork_options(&fixture.session_id, 21).await?;
         assert_eq!(options.len(), 1);
 
         let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
@@ -492,9 +474,9 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
     fixture.finish(scenario).await
 }
 
-/// Reject source turn addresses on a fork with only native inherited context.
+/// Fork at an inherited exchange and reject source turns beyond the branch point.
 #[tokio::test]
-async fn fork_at_rejects_a_turn_from_the_source_session() -> Result<()> {
+async fn fork_at_lists_and_copies_only_the_inherited_prefix() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         fixture
@@ -509,17 +491,32 @@ async fn fork_at_rejects_a_turn_from_the_source_session() -> Result<()> {
         assert_child_connected(&source).await?;
         assert_eq!(fixture.native_checkpoints(&source_id).await?, checkpoints);
 
+        let options = fixture.fork_options(&source_id, 21).await?;
+        assert_eq!(options.len(), 2, "the picker must include both inherited exchanges");
+        assert_eq!(options[0]["id"], exchanges[0].id);
+        assert_eq!(options[1]["id"], exchanges[1].id);
+        assert!(options[0].get("fork_unavailable").is_none());
+        let (_, nested_id) = fixture
+            .fork_with(json!({
+                "session_id": source_id,
+                "exchange_id": options[0]["id"],
+                "turn_id": options[0]["turn_id"],
+            }))
+            .await?;
+        assert_eq!(fixture.native_checkpoints(&nested_id).await?, checkpoints[..1]);
+        assert_eq!(fixture.fork_options(&nested_id, 22).await?, options[..1]);
+
         let refusal = super::super::start_session_fork(
             fixture.service.registry().await?,
-            source_id.clone(),
-            json!({"session_id": source_id, "exchange_id": exchanges[0].id, "turn_id": exchanges[0].turn[0].provider().scope.turn_id}),
+            nested_id.clone(),
+            json!({"exchange_id": options[1]["id"], "turn_id": options[1]["turn_id"]}),
             None,
             crate::broker::ForkTarget::Conversation,
             &fixture.sink,
         )
         .await
         .err()
-        .context("the source turn must be invisible in the fork")?;
+        .context("a later source turn must be invisible in the fork")?;
         assert!(refusal.to_string().contains("outside session"), "{refusal:#}");
         assert_eq!(fixture.native_checkpoints(&source_id).await?, checkpoints);
         Ok(())
@@ -666,6 +663,30 @@ impl RunningSourceFixture {
         gate.wait().await?;
         let child_id = child.broker.lock().await.snapshot()?.session.id;
         Ok((child, child_id))
+    }
+
+    /// Read the exchange picker through the host's saved history route.
+    async fn fork_options(
+        &self,
+        session_id: &str,
+        id: u64,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.service
+            .dispatch(
+                Some(session_id.to_owned()),
+                Request {
+                    id,
+                    method: "session.fork.turn.list".into(),
+                    params: json!({}),
+                },
+                &self.sink,
+            )
+            .await?;
+        let listed = tokio::time::timeout(Duration::from_secs(4), self.response(id)).await?;
+        listed["result"]
+            .as_array()
+            .cloned()
+            .with_context(|| format!("missing fork options: {listed}"))
     }
 
     /// Wait for the host's response to one request.
@@ -1227,10 +1248,38 @@ async fn assert_last_completed_turn_fork(fixture: &RunningSourceFixture) -> Resu
     Ok(())
 }
 
-/// A source that never completed a turn of its own has only its inherited native head, which
-/// cannot be copied while its first turn runs. The fork refuses instead of waiting.
+/// Branch again before the first copy finishes, even after the original chat advances.
 #[tokio::test]
-async fn fork_of_a_fork_during_its_first_turn_is_refused_until_it_completes() -> Result<()> {
+async fn fork_of_a_preparing_fork_copies_the_pinned_turn() -> Result<()> {
+    let fixture = RunningSourceFixture::start().await?;
+    let scenario = async {
+        let registry = fixture.service.registry().await?;
+        let (child, child_id) =
+            interrupted_fork(&registry, &fixture.session_id, true, json!({})).await?;
+        child
+            .broker
+            .lock()
+            .await
+            .retry_provider_fork()?
+            .context("missing retry")?;
+        fixture.release(&fixture.session_id, &fixture.hold_id).await?;
+        settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
+        let checkpoints = fixture.native_checkpoints(&fixture.session_id).await?;
+        assert_eq!(checkpoints.len(), 2);
+        let (_, nested_id) = fixture.fork_with(json!({"session_id": child_id})).await?;
+        assert_eq!(fixture.native_checkpoints(&nested_id).await?, checkpoints[..1]);
+        let transcript = fixture.transcript(&nested_id).await?;
+        assert!(transcript.contains("Remember the word harbor"));
+        assert!(!transcript.contains("Keep working on the task"));
+        Ok(())
+    }
+    .await;
+    fixture.finish(scenario).await
+}
+
+/// Reuse the original checkpoint until the fork finishes its first turn.
+#[tokio::test]
+async fn fork_of_a_fork_uses_the_inherited_checkpoint_until_its_first_finish() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
@@ -1245,9 +1294,6 @@ async fn fork_of_a_fork_during_its_first_turn_is_refused_until_it_completes() ->
         let hold = fixture
             .hold_turn(&child, &child_id, 30, "Start the forked work")
             .await?;
-        let store = crate::storage::SqliteStore::open(&child.data_root)?;
-        let session_count = store.list_session(None)?.len();
-
         let forked = super::super::start_session_fork(
             registry,
             child_id.clone(),
@@ -1258,18 +1304,19 @@ async fn fork_of_a_fork_during_its_first_turn_is_refused_until_it_completes() ->
         )
         .await;
 
-        let Err(error) = forked else {
-            anyhow::bail!("a fork of an unfinished inherited head must be refused");
-        };
-        assert!(
-            error.to_string().contains("completes its first turn"),
-            "{error:#}"
+        fixture.release(&child_id, &hold).await?;
+        let (before, gate) = forked.context("fork from the inherited checkpoint")?;
+        gate.wait().await?;
+        assert_eq!(
+            fixture.native_checkpoints(before.observer.session_id()).await?,
+            fixture.native_checkpoints(&fixture.session_id).await?
         );
-        assert_eq!(store.list_session(None)?.len(), session_count);
 
         // Once that turn completes, its own checkpoint is the last completed turn.
-        fixture.release(&child_id, &hold).await?;
         settle_exchanges(&child, &child_id, 1).await?;
+        let options = fixture.fork_options(&child_id, 31).await?;
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[2]["prompt"], "Start the forked work");
         let (nested, gate) = super::super::start_session_fork(
             fixture.service.registry().await?,
             child_id.clone(),
@@ -1286,6 +1333,62 @@ async fn fork_of_a_fork_during_its_first_turn_is_refused_until_it_completes() ->
                 .await?,
             fixture.native_checkpoints(&child_id).await?
         );
+        Ok(())
+    }
+    .await;
+    fixture.finish(scenario).await
+}
+
+/// Resolve a grandparent's exchange through two branches and recheck stale selections.
+#[tokio::test]
+async fn fork_at_rechecks_the_ancestor_after_listing_multiple_generations() -> Result<()> {
+    let fixture = RunningSourceFixture::start().await?;
+    let scenario = async {
+        let (branch, branch_id) = fixture.fork().await?;
+        fixture.release(&fixture.session_id, &fixture.hold_id).await?;
+        settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
+        let hold = fixture.hold_turn(&branch, &branch_id, 30, "Branch work").await?;
+        fixture.release(&branch_id, &hold).await?;
+        settle_exchanges(&branch, &branch_id, 1).await?;
+        let (_, nested_id) = fixture.fork_with(json!({"session_id": branch_id})).await?;
+        let options = fixture.fork_options(&nested_id, 31).await?;
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["prompt"], "Remember the word harbor");
+        assert_eq!(options[1]["prompt"], "Branch work");
+        let selection = json!({
+            "session_id": nested_id,
+            "exchange_id": options[0]["id"],
+            "turn_id": options[0]["turn_id"],
+        });
+        let (_, selected) = fixture.fork_with(selection.clone()).await?;
+        assert_eq!(
+            fixture.native_checkpoints(&selected).await?,
+            fixture.native_checkpoints(&fixture.session_id).await?[..1]
+        );
+
+        fixture
+            .service
+            .dispatch(
+                Some(nested_id.clone()),
+                Request {
+                    id: 32,
+                    method: "session.delete".into(),
+                    params: json!({"session_id": fixture.session_id}),
+                },
+                &fixture.sink,
+            )
+            .await?;
+        let after = fixture.fork_options(&nested_id, 33).await?;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0]["id"], options[0]["id"]);
+        assert!(after[0]["fork_unavailable"].is_string());
+        assert!(after[1].get("fork_unavailable").is_none());
+        let refused = fixture
+            .fork_with(selection)
+            .await
+            .err()
+            .context("deleted owner accepted")?;
+        assert!(refused.to_string().contains("unavailable"), "{refused:#}");
         Ok(())
     }
     .await;

@@ -60,7 +60,7 @@ choices, and loaded ranges. Each demand read validates the saved target within
 a short transaction and returns only that section or body. A changed target
 leaves the displayed rows available until the user retries opening.
 
-A fork starts with an empty Forge timeline. The provider copies its native conversation through the selected turn, while the child's timeline reads only the display rows committed by that child.
+A fork starts with the completed exchanges it inherits through the selected turn. The provider copies its native conversation through that same turn.
 
 Writers commit the facts a historical row, fold, or target needs with the observation or workflow transition that changes them. The hydration regression exercises the transcript, preview, and historical detail readers against the entity schema.
 
@@ -176,9 +176,8 @@ after the last wrapped heading row and covers only the opening's detail.
 A notice without detail has no fold. Settled openings load their detail from
 the recorded opening on demand.
 
-Forks start with a derived origin row followed by child-local exchanges. Provider
-lineage and explicit history inspection still follow the saved checkpoint and
-ancestor cutoff. A transcript notice with a causal exchange stays with that
+Forks start with a derived origin row followed by inherited exchanges and then
+child-local exchanges. A transcript notice with a causal exchange stays with that
 exchange. The standalone notice query serves compactions with no exchange and
 idle task clears. Rename changes session metadata. Settings failures can notify
 the current view as they happen. Settings success, cancellation, and interruption
@@ -1018,9 +1017,9 @@ position. If another selection arrives during snapshot preparation, the
 preview only applies the latest selection.
 
 `/undo` and `/fork-at` share transcript preview behavior. Both lists follow
-transcript order and navigation stops at either end. `/undo` lists exchanges and
-presents rollback scopes on confirmation. `/fork-at` lists finished exchanges
-with a provider turn and initially selects the newest exchange with a usable
+transcript order and navigation stops at either end. `/undo` lists local exchanges
+and presents rollback scopes on confirmation. `/fork-at` includes inherited
+and local finished exchanges with a provider turn. It selects the newest one with a usable
 final checkpoint. Confirmation sends the exchange and its final turn to
 `session.fork`. The presentation resolves the opening by block identity, marks
 its first row, and uses the picker's uncovered height when scrolling and

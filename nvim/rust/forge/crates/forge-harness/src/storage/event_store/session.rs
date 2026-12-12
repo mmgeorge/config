@@ -338,6 +338,15 @@ impl ForkState {
 /// and the parent's events untouched. The caller authorizes the write and canonicalizes its
 /// workspace before admission.
 pub(super) fn create(transaction: &Connection, session: &SessionRow) -> Result<()> {
+    create_with_settings_source(transaction, session, session.parent.history_source())
+}
+
+/// Inherit explicit settings from the issuing chat even when an ancestor owns the checkpoint.
+pub(super) fn create_with_settings_source(
+    transaction: &Connection,
+    session: &SessionRow,
+    settings_source: Option<&str>,
+) -> Result<()> {
     ensure!(
         !transaction.is_autocommit(),
         "session creation requires a write transaction"
@@ -363,7 +372,10 @@ pub(super) fn create(transaction: &Connection, session: &SessionRow) -> Result<(
             session.provider_thread_id.is_none(),
             "new fork cannot carry a native identity"
         );
-        settings.overrides = settings_overrides(transaction, &fork.parent_id)?;
+        settings.overrides = settings_overrides(
+            transaction,
+            settings_source.context("fork has no settings source")?,
+        )?;
         settings.application = None;
         Some(match (&fork.state, fork.source_turn_id) {
             (Some(ForkState::WaitingForTurn { turn_id }), Some(source_turn_id)) => {

@@ -150,13 +150,19 @@ The controller publishes its initial snapshot and opens native history independe
 
 `/new` and `:ForgeHarnessNew` open their tab before provider work finishes. `session_navigation.begin_new` binds the composer command set to that tab's composer at once, because creation can take seconds and keys typed there meanwhile would otherwise fall through to the user's own mappings; a submit before the session exists keeps the draft through `admit_composer_input`. The reply does not change the mode or focus of a composer the user is already in: `focus_state` leaves Insert mode only through the composer's entry guard when focus moves, and `/clear`, which keeps the focused composer, leaves Insert mode in `new_session` when it is submitted. A request the host refuses created no session, so `session_navigation.fail_pending` closes that tab with its buffers, mappings, and autocommands and reports the refusal in the view that issued the request. `/fork` and `/btw` open no tab until the host answers, because a refusal, such as a source with running children, would otherwise briefly draw a tab. `controller.fork_session` takes the command out of the composer with `composer_draft.take` and returns it on refusal; `session_navigation.open_fork` opens the accepted fork's tab under the child's id and focuses it only while the issuing view is still selected. `layout.rename_buffer` binds a placeholder-named view to its session without leaving the former name behind: Neovim keeps a renamed buffer's former name on a new unlisted buffer, which otherwise remained in `:ls!` for every `/new` and startup view. A tab whose session a switch is moving into another tab keeps the session's label until it closes, because `tabline` also resolves a tab by the transcript buffer a visible window in it shows. `:ForgeHarness` focuses its existing panes or opens them in a new tab. `/clear` replaces the session in the current Harness panes after creation succeeds. A fork first persists the child with its source session and selected native turn or checkpoint. The child shows its own timeline while it waits for native readiness. Provider preparation then runs outside the parent's lock, so a slow fork cannot stall the parent. A prompt sent early waits only on that child's fork gate. While the child reads `preparing`, `SessionPhase::preparing_fork` replaces its idle phase with `PreparingFork`, so the status split names the copy that the waiting prompt's `[submitting]` entry depends on; a retry that reopens a failed fork and the outcome of every attempt redraw that status through `HarnessBroker::provider_fork_status_events`, because they change only the session record and no exchange publication follows them. The host registers the gate before it opens the child and starts the fork task before it sends the response or `session_created`, so a failed delivery cannot leave the gate pending; the task holds its outcome event until that announcement finishes, which keeps the outcome after it. A `preparing` child with no gate belongs to a fork that a previous host quit or that failed before its task started, so resolving it records the fork as failed. The child starts with its own task, question, and agent state.
 
-`/fork-at` selects the native boundary of the final turn in a finished exchange.
-The writer checks that the exchange is still finished and the addressed turn is
-still its last one before reading `turn.provider_boundary_id`. `/fork` instead
-selects the newest local turn and waits for it to commit if it is still running.
-The provider adapter receives the source conversation and its saved boundary.
-Later source turns leave that selection intact. A missing boundary or a
-compaction that replaced the provider's history makes the selection unavailable.
+`/fork-at` lists the completed exchanges the transcript inherits, then the
+chat's own finished exchanges. The writer resolves the selected exchange
+against that same lineage inside the admission transaction. It verifies that
+the exchange is still current in its owner's history and the addressed turn
+is its final completed turn. A deleted owner, a different provider, a missing
+checkpoint or a compaction that replaced the history disables the selection.
+
+`/fork` uses the newest completed local turn with a native checkpoint. Until an
+ordinary fork has one, the writer follows its saved source turn back to the
+owner. A second fork can therefore start while the first copy prepares or its
+first turn runs. Both commands keep the issuing chat's settings and record the
+checkpoint owner as the new child's parent. The provider receives that owner's
+conversation and the exact checkpoint, even if the owner has since advanced.
 
 Each child starts with no exchanges of its own. Every fork and aside saves its
 source turn in `fork.source_turn_id`: the selected turn for `/fork`, `/fork-at`,
@@ -171,9 +177,10 @@ native copy carries the provider conversation through the selected turn. After
 native success the fork row clears its preparation and records that native
 history was copied. Retention keeps every inherited ancestor exchange until the
 fork is deleted.
-Forking an unused native copy reserves that source's idle provider binding while
-the adapter copies its head. A source with no local turns or copied native
-history gives the child a fresh provider binding.
+When the original checkpoint is unavailable or an aside needs its immediate
+origin, copying an unused native conversation requires an idle provider binding.
+The writer reserves it while the adapter copies its head. A source without
+local turns or inherited native history gives the child a fresh provider binding.
 
 The native fork runs after preparation returns the writer, so a source can still start a turn between a `Current` decision and the provider's copy. The fork task then retries once against the checkpoint recorded in the child's fork point, which names the same history the child inherited. A fork that still fails leaves the child `failed`, and that state is not terminal: `SessionControllerRegistry::await_provider_fork` starts a new native attempt, under a new operation identity, for the next provider-bound request that finds the child `failed`, and concurrent requests share that attempt through the fork gate. A request that waited on an attempt reports that attempt's failure and leaves the retry to the next request.
 
@@ -1374,8 +1381,11 @@ mutation applied once. Reusing the ID for a different request fails. Question
 creation derives the returned IDs from the operation ID and their positions
 in its batch.
 
-The picker retains unsubmitted drafts by session, question ID, and content
-revision. Confirming the final draft sends the whole batch to the host, which
+The picker retains unsubmitted drafts and attachments by session, question ID,
+and content revision. It captures the visible answer on the submit key so the
+last answer can close the picker before Neovim reads the next key. The shared
+prompt editor still checks the owner, pending configuration and attachment
+imports. Confirming the final draft sends the whole batch to the host, which
 validates every question revision before committing the answers. One invalid
 entry rolls the batch back. The owner groups ordinary replies by task and queues
 each complete group with its source transaction. An Ask aimed at a plan, review,

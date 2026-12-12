@@ -4,15 +4,14 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::session::ProviderForkPoint;
 
 use super::{
-    admission,
-    session::{self, ForkLineage, ForkState, SessionRow},
+    admission, fork_lineage,
+    session::{self, ForkLineage, ForkState, SessionParent, SessionRow},
 };
 
 /// Select the source's last completed turn or the final turn of a finished exchange.
 pub(super) enum Boundary<'target> {
     /// The newest finished turn with a native checkpoint, even while a later turn still runs.
-    /// A source that never completed a local turn forks its inherited native head, or starts
-    /// fresh when it holds no native history.
+    /// A fork without a local checkpoint can reuse the turn pinned by its parent link.
     Latest {
         stops_at_compaction: bool,
     },
@@ -43,9 +42,8 @@ struct SelectedTurn {
 
 /// Admit a child from the source's addressed turn in the caller's write transaction.
 ///
-/// The caller checks provider capability before admission. Every boundary names a finished
-/// turn's checkpoint, so admission never waits for a running turn or for child agents. If the
-/// native copy never ran a local turn, the caller reserves the source head.
+/// The caller checks provider capability and reserves the source's idle conversation
+/// only when a native copy has no usable checkpoint. Admission never waits for a turn.
 pub(super) fn admit(
     transaction: &Connection,
     source_id: &str,
@@ -56,11 +54,7 @@ pub(super) fn admit(
         !transaction.is_autocommit(),
         "fork admission requires a write transaction"
     );
-    let source = session::get(transaction, source_id)?.context("fork source is unavailable")?;
-    ensure!(
-        source.fork.as_ref().is_none_or(|fork| fork.state.is_none()),
-        "fork source is still preparing"
-    );
+    let mut source = session::get(transaction, source_id)?.context("fork source is unavailable")?;
     ensure!(
         source.workspace_path == child.workspace_path,
         "fork child and source disagree on workspace"
@@ -89,6 +83,7 @@ pub(super) fn admit(
         "fork child already has a history boundary"
     );
 
+    let ordinary_fork = matches!(child.parent, SessionParent::Fork(_));
     let (source_turn_id, state) = match boundary {
         Boundary::Fresh => (None, None),
         // A continuation copies no native history, so its fork is Ready with only its bound.
@@ -111,15 +106,24 @@ pub(super) fn admit(
                 );
                 select(transaction, &source, turn, false)?
             }
-            None if source
-                .fork
-                .as_ref()
-                .is_some_and(|fork| fork.copied_native_history) =>
-            {
-                let point = native_point(source.provider_thread_id.as_deref(), None)?;
-                (None, Some(ForkState::Preparing { point }))
+            None => {
+                if ordinary_fork
+                    && let Some((owner, turn)) =
+                        inherited_tip(transaction, &source, stops_at_compaction)?
+                {
+                    source = owner;
+                    select(transaction, &source, turn, false)?
+                } else if source
+                    .fork
+                    .as_ref()
+                    .is_some_and(|fork| fork.copied_native_history)
+                {
+                    let point = native_point(source.provider_thread_id.as_deref(), None)?;
+                    (None, Some(ForkState::Preparing { point }))
+                } else {
+                    (None, None)
+                }
             }
-            None => (None, None),
         },
         Boundary::LatestCommitted {
             stops_at_compaction,
@@ -146,6 +150,24 @@ pub(super) fn admit(
             turn_id,
             stops_at_compaction,
         } => {
+            let exchange = admission::row_id(exchange_id)?;
+            if ordinary_fork
+                && source.fork.is_some()
+                && let Some((owner, _)) = fork_lineage::inherited_exchanges(transaction, source_id)?
+                    .into_iter()
+                    .find(|(_, id)| *id == exchange)
+            {
+                source = session::get(transaction, &owner)?
+                    .context("the session that owns this exchange is unavailable")?;
+                ensure!(
+                    source.provider == child.provider,
+                    "this exchange uses a different provider"
+                );
+                ensure!(
+                    source.workspace_path == child.workspace_path,
+                    "fork workspace mismatch"
+                );
+            }
             let (turn, closed, final_turn) = transaction
                 .prepare_cached(
                     "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
@@ -159,7 +181,7 @@ pub(super) fn admit(
                        AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL",
                 )?
                 .query_row(
-                    params![admission::row_id(turn_id)?, admission::row_id(exchange_id)?, source_id],
+                    params![admission::row_id(turn_id)?, exchange, source.id],
                     |row| Ok((read_turn(row)?, row.get::<_, bool>(3)?, row.get::<_, bool>(4)?)),
                 )
                 .optional()?
@@ -174,15 +196,22 @@ pub(super) fn admit(
             select(transaction, &source, turn, stops_at_compaction)?
         }
     };
+    ensure!(
+        source.fork.as_ref().is_none_or(|fork| fork.state.is_none()),
+        "fork source is still preparing"
+    );
+    if source.id != source_id {
+        child.parent = SessionParent::Fork(source.id.clone());
+    }
     child.fork = Some(ForkLineage {
-        parent_id: source_id.to_owned(),
+        parent_id: source.id,
         source_turn_id,
         copied_native_history: false,
         state,
     });
     child.task = None;
     child.provider_thread_id = None;
-    session::create(transaction, &child)?;
+    session::create_with_settings_source(transaction, &child, Some(source_id))?;
     Ok(child)
 }
 
@@ -241,6 +270,73 @@ pub(super) fn advance_waiting(
         session::publish_fork_boundary(transaction, child_id, *pinned, point, now_ms)?;
     }
     session::get(transaction, child_id)?.context("advanced fork child is unavailable")
+}
+
+/// Get the last compaction that could invalidate a native checkpoint.
+pub(super) fn newest_compaction(connection: &Connection, session_id: &str) -> Result<Option<i64>> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT max(COALESCE(started_at_ms, completed_at_ms, display_at_ms))
+             FROM compaction WHERE session_id = ?1 AND state IN (1, 3)",
+        )?
+        .query_row([session_id], |row| row.get(0))?)
+}
+
+/// Find the original native checkpoint without following the parent's newer work.
+///
+/// A pin can fall inside an open exchange. Only the turn must have finished. If the
+/// owner lost this checkpoint, a ready, idle fork can still copy its own conversation.
+fn inherited_tip(
+    connection: &Connection,
+    source: &SessionRow,
+    stops_at_compaction: bool,
+) -> Result<Option<(SessionRow, SelectedTurn)>> {
+    let mut current = source;
+    let mut ancestor;
+    let mut seen = std::collections::HashSet::new();
+    while let SessionParent::Fork(parent) = &current.parent {
+        ensure!(seen.insert(current.id.clone()), "fork lineage has a cycle");
+        let fork = current.fork.as_ref().context("missing fork lineage")?;
+        let Some(owner) = session::get(connection, parent)? else {
+            break;
+        };
+        ensure!(
+            owner.workspace_path == source.workspace_path,
+            "fork workspace mismatch"
+        );
+        if owner.provider != source.provider {
+            break;
+        }
+        let Some(pin) = fork.source_turn_id else {
+            if !fork.copied_native_history {
+                break;
+            }
+            ancestor = owner;
+            current = &ancestor;
+            continue;
+        };
+        let turn = connection
+            .prepare_cached(
+                "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
+                 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+                 WHERE turn.id = ?1 AND exchange.session_id = ?2
+                   AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL
+                   AND turn.finished_at_ms IS NOT NULL AND turn.provider_boundary_id IS NOT NULL",
+            )?
+            .query_row(params![pin, parent], read_turn)
+            .optional()?;
+        let Some(turn) = turn else {
+            break;
+        };
+        let finished = turn.finished_at_ms.context("missing finish time")?;
+        if owner.provider_thread_id.is_none()
+            || (stops_at_compaction && compacted_after(connection, parent, finished)?)
+        {
+            break;
+        }
+        return Ok(Some((owner, turn)));
+    }
+    Ok(None)
 }
 
 /// Find the newest finished turn in visible history, optionally requiring a native checkpoint.
@@ -307,14 +403,7 @@ fn native_point(
 }
 
 fn compacted_after(connection: &Connection, session_id: &str, at_ms: i64) -> Result<bool> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT EXISTS (
-            SELECT 1 FROM compaction WHERE session_id = ?1 AND state IN (1, 3)
-            AND COALESCE(started_at_ms, completed_at_ms, display_at_ms) >= ?2
-        )",
-        )?
-        .query_row(params![session_id, at_ms], |row| row.get(0))?)
+    Ok(newest_compaction(connection, session_id)?.is_some_and(|time| time >= at_ms))
 }
 
 #[cfg(test)]

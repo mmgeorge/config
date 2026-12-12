@@ -1,5 +1,7 @@
 use super::*;
-use crate::exchange::rollback::{ExchangeRollbackReview, ForkTurnReview, RewindProvider};
+use crate::exchange::rollback::{
+    ExchangeRollbackReview, ForkCheckpoints, ForkTurnReview, RewindProvider,
+};
 use crate::storage::{HistoryReader, SqliteStore};
 
 /// Identify the RPCs whose results come from committed session history.
@@ -117,15 +119,30 @@ impl SavedReads<'_> {
         ))?)
     }
 
+    /// Evaluate each segment against the provider conversation that owns its checkpoints.
     fn fork_turn_list(&self) -> Result<Value> {
-        let exchanges = self.store.list_exchange_metadata(&self.session.id)?;
+        let exchanges = self.store.fork_exchanges(&self.session.id)?;
         let capability = self.provider_capability()?;
-        let provider = self.rewind_provider(&capability)?;
         let mut choices = Vec::new();
-        for exchange in &exchanges {
-            if exchange.disposition() != crate::exchange::HistoryDisposition::Current
-                || !exchange.is_finished()
-            {
+        for segment in exchanges.chunk_by(|left, right| left.session_id == right.session_id) {
+            let checkpoints = self.store.fork_checkpoints(
+                &segment[0].session_id,
+                &self.session.provider,
+                &capability,
+            )?;
+            Self::append_fork_turns(&mut choices, segment, &checkpoints);
+        }
+        Ok(serde_json::to_value(choices)?)
+    }
+
+    /// Present finished turns even when their original checkpoint is no longer usable.
+    fn append_fork_turns<'exchange>(
+        choices: &mut Vec<ForkTurnReview<'exchange>>,
+        exchanges: &'exchange [crate::exchange::Exchange],
+        checkpoints: &ForkCheckpoints,
+    ) {
+        for exchange in exchanges {
+            if !exchange.is_finished() {
                 continue;
             }
             let Some(turn) = exchange
@@ -143,10 +160,9 @@ impl SavedReads<'_> {
                 opening: &exchange.opening,
                 prompt: &exchange.prompt,
                 elapsed_ms: Some(exchange.duration_ms()),
-                fork_unavailable: provider.fork_turn_unavailable(&exchanges, exchange, turn),
+                fork_unavailable: checkpoints.unavailable(exchange, turn),
             });
         }
-        Ok(serde_json::to_value(choices)?)
     }
 
     fn provider_capability(&self) -> Result<ProviderCapability> {

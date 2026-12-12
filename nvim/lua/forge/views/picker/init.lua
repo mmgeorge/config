@@ -621,6 +621,8 @@ local function submit_input(instance)
   local editor = prompt.get(instance.input_buf)
   if not editor then submit(input.text(instance.input_buf)) return end
   if vim.api.nvim_get_current_buf() == editor.buffer and prompt.dispatch_command(editor) then return end
+  -- The last answer closes the picker. Queued keys after submit belong to the composer.
+  if page.question_input then prompt.submit_current(editor, submit) return end
   prompt.submit(editor, submit)
 end
 
