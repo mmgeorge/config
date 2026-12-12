@@ -90,6 +90,7 @@
       "Select-String": "allow",
       "Select-String *": "allow",
       "Set-Content *": "deny",
+      "Set-Location *": "allow",
       "Sort-Object": "allow",
       "Sort-Object *": "allow",
       "Split-Path": "allow",

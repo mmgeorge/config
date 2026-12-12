@@ -642,8 +642,17 @@ impl DeclarationDesign {
         path: &str,
         source: &str,
     ) -> Result<(DeclarationFile, Vec<super::FunctionBody>)> {
+        Ok((Self::capture_file(path, source, self.line_width)?, Vec::new()))
+    }
+
+    /// Format a capture using the width pinned when the draft was opened.
+    pub(super) fn capture_file(
+        path: &str,
+        source: &str,
+        line_width: usize,
+    ) -> Result<DeclarationFile> {
         let source_digest = super::digest(source.as_bytes());
-        let key = format!("{path}:{}:{source_digest}", self.line_width);
+        let key = format!("{path}:{line_width}:{source_digest}");
         let cache = SOURCE_OVERVIEW_CACHE.get_or_init(Default::default);
         let cached = cache
             .lock()
@@ -656,7 +665,7 @@ impl DeclarationDesign {
             let text = DeclarationOverview::extract(path, source)
                 .map_err(|error| anyhow::anyhow!("{error:?}"))
                 .with_context(|| format!("extract {path}"))?;
-            let text = DeclarationOverview::format_with_width(path, &text, self.line_width)
+            let text = DeclarationOverview::format_with_width(path, &text, line_width)
                 .map_err(|error| anyhow::anyhow!("{error:?}"))
                 .with_context(|| format!("format captured declarations for {path}"))?;
             let mut cache = cache
@@ -669,10 +678,7 @@ impl DeclarationDesign {
             cache.insert(key, text.clone());
             text
         };
-        Ok((
-            DeclarationFile::new(path, text, source_digest, &[])?,
-            Vec::new(),
-        ))
+        DeclarationFile::new(path, text, source_digest, &[])
     }
 
     /// Inspect one uncaptured workspace file without changing the saved design.

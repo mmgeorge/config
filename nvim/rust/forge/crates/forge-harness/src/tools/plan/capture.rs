@@ -48,7 +48,7 @@ pub(super) async fn execute(
         "Capture source declarations into the planning directory",
     )
     .await?;
-    let capture = || scope.capture(path);
+    let capture = scope.prepare_capture(path)?;
     let destination =
         if let Some(authority) = crate::tools::TaskAuthority::capture(&runtime.context) {
             authority.commit(capture)?

@@ -102,16 +102,12 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-The v114 host opens only `state/v114/`. v113 sessions, transcripts, and plans remain
-in `state/v113/`, which editors still running the v113 host can continue to use.
-`:ForgeHistoryClear` is optional and deletes history in unlocked versions.
+The v115 host opens only `state/v115/`. The new plan capture format stores
+per-file references to immutable declaration objects. Older sessions, transcripts,
+and plans remain in their original directories and are unavailable for listing,
+preview, inspection, fork, or resume in this host. Running v114 hosts can keep
+using their own state. `:ForgeHistoryClear` skips versions with active owners.
 Persistent preferences and permissions stay outside the versioned store.
-
-On the first writable open, the current host upgrades history in `state/v114/`
-from schema revision 114 to 115 without clearing it. Close any Forge host that
-still uses that history before retrying an upgrade blocked by a live owner.
-Older builds cannot reopen the upgraded database. If the upgrade fails, Forge
-reports the cause and leaves the original history in place.
 
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 

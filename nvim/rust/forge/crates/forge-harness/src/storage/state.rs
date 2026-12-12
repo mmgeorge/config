@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 /// Disposable-state contract shared by databases, journals, plans, and captured files.
-pub const VERSION: u32 = 114;
+pub const VERSION: u32 = 115;
 
 /// Name of the history database inside this executable's state directory.
 pub(super) const HISTORY_DATABASE_NAME: &str = "state.sqlite3";
@@ -81,42 +81,6 @@ impl StateLease {
         fs::create_dir_all(root)?;
         let _admission = super::bootstrap_lock(root, "state")?;
         Self::open_admitted(root, version)
-    }
-
-    /// Validate migration eligibility under admission, then hand off to a shared runtime lease.
-    pub(super) fn open_history(
-        root: &Path,
-        migration_needed: impl FnOnce() -> Result<bool>,
-        migrate: impl FnOnce() -> Result<()>,
-    ) -> Result<Self> {
-        super::layout::prepare(root)?;
-        fs::create_dir_all(root)?;
-        let _admission = super::bootstrap_lock(root, "state")?;
-        let shared = Self::open_admitted(root, VERSION)?;
-        if !migration_needed()? {
-            return Ok(shared);
-        }
-        drop(shared);
-        let exclusive = version_lock(root, VERSION)?;
-        match exclusive.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-                "Another Forge host is using this history. Close that host and retry the upgrade."
-            ),
-            Err(error) => return Err(error).context("acquire exclusive Forge history lease"),
-        }
-        let legacy_path = root.join("state-locks").join(format!("v{VERSION}.lock"));
-        let _legacy = if legacy_path.try_exists()? {
-            Some(try_exclusive_existing(&legacy_path)?.context(
-                "A retired Forge host is using this history. Close that host and retry the upgrade.",
-            )?)
-        } else {
-            None
-        };
-        migrate()?;
-        // Keep admission closed across the exclusive-to-shared handoff.
-        drop(exclusive);
-        Self::open_admitted(root, VERSION)
     }
 
     /// Acquire a shared version lease while the caller owns the state admission gate.

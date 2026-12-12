@@ -9,6 +9,7 @@ use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 
 mod artifact_recovery;
 mod authoring;
+pub(crate) mod capture_store;
 #[cfg(test)]
 pub(crate) use authoring::capture_fixture_source;
 pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label, is_authoring_path};
@@ -1082,7 +1083,7 @@ pub struct PlanFileStore {
             std::sync::Arc<implementation_report::ImplementationReport>,
         >,
     >,
-    _lease: crate::storage::state::StateLease,
+    objects: crate::storage::objects::ObjectStore,
     root: PathBuf,
     state_root: PathBuf,
     workspace: PathBuf,
@@ -1248,7 +1249,7 @@ impl PlanFileStore {
     ) -> Result<Self> {
         let root = dunce::canonicalize(root)?;
         Ok(Self {
-            _lease: lease,
+            objects: crate::storage::objects::ObjectStore::with_lease(&state_root, lease)?,
             root,
             state_root: dunce::canonicalize(state_root)?,
             workspace,
@@ -1269,9 +1270,8 @@ impl PlanFileStore {
         if let Some(report) = cache.get(&reference.object_id) {
             return Ok(report.clone());
         }
-        let objects = crate::storage::objects::ObjectStore::open(&self.root)?;
         let report = std::sync::Arc::new(implementation_report::ImplementationReport::load(
-            &objects, reference,
+            &self.objects, reference,
         )?);
         cache.insert(reference.object_id.clone(), report.clone());
         Ok(report)

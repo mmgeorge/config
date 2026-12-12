@@ -3535,6 +3535,10 @@ impl HarnessBroker {
                 .read_working_document(&self.session.id, &plan.id)
                 .ok()
         });
+        let capture_width = document
+            .as_ref()
+            .and_then(|document| document.design.as_ref())
+            .map(|design| design.line_width);
         let callback_snapshot = self.task_controller.callback_snapshot().ok();
         // Only a chat continued from another provider whose own conversation has no started
         // turn receives its source's record; storage decides from saved turns.
@@ -3605,6 +3609,7 @@ impl HarnessBroker {
                         self.session.id.clone(),
                         plan.id.clone(),
                         self.session.access.write_access,
+                        capture_width,
                     )
                 })
             } else {

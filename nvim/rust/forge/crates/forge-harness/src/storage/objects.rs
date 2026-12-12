@@ -51,6 +51,14 @@ impl ObjectStore {
     pub(crate) fn open_version(data_root: &Path, version: u32) -> Result<Self> {
         let lease = super::state::StateLease::open_version(data_root, version)?;
         let state_directory = super::state::version_directory(data_root, version);
+        Self::with_lease(&state_directory, lease)
+    }
+
+    /// Share the caller's validated state directory and lifetime.
+    pub(crate) fn with_lease(
+        state_directory: &Path,
+        lease: super::state::StateLease,
+    ) -> Result<Self> {
         let root = state_directory.join("objects").join("sha256");
         fs::create_dir_all(&root)
             .with_context(|| format!("create Harness object directory {}", root.display()))?;

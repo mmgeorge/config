@@ -48,7 +48,7 @@ mod schema;
 pub(super) mod session;
 #[cfg(test)]
 pub(super) use schema::REVISION;
-pub(super) use schema::{initialize_current, migrate, migration_needed, validate_current};
+pub(super) use schema::{initialize_current, validate_current};
 pub(super) mod state_code;
 mod steering;
 pub(crate) use steering::prepare_pending_steering;

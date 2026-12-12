@@ -2203,7 +2203,7 @@ mod tests {
         )?;
         let execution = broker.current_execution()?.unwrap();
         let scope = broker.amendment_scope(&execution)?;
-        scope.capture("src/extra.rs")?;
+        scope.prepare_capture("src/extra.rs")?()?;
         let (_, saved) = scope.snapshot()?;
         let design = saved.design.unwrap();
         let (expected, _) = design.capture_baseline("src/extra.rs", checkpointed)?;

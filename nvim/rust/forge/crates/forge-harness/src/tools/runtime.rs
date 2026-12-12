@@ -635,6 +635,11 @@ mod test {
             "session".into(),
             plan_id.clone(),
             crate::session::WriteScope::Workspace,
+            context
+                .plan_document
+                .as_ref()
+                .and_then(|document| document.design.as_ref())
+                .map(|design| design.line_width),
         ));
         context.question_invocation = Some(crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root("session"),
@@ -732,6 +737,7 @@ mod test {
             "session".into(),
             plan_id,
             crate::session::WriteScope::Off,
+            None,
         ));
         assert!(
             runtime

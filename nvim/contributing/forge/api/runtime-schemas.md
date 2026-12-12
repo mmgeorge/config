@@ -6,7 +6,7 @@ Optional fields serialize as JSON null unless an explicit skip rule says otherwi
 
 Session and snapshot revisions belong to one `runtime_epoch`. An asynchronous callback must still own the captured session, host generation, and epoch before applying these values. A snapshot does not transfer ownership of an interactive session. Exchange and timeline content arrive through their document or exchange APIs, rather than the skipped native fields below.
 
-`SessionPurpose` defaults to `conversation`. Stored sessions require state version 114. Forge validates the store version and required schema at open. An `inline_discussion` session retains the source session as its parent and runs with a read-only access ceiling. The session picker includes discussion forks once the opening input is confirmed.
+`SessionPurpose` defaults to `conversation`. Stored sessions require state version 115. Forge validates the store version and required schema at open. An `inline_discussion` session retains the source session as its parent and runs with a read-only access ceiling. The session picker includes discussion forks once the opening input is confirmed.
 
 ## InitializeRequest
 

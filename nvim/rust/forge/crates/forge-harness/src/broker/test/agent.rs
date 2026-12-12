@@ -3930,6 +3930,7 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
         broker.session.id.clone(),
         plan_id,
         broker.session.access.write_access,
+        None,
     );
     let expected_dir = authoring.directory().to_string_lossy().into_owned();
     let expected_baseline = authoring

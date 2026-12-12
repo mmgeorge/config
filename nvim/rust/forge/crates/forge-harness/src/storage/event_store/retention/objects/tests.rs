@@ -18,6 +18,37 @@ use super::{artifact, reclaim_indexed_objects};
 use artifact::record::{artifact_get, artifact_put};
 
 #[test]
+fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = SqliteStore::open(root.path())?;
+    let plans = crate::storage::state::directory(root.path()).join("plans/session");
+    let draft = plans.join("draft/captures/src");
+    let amendment = plans.join("amendments/2/draft");
+    fs::create_dir_all(&draft)?;
+    fs::create_dir_all(&amendment)?;
+    let mut ids = Vec::new();
+    let mut record = |name: &str| -> Result<serde_json::Value> {
+        let id = store.objects.put(name.as_bytes())?;
+        ids.push(id.clone());
+        Ok(json!({"path": name, "source_digest": id, "declaration_object_id": id}))
+    };
+    fs::write(draft.join("file.rs.json"), record("src/file.rs")?.to_string())?;
+    fs::write(amendment.join("capture-recovery.json"), record("extra.rs")?.to_string())?;
+    let undo = json!({"old.rs": record("old.rs")?});
+    fs::write(plans.join("draft/refresh-recovery.json"), undo.to_string())?;
+    drop(store);
+    assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(0));
+    let objects = ObjectStore::open(root.path())?;
+    for id in ids {
+        objects.get(&id)?;
+    }
+    drop(objects);
+    crate::plan::PlanFileStore::new(root.path(), "")?.delete_session("session")?;
+    assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(3));
+    Ok(())
+}
+
+#[test]
 fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;

@@ -145,6 +145,7 @@ fn collect(lease: &IdleVersion, check: &mut dyn FnMut() -> Result<()>) -> Result
             insert: transaction.prepare("INSERT OR IGNORE INTO mark (key) VALUES (?1)")?,
         };
         mark_history(directory, &sha, &mut marks, check)?;
+        crate::plan::capture_store::visit_objects(directory, check, |id| marks.add(id))?;
         mark_restore(directory, &mut marks, check)?;
         mark_checkpoint_cache(&object_root, &mut marks, check)?;
     }
