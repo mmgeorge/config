@@ -28,6 +28,7 @@ pub(crate) enum TranscriptSyntax {
 
 #[derive(Default)]
 pub(crate) struct SyntaxAnalysis {
+    pub code: HashMap<MarkdownCodeSource, CodeCaptures>,
     pub block: Vec<BufferBlock>,
     pub excerpt: Vec<(
         LinkedCodeFence,
@@ -65,6 +66,8 @@ impl TranscriptSyntax {
 /// Retain literal fenced source and its exact rendered positions for stale-result checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MarkdownSyntax {
+    /// Authored byte position of this fragment in the owning message.
+    pub origin: usize,
     pub target: TargetId,
     pub block: BlockId,
     pub text: BufferText,
@@ -93,7 +96,7 @@ impl MarkdownSyntax {
             text: self.text.clone(),
             metadata: BlockMetadata::default(),
         };
-        markdown_code_decorate(&mut block, &self.code, engine, deadline).await?;
+        let code = analyze_code(&mut block, &self.code, engine, deadline).await?;
         let mut excerpt = Vec::new();
         if let Some(workspace) = workspace {
             for fence in self.linked_fence.iter() {
@@ -107,6 +110,7 @@ impl MarkdownSyntax {
             None => HashMap::new(),
         };
         Ok(SyntaxAnalysis {
+            code,
             block: vec![block],
             excerpt,
             math,
@@ -159,14 +163,58 @@ pub async fn markdown_code_decorate(
     engine: &Arc<SyntaxEngine>,
     deadline: Instant,
 ) -> Result<()> {
+    analyze_code(block, code_blocks, engine, deadline).await?;
+    Ok(())
+}
+
+async fn analyze_code(
+    block: &mut BufferBlock,
+    code_blocks: &[MarkdownCode],
+    engine: &Arc<SyntaxEngine>,
+    deadline: Instant,
+) -> Result<HashMap<MarkdownCodeSource, CodeCaptures>> {
+    let mut analyzed = HashMap::new();
     for code in code_blocks {
         let Some(source) = MarkdownCodeSource::capture(code) else {
             continue;
         };
-        let syntax = source.analyze(engine, deadline).await?;
-        markdown_code_apply(&mut block.metadata, code, &syntax)?;
+        let captures = match analyzed.entry(source) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let syntax = entry.key().analyze(engine, deadline).await?;
+                entry.insert(CodeCaptures::new(code, &syntax)?)
+            }
+        };
+        captures.apply(&mut block.metadata, code);
     }
-    Ok(())
+    Ok(analyzed)
+}
+
+/// Retain row-relative spans without pinning the syntax engine's parse trees.
+pub(crate) struct CodeCaptures(Vec<forge_buffer::block::Decoration>);
+
+impl CodeCaptures {
+    fn new(code: &MarkdownCode, syntax: &SyntaxHandle) -> Result<Self> {
+        let mut metadata = BlockMetadata::default();
+        for (index, row) in code.row.iter().enumerate() {
+            forge_diff::projection::append_syntax_row(
+                &mut metadata, syntax, index, index, &row.text,
+            )?;
+        }
+        Ok(Self(metadata.visible_decoration))
+    }
+
+    pub(super) fn apply(&self, metadata: &mut BlockMetadata, code: &MarkdownCode) {
+        for mut span in self.0.iter().cloned() {
+            let position = code.row[span.range.start.row].position;
+            span.range.start.row = position.row;
+            span.range.end.row = position.row;
+            span.range.start.column += position.column;
+            span.range.end.column += position.column;
+            span.priority = span.priority.saturating_add(20);
+            metadata.visible_decoration.push(span);
+        }
+    }
 }
 
 /// Place analyzed code captures at the byte positions of the current layout.
@@ -175,22 +223,7 @@ pub(crate) fn markdown_code_apply(
     code: &MarkdownCode,
     syntax: &SyntaxHandle,
 ) -> Result<()> {
-    for (index, row) in code.row.iter().enumerate() {
-        let first = metadata.visible_decoration.len();
-        forge_diff::projection::append_syntax_row(
-            metadata,
-            syntax,
-            index,
-            row.position.row,
-            &row.text,
-        )?;
-        for span in &mut metadata.visible_decoration[first..] {
-            span.range.start.column += row.position.column;
-            span.range.end.column += row.position.column;
-            // Preserve query precedence above the 110-priority Markdown code style.
-            span.priority = span.priority.saturating_add(20);
-        }
-    }
+    CodeCaptures::new(code, syntax)?.apply(metadata, code);
     Ok(())
 }
 

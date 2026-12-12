@@ -36,6 +36,7 @@ const ACTIVITY_LABEL_INTERVAL_MS: i64 = 1_000;
 
 pub(crate) mod diff_view;
 mod staging;
+mod streaming;
 
 pub struct SessionPresentation {
     session_id: String,
@@ -74,6 +75,8 @@ struct OpenPresentation {
     syntax_done: HashSet<TargetId>,
     /// Targets captured for analysis whose highlight has not been applied yet.
     syntax_in_flight: HashSet<TargetId>,
+    /// One worker per open document, independent of the number of editor syncs.
+    syntax_worker: std::sync::Weak<()>,
     excerpts: super::source_excerpt::ExcerptCache,
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     agent_scope: Option<String>,
@@ -117,6 +120,7 @@ struct IndexedBodyPrefix {
 }
 
 struct EntryPresentation {
+    streams: HashMap<BlockId, forge_buffer::markdown::stream::MarkdownStream>,
     order: Option<crate::timeline::order::DisplayOrder>,
     prompt: Vec<forge_buffer::identity::BlockId>,
     response: Vec<forge_buffer::identity::BlockId>,
@@ -2692,6 +2696,7 @@ impl SessionPresentation {
             unsettled_exchange: unsettled,
             syntax_done: HashSet::new(),
             syntax_in_flight: HashSet::new(),
+            syntax_worker: std::sync::Weak::new(),
             excerpts: super::source_excerpt::ExcerptCache {
                 suggestion,
                 ..Default::default()
@@ -2856,6 +2861,24 @@ impl SessionPresentation {
         })
     }
 
+    /// Reserve the live document's syntax queue while a worker owns the returned token.
+    pub(crate) fn reserve_syntax(&mut self) -> Option<(DocumentId, Arc<()>)> {
+        let open = self.open.as_mut()?;
+        if open.syntax_worker.upgrade().is_some() {
+            return None;
+        }
+        let token = Arc::new(());
+        open.syntax_worker = Arc::downgrade(&token);
+        Some((open.transcript_id.clone(), token))
+    }
+
+    /// Reject late results after closing or replacing a presentation, even with the same ID.
+    pub(crate) fn owns_syntax(&self, token: &Arc<()>) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            open.syntax_worker.ptr_eq(&Arc::downgrade(token))
+        })
+    }
+
     /// Capture one syntax source while keeping asynchronous work outside the presentation lock.
     pub(crate) fn capture_syntax(
         &mut self,
@@ -2920,6 +2943,11 @@ impl SessionPresentation {
         // A later delta may append prose or another fence while this one is being analyzed.
         // Accept each result only if the current message still contains that exact fence.
         if let super::syntax::TranscriptSyntax::Markdown(job) = job
+            && open.syntax.get(&job.target) == Some(job)
+        {
+            open.excerpts.code.extend(highlighted.code);
+        }
+        if let super::syntax::TranscriptSyntax::Markdown(job) = job
             && (!highlighted.excerpt.is_empty() || !highlighted.math.is_empty())
             && let Some(current) = open.syntax.get(&job.target)
             && let Some(message) = current.message.clone()
@@ -2950,7 +2978,7 @@ impl SessionPresentation {
             }
             if matched && let Some(previous) = open.transcript.document.block(&job.block) {
                 let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-                let replacement = super::projection::reproject_message(
+                let mut replacement = super::projection::reproject_message(
                     previous,
                     &message,
                     Some(role),
@@ -2958,6 +2986,7 @@ impl SessionPresentation {
                     width,
                     &open.excerpts,
                 )?;
+                streaming::set_origin(&mut replacement, current.origin);
                 let owner = open
                     .entry
                     .values_mut()
@@ -3045,7 +3074,14 @@ impl SessionPresentation {
             }
         }
         open.syntax_in_flight.remove(job.target());
-        open.syntax_done.insert(job.target().clone());
+        match job {
+            super::syntax::TranscriptSyntax::Markdown(_) => {
+                open.syntax.remove(job.target());
+            }
+            super::syntax::TranscriptSyntax::Diff(_) => {
+                open.syntax_done.insert(job.target().clone());
+            }
+        }
         Ok(())
     }
 
@@ -3496,14 +3532,12 @@ fn syntax_pending(open: &OpenPresentation) -> bool {
             && !open.syntax_done.contains(target)
             && !open.diff.root.contains_key(target)
             && open.sections.expansion(&target.0) == Some(true)
-    }) || open
-        .syntax
-        .keys()
-        .any(|target| !open.syntax_done.contains(target))
+    }) || !open.syntax.is_empty()
 }
 
 fn entry_presentation(projected: &mut ProjectedEntry) -> EntryPresentation {
     EntryPresentation {
+        streams: HashMap::new(),
         order: projected.order,
         prompt: projected.prompt.clone(),
         response: projected
@@ -4531,12 +4565,40 @@ fn apply_projection<'operation>(
         }
         open.unsettled_exchange = unsettled.to_vec();
     }
+    let mut starts = Vec::new();
     for operation in operations.clone() {
+        let mut rebuild_message = false;
+        if let TimelineOperation::Message {
+            index, entry_id, exchange_id, turn, item, block_id, message_kind, layout_changed, append, ..
+        } = operation
+            && message_kind.is_assistant_prose()
+            && let Some(message) = timeline.projected_message(*index, exchange_id, turn, item)
+        {
+            let owner = if open.agent_scope.is_some() { exchange_id } else { entry_id };
+            let id = BlockId(block_id.clone());
+            let stream = open.entry.get(owner).and_then(|entry| entry.streams.get(&id)).copied();
+            if message.state() == crate::turn::MessageState::Streaming {
+                if !*layout_changed && let Some(delta) = append
+                    && let Some(change) = streaming::extend(
+                        open, owner, &id, message.text(), &delta.0, &width,
+                    )?
+                {
+                    changed.push(change);
+                    continue;
+                }
+                if *layout_changed || stream.is_some() || open.transcript.document.block(&id).is_none() {
+                    starts.push((owner.clone(), id, message.text()));
+                }
+            }
+            // A final classification, source correction or new global dependency restores
+            // the canonical message and retires all of its continuation blocks atomically.
+            rebuild_message = stream.is_some();
+        }
         if let Some(change) = refresh_observed_user_prompt(open, timeline, operation, &width)? {
             changed.push(change);
             continue;
         }
-        if let TimelineOperation::Message {
+        if !rebuild_message && let TimelineOperation::Message {
             index,
             entry_id,
             exchange_id,
@@ -4813,7 +4875,7 @@ fn apply_projection<'operation>(
                 ..
             } if *message_kind == crate::turn::MessageKind::User
                 || (message_kind.is_assistant_prose()
-                    && (*layout_changed
+                    && (rebuild_message || *layout_changed
                         || open
                             .transcript
                             .document
@@ -5306,6 +5368,12 @@ fn apply_projection<'operation>(
         open.action.extend(action);
         open.sections.nodes.tool.extend(tool);
         open.syntax.extend(syntax);
+    }
+    for (owner, id, text) in starts {
+        if let Some(change) = streaming::begin(open, &owner, &id, text, &width)? {
+            open.transcript.tool_layout(vec![change])?;
+            open.transcript.combine_section_changes();
+        }
     }
     retain_patches(open, patches)?;
     for update in status {
@@ -10673,6 +10741,7 @@ mod tests {
         let open = owner.open.as_mut().context("presentation is open")?;
         open.syntax.clear();
         let job = |name: &str| super::super::syntax::MarkdownSyntax {
+            origin: 0,
             target: TargetId(format!("{name}:markdown-syntax")),
             block: forge_buffer::identity::BlockId(name.into()),
             text: Default::default(),

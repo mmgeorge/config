@@ -14,6 +14,8 @@ use forge_diff::workers::WorkPriority;
 /// Enrichment retained for each block in an open transcript.
 #[derive(Default)]
 pub(super) struct ExcerptCache {
+    /// Reuse captures across message settlement, role changes, and layout reflow.
+    pub(super) code: HashMap<super::syntax::MarkdownCodeSource, super::syntax::CodeCaptures>,
     pub(super) fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
     pub(super) math: HashMap<BlockId, HashMap<String, String>>,
     /// Suggestion targets for settled response blocks, resolved from the prompt

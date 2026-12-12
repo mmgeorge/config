@@ -17,6 +17,7 @@ use crate::suggestion::SuggestionFence;
 use crate::text::BufferText;
 use crate::width::{LayoutWidth, WidthProfile};
 
+pub mod stream;
 mod table;
 
 /// Connect an activation target in rendered Markdown to its destination.

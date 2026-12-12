@@ -85,7 +85,18 @@ impl MessageTail {
         append: &crate::exchange::MessageAppend,
         width: &WidthProfile,
     ) -> Result<TailEdit> {
-        if !self.plain || append.offset != self.offset || previous.text.row_count() == 0 {
+        self.append_at(previous, append, 0, width)
+    }
+
+    /// Extend an independent paragraph at its original message offset.
+    pub(super) fn append_at(
+        &mut self,
+        previous: &BufferBlock,
+        append: &crate::exchange::MessageAppend,
+        start_offset: usize,
+        width: &WidthProfile,
+    ) -> Result<TailEdit> {
+        if !self.plain || append.offset.checked_sub(start_offset) != Some(self.offset) || previous.text.row_count() == 0 {
             return Ok(TailEdit::Reparse);
         }
         let continuation = self.offset != 0 && self.trailing_newlines == 0;

@@ -120,8 +120,15 @@ preserve that invariant. The renderer can also construct a source seam after
 a sealed top-level paragraph or heading and a blank line. With no global
 reference or footnote definition in scope, an append can reparse the suffix
 and keep the prefix's rows and actions. The suffix uses authored byte offsets
-for link identities. A new definition, unfinished container, code fence or
-formula whose dependency cannot be bounded uses a full message projection.
+for link identities. A top-level code fence can split a live message into
+independently rendered blocks. Prose-only replies keep their single message
+block and preview. The first block keeps the message node and
+continuations use their authored byte position for identity. The host replaces
+the active tail and updates the enclosing activity fold in one edit. Later
+prose patches leave earlier code rows, targets and captures in place.
+An unfinished fence displays literal rows while its language analysis waits
+for the closing delimiter. A new reference definition or a change to the
+message classification can require a full projection.
 A table's header and all cells participate in a single layout, so a newly
 streamed cell can revise widths and physical rows across the table.
 Stable-block patches share complete changed row pages with their source and

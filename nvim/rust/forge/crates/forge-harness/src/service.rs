@@ -567,17 +567,87 @@ impl HarnessService {
                 width,
             } = request
         {
-            let opened = presentation.open_with_history(store, document, view, width)?;
+            let mut opened = presentation.open_with_history(store, document, view, width)?;
+            if opened.syntax_pending {
+                self.schedule_syntax(&controller, &mut presentation);
+                opened.syntax_pending = false;
+            }
             return Ok(serde_json::to_value(opened)?);
         }
         let synchronize = matches!(&request, PresentationRequest::Sync { .. });
-        let result = presentation.dispatch(request)?;
+        let mut result = presentation.dispatch(request)?;
         if synchronize {
             controller
                 .publications
                 .flush_document(&mut presentation, true)?;
+            if result["syntax_pending"] == true {
+                self.schedule_syntax(&controller, &mut presentation);
+                result["syntax_pending"] = json!(false);
+            }
         }
         Ok(result)
+    }
+
+    /// Analyze outside the presentation lock and publish through the normal visual batch.
+    /// Background previews have no live publication channel and still pull their own work.
+    fn schedule_syntax(
+        &self,
+        controller: &Arc<SessionController>,
+        presentation: &mut crate::buffer::session::SessionPresentation,
+    ) {
+        let Some((document, token)) = presentation.reserve_syntax() else {
+            return;
+        };
+        let engine = self.syntax.clone();
+        let math = self.markdown_math.clone();
+        let owner = Arc::downgrade(controller);
+        tokio::spawn(async move {
+            let Some(controller) = owner.upgrade() else { return };
+            let workspace = PathBuf::from(&controller.catalog_request.read().await.workspace);
+            let session = controller.observer.session_id().to_owned();
+            let publications = controller.publications.clone();
+            let presentation = controller.presentation.clone();
+            drop(controller);
+            let result: Result<()> = async {
+                loop {
+                    let job = {
+                        let mut state = presentation.lock()
+                            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                        if !state.owns_syntax(&token) || owner.strong_count() == 0 {
+                            return Ok(());
+                        }
+                        let Some(job) = state.capture_syntax(&document)? else {
+                            // Release before unlocking so a concurrent sync can claim new work.
+                            drop(token);
+                            return Ok(());
+                        };
+                        job
+                    };
+                    let analysis = job.analyze(&engine, Some(&workspace), math.as_deref()).await?;
+                    {
+                        let mut state = presentation.lock()
+                            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                        if !state.owns_syntax(&token) || owner.strong_count() == 0 {
+                            return Ok(());
+                        }
+                        state.apply_syntax(&document, &job, analysis)?;
+                        publications.publish(SessionEvent {
+                            session_id: session.clone(),
+                            event: "document_changed".into(),
+                            payload: json!({"session_id":session,"revision":state.revision()}),
+                        }, None)?;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }.await;
+            if let Err(error) = result {
+                let _ = publications.publish(SessionEvent {
+                    session_id: session,
+                    event: "provider_event".into(),
+                    payload: json!({"kind":"error","text":format!("Transcript highlighting failed: {error:#}")}),
+                }, None);
+            }
+        });
     }
 
     /// Construct the owner without discovering repositories, opening stores, or launching providers.

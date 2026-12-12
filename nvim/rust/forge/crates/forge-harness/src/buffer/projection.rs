@@ -4591,9 +4591,18 @@ impl<'profile> TimelineRenderer<'profile> {
                 source_indent: 0,
             });
         }
-        rendered
-            .code
-            .retain(|code| forge_diff::syntax::SyntaxLanguage::from_name(&code.language).is_some());
+        let mut pending = Vec::new();
+        for code in rendered.code {
+            let Some(source) = super::syntax::MarkdownCodeSource::capture(&code) else {
+                continue;
+            };
+            if let Some(captures) = self.excerpts.code.get(&source) {
+                captures.apply(&mut rendered.block.metadata, &code);
+            } else {
+                pending.push(code);
+            }
+        }
+        rendered.code = pending;
         let math: Vec<_> = rendered
             .math
             .into_iter()
@@ -4604,6 +4613,7 @@ impl<'profile> TimelineRenderer<'profile> {
             self.syntax.insert(
                 target.clone(),
                 super::syntax::MarkdownSyntax {
+                    origin: 0,
                     target,
                     block: rendered.block.id.clone(),
                     text: rendered.block.text.clone(),

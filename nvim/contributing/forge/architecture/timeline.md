@@ -688,7 +688,13 @@ Rust displays the path and line range as the header of a linked fence. Neovim
 draws the filetype icon before the path as inline virtual text. Ordinary fenced
 headers show the language with its icon after it. The icon adds no buffer bytes.
 Code uses the surrounding document background.
-Completed linked fences also enter the existing asynchronous syntax queue.
+Opening or synchronizing a live document schedules one Rust worker per open
+presentation. The worker captures pending syntax under the presentation lock,
+releases it for analysis and publishes accepted results through the usual
+document change notification. A replacement presentation invalidates the
+worker. Background previews still request highlighting through the editor.
+The presentation reuses language captures for identical fenced source across
+layout changes. Completed linked fences also enter the asynchronous syntax queue.
 The host matches the excerpt against the indicated workspace file and uses
 the Tree-sitter outline to find the smallest containing declaration. It returns
 declaration rows with source highlights and line destinations. The open presentation
