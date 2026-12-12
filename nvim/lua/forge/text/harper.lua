@@ -272,10 +272,9 @@ function M.attach(buffer,owner)
     or owner.kind=='prose' and 'plaintext' or 'markdown'
   if state and state.language~=language then M.detach(buffer);state=nil end
   if state then
-    if (owner.explicit or not state.owner.explicit) and state.owner~=owner then
-      M.invalidate(buffer)
-      state.owner=owner
-    end
+    -- BufEnter reconstructs the owner when the action picker returns focus.
+    if not vim.deep_equal(state.owner,owner) then M.invalidate(buffer) end
+    state.owner=owner
     if state.client_id and vim.lsp.get_client_by_id(state.client_id) then return end
   else
     state={buffer=buffer,owner=owner,index=context.index(buffer),active=true,generation=0,language=language}

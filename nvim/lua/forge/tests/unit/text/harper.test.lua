@@ -160,6 +160,7 @@ T["dictionary_actions"] = function()
   eq(select(2, titles()), { 'Replace with "receive"' }, { fail_reason = "a disabled wordlist still offered dictionary actions" })
   text_correction.wordlist = wordlist_path
   offered = titles()
+  harper.attach(buffer, { kind = "prose", root = vim.fn.getcwd() })
   captured.commands[offered[2].command.command](offered[2].command)
   wait_until(function() return client.settings["harper-ls"].userDictPath ~= initial_dictionary end,
     "adding a word did not refresh Harper's dictionary", { timeout_ms = 2000, context = function() return vim.inspect(errors:messages()) end })
@@ -173,6 +174,11 @@ T["dictionary_actions"] = function()
   eq(notifications[2].params.contentChanges[1].text, "Use recieve spelling.",
     { fail_reason = "Harper did not recheck the unsaved editor text" })
   eq(#errors, 0, { fail_reason = vim.inspect(errors:messages()) })
+  local pending = titles()[1].command
+  harper.attach(buffer, { kind = "prose", root = cache })
+  captured.commands[pending.command](pending)
+  eq(errors:messages(), { "Harper suggestion is outdated" })
+  eq(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), { "Use recieve spelling." })
 end
 
 return T

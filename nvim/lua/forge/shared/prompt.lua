@@ -396,6 +396,12 @@ local function toggle_speed(editor, speed)
   end)
 end
 
+---Delete an accepted path as a unit, otherwise honor the register and count for native x.
+function M.delete_path_or_character()
+  if require("forge.shared.accepted_completion").delete_at_cursor() then return end
+  vim.cmd.normal({ args = { '"' .. vim.v.register .. vim.v.count1 .. "x" }, bang = true })
+end
+
 local function register_controls(editor)
   local set, target = editor.commands, editor.target
   if not commands.action(set, "model") then
@@ -404,9 +410,7 @@ local function register_controls(editor)
   commands.register(set, "effort", function() controller().select_effort(editor) end)
   commands.register(set, "effort_down", function() change_effort(editor, -1) end)
   commands.register(set, "effort_up", function() change_effort(editor, 1) end)
-  commands.register(set, "delete_completed_path", function()
-    require("forge.shared.accepted_completion").delete_at_cursor()
-  end)
+  commands.register(set, "delete_completed_path", M.delete_path_or_character)
   commands.register(set, "help", function() keymaps.show_view_help("harness", set, "Forge prompt") end)
   if target.kind == "profile" or target.child_id then
     commands.register(set, "skills", function() open_profile_skills(editor) end)

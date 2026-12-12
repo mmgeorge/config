@@ -161,6 +161,10 @@ returns authored text, ordered paths, and editor positions for the selected
 sources. A picker opened from that draft preserves the input and restores its
 focus when the destination still owns it.
 
+Returning from a code action picker runs `BufEnter` and reconstructs the text
+owner. Harper compares the owner fields, including the workspace and editing
+guard, before invalidating pending actions. Focus changes alone preserve them.
+
 The Harness composer gives its visible Blink completion menu first use of the
 history keys. With the menu closed, prompt history starts only from an empty
 composer. Up uses native cursor movement while editing an unsent draft.
@@ -182,7 +186,8 @@ path or PR `#` issue and `@` mention with a buffer extmark. Insert-mode
 Backspace deletes that range in one edit when the cursor is immediately after
 it. The Harness composer's optional Normal-mode deletion command and the PR
 view's Close binding both act on the range when the cursor is on its final
-character. Each view installs Backspace before text correction attaches so
+character. Outside that position the shared prompt delegates deletion to native
+`x` with the requested count and register. Each view installs Backspace before text correction attaches so
 text correction can wrap the mapping and delegate to it.
 
 `forge/editable.lua` owns region anchors and locally pending text. Native `on_bytes` validates the change, shifts later anchors, records the field, and suspends generated text synchronously, but it never sends an edit request.

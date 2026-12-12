@@ -617,7 +617,8 @@ inserts its full path relative to the workspace. Directory paths end in `/`.
 Press Backspace in Insert mode directly after an accepted path to delete it in
 one edit, including the leading `@`. The Normal-mode equivalent is unbound by
 default. Set `keymaps.harness.delete_completed_path = "q"` to bind it to `q` in
-the composer. It acts when the cursor is on the last character of an accepted path.
+the composer. On the last character of an accepted path, it deletes the whole
+path. Elsewhere it behaves like Normal-mode `x`, including counts and registers.
 
 Start with `@../` to browse files and directories one level above the workspace,
 or `@../../` to go up two levels. Parent browsing lists

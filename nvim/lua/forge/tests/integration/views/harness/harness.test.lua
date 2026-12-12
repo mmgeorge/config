@@ -201,8 +201,6 @@ T["at_completion_paths_delete_as_one_edit_with_backspace_or_opt_in_binding"] = f
   keymap.feed("Aq<Esc>")
   eq(vim.api.nvim_get_current_line(), "see " .. label .. "q")
   keymap.feed("q")
-  eq(vim.api.nvim_get_current_line(), "see " .. label .. "q")
-  keymap.feed("x")
   eq(vim.api.nvim_get_current_line(), "see " .. label)
   keymap.feed("q")
   eq(vim.api.nvim_get_current_line(), "see ")

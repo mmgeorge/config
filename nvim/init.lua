@@ -40,6 +40,9 @@ local config_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:
 vim.opt.rtp:prepend(config_root)
 vim.opt.rtp:prepend(lazypath)
 
+-- Capture Neovim's built-in selector before plugins load.
+if not vim.g.vscode then require("cursor_picker").setup() end
+
 -- Capture the launch directory before plugins can change the working directory.
 require("forge.views.harness.completion.file_source")
 
