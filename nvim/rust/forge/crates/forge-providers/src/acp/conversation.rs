@@ -390,6 +390,19 @@ impl AcpConversation {
         Ok(response)
     }
 
+    /// Send a title only to an agent that negotiated the ACP title setter.
+    pub(super) async fn rename(&self, title: String) {
+        if self.state.is_admitting()
+            && self.initialized.pointer("/agentCapabilities/sessionCapabilities/title")
+                .is_some_and(Value::is_object)
+        {
+            let _ = self.transport.request(
+                "session/set_title",
+                json!({"sessionId": self.id, "title": title}),
+            ).await;
+        }
+    }
+
     /// Refine the host descriptor using negotiated native capabilities.
     pub async fn capabilities(&self, mut capability: ProviderCapability) -> ProviderCapability {
         capability.native_fork &=

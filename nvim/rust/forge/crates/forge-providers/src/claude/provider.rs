@@ -88,6 +88,7 @@ impl LedgerTurn {
 
 struct ClaudeBinding {
     binding: SessionBinding,
+    name: Arc<crate::thread_name::ThreadName>,
     owner: ThreadId,
     conversation: Arc<ClaudeConversation>,
     repair: Option<RepairJournal>,
@@ -1035,6 +1036,7 @@ impl ClaudeProvider {
         };
         let retained = Arc::new(ClaudeBinding {
             binding: binding.clone(),
+            name: crate::thread_name::ThreadName::new(),
             owner: request.thread_id.clone(),
             repair: (!isolated)
                 .then(|| self.repair_journal(conversation.id()))
@@ -2398,6 +2400,21 @@ async fn withdraw_unanswered_request(
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for ClaudeProvider {
+    fn thread_rename(&self, binding: &BindingId, name: &str) {
+        let Ok(session) = self.binding(binding, ProviderOperation::ThreadConfigure) else {
+            return;
+        };
+        let target = Arc::downgrade(&session);
+        session.name.request(name, move |title| async move {
+            if let Some(session) = target.upgrade()
+                && session.state.is_admitting()
+            {
+                let request = OutboundControl::RenameSession { title, source: "host" };
+                let _ = session.conversation.request(ProviderOperation::ThreadConfigure, request).await;
+            }
+        });
+    }
+
     fn image_attachment_delivery(&self) -> forge_provider_api::input::ImageAttachmentDelivery {
         forge_provider_api::input::ImageAttachmentDelivery::Inline
     }

@@ -1110,8 +1110,10 @@ tab and reports the refusal in the tab where you typed the command.
 either command to set it directly, as in `/r Release notes`. The new name appears
 in the session title and picker. Forge also asks supporting providers to update
 the native thread title, including the initial name derived from the first prompt.
-Codex waits for the first turn to finish on a new thread. Forge keeps the name
-even if the provider cannot apply it.
+Claude Code and Copilot accept the request on the open session. Codex waits
+for the first turn to finish on a new thread. Antigravity receives the request
+when it advertises ACP title support. Forge keeps the name even if the provider
+cannot apply it.
 
 `ForgeHarnessLog` requires an open Harness session. Check-worker and tool-export
 cleanup diagnostics follow the same `/log` setting instead of printing to process

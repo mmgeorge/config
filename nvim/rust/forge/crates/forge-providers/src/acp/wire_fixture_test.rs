@@ -154,6 +154,9 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
         }
         if method == "initialize" {
             let mut capabilities = json!({"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}},"mcpCapabilities":{"http":true}});
+            if mode == "title" {
+                capabilities["sessionCapabilities"]["title"] = json!({});
+            }
             if mode == "native_instructions" {
                 capabilities["_meta"] = json!({"antigravity":{"systemPrompt":{"append":true}}});
             }
@@ -238,6 +241,9 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                     "configOptions":[effort],
                 })
             };
+        }
+        if method == "session/set_title" {
+            result = json!({"title":request["params"]["title"]});
         }
         if method == "session/fork" {
             result = json!({"sessionId":"fork-child"});
@@ -1045,6 +1051,28 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         ],
     );
     fixture.connection.shutdown().await.unwrap();
+}
+
+/// Rename only when the agent advertises session titles, without submitting a turn.
+#[tokio::test]
+async fn thread_rename_requires_acp_title_support() {
+    use forge_provider_api::provider::Provider;
+
+    for mode in ["title", "default"] {
+        let (fixture, provider, opened) = provider_fixture(mode, "").await;
+        provider.thread_rename(&opened.binding.id, "Release notes");
+        if mode == "title" {
+            fixture.peer.wait_for_request("session/set_title").await;
+        }
+        provider.thread_close(operation_context(), &opened.binding.id).await.unwrap();
+        let requests = fixture.peer.requests();
+        let rename = requests.iter().find(|r| r["method"] == "session/set_title");
+        assert_eq!(
+            rename.map(|r| r["params"].clone()),
+            (mode == "title").then(|| json!({"sessionId":"fixture","title":"Release notes"}))
+        );
+        assert!(!requests.iter().any(|r| r["method"] == "session/prompt"));
+    }
 }
 
 /// Open a production ACP binding against the deterministic native-wire peer.

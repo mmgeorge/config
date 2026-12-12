@@ -439,6 +439,33 @@ async fn open(
     (provider, opened)
 }
 
+/// Send a host-selected title over the live control channel without submitting input.
+#[tokio::test]
+async fn thread_rename_uses_claude_control() {
+    let directory = tempfile::tempdir().unwrap();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let signal = received.clone();
+    let launcher = PeerLauncher::new(move || {
+        let signal = signal.clone();
+        Box::new(move |frame| {
+            if frame["request"]["subtype"] == "rename_session" {
+                signal.notify_one();
+            }
+            None
+        })
+    });
+    let (provider, opened) = open(launcher.clone(), directory.path()).await;
+    provider.thread_rename(&opened.binding.id, "Release notes");
+    received.notified().await;
+    let frames = launcher.frames("control_request");
+    assert_eq!(
+        frames.last().unwrap()["request"],
+        json!({"subtype":"rename_session","title":"Release notes","source":"host"})
+    );
+    assert!(launcher.frames("user").is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A prompt streams its text, classifies the only message as the response, and commits acceptance
 /// only after the CLI reports the input queued.
 #[tokio::test]

@@ -14,6 +14,7 @@ mod request_trace;
 mod retained_task;
 mod terminal;
 pub mod testing;
+mod thread_name;
 mod tool_display;
 mod turn_runner;
 

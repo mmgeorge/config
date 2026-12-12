@@ -1009,6 +1009,7 @@ type CancelledInvocation = Result<Option<forge_provider_api::CoveredInput>, Prov
 
 struct BindingState {
     binding: SessionBinding,
+    name: Arc<crate::thread_name::ThreadName>,
     open_operation: forge_provider_api::OperationId,
     owner: forge_provider_api::ThreadId,
     runtime: Arc<CopilotRuntime>,
@@ -1638,6 +1639,25 @@ impl forge_provider_api::trace::ProviderTrace for NullTrace {
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for CopilotProvider {
+    fn thread_rename(&self, binding: &BindingId, name: &str) {
+        let Some(state) = self.bindings.try_lock().ok().and_then(|map| map.get(binding).cloned()) else {
+            return;
+        };
+        let target = Arc::downgrade(&state);
+        state.name.request(name, move |name| async move {
+            let Some(state) = target.upgrade() else {
+                return;
+            };
+            let session = state.session.read().await.clone();
+            if !state.closing.load(Ordering::Acquire) {
+                let _ = session.inner.rpc().name()
+                    .set(github_copilot_sdk::rpc::NameSetRequest { name })
+                    .trace_request("session.name.set")
+                    .await;
+            }
+        });
+    }
+
     async fn thread_open(
         &self,
         context: OperationContext,
@@ -2926,6 +2946,7 @@ impl CopilotProvider {
         };
         let state = Arc::new(BindingState {
             binding: binding.clone(),
+            name: crate::thread_name::ThreadName::new(),
             open_operation: super::operation::id()?,
             owner: request.thread_id.clone(),
             runtime,
@@ -5837,6 +5858,31 @@ mod retained_recovery_tests {
         DeferredStart(Arc<std::sync::atomic::AtomicBool>),
     }
 
+    /// Rename the exact SDK session without sending a prompt.
+    #[tokio::test]
+    async fn thread_rename_uses_copilot_session_name() -> Result<()> {
+        let (provider, opened, _root, peer) = opened_helper_fixture(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            AbortAcknowledgement::Success,
+            None,
+            HelperBehavior::CompleteTurn,
+        )
+        .await;
+        provider.thread_rename(&opened.binding.id, "Release notes");
+        let request = loop {
+            if let Some(request) = peer.requests().into_iter().find(|r| r["method"] == "session.name.set") {
+                break request;
+            }
+            tokio::task::yield_now().await;
+        };
+        let session = opened.binding.provider_session_id.as_ref().unwrap();
+        assert_eq!(request["params"], json!({"sessionId":session.as_str(),"name":"Release notes"}));
+        assert!(!peer.requests().iter().any(|r| r["method"] == "session.send"));
+        provider.shutdown(context("rename-shutdown")).await?;
+        Ok(())
+    }
+
     /// Read the bound SDK session's attribution and use a complete fallback on older runtimes.
     #[tokio::test]
     async fn context_inspection_reads_copilot_attribution() -> Result<()> {
@@ -6775,7 +6821,7 @@ mod retained_recovery_tests {
                 {
                     json!({"sessionId":"forked-copilot-history"})
                 }
-                "session.skills.reload" => json!({}),
+                "session.skills.reload" | "session.name.set" => json!({}),
                 "session.options.update" | "session.detach" => json!({"success":true}),
                 "session.delete" => json!({}),
                 "session.queue.setDrainPaused" => json!({}),

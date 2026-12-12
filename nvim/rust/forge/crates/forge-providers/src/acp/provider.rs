@@ -34,6 +34,7 @@ const NATIVE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis
 
 struct AcpBinding {
     binding: SessionBinding,
+    name: Arc<crate::thread_name::ThreadName>,
     owner: ThreadId,
     conversation: Arc<AcpConversation>,
     state: Arc<AcpSessionState>,
@@ -1015,6 +1016,7 @@ impl AcpProvider {
         let requested_model = request.configuration.model.clone();
         let retained = Arc::new(AcpBinding {
             binding: binding.clone(),
+            name: crate::thread_name::ThreadName::new(),
             owner: request.thread_id.clone(),
             conversation: Arc::new(conversation),
             state,
@@ -1656,6 +1658,18 @@ impl AcpProvider {
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for AcpProvider {
+    fn thread_rename(&self, binding: &BindingId, name: &str) {
+        let Ok(session) = self.binding(binding, ProviderOperation::ThreadConfigure) else {
+            return;
+        };
+        let conversation = Arc::downgrade(&session.conversation);
+        session.name.request(name, move |title| async move {
+            if let Some(conversation) = conversation.upgrade() {
+                conversation.rename(title).await;
+            }
+        });
+    }
+
     fn image_attachment_delivery(&self) -> forge_provider_api::input::ImageAttachmentDelivery {
         forge_provider_api::input::ImageAttachmentDelivery::Inline
     }

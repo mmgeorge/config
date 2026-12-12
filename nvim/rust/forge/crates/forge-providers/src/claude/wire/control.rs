@@ -162,6 +162,10 @@ pub(crate) enum OutboundControl {
     SetModel {
         model: Option<String>,
     },
+    RenameSession {
+        title: String,
+        source: &'static str,
+    },
     ApplyFlagSettings {
         settings: Value,
     },
@@ -182,6 +186,7 @@ impl OutboundControl {
             Self::RewindConversation { .. } => "rewind_conversation",
             Self::SetPermissionMode { .. } => "set_permission_mode",
             Self::SetModel { .. } => "set_model",
+            Self::RenameSession { .. } => "rename_session",
             Self::ApplyFlagSettings { .. } => "apply_flag_settings",
             Self::McpMessage { .. } => "mcp_message",
             Self::McpStatus {} => "mcp_status",
