@@ -2,9 +2,7 @@ use super::{ResourceCatalog, SettingsStore, SkillResource};
 use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
 use anyhow::Result;
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceSelection};
-use forge_provider_api::{
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SanitizedMessage,
-};
+use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -195,12 +193,12 @@ impl SessionResources {
 
 /// Explain a conflicting selection without exposing either definition's contents.
 fn resource_collision(kind: &str, name: &str, first: &str, second: &str) -> ProviderError {
-    ProviderError::Explained {
-        cause: Box::new(ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected).into()),
-        explanation: SanitizedMessage::new(format!(
+    ProviderError::from_failure(
+        ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected),
+        Some(format!(
             "{kind} {name:?} is enabled in both \"{first}\" and \"{second}\". Disable one definition and reopen the session."
-        )).expect("collision explanation has fixed text"),
-    }
+        )),
+    )
 }
 
 fn unavailable_command(payload: &McpLaunch, workspace: &Path) -> Option<String> {

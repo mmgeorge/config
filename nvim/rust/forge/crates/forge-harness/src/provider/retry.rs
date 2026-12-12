@@ -376,7 +376,7 @@ where
         };
         let super::ProviderError::Retryable(failure) = &error else {
             if progress.attempt > 0 {
-                progress.record("stopped", json!({"error":format!("{error:#}")}));
+                progress.record("stopped", Value::Null);
                 publish(&event_sink, address.clone(), None).await?;
             }
             progress.pending = false;
@@ -606,6 +606,7 @@ mod tests {
             vec![],
             None,
         )
+        .map(|result| result.with_failure_message(Some(format!("failure on attempt {attempt}"))))
         .map_err(|_| error(forge_provider_api::ProviderFailureKind::Protocol).into())
     }
 
@@ -785,6 +786,32 @@ mod tests {
                 assert_ne!(retry_scopes[2].turn_id, scope.turn_id);
                 assert_eq!(retry_scopes[2].owner(), scope.owner());
                 assert_eq!(retry_scopes[2].exchange_id, scope.exchange_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the final failed attempt's text only when the retry budget runs out.
+    #[tokio::test(start_paused = true)]
+    async fn provider_error_message_retry_recovers_or_reports_last_attempt() -> Result<()> {
+        for failure_count in [1, 6] {
+            let directory = Arc::new(tempfile::tempdir()?);
+            let trace = Arc::new(TraceStore::open(directory.path())?);
+            let submission_store =
+                super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
+            let (native, log) = provider(failure_count, Ending::Completed);
+            let (provider, scope) = fixture_session(native, directory)?;
+            let (sink, _stream) = crate::provider::events::channel(scope);
+            let outcome = prompt(&provider, request(), Some(sink), &trace, &submission_store).await;
+            if failure_count == 1 {
+                outcome?;
+                assert_eq!(log.prompt_count.load(Ordering::SeqCst), 2);
+            } else {
+                let error = outcome.unwrap_err().downcast::<ProviderError>()?;
+                assert!(matches!(error, ProviderError::Retryable(_)));
+                assert_eq!(error.message(), Some("failure on attempt 6"));
+                assert!(error.to_string().contains("failure on attempt 6"));
+                assert_eq!(log.prompt_count.load(Ordering::SeqCst), 6);
             }
         }
         Ok(())

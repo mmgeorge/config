@@ -6,7 +6,7 @@ use super::{
 };
 use crate::error::{
     LockUnpoisoned, combine_errors, failure, operation_failure, reject_before_dispatch,
-    with_cleanup, with_operation,
+    with_cleanup,
 };
 use crate::pending_input::{PendingInput, PendingInputs};
 use async_trait::async_trait;
@@ -169,11 +169,12 @@ impl AcpBinding {
         }
         match self.state.ensure_admission(operation) {
             Ok(()) => Ok(()),
-            Err(ProviderError::Failure(failure)) => {
-                Err(ProviderFailure::new(operation, failure.kind())
-                    .at_phase(ProviderPhase::Observation, failure.disposition())
-                    .into())
-            }
+            Err(ProviderError::Failure { failure, message }) => Err(ProviderError::from_failure(
+                failure
+                    .for_operation(operation)
+                    .at_phase(ProviderPhase::Observation, failure.disposition()),
+                message,
+            )),
             Err(error) => Err(error),
         }
     }
@@ -627,7 +628,7 @@ impl AcpProvider {
                 .await
             {
                 Ok(_) => Ok(()),
-                Err(ProviderError::Failure(failure))
+                Err(ProviderError::Failure { failure, .. })
                     if failure.kind() == ProviderFailureKind::WrongInvocation =>
                 {
                     Ok(())
@@ -656,7 +657,7 @@ impl AcpProvider {
             .await
         {
             Ok(_) => Ok(()),
-            Err(ProviderError::Failure(failure))
+            Err(ProviderError::Failure { failure, .. })
                 if failure.kind() == ProviderFailureKind::WrongInvocation =>
             {
                 Ok(())
@@ -882,14 +883,11 @@ impl AcpProvider {
                 if !previous.history_released.load(Ordering::Acquire) {
                     return Err(error);
                 }
-                let failure = match &error {
-                    ProviderError::Failure(failure) => Some(*failure),
-                    _ => None,
-                };
+                let failure = error.primary_failure().copied();
                 tracing::warn!(target: "forge::provider", event_name = "provider.acp.replaced_after_close_failure",
                     provider = "antigravity", operation = ?ProviderOperation::ThreadClose,
                     kind = ?failure.map(ProviderFailure::kind), phase = ?failure.map(ProviderFailure::phase),
-                    disposition = ?failure.map(ProviderFailure::disposition), error = %error);
+                    disposition = ?failure.map(ProviderFailure::disposition));
             }
         }
         if let Some(resume) = request.history.resume_id() {
@@ -1055,7 +1053,7 @@ impl AcpProvider {
             Err(error) => Err(error),
         };
         if let Err(error) = configured {
-            let error = with_operation(ProviderOperation::ThreadOpen, error);
+            let error = error.for_operation(ProviderOperation::ThreadOpen);
             retained.state.retain_failure(error.clone()).await;
             let cleanup = self.close_session(&binding_id).await;
             return Err(match cleanup {
@@ -1153,7 +1151,7 @@ impl AcpProvider {
         .await
         {
             if matches!(&error, ProviderError::Unsupported(_))
-                || matches!(&error, ProviderError::Failure(failure) if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+                || matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
             {
                 return Err(error);
             }
@@ -1643,10 +1641,7 @@ impl AcpProvider {
             Ok(super::conversation::decode_model_catalog(&session, vision))
         }
         .await;
-        let collected = cleanup
-            .shutdown()
-            .await
-            .map_err(|error| with_operation(ProviderOperation::ModelList, error));
+        let collected = cleanup.shutdown().await;
         match (result, collected) {
             (Ok(models), Ok(())) => Ok(models),
             (Err(cause), Ok(())) => Err(cause),
@@ -2390,7 +2385,7 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     let collected = match session.cleanup.shutdown().await {
         Ok(()) => true,
         Err(error) => {
-            errors.push(with_operation(ProviderOperation::ThreadClose, error));
+            errors.push(error.for_operation(ProviderOperation::ThreadClose));
             false
         }
     };
@@ -2411,7 +2406,7 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     let _operation = session.operation.lock().await;
     // A pending configuration may have registered more resources while native interruption ran.
     if collected && let Err(error) = session.cleanup.shutdown().await {
-        errors.push(with_operation(ProviderOperation::ThreadClose, error));
+        errors.push(error.for_operation(ProviderOperation::ThreadClose));
     }
     if settled && session.cleanup.is_collected() {
         // Collection proves the previous writer stopped even when native close reported a failure.
@@ -2559,8 +2554,8 @@ async fn prepare_prompt(
     )
     .await
     {
-        let error = with_operation(ProviderOperation::TurnStart, error);
-        if matches!(&error, ProviderError::Failure(failure)
+        let error = error.for_operation(ProviderOperation::TurnStart);
+        if matches!(&error, ProviderError::Failure { failure, .. }
             if failure.disposition() == FailureDisposition::Invalidated)
         {
             session.invalidate(error.clone()).await;
@@ -2625,7 +2620,7 @@ async fn dispatch_prompt(
             let started = session.state.execution_started().await;
             let proven_unconsumed = match &error {
                 ProviderError::NotConsumed => true,
-                ProviderError::Failure(native) => {
+                ProviderError::Failure { failure: native, .. } => {
                     native.kind() == ProviderFailureKind::Rejected
                         && native.disposition() == FailureDisposition::Unchanged
                 }
@@ -2741,13 +2736,10 @@ fn turn_usage(
             .map_err(|error| {
                 tracing::error!(target: "forge::provider", event_name = "provider.acp.accounting_failed",
                     turn_id = %request.turn_id, error_code = ?error);
-                ProviderError::Explained {
-                    cause: Box::new(protocol()),
-                    explanation: forge_provider_api::diagnostic::SanitizedMessage::new(format!(
-                        "Antigravity turn accounting failed: {error}"
-                    ))
-                    .expect("accounting diagnostics are nonempty"),
-                }
+                ProviderError::from_failure(
+                    ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
+                    Some(format!("Antigravity turn accounting failed: {error}")),
+                )
             })
         })
         .transpose()
@@ -3044,16 +3036,19 @@ async fn configure_model(
         .conversation
         .configure(resolved.model.as_deref(), effort, mode, cancellation)
         .await
-        .map_err(|_| {
-            ProviderError::Failure(
-                ProviderFailure::new(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Protocol,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Preparation,
-                    forge_provider_api::FailureDisposition::Invalidated,
-                ),
+        .map_err(|error| {
+            let operation = ProviderOperation::ThreadConfigure;
+            let message = match error.downcast::<super::AcpConnectionError>() {
+                Ok(source) => match crate::error::acp(source, operation) {
+                    ProviderError::Failure { message, .. } => message,
+                    other => other.message().map(str::to_owned),
+                },
+                Err(_) => None,
+            };
+            ProviderError::from_failure(
+                ProviderFailure::new(operation, ProviderFailureKind::Protocol)
+                    .at_phase(ProviderPhase::Preparation, FailureDisposition::Invalidated),
+                message,
             )
         })?;
     match outcome {
@@ -3069,14 +3064,10 @@ async fn configure_model(
 
 /// Explain how to resolve an unavailable runtime without exposing launch arguments.
 fn runtime_unavailable(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
-    let cause = failure(operation, ProviderFailureKind::Runtime);
-    match forge_provider_api::diagnostic::SanitizedMessage::new(error.to_string()) {
-        Ok(explanation) => ProviderError::Explained {
-            cause: Box::new(cause),
-            explanation,
-        },
-        Err(_) => cause,
-    }
+    ProviderError::from_failure(
+        ProviderFailure::new(operation, ProviderFailureKind::Runtime),
+        Some(error.to_string()),
+    )
 }
 
 impl AcpProvider {

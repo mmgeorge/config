@@ -36,7 +36,7 @@ impl ProviderCatalogRequest {
             use forge_provider_api::error::{
                 ProviderFailure, ProviderFailureKind, ProviderOperation,
             };
-            super::ProviderError::Failure(ProviderFailure::new(
+            super::ProviderError::from(ProviderFailure::new(
                 ProviderOperation::Inspect,
                 ProviderFailureKind::Rejected,
             ))

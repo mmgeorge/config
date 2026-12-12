@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+const MISSING_THREAD_MESSAGE: &str = "Thread missing-provider-thread is unavailable\nOwner α";
+
 struct StartupProvider {
     entered: Notify,
     release: tokio::sync::Semaphore,
@@ -103,9 +105,12 @@ impl Provider for StartupProvider {
             .is_some_and(|id| id.as_str() == "missing-provider-thread")
         {
             self.starting.store(false, Ordering::Release);
-            return Err(startup_failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::SessionMissing,
+            return Err(ProviderError::from_failure(
+                ProviderFailure::new(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::SessionMissing,
+                ),
+                Some(MISSING_THREAD_MESSAGE.into()),
             ));
         }
         if self.fail {
@@ -251,7 +256,7 @@ impl StartupProvider {
 }
 
 fn startup_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
+    ProviderError::failure(operation, kind)
 }
 
 fn provisional_open_cancellation() -> ProviderError {
@@ -286,9 +291,29 @@ async fn install_startup_provider(
     Ok(provider_fixture)
 }
 
-/// Run interactive startup to completion and return the failure it published, if any.
-async fn finish_startup(controller: &Arc<SessionController>) -> Result<Option<String>> {
-    let (sink, _output) = forge_protocol::outbound::channel();
+/// Read the first startup error sent to the editor.
+async fn startup_notice(output: &mut forge_protocol::outbound::MessageReceiver) -> Result<String> {
+    let text = loop {
+        let frame = output.recv().await?.expect("startup notification");
+        let bytes = frame.bytes();
+        let body = bytes
+            .splitn(2, |byte| *byte == b'{')
+            .nth(1)
+            .expect("JSON frame");
+        let value: serde_json::Value = serde_json::from_slice(&[b"{", body].concat())?;
+        if value["event"] == "provider_event" && value["payload"]["kind"] == "error" {
+            break value["payload"]["text"]
+                .as_str()
+                .expect("error text")
+                .to_owned();
+        }
+    };
+    Ok(text)
+}
+
+/// Compare the cached startup failure with the event published to the editor.
+async fn assert_startup_failure(controller: &Arc<SessionController>) -> Result<()> {
+    let (sink, mut output) = forge_protocol::outbound::channel();
     controller.start_provider(&sink).await;
     controller
         .provider_startup
@@ -297,11 +322,15 @@ async fn finish_startup(controller: &Arc<SessionController>) -> Result<Option<St
         .as_mut()
         .unwrap()
         .await?;
-    Ok(controller.provider_startup_error.lock().unwrap().clone())
+    let cached = controller.provider_startup_error.lock().unwrap().clone();
+    let published = startup_notice(&mut output).await?;
+    assert_eq!(cached.as_deref(), Some(published.as_str()));
+    assert_eq!(published.matches(MISSING_THREAD_MESSAGE).count(), 1);
+    Ok(())
 }
 
 #[tokio::test]
-async fn provider_startup_reports_missing_saved_history_without_replacing_it() -> Result<()> {
+async fn provider_error_message_startup_diagnostic_retains_missing_saved_history() -> Result<()> {
     provider_startup_retains_saved_history_case(None, true).await
 }
 
@@ -363,21 +392,7 @@ async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
         .set_provider_for_test(provider);
     let (sink, mut output) = forge_protocol::outbound::channel();
     controller.start_provider(&sink).await;
-    let text = loop {
-        let frame = output.recv().await?.expect("startup notification");
-        let bytes = frame.bytes();
-        let body = bytes
-            .splitn(2, |byte| *byte == b'{')
-            .nth(1)
-            .expect("JSON frame");
-        let value: serde_json::Value = serde_json::from_slice(&[b"{", body].concat())?;
-        if value["event"] == "provider_event" && value["payload"]["kind"] == "error" {
-            break value["payload"]["text"]
-                .as_str()
-                .expect("error text")
-                .to_owned();
-        }
-    };
+    let text = startup_notice(&mut output).await?;
     assert_eq!(native.calls.load(Ordering::Acquire), 0);
     for expected in [
         "play-mcp",
@@ -508,7 +523,7 @@ async fn provider_startup_retains_saved_history_case(
         let controller = SessionController::new(broker).await?;
         let provider = Arc::new(StartupProvider::new(false, 2));
         let _provider_fixture = install_startup_provider(&controller, &provider).await?;
-        assert!(finish_startup(&controller).await?.is_some());
+        assert_startup_failure(&controller).await?;
         assert!(!controller.provider_ready().await);
         assert_eq!(provider.calls.load(Ordering::Acquire), 1);
         let reader = SqliteStore::read_only(&controller.data_root)?;

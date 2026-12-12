@@ -16,8 +16,7 @@ pub(crate) struct ContextCompactionOutcome {
     pub(crate) disposition: super::InvocationDisposition,
 }
 
-/// Preserve normalized compaction failure categories; only a provider's own sanitized
-/// explanation of a declined request carries text.
+/// Distinguish a declined request from a failed provider operation even when both carry text.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "compaction_failure", rename_all = "snake_case")]
 pub(crate) enum ContextCompactionFailure {
@@ -43,13 +42,48 @@ pub(crate) enum ContextCompactionFailure {
     #[error("context compaction exceeded its deadline; its work remains owned for collection")]
     TimedOut,
     /// The adapter supplied a normalized failure category.
-    #[error("context compaction failed ({kind:?})")]
+    #[error("context compaction failed{}", .message.as_ref().map_or_else(
+        || format!(" ({kind:?})"), |message| format!(": {message}")
+    ))]
     Provider {
         kind: forge_provider_api::ProviderFailureKind,
+        #[serde(skip)]
+        message: Option<String>,
     },
 }
 
 impl ContextCompactionFailure {
+    /// Preserve a returned provider error separately from the provider's compaction evidence.
+    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
+        use crate::broker::CompactionEvidenceError;
+
+        match error.downcast_ref::<CompactionEvidenceError>() {
+            Some(
+                CompactionEvidenceError::AuthorityChanged
+                | CompactionEvidenceError::ConversationChanged,
+            ) => Self::AuthorityChanged,
+            Some(CompactionEvidenceError::Unconfirmed) => Self::Unconfirmed,
+            Some(CompactionEvidenceError::Declined { explanation }) => Self::Declined {
+                explanation: explanation.clone(),
+            },
+            Some(CompactionEvidenceError::Failed { kind }) => Self::Provider {
+                kind: *kind,
+                message: None,
+            },
+            None => Self::Provider {
+                kind: crate::provider::lifecycle_error::diagnostic(
+                    forge_provider_api::ProviderOperation::ThreadCompact,
+                    error.as_ref(),
+                )
+                .kind(),
+                message: error
+                    .downcast_ref::<crate::provider::ProviderError>()
+                    .and_then(|error| error.message())
+                    .map(str::to_owned),
+            },
+        }
+    }
+
     /// Get the stable host failure code without parsing provider messages.
     pub(crate) fn code(&self) -> &'static str {
         match self {

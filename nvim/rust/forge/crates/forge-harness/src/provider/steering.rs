@@ -425,7 +425,7 @@ impl SteerCommand {
                 if matches!(self.input, SteeringInput::TaskNotice { .. })
                     && (not_consumed || matches!(
                         error.downcast_ref::<ProviderError>(),
-                        Some(ProviderError::Failure(failure))
+                        Some(ProviderError::Failure { failure, .. })
                             if failure.kind() == forge_provider_api::ProviderFailureKind::Rejected
                     ))
                 {
@@ -460,12 +460,12 @@ impl SteerCommand {
         if let Err(error) = &result
             && let Some(submission) = self.input.submission()
         {
-            let failure = format!("{error:#}");
+            let failure = super::lifecycle_error::display(error);
             if let Err(persist) = submission
                 .persist(move |submission| submission.failed(failure))
                 .await
             {
-                result = Err(persist.context(format!("{error:#}")));
+                result = Err(persist.context(super::lifecycle_error::display(error)));
             }
         }
         if result.is_ok()
@@ -553,7 +553,7 @@ impl Drop for SteerCommand {
 
 /// Prove local rejection without fabricating a provider continuation capability.
 fn not_admitted() -> ProviderError {
-    ProviderError::PreparationFailed(Box::new(ProviderError::Failure(
+    ProviderError::PreparationFailed(Box::new(ProviderError::from(
         forge_provider_api::ProviderFailure::new(
             forge_provider_api::ProviderOperation::TurnSteer,
             forge_provider_api::ProviderFailureKind::Rejected,
@@ -630,20 +630,21 @@ mod test {
             forge_provider_api::ProviderPhase::Observation,
             forge_provider_api::FailureDisposition::Uncertain,
         );
-        let settlement_error = match command
-            .settle_delivery(Err(crate::provider::ProviderError::Failure(failure).into()))
-            .await
-        {
+        let message = "steering failed Ω";
+        let error = crate::provider::ProviderError::from_failure(failure, Some(message.into()));
+        let settlement_error = match command.settle_delivery(Err(error.into())).await {
             Err(error) => error,
             Ok(_) => panic!("uncertain steering returned to fallback ownership"),
         };
-        assert!(
-            matches!(settlement_error.downcast_ref::<crate::provider::ProviderError>(), Some(crate::provider::ProviderError::Failure(actual)) if *actual == failure)
-        );
         let acknowledgement_error = sending.await.unwrap_err();
-        assert!(
-            matches!(acknowledgement_error.downcast_ref::<crate::provider::ProviderError>(), Some(crate::provider::ProviderError::Failure(actual)) if *actual == failure)
-        );
+        for error in [settlement_error, acknowledgement_error] {
+            let error = error.downcast_ref::<crate::provider::ProviderError>().unwrap();
+            assert!(matches!(
+                error,
+                crate::provider::ProviderError::Failure { failure: actual, .. } if *actual == failure
+            ));
+            assert_eq!(error.message(), Some(message));
+        }
         assert!(active.try_receive().is_none());
         assert!(matches!(
             submission.record()?.delivery,

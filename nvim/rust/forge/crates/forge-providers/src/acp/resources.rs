@@ -13,10 +13,10 @@ pub(super) fn mcp_launches(
     let mut names = std::collections::HashSet::with_capacity(launches.len());
     launches.iter().map(|launch| {
         if launch.name == super::permission::HOST_TOOL_SERVER || !names.insert(&launch.name) {
-            return Err(ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            return Err(ProviderError::failure(
                 operation,
                 forge_provider_api::ProviderFailureKind::Rejected,
-            )));
+            ));
         }
         if mcp_launch_incompatibility(launch).is_some() {
             return Err(UnsupportedCapability(forge_provider_api::capability::ProviderFeature::McpLaunchRequirements).into());

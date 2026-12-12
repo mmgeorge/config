@@ -707,83 +707,56 @@ fn decode_result(
     if message.get("result").is_some() == message.get("error").is_some() {
         return Err(failure(operation, ProviderFailureKind::Protocol));
     }
-    if message.get("error").is_some() {
-        let error = &message["error"];
-        let detail = if operation == ProviderOperation::UsageRead {
-            "Native usage request failed"
-        } else {
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Native error response omitted its message")
-        };
-        tracing::error!(target: "forge::provider", event_name = "provider.rpc.failed", provider = "codex",
-            operation = ?operation, method, code = error.get("code").and_then(serde_json::Value::as_i64),
-            error = detail);
-        if matches!(method, "thread/resume" | "thread/fork")
-            && error.get("code").and_then(Value::as_i64) == Some(-32600)
-            && error
-                .get("message")
-                .and_then(Value::as_str)
-                .is_some_and(|message| {
-                    message.starts_with("thread ")
-                        && message.ends_with(" already has an active writer")
-                })
+    let Some(error) = message.get("error") else {
+        return Ok(message["result"].clone());
+    };
+    let code = error.get("code").and_then(Value::as_i64);
+    let native_message = error.get("message").and_then(Value::as_str);
+    let detail = if operation == ProviderOperation::UsageRead {
+        "Native usage request failed"
+    } else {
+        native_message.unwrap_or("Native error response omitted its message")
+    };
+    tracing::error!(target: "forge::provider", event_name = "provider.rpc.failed", provider = "codex",
+        operation = ?operation, method, code, error = detail);
+
+    let kind = match (method, code, native_message) {
+        ("thread/resume" | "thread/fork", Some(-32600), Some(text))
+            if text.starts_with("thread ") && text.ends_with(" already has an active writer") =>
         {
-            return Err(
-                ProviderFailure::new(operation, ProviderFailureKind::ResourceConflict)
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Preparation,
-                        forge_provider_api::FailureDisposition::Unchanged,
-                    )
-                    .into(),
-            );
+            ProviderFailureKind::ResourceConflict
         }
-        if method == "thread/resume"
-            && error.get("code").and_then(Value::as_i64) == Some(-32600)
-            && error
-                .get("message")
-                .and_then(Value::as_str)
-                .is_some_and(|message| {
-                    message.starts_with("no rollout found for thread id ")
-                        || message.starts_with("thread not found: ")
-                })
+        ("thread/resume", Some(-32600), Some(text))
+            if text.starts_with("no rollout found for thread id ")
+                || text.starts_with("thread not found: ") =>
         {
-            return Err(failure(operation, ProviderFailureKind::SessionMissing));
+            ProviderFailureKind::SessionMissing
         }
-        if method == "turn/start"
-            && error
-                .get("code")
-                .and_then(Value::as_i64)
-                .is_some_and(|code| (-32602..=-32600).contains(&code))
-        {
-            return Err(failure(operation, ProviderFailureKind::Rejected));
-        }
-        let kind = match error.get("code").and_then(Value::as_i64) {
-            Some(-32600 | -32602) => ProviderFailureKind::Rejected,
-            Some(-32700 | -32601 | -32603) => ProviderFailureKind::Protocol,
-            _ => ProviderFailureKind::Unknown,
-        };
-        let explanation = match operation {
-            ProviderOperation::McpList => crate::error::mcp_error_detail(error),
-            ProviderOperation::ThreadOpen => error
-                .get("message")
-                .and_then(Value::as_str)
-                .and_then(crate::error::native_error_detail),
-            _ => None,
-        };
-        if let Some(explanation) = explanation {
-            return Err(ProviderError::Explained {
-                cause: Box::new(failure(operation, kind)),
-                explanation,
-            });
-        }
-        return Err(failure(operation, kind));
-    }
-    Ok(message["result"].clone())
+        ("turn/start", Some(-32602..=-32600), _) => ProviderFailureKind::Rejected,
+        (_, Some(-32600 | -32602), _) => ProviderFailureKind::Rejected,
+        (_, Some(-32700 | -32601 | -32603), _) => ProviderFailureKind::Protocol,
+        _ => ProviderFailureKind::Unknown,
+    };
+    let failure = if kind == ProviderFailureKind::ResourceConflict {
+        ProviderFailure::new(operation, kind).at_phase(
+            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::FailureDisposition::Unchanged,
+        )
+    } else {
+        observation_failure(operation, kind)
+    };
+    Err(ProviderError::from_failure(
+        failure,
+        native_message.map(str::to_owned),
+    ))
 }
 
 fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
+    observation_failure(operation, kind).into()
+}
+
+/// Preserve the effect evidence available when observing a reply or connection failure.
+fn observation_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderFailure {
     let disposition = if operation == ProviderOperation::UsageRead
         || matches!(
             kind,
@@ -793,10 +766,10 @@ fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderE
     } else {
         forge_provider_api::error::FailureDisposition::Uncertain
     };
-    ProviderError::Failure(ProviderFailure::new(operation, kind).at_phase(
+    ProviderFailure::new(operation, kind).at_phase(
         forge_provider_api::error::ProviderPhase::Observation,
         disposition,
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -819,8 +792,8 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("Working directory does not exist"), "{text}");
         assert!(!text.contains("secret-marker"), "{text}");
-        assert!(matches!(error, ProviderError::Explained { cause, .. }
-            if matches!(*cause, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Rejected)));
+        assert!(matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Rejected));
     }
 
     #[test]
@@ -835,11 +808,9 @@ mod tests {
             "mcpServerStatus/list",
         )
         .unwrap_err();
-        let ProviderError::Explained { cause, explanation } = error else {
-            panic!("discovery rejection must retain the native message");
-        };
-        assert_eq!(explanation.as_str(), "invalid MCP configuration");
-        assert!(matches!(*cause, ProviderError::Failure(failure)
+        assert_eq!(error.message(), Some("invalid MCP configuration"));
+        assert!(!error.to_string().contains("private-native-payload"));
+        assert!(matches!(error, ProviderError::Failure { failure, .. }
             if failure.kind() == ProviderFailureKind::Rejected));
     }
 
@@ -850,16 +821,20 @@ mod tests {
             ("thread/resume", ProviderOperation::ThreadOpen),
             ("thread/fork", ProviderOperation::ThreadFork),
         ] {
+            let message = "thread private-native-id already has an active writer";
             let error = decode_result(
-                &json!({"id":17,"error":{"code":-32600,
-                    "message":"thread private-native-id already has an active writer"}}),
+                &json!({"id":17,"error":{"code":-32600,"message":message,"data":"payload-marker"}}),
                 operation,
                 method,
             )
             .unwrap_err();
-            let ProviderError::Failure(failure) = error else {
+            assert_eq!(error.message(), Some(message));
+            assert_eq!(error.to_string().matches(message).count(), 1);
+            assert!(!format!("{error:?} {error}").contains("payload-marker"));
+            let ProviderError::Failure { failure, .. } = error else {
                 panic!("writer rejection must retain its typed cause");
             };
+            assert_eq!(failure.operation(), operation);
             assert_eq!(failure.kind(), ProviderFailureKind::ResourceConflict);
             assert_eq!(
                 failure.phase(),
@@ -899,8 +874,32 @@ mod tests {
 
     /// Keep method-specific missing-session recognition inside the native response decoder.
     #[test]
-    fn response_errors_are_typed_and_never_retain_native_text() {
+    fn provider_error_message_preserves_rpc_classification_and_source() {
         for (method, code, message, expected) in [
+            (
+                "thread/resume",
+                -32602,
+                "thread private-native-id already has an active writer",
+                ProviderFailureKind::Rejected,
+            ),
+            (
+                "thread/read",
+                -32600,
+                "thread private-native-id already has an active writer",
+                ProviderFailureKind::Rejected,
+            ),
+            (
+                "thread/resume",
+                -32600,
+                "no rollout found for thread id fixture",
+                ProviderFailureKind::SessionMissing,
+            ),
+            (
+                "turn/start",
+                -32601,
+                "  unexpected reply Δ\nsecond line  ",
+                ProviderFailureKind::Rejected,
+            ),
             (
                 "thread/resume",
                 -32600,
@@ -938,17 +937,74 @@ mod tests {
                 ProviderFailureKind::Unknown,
             ),
         ] {
-            let error = decode_result(&json!({"id":17,"error":{"code":code,"message":message,"data":"private-native-payload"}}),
-                ProviderOperation::TurnStart, method).unwrap_err();
-            assert!(
-                matches!(&error, ProviderError::Failure(failure) if failure.kind() == expected)
-            );
-            assert!(!format!("{error:?} {error}").contains("private-native"));
+            let error = decode_result(
+                &json!({"id":17,"error":{"code":code,"message":message,"data":"private-native-payload"}}),
+                ProviderOperation::TurnStart,
+                method,
+            )
+            .unwrap_err();
+            let failure = error.primary_failure().unwrap();
+            assert_eq!(failure.kind(), expected);
+            assert_eq!(failure.operation(), ProviderOperation::TurnStart);
+            assert_eq!(failure.phase(), forge_provider_api::ProviderPhase::Observation);
+            let disposition = if expected == ProviderFailureKind::Rejected {
+                forge_provider_api::FailureDisposition::Unchanged
+            } else {
+                forge_provider_api::FailureDisposition::Uncertain
+            };
+            assert_eq!(failure.disposition(), disposition);
+            assert_eq!(error.message(), Some(message));
+            assert_eq!(error.to_string().matches(message).count(), 1);
+            assert!(!format!("{error:?} {error}").contains("private-native-payload"));
             let source =
                 std::error::Error::source(&error).expect("normalized classification is retained");
             assert!(source.is::<ProviderFailure>());
             assert!(source.source().is_none());
         }
+    }
+
+    /// Use the typed fallback when the provider supplied no usable explanation.
+    #[test]
+    fn provider_error_message_excludes_payload_and_log_placeholders() {
+        for reply in [
+            json!({"code": -32602}),
+            json!({"code": -32602, "message": null}),
+            json!({"code": -32602, "message": " \n "}),
+            json!({"code": -32602, "message": {"reason": "payload-marker"}}),
+        ] {
+            let error = decode_result(
+                &json!({"error":reply}),
+                ProviderOperation::ThreadOpen,
+                "thread/resume",
+            )
+            .unwrap_err();
+            assert_eq!(error.message(), None);
+            let failure = error.primary_failure().unwrap();
+            assert_eq!(failure.kind(), ProviderFailureKind::Rejected);
+            assert_eq!(error.to_string(), failure.to_string());
+            assert!(!format!("{error:?}").contains("payload-marker"));
+        }
+    }
+
+    /// Keep native usage errors separate from the generic text used for tracing.
+    #[test]
+    fn provider_error_message_preserves_usage_reply() {
+        let error = decode_result(
+            &json!({"error":{"code":-32099,"message":"usage reply Δ"}}),
+            ProviderOperation::UsageRead,
+            "account/rateLimits/read",
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), Some("usage reply Δ"));
+        assert_eq!(
+            error.primary_failure().unwrap().disposition(),
+            forge_provider_api::FailureDisposition::Unchanged
+        );
+    }
+
+    /// Reject ambiguous envelopes before selecting a provider message.
+    #[test]
+    fn provider_error_message_requires_an_error_envelope() {
         assert_eq!(
             response_id(&json!({"id":17,"method":"item/tool/call"})),
             None
@@ -962,10 +1018,17 @@ mod tests {
             .unwrap(),
             Value::Null
         );
-        for malformed in [json!({"id":17}), json!({"id":17,"result":null,"error":{}})] {
-            assert!(
-                matches!(decode_result(&malformed, ProviderOperation::TurnStart, "turn/start"),
-                Err(ProviderError::Failure(failure)) if failure.kind() == ProviderFailureKind::Protocol)
+        for malformed in [
+            json!({"id":17}),
+            json!({"id":17,"result":null,"error":{}}),
+            json!({"id":17,"result":null,"error":{"message":"payload-marker"}}),
+        ] {
+            let error = decode_result(&malformed, ProviderOperation::TurnStart, "turn/start")
+                .unwrap_err();
+            assert_eq!(error.message(), None);
+            assert_eq!(
+                error.primary_failure().unwrap().kind(),
+                ProviderFailureKind::Protocol
             );
         }
     }

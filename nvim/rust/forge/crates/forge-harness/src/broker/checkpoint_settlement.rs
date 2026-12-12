@@ -314,7 +314,11 @@ impl HarnessBroker {
                 .is_some_and(|diff| diff == captured.checkpoint_diff_text),
             attributed_diff: captured.attributed_diff_text,
             checkpoint_diff: Some(captured.checkpoint_diff_text),
-            finalization_error: None,
+            finalization_error: if outcome == crate::exchange::ExchangeOutcome::Failed {
+                interaction.finalization_error.clone()
+            } else {
+                None
+            },
         };
         let now = self.clock.now_ms();
         let approval = if task_events.is_some() {

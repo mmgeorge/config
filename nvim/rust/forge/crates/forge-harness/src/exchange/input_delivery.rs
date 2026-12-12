@@ -107,7 +107,7 @@ impl SteeringDispatchTarget {
         crate::provider::ProviderError,
     > {
         if !self.registry.matches(generation.provider()) {
-            return Err(crate::provider::ProviderError::Failure(
+            return Err(crate::provider::ProviderError::from(
                 forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Protocol,

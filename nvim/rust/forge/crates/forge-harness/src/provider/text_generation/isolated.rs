@@ -585,11 +585,16 @@ async fn wait_for_input(
         match envelope.event {
             api::ProviderEvent::Provider {
                 event: api::ProviderConnectionEvent::Unavailable(unavailable),
-            } => return Err(unavailable.failure.into()),
+            } => {
+                return Err(ProviderError::from_failure(
+                    unavailable.failure,
+                    Some(unavailable.message.as_str().to_owned()),
+                ));
+            }
             api::ProviderEvent::Thread {
-                event: api::ThreadEvent::Error { error },
+                event: api::ThreadEvent::Error { error, message },
                 ..
-            } => return Err(error.into()),
+            } => return Err(ProviderError::from_failure(error, message)),
             api::ProviderEvent::Turn { .. }
             | api::ProviderEvent::Item { .. }
             | api::ProviderEvent::Agent { .. } => {
@@ -824,7 +829,10 @@ async fn collect(
         match envelope.event {
             api::ProviderEvent::Provider { event } => match event {
                 api::ProviderConnectionEvent::Unavailable(unavailable) => {
-                    return Err(unavailable.failure.into());
+                    return Err(ProviderError::from_failure(
+                        unavailable.failure,
+                        Some(unavailable.message.as_str().to_owned()),
+                    ));
                 }
                 api::ProviderConnectionEvent::CapabilitiesChanged(_)
                 | api::ProviderConnectionEvent::Warning(_) => {}
@@ -840,8 +848,8 @@ async fn collect(
                     ));
                 }
                 match event {
-                    api::ThreadEvent::Error { error } => {
-                        thread_errors.push(ProviderError::Failure(error))
+                    api::ThreadEvent::Error { error, message } => {
+                        thread_errors.push(ProviderError::from_failure(error, message))
                     }
                     api::ThreadEvent::IdentityResolved(_)
                     | api::ThreadEvent::ContextUsage(_)
@@ -886,8 +894,10 @@ async fn collect(
                                     ProviderFailureKind::Rejected,
                                 ));
                             }
-                            api::turn::TurnOutcome::Failed { error, .. } => {
-                                return Err(error.into());
+                            api::turn::TurnOutcome::Failed { .. } => {
+                                return Err(result
+                                    .failure_error()
+                                    .expect("failed turn has an error"));
                             }
                             api::turn::TurnOutcome::Interrupted => {
                                 return Err(ProviderError::Cancelled);
@@ -909,7 +919,9 @@ async fn collect(
                             .collect::<Vec<_>>()
                             .join("\n"));
                     }
-                    api::TurnEvent::Error { error } => thread_errors.push(error.into()),
+                    api::TurnEvent::Error { error, message } => {
+                        thread_errors.push(ProviderError::from_failure(error, message))
+                    }
                     api::TurnEvent::Started(_)
                     | api::TurnEvent::ModelResolved(_)
                     | api::TurnEvent::Usage(_)
@@ -1018,7 +1030,7 @@ async fn collect(
 
 /// Classify shared utility failures without exposing native protocol details.
 fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
+    ProviderFailure::new(operation, kind).into()
 }
 
 #[cfg(test)]
@@ -1042,9 +1054,9 @@ mod tests {
         fn validate(&self, text: &str) -> Result<String, ProviderError> {
             self.calls.fetch_add(1, Ordering::AcqRel);
             if self.reject {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
+                return Err(ProviderError::from_failure(
+                    ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Rejected),
+                    Some("validator rejected output".into()),
                 ));
             }
             Ok(text.to_owned())
@@ -1350,9 +1362,46 @@ mod tests {
         Ok(())
     }
 
+    /// Report the failed turn before validating any response text.
+    #[tokio::test]
+    async fn provider_error_message_isolated_failed_turn() -> anyhow::Result<()> {
+        let descriptor = forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        )?;
+        let native = EventFixtureProvider::new(descriptor, |request, _, start, _| async move {
+            start.observed(0).await?;
+            let outcome = api::turn::TurnOutcome::Failed {
+                error: ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown),
+                retry: api::turn::RetryDecision::NotAllowed,
+            };
+            Ok(crate::provider::test_support::native_result(&request, outcome)
+                .with_failure_message(Some("isolated failure".into())))
+        })
+        .with_models(models());
+        let jobs = TextGenerationJobs::default();
+        let validated = Arc::new(AtomicUsize::new(0));
+        let error = jobs
+            .generate(
+                native,
+                Arc::new(Trace),
+                api::access::AccessPolicy {
+                    write_access: api::access::WriteScope::Off,
+                    ..Default::default()
+                },
+                request(validated.clone(), false),
+                None,
+            )
+            .await
+            .expect_err("native turn failed");
+        jobs.shutdown().await?;
+        assert_eq!(error.message(), Some("isolated failure"));
+        assert_eq!(validated.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
     /// Preserve the validation cause alongside a separately attributed cleanup failure.
     #[tokio::test]
-    async fn validator_rejection_preserves_cleanup_failure() -> anyhow::Result<()> {
+    async fn provider_error_message_validator_and_cleanup_failure() -> anyhow::Result<()> {
         let descriptor = forge_providers::registry::descriptor(
             &forge_providers::registry::nonselectable_id().expect("fixture identity"),
         )?;
@@ -1366,9 +1415,9 @@ mod tests {
             let closed = observed_close.clone();
             async move {
                 closed.fetch_add(1, Ordering::AcqRel);
-                Err(failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Runtime,
+                Err(ProviderError::from_failure(
+                    ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime),
+                    Some("close failed".into()),
                 ))
             }
         });
@@ -1390,11 +1439,13 @@ mod tests {
         let ProviderError::Combined { primary, secondary } = error else {
             panic!("both independently attributed causes must survive: {error:?}");
         };
-        assert!(matches!(*primary, ProviderError::Failure(error)
+        assert_eq!(primary.message(), Some("validator rejected output"));
+        assert_eq!(secondary[0].message(), Some("close failed"));
+        assert!(matches!(*primary, ProviderError::Failure { failure: error, .. }
             if error.operation() == ProviderOperation::TurnStart
                 && error.kind() == ProviderFailureKind::Rejected));
         assert!(
-            matches!(secondary.as_slice(), [ProviderError::Failure(error)]
+            matches!(secondary.as_slice(), [ProviderError::Failure { failure: error, .. }]
             if error.operation() == ProviderOperation::ThreadClose
                 && error.kind() == ProviderFailureKind::Runtime)
         );
@@ -1462,7 +1513,7 @@ mod tests {
         let error = waiter
             .await?
             .expect_err("shutdown cancels active generation");
-        assert!(matches!(error, ProviderError::Failure(failure)
+        assert!(matches!(error, ProviderError::Failure { failure, .. }
             if failure.operation() == ProviderOperation::TurnStart
                 && failure.kind() == ProviderFailureKind::Cancelled));
         jobs.shutdown().await?;

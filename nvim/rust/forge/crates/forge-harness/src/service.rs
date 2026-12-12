@@ -2731,7 +2731,7 @@ impl SessionControllerRegistry {
 /// Report whether a native fork failed only because its source conversation is executing.
 fn fork_source_is_executing(error: &crate::provider::ProviderError) -> bool {
     match error {
-        crate::provider::ProviderError::Failure(failure) => {
+        crate::provider::ProviderError::Failure { failure, .. } => {
             failure.operation() == forge_provider_api::ProviderOperation::ThreadFork
                 && failure.kind() == forge_provider_api::ProviderFailureKind::ExecutionActive
                 && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged

@@ -739,22 +739,18 @@ impl RoutingProvider {
                             "Waiting"
                         } else {
                             if !text.contains("CHILD_RESULT") {
-                                return Err(crate::provider::ProviderError::Failure(
-                                    forge_provider_api::ProviderFailure::new(
-                                        forge_provider_api::ProviderOperation::TurnStart,
-                                        forge_provider_api::ProviderFailureKind::Protocol,
-                                    ),
+                                return Err(crate::provider::ProviderError::failure(
+                                    forge_provider_api::ProviderOperation::TurnStart,
+                                    forge_provider_api::ProviderFailureKind::Protocol,
                                 ));
                             }
                             "SYNTHESIZED_RESULT"
                         }
                     } else {
                         if !text.ends_with("CHILD_RESULT") {
-                            return Err(crate::provider::ProviderError::Failure(
-                                forge_provider_api::ProviderFailure::new(
-                                    forge_provider_api::ProviderOperation::TurnStart,
-                                    forge_provider_api::ProviderFailureKind::Protocol,
-                                ),
+                            return Err(crate::provider::ProviderError::failure(
+                                forge_provider_api::ProviderOperation::TurnStart,
+                                forge_provider_api::ProviderFailureKind::Protocol,
                             ));
                         }
                         "CHILD_RESULT"
@@ -832,11 +828,9 @@ impl RoutingProvider {
         let reject_steering = self.reject_steering;
         provider.with_steering(move |_request| async move {
             if reject_steering {
-                Err(crate::provider::ProviderError::Failure(
-                    forge_provider_api::ProviderFailure::new(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Rejected,
-                    ),
+                Err(crate::provider::ProviderError::failure(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderFailureKind::Rejected,
                 ))
             } else {
                 Ok(())
@@ -1703,11 +1697,9 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
     )?;
     let failing = crate::provider::test_support::ProviderTestSession::from_native(
         failing_native.fixture().with_shutdown(|| async {
-            Err(crate::provider::ProviderError::Failure(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::ThreadClose,
-                    forge_provider_api::ProviderFailureKind::Transport,
-                ),
+            Err(crate::provider::ProviderError::failure(
+                forge_provider_api::ProviderOperation::ThreadClose,
+                forge_provider_api::ProviderFailureKind::Transport,
             ))
         }),
     )?;

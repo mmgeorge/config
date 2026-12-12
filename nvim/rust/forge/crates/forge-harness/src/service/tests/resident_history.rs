@@ -20,7 +20,7 @@ use forge_buffer::{
 use forge_protocol::outbound::{self, MessageSender};
 use forge_provider_api::{
     ChecklistStatus, InspectableArguments, ItemId, ProviderChecklistEntry, ProviderChecklistUpdate,
-    ToolDescriptor, ToolOutcome, TurnUsageReport, UsageReportId,
+    ProviderFailureKind, ToolDescriptor, ToolOutcome, TurnUsageReport, UsageReportId,
     testing::{
         TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
         TestToolEvent,
@@ -38,6 +38,73 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{sync::Notify, task::JoinHandle};
+
+/// Show a failed turn's explanation once after the host settles the exchange.
+#[tokio::test]
+async fn provider_error_message_survives_exchange_close() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let fixture = Box::pin(LiveHistoryFixture::start(initialize(&root, "mock"))).await?;
+    let database = fixture.database()?;
+    let message = "The amber ledger declined revision Ω42.";
+    fixture
+        .script_terminal(
+            vec![],
+            TestPromptTerminal::FailedWithMessage {
+                kind: ProviderFailureKind::Unknown,
+                message: message.into(),
+            },
+        )
+        .await?;
+    fixture.submit("first", "First question").await?;
+    let exchange = fixture.wait_for_started_exchange(&database).await?;
+    wait_for_close(&database, exchange).await?;
+    while fixture.controller.coordinator.execution.available_permits() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let snapshot = fixture.snapshot().await?;
+    let live = snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(live.matches(message).count(), 1, "{live}");
+    let saved = fixture.saved_exchange_text(exchange)?;
+    assert_eq!(saved.matches(message).count(), 1, "{saved}");
+
+    fixture
+        .script(vec![TestPromptStep::Message {
+            content: TestMessageContent::Response,
+            text: "Second answer.".into(),
+        }])
+        .await?;
+    fixture.submit("second", "Second question").await?;
+    fixture.wait_for_text("Second answer.").await?;
+    let second: i64 = database.query_row(
+        "SELECT id FROM exchange WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT 1",
+        params![fixture.session, exchange],
+        |row| row.get(0),
+    )?;
+    wait_for_close(&database, second).await?;
+    let saved = fixture.saved_exchange_text(second)?;
+    assert!(saved.contains("Second answer."), "{saved}");
+    assert!(!saved.contains(message), "{saved}");
+    let submissions = fixture.control.submitted_inputs(&fixture.session);
+    assert_eq!(submissions.len(), 2);
+    for (submission, expected) in submissions.iter().zip(["First question", "Second question"]) {
+        assert_eq!(
+            submission.turn.user_input(),
+            Some(&forge_provider_api::PromptInput::Text(expected.into()))
+        );
+    }
+    let history = crate::storage::SqliteStore::read_only(&fixture.controller.data_root)?
+        .list_exchange(&fixture.session)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].state(), crate::exchange::ExchangeState::Failed);
+    assert_eq!(history[1].state(), crate::exchange::ExchangeState::Complete);
+    assert_eq!((history[0].turn.len(), history[1].turn.len()), (1, 1));
+    fixture.finish().await
+}
 
 /// Keep completed source visible across a later prose append in the same message.
 #[tokio::test]
@@ -834,6 +901,32 @@ impl LiveHistoryFixture {
         Ok(raw_connection(&self.controller.data_root)?)
     }
 
+    /// Render committed rows from a fresh reader without replaying session events.
+    fn saved_exchange_text(&self, exchange: i64) -> Result<String> {
+        let store = crate::storage::SqliteStore::read_only(&self.controller.data_root)?;
+        crate::storage::test::fixture_connection(&store).authorizer(Some(
+            |context: AuthContext<'_>| match context.action {
+                AuthAction::Read { table_name: "session_event", .. } => Authorization::Deny,
+                _ => Authorization::Allow,
+            },
+        ))?;
+        let page = store
+            .indexed_transcript_expansion(
+                &self.session,
+                &exchange.to_string(),
+                &WidthProfile::default(),
+                &Default::default(),
+            )?
+            .context("missing saved exchange")?;
+        Ok(page
+            .entry
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
     async fn submit(&self, id: &str, text: &str) -> Result<()> {
         Box::pin(submit_input(
             &self.service,
@@ -848,6 +941,15 @@ impl LiveHistoryFixture {
     }
 
     async fn script(&self, steps: Vec<TestPromptStep>) -> Result<()> {
+        self.script_terminal(steps, TestPromptTerminal::Completed).await
+    }
+
+    /// Queue a prompt with an explicit terminal outcome.
+    async fn script_terminal(
+        &self,
+        steps: Vec<TestPromptStep>,
+        terminal: TestPromptTerminal,
+    ) -> Result<()> {
         self.control
             .dispatch(
                 &self.session,
@@ -855,7 +957,7 @@ impl LiveHistoryFixture {
                     script: TestPromptScript {
                         acceptance: Default::default(),
                         steps,
-                        terminal: TestPromptTerminal::Completed,
+                        terminal,
                     },
                 },
             )

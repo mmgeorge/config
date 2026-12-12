@@ -86,7 +86,7 @@ impl CompletionSlot {
                 });
             if let Some(previous) = previous {
                 if previous != change {
-                    return Err(ProviderError::Failure(
+                    return Err(ProviderError::from(
                         forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::TurnStart,
                             forge_provider_api::ProviderFailureKind::Protocol,
@@ -156,7 +156,7 @@ impl CompletionSlot {
 }
 
 fn publication_failure() -> ProviderError {
-    ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+    ProviderError::from(forge_provider_api::ProviderFailure::new(
         forge_provider_api::ProviderOperation::TurnStart,
         forge_provider_api::ProviderFailureKind::Runtime,
     ))

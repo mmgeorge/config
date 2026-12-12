@@ -463,16 +463,14 @@ impl ConfigurationReconcileJob {
     pub(crate) fn unchanged_failure(error: &crate::provider::ProviderError) -> bool {
         use crate::provider::ProviderError;
         match error {
-            ProviderError::Failure(failure) => {
+            ProviderError::Failure { failure, .. } => {
                 failure.operation() == forge_provider_api::ProviderOperation::ThreadConfigure
                     && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
             }
             ProviderError::Combined { primary, secondary } => {
                 Self::unchanged_failure(primary) && secondary.iter().all(Self::unchanged_failure)
             }
-            ProviderError::PreparationFailed(cause) | ProviderError::Explained { cause, .. } => {
-                Self::unchanged_failure(cause)
-            }
+            ProviderError::PreparationFailed(cause) => Self::unchanged_failure(cause),
             ProviderError::Unsupported(_) => true,
             ProviderError::Contract(_)
             | ProviderError::Cleanup(_)
@@ -2377,7 +2375,12 @@ mod owned_tests {
         use forge_provider_api::{
             FailureDisposition, ProviderFailure, ProviderFailureKind, ProviderOperation,
         };
-        for disposition in [FailureDisposition::Unchanged, FailureDisposition::Uncertain] {
+        for (disposition, message) in [
+            (FailureDisposition::Unchanged, None),
+            (FailureDisposition::Unchanged, Some("binding is busy")),
+            (FailureDisposition::Uncertain, None),
+            (FailureDisposition::Uncertain, Some("binding may have changed")),
+        ] {
             let workspace = super::super::test::repository();
             let data = tempfile::tempdir()?;
             let mut broker =
@@ -2414,7 +2417,7 @@ mod owned_tests {
                     bindings.lock().unwrap().push(binding);
                     async move {
                         if reject {
-                            return Err(ProviderError::Failure(
+                            return Err(ProviderError::from_failure(
                                 ProviderFailure::new(
                                     ProviderOperation::ThreadConfigure,
                                     ProviderFailureKind::ResourceConflict,
@@ -2423,6 +2426,7 @@ mod owned_tests {
                                     forge_provider_api::ProviderPhase::Admission,
                                     disposition,
                                 ),
+                                message.map(str::to_owned),
                             ));
                         }
                         Ok(())
@@ -2459,7 +2463,8 @@ mod owned_tests {
             let native_error = error
                 .downcast_ref::<ProviderError>()
                 .context("native failure identity was lost")?;
-            assert!(matches!(native_error, ProviderError::Failure(failure)
+            assert_eq!(native_error.message(), message);
+            assert!(matches!(native_error, ProviderError::Failure { failure, .. }
                 if failure.kind() == ProviderFailureKind::ResourceConflict && failure.disposition() == disposition));
             assert_eq!(serde_json::to_value(&broker.session)?, original);
             assert_eq!(

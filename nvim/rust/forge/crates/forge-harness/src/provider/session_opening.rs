@@ -397,7 +397,7 @@ impl SessionOpening {
     fn complete(&self, operation: &OperationContext, error: Option<&ProviderError>) -> bool {
         let settled = match error {
             None | Some(ProviderError::Unsupported(_)) => true,
-            Some(ProviderError::Failure(failure)) => {
+            Some(ProviderError::Failure { failure, .. }) => {
                 failure.disposition() == FailureDisposition::Closed
                     || (matches!(
                         failure.phase(),

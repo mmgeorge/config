@@ -233,7 +233,7 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(result, Err(ProviderError::Failure(error))
-            if error.kind() == crate::ProviderFailureKind::Authorization));
+        assert!(matches!(result, Err(ProviderError::Failure { failure, .. })
+            if failure.kind() == crate::ProviderFailureKind::Authorization));
     }
 }

@@ -196,7 +196,7 @@ impl ProviderPermissions for ProviderPermissionContext {
             .lock()
             .map(|state| state.checkpoint.clone())
             .map_err(|_| {
-                ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                ProviderError::from(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Rejected,
                 ))
@@ -209,7 +209,7 @@ impl ProviderPermissions for ProviderPermissionContext {
                 result = gate.wait() => result,
             };
             result.map_err(|_| {
-                ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                ProviderError::from(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Rejected,
                 ))

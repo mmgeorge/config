@@ -218,9 +218,9 @@ impl ControlTurnContext {
             }
             TurnOutcome::Interrupted => Err(ProviderError::Interrupted),
             TurnOutcome::Failed {
-                error,
                 retry: RetryDecision::NotAllowed,
-            } => Err(ProviderError::Failure(error)),
+                ..
+            } => Err(result.failure_error().expect("failed turn has an error")),
             TurnOutcome::Failed {
                 error,
                 retry: RetryDecision::Allowed { .. },
@@ -228,7 +228,7 @@ impl ControlTurnContext {
                 let mut retained = effects.unwrap_or_default();
                 retained.merge_native(native.clone());
                 if !crate::provider::retry::replay_safe(&retained) {
-                    return Err(ProviderError::Failure(error));
+                    return Err(result.failure_error().expect("failed turn has an error"));
                 }
                 let category =
                     if error.kind() == forge_provider_api::ProviderFailureKind::RateLimited {
@@ -755,7 +755,7 @@ mod test {
 
     /// Explicit retry permission still cannot replay a completed native or host effect.
     #[test]
-    fn retry_requires_explicit_permission_and_safe_completed_effects() {
+    fn provider_error_message_retry_requires_explicit_permission_and_safe_completed_effects() {
         use forge_provider_api::turn::{RetryDecision, TurnOutcome};
         let scope = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root("retry"),
@@ -802,7 +802,8 @@ mod test {
                 vec![],
                 None,
             )
-            .unwrap();
+            .unwrap()
+            .with_failure_message(Some("capacity detail".into()));
             let mut native = forge_provider_api::completion::ProviderCompletion::default();
             native.evidence.tool_called = native_tool;
             let mut effects = ProviderCompletion::default();
@@ -813,6 +814,7 @@ mod test {
                 &address,
                 Some(effects),
             );
+            assert_eq!(outcome.as_ref().unwrap_err().message(), Some("capacity detail"));
             assert_eq!(
                 matches!(outcome, Err(crate::provider::ProviderError::Retryable(_))),
                 allowed

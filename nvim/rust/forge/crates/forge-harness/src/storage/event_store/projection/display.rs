@@ -52,7 +52,7 @@ pub(super) use open::unfinished_preview;
 const OPENING_COLUMNS: &str = "
     owner.session_id, owner.opened_at_ms, owner.opening_kind, owner.opening_input_id,
            owner.opening_task_kind, owner.opening_task_title, owner.opening_stream_id,
-           owner.state, question.question_set_id,
+           owner.state, owner.close_diagnostic, question.question_set_id,
            CASE WHEN question.id IS NOT NULL THEN (
                SELECT count(DISTINCT answer.question_id)
                FROM question_message AS answer
@@ -124,6 +124,7 @@ pub(in crate::storage::event_store) struct SavedExchange {
     opening: Opening,
     opening_stream_id: Option<String>,
     has_agents: bool,
+    failure: Option<String>,
     summary: DisplaySummary,
     notices: Vec<Notice>,
     questions: Vec<SavedQuestion>,
@@ -334,6 +335,7 @@ pub(in crate::storage::event_store) fn capture_open_exchange(
         opening: read_opening(row)?,
         opening_stream_id: row.get("opening_stream_id")?,
         has_agents: row.get("has_agents")?,
+        failure: None,
         summary: DisplaySummary::Open(Box::new(summary)),
         notices: notice::current_for_exchanges(connection, &[exchange_id])?,
         questions: saved_question::list(connection, &[exchange_id])?,
@@ -1367,6 +1369,11 @@ fn read_exchange(row: &Row<'_>) -> Result<SavedExchange> {
         opening: read_opening(row)?,
         opening_stream_id: row.get("opening_stream_id")?,
         has_agents: row.get("has_agents")?,
+        failure: if state == ExchangeState::Failed {
+            row.get("close_diagnostic")?
+        } else {
+            None
+        },
         summary: DisplaySummary::Closed(Box::new(summary)),
         notices: Vec::new(),
         questions: Vec::new(),
@@ -1454,6 +1461,11 @@ fn render_exchange_with_sections(
                 .into_iter()
                 .map(|(_, entry)| entry),
         );
+    }
+    if let Some(diagnostic) = &exchange.failure {
+        let mut block = renderer.literal(BlockId(format!("{id}:results:failure")), diagnostic, 2)?;
+        block.metadata.transcript_exchange = Some(id.clone());
+        entry.retain_rows([ProjectedEntry::retained_block(block, width, false)?]);
     }
     if let Some(summary) = exchange.closed() {
         let owner = ExchangeOwner {

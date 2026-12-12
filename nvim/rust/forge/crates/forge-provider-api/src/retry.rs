@@ -86,6 +86,9 @@ impl RetryableFailure {
 
 impl fmt::Display for RetryableFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(message) = self.result.failure_message() {
+            return formatter.write_str(message);
+        }
         write!(
             formatter,
             "provider failure is retryable ({:?})",

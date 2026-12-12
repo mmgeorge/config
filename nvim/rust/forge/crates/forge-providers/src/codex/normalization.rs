@@ -58,10 +58,7 @@ fn error_identity(
 }
 
 fn protocol_error() -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(
-        ProviderOperation::TurnStart,
-        ProviderFailureKind::Protocol,
-    ))
+    ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
 }
 
 /// Collect decoded activity before ordered delivery to the retained host owner.
@@ -401,12 +398,17 @@ impl CodexNormalization {
     ) -> std::result::Result<Vec<AdapterActivity>, ProviderError> {
         let thread = error_identity(params, &["/threadId", "/thread_id", "/thread/id"])?
             .ok_or_else(protocol_error)?;
-        let kind = super::retry::failure_kind(params.get("error").unwrap_or(params));
+        let native = params.get("error").unwrap_or(params);
+        let kind = super::retry::failure_kind(native);
         if super::retry::provider_retries(params) {
             tracing::info!(target: "forge::provider", event_name = "provider.native_retry",
                 provider = "codex", kind = ?kind, "Codex is retrying a failed model request");
             return Ok(Vec::new());
         }
+        let message = native["message"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned);
         let error = ProviderFailure::new(ProviderOperation::TurnStart, kind)
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
         let activity = match error_identity(params, &["/turnId", "/turn_id", "/turn/id"])? {
@@ -419,7 +421,7 @@ impl CodexNormalization {
                 AdapterActivity::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
-                    event: TurnMetadataEvent::Error { error },
+                    event: TurnMetadataEvent::Error { error, message },
                 }
             }
             Some(_) | None => AdapterActivity::Thread {
@@ -428,7 +430,7 @@ impl CodexNormalization {
                     .get(&thread)
                     .ok_or_else(protocol_error)?
                     .clone(),
-                event: ThreadEvent::Error { error },
+                event: ThreadEvent::Error { error, message },
             },
         };
         Ok(vec![activity])
@@ -1817,12 +1819,30 @@ mod tests {
             matches!(terminal.as_slice(), [AdapterActivity::Turn {
                 thread_id,
                 turn_id,
-                event: TurnMetadataEvent::Error { error },
+                event: TurnMetadataEvent::Error { error, message },
             }] if thread_id == &address.thread_id
                 && turn_id == &address.turn_id
+                && message.as_deref() == Some("stream disconnected")
                 && error.kind() == ProviderFailureKind::Transport),
             "{terminal:#?}"
         );
+        for (message, expected) in [
+            (json!("  unknown Ω\nsecond line "), Some("  unknown Ω\nsecond line ")),
+            (json!("  "), None),
+            (json!({"data": "private payload"}), None),
+        ] {
+            let events = normalization.activities(
+                &json!({"method":"error","params":{
+                    "threadId":"native","message":"outer payload",
+                    "error":{"message":message,"data":"private payload"}
+                }}),
+                "",
+            )?;
+            assert!(matches!(events.as_slice(), [AdapterActivity::Thread {
+                thread_id,
+                event: ThreadEvent::Error { message, .. },
+            }] if thread_id == &address.thread_id && message.as_deref() == expected));
+        }
         Ok(())
     }
 

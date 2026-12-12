@@ -1,7 +1,7 @@
 use crate::acp::{AcpConnectionError, AcpRemoteFailure};
 use crate::codex::CodexConnectionError;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
-use forge_provider_api::{ProviderError, SanitizedMessage};
+use forge_provider_api::{ProviderError, ProviderFailure};
 
 /// Render a native cause chain only at the diagnostic boundary, without debug payloads.
 pub(crate) struct Diagnostic<'cause>(pub(crate) &'cause (dyn std::error::Error + 'static));
@@ -19,7 +19,7 @@ impl std::fmt::Display for Diagnostic<'_> {
     }
 }
 
-/// Build a typed failure for `operation` without a phase or disposition.
+/// Build a typed failure for `operation` at admission with unchanged effects.
 pub(crate) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
     ProviderError::failure(operation, kind)
 }
@@ -92,37 +92,28 @@ pub(crate) fn operation_failure(
     phase: forge_provider_api::ProviderPhase,
     disposition: forge_provider_api::FailureDisposition,
 ) -> ProviderError {
-    let kind = match error {
-        ProviderError::Failure(failure) => failure.kind(),
-        ProviderError::Cancelled => ProviderFailureKind::Cancelled,
-        ProviderError::Explained { cause, explanation } => {
-            return ProviderError::Explained {
-                cause: Box::new(operation_failure(operation, cause, phase, disposition)),
-                explanation: explanation.clone(),
-            };
-        }
-        _ => ProviderFailureKind::Unknown,
+    let failure = match error {
+        ProviderError::Failure { failure, .. } => failure.for_operation(operation),
+        ProviderError::Cancelled => ProviderFailure::new(operation, ProviderFailureKind::Cancelled),
+        ProviderError::Contract(_)
+        | ProviderError::Combined { .. }
+        | ProviderError::Cleanup(_)
+        | ProviderError::Unsupported(_)
+        | ProviderError::Observation(_)
+        | ProviderError::RuntimeVersion(_)
+        | ProviderError::RuntimeLaunch { .. }
+        | ProviderError::PreparationFailed(_)
+        | ProviderError::PreparationCleanup { .. }
+        | ProviderError::NotConsumed
+        | ProviderError::MutationUnconfirmed
+        | ProviderError::Interrupted
+        | ProviderError::Retryable(_)
+        | ProviderError::Delivery(_) => ProviderFailure::new(operation, ProviderFailureKind::Unknown),
     };
-    ProviderError::Failure(
-        forge_provider_api::ProviderFailure::new(operation, kind).at_phase(phase, disposition),
+    ProviderError::from_failure(
+        failure.at_phase(phase, disposition),
+        error.message().map(str::to_owned),
     )
-}
-
-/// Reclassify a normalized typed cause at the public operation that requested it.
-///
-/// The cause keeps its phase and disposition, and an explanation stays attached.
-pub(crate) fn with_operation(operation: ProviderOperation, error: ProviderError) -> ProviderError {
-    match error {
-        ProviderError::Failure(failure) => ProviderError::Failure(
-            forge_provider_api::ProviderFailure::new(operation, failure.kind())
-                .at_phase(failure.phase(), failure.disposition()),
-        ),
-        ProviderError::Explained { cause, explanation } => ProviderError::Explained {
-            cause: Box::new(with_operation(operation, *cause)),
-            explanation,
-        },
-        error => error,
-    }
 }
 
 /// Record positive local no-send evidence while retaining an independent journal failure.
@@ -177,15 +168,15 @@ pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -
         | CodexConnectionError::Closed(_)
         | CodexConnectionError::Released => ProviderFailureKind::Transport,
     };
-    ProviderError::Failure(
-        forge_provider_api::ProviderFailure::new(operation, kind).at_phase(
+    ProviderError::from(
+        ProviderFailure::new(operation, kind).at_phase(
             forge_provider_api::ProviderPhase::Observation,
             forge_provider_api::FailureDisposition::Uncertain,
         ),
     )
 }
 
-/// Normalize an ACP transport failure without retaining native diagnostics or inventing delivery proof.
+/// Preserve explicit ACP messages without exposing process output or structured response data.
 pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> ProviderError {
     let (summary, remote_failure, os_error) = match &error {
         AcpConnectionError::Configuration(message)
@@ -201,42 +192,27 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         AcpConnectionError::Collection { .. } => ("ACP collection failed", None, None),
         AcpConnectionError::Callback(_) => ("ACP callback failed", None, None),
     };
-    let explanation = match &error {
-        AcpConnectionError::Remote {
-            failure: Some(AcpRemoteFailure::AuthenticationRequired),
-            ..
-        } => Some(SanitizedMessage::new(
-            "Antigravity is not signed in. Run `agy acp --login` and retry.",
-        )),
-        AcpConnectionError::StartupExit { reason } => {
-            Some(SanitizedMessage::new(reason.to_string()))
-        }
-        AcpConnectionError::Remote { source, .. } if operation == ProviderOperation::ThreadOpen => {
-            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
-            while let Some(error) = current {
-                if error.is::<agent_client_protocol::Error>() {
-                    break;
-                }
-                current = error.source();
-            }
-            current
-                .and_then(|error| error.downcast_ref::<agent_client_protocol::Error>())
-                .and_then(|error| native_error_detail(&error.message))
-                .map(Ok)
-        }
-        _ => None,
-    }
-    .map(|explanation| explanation.expect("normalized ACP explanation is nonempty"));
     tracing::error!(target: "forge::provider", event_name = "provider.failure",
         provider = "antigravity", operation = ?operation, summary, remote_failure = ?remote_failure,
-        os_error, explanation = explanation.as_ref().map(SanitizedMessage::as_str));
+        os_error);
+    let mut message = None;
     let (kind, phase, disposition) = match error {
         AcpConnectionError::Protocol { .. } => (
             ProviderFailureKind::Protocol,
             forge_provider_api::ProviderPhase::Observation,
             forge_provider_api::FailureDisposition::Uncertain,
         ),
-        AcpConnectionError::Remote { failure, .. } => {
+        AcpConnectionError::Remote { source, failure, .. } => {
+            let native = acp_message(source.as_ref());
+            message = if failure == Some(AcpRemoteFailure::AuthenticationRequired) {
+                let remedy = "Antigravity is not signed in. Run `agy acp --login` and retry.";
+                Some(match native {
+                    Some(text) if !text.trim().is_empty() => format!("{text}\n{remedy}"),
+                    _ => remedy.to_owned(),
+                })
+            } else {
+                native.map(str::to_owned)
+            };
             let kind = match failure {
                 Some(AcpRemoteFailure::AuthenticationRequired) => {
                     ProviderFailureKind::Authentication
@@ -264,21 +240,24 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             forge_provider_api::ProviderPhase::Admission,
             forge_provider_api::FailureDisposition::Unchanged,
         ),
-        AcpConnectionError::Process { .. }
-        | AcpConnectionError::Startup { .. }
-        | AcpConnectionError::StartupExit { .. } => (
+        AcpConnectionError::Process { .. } | AcpConnectionError::Startup { .. } => (
             ProviderFailureKind::Runtime,
             forge_provider_api::ProviderPhase::Preparation,
             forge_provider_api::FailureDisposition::Unchanged,
         ),
+        AcpConnectionError::StartupExit { reason } => {
+            message = Some(reason.to_string());
+            (
+                ProviderFailureKind::Runtime,
+                forge_provider_api::ProviderPhase::Preparation,
+                forge_provider_api::FailureDisposition::Unchanged,
+            )
+        }
         AcpConnectionError::Collection { process, reader } => {
             let normalized = |disposition| {
-                ProviderError::Failure(
-                    forge_provider_api::ProviderFailure::new(
-                        operation,
-                        ProviderFailureKind::Runtime,
-                    )
-                    .at_phase(forge_provider_api::ProviderPhase::Collection, disposition),
+                ProviderError::from(
+                    ProviderFailure::new(operation, ProviderFailureKind::Runtime)
+                        .at_phase(forge_provider_api::ProviderPhase::Collection, disposition),
                 )
             };
             return match (process, reader) {
@@ -295,37 +274,10 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             };
         }
     };
-    let cause = ProviderError::Failure(
-        forge_provider_api::ProviderFailure::new(operation, kind).at_phase(phase, disposition),
-    );
-    match explanation {
-        Some(explanation) => ProviderError::Explained {
-            cause: Box::new(cause),
-            explanation,
-        },
-        None => cause,
-    }
-}
-/// Admit known startup wording without forwarding arbitrary native error contents.
-pub(crate) fn native_error_detail(message: &str) -> Option<SanitizedMessage> {
-    if message
-        .chars()
-        .any(|character| character.is_control() && !matches!(character, '\r' | '\n' | '\t'))
-    {
-        return None;
-    }
-    let text = message.split_whitespace().collect::<Vec<_>>().join(" ");
-    let safe = match text.as_str() {
-        "Working directory does not exist"
-        | "Working directory does not exist."
-        | "No conversation found"
-        | "No conversation found."
-        | "No conversation found to resume." => text.as_str(),
-        text if text.starts_with("no rollout found for thread id ") => "no rollout found",
-        text if text.starts_with("thread not found: ") => "thread not found",
-        _ => return None,
-    };
-    SanitizedMessage::new(safe).ok()
+    ProviderError::from_failure(
+        ProviderFailure::new(operation, kind).at_phase(phase, disposition),
+        message,
+    )
 }
 
 /// Extract MCP display text without including structured error data.
@@ -336,6 +288,18 @@ pub(crate) fn mcp_error_detail(
         .as_str()
         .or_else(|| error.get("message")?.as_str())
         .and_then(forge_provider_api::SanitizedMessage::mcp_detail)
+}
+
+/// Read only the ACP error's message through any transport wrappers.
+fn acp_message<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a str> {
+    let mut cause = Some(source);
+    while let Some(error) = cause {
+        if let Some(remote) = error.downcast_ref::<agent_client_protocol::Error>() {
+            return Some(&remote.message);
+        }
+        cause = error.source();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -359,25 +323,94 @@ mod startup_diagnostic_tests {
         let text = error.to_string();
         assert!(text.contains("Working directory does not exist"), "{text}");
         assert!(!text.contains("secret-marker"), "{text}");
-        assert!(matches!(error, ProviderError::Explained { cause, .. }
-            if matches!(*cause, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Rejected)));
+        assert_eq!(error.message(), Some("Working directory does not exist"));
+        assert_eq!(
+            error.primary_failure().unwrap().kind(),
+            ProviderFailureKind::Rejected
+        );
     }
 
-    /// Exclude arbitrary provider messages and do not copy private suffixes.
+    /// Preserve unfamiliar messages outside startup and exclude unrelated response fields.
     #[test]
-    fn startup_diagnostic_omits_unrecognized_native_text() {
-        for text in [
-            "unexpected native failure",
-            "Working directory does not exist: secret-marker",
-            "\x1b[31mWorking directory does not exist",
+    fn provider_error_message_acp_remote() {
+        for (failure, kind, text, expected) in [
+            (
+                None,
+                ProviderFailureKind::Unknown,
+                "  unknown Ω\n42 ",
+                Some("  unknown Ω\n42 "),
+            ),
+            (None, ProviderFailureKind::Unknown, " \t", None),
+            (
+                Some(AcpRemoteFailure::AuthenticationRequired),
+                ProviderFailureKind::Authentication,
+                "expired",
+                Some("expired\nAntigravity is not signed in. Run `agy acp --login` and retry."),
+            ),
         ] {
-            assert!(native_error_detail(text).is_none(), "{text:?}");
+            let mut remote = agent_client_protocol::Error::new(-32099, text);
+            remote.data = Some(serde_json::json!({"credential":"secret-marker"}));
+            let error = acp(
+                AcpConnectionError::Remote {
+                    method: "session/prompt".into(),
+                    failure,
+                    source: Box::new(remote),
+                },
+                ProviderOperation::TurnStart,
+            );
+            assert_eq!(error.message(), expected);
+            assert!(!error.to_string().contains("secret-marker"));
+            assert_eq!(
+                error.primary_failure(),
+                Some(&ProviderFailure::new(ProviderOperation::TurnStart, kind).at_phase(
+                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::FailureDisposition::Uncertain,
+                ))
+            );
         }
+    }
+
+    /// Preserve leaf details while projecting a composite cause to the existing unknown category.
+    #[test]
+    fn provider_error_message_operation_failure() {
+        use forge_provider_api::terminal::TerminalInventoryError;
+        use forge_provider_api::{FailureDisposition, ProviderPhase};
+
+        let original = ProviderFailure::terminal_inventory(
+            ProviderOperation::TurnStart,
+            TerminalInventoryError::MissingIdentity,
+        );
+        let error = ProviderError::from_failure(original, Some("missing identity".into()));
+        let operation = ProviderOperation::ThreadOpen;
+        let project = |cause: &ProviderError| {
+            operation_failure(
+                operation,
+                cause,
+                ProviderPhase::Preparation,
+                FailureDisposition::Unchanged,
+            )
+        };
+        let leaf = project(&error);
+        assert_eq!(leaf.message(), error.message());
         assert_eq!(
-            native_error_detail("no rollout found for thread id secret-marker")
+            leaf.primary_failure(),
+            Some(&original.for_operation(operation).at_phase(
+                ProviderPhase::Preparation,
+                FailureDisposition::Unchanged,
+            ))
+        );
+        let wrapped = project(&ProviderError::PreparationFailed(Box::new(error)));
+        assert_eq!(wrapped.message(), leaf.message());
+        assert_eq!(
+            wrapped.primary_failure().unwrap().kind(),
+            ProviderFailureKind::Unknown
+        );
+        assert_eq!(
+            project(&ProviderError::Cancelled)
+                .primary_failure()
                 .unwrap()
-                .as_str(),
-            "no rollout found"
+                .kind(),
+            ProviderFailureKind::Cancelled
         );
     }
 }

@@ -8,7 +8,7 @@ use forge_provider_api::generation::ReasoningSelection;
 use forge_provider_api::version::RuntimeRequirement;
 use forge_provider_api::{
     ExecutionMode, ModelSelection, ProviderCapability, ProviderError, ProviderFailure,
-    ProviderFailureKind, ProviderModel, ProviderOperation, SanitizedMessage,
+    ProviderFailureKind, ProviderModel, ProviderOperation,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -141,7 +141,10 @@ impl AcpConversation {
                     Ok(cause) => cause,
                     Err(error) => match error.downcast::<AcpConnectionError>() {
                         Ok(source) => crate::error::acp(source, ProviderOperation::ThreadOpen),
-                        Err(_) => acp_failure(ProviderFailureKind::Initialization),
+                        Err(_) => ProviderError::failure(
+                            ProviderOperation::ThreadOpen,
+                            ProviderFailureKind::Initialization,
+                        ),
                     },
                 };
                 state.invalidate_binding(cause.clone()).await;
@@ -577,7 +580,7 @@ pub(super) fn launch_failure(
     }
 }
 
-/// Explain the bundled CLI's saved-history read failure without exposing native text.
+/// Preserve the native read failure alongside the saved-conversation explanation.
 fn resume_failure(error: AcpConnectionError, id: &str) -> anyhow::Error {
     let AcpConnectionError::Remote { source, .. } = &error else {
         return error.into();
@@ -591,15 +594,13 @@ fn resume_failure(error: AcpConnectionError, id: &str) -> anyhow::Error {
     {
         return error.into();
     }
-    ProviderError::Explained {
-        cause: Box::new(acp_failure(
-            forge_provider_api::ProviderFailureKind::Initialization,
+    ProviderError::from_failure(
+        ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Initialization),
+        Some(format!(
+            "{}\nAntigravity could not read the saved conversation.",
+            native.message
         )),
-        explanation: forge_provider_api::diagnostic::SanitizedMessage::new(
-            "Antigravity could not read the saved conversation.",
-        )
-        .expect("static resume explanation is nonempty"),
-    }
+    )
     .into()
 }
 
@@ -636,26 +637,15 @@ fn validate_initialization(
     };
     tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
         provider = "antigravity", operation = ?operation, explanation);
-    Err(ProviderError::Explained {
-        cause: Box::new(ProviderError::Failure(ProviderFailure::new(
-            operation,
-            ProviderFailureKind::Protocol,
-        ))),
-        explanation: SanitizedMessage::new(explanation)
-            .expect("static ACP handshake explanation is nonempty"),
-    })
+    Err(ProviderError::from_failure(
+        ProviderFailure::new(operation, ProviderFailureKind::Protocol),
+        Some(explanation.to_owned()),
+    ))
 }
 
 /// Encode negotiated ACP append semantics while preserving the native provider preset.
 fn append_system_instructions(configuration: &mut Value, instructions: &str) {
     configuration["_meta"]["antigravity"]["systemPrompt"] = json!({"append": instructions});
-}
-
-fn acp_failure(kind: forge_provider_api::ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::ProviderFailure::new(
-        forge_provider_api::ProviderOperation::ThreadOpen,
-        kind,
-    ))
 }
 
 /// Get the native config control for a category or identifier.
@@ -717,16 +707,9 @@ mod tests {
             "agentCapabilities": {"sessionCapabilities": {"resume": {}, "close": {}}}
         });
         let error = validate_initialization(&requirement, operation, &initialized).unwrap_err();
-        let ProviderError::Explained { cause, explanation } = error else {
-            panic!("expected an explained protocol failure, got {error}");
-        };
-        assert!(matches!(*cause, ProviderError::Failure(failure)
+        assert!(matches!(error, ProviderError::Failure { failure, .. }
             if failure.operation() == operation && failure.kind() == ProviderFailureKind::Protocol));
-        assert!(
-            explanation
-                .as_str()
-                .contains("agy acp --process-per-session")
-        );
+        assert!(error.message().unwrap().contains("agy acp --process-per-session"));
 
         initialized["agentCapabilities"]["mcpCapabilities"] = json!({"http": true});
         validate_initialization(&requirement, operation, &initialized).unwrap();
@@ -977,9 +960,11 @@ mod tests {
             remote_error("Failed to read session history-id; retry, or load it with session/load"),
             "history-id",
         );
-        assert!(
-            matches!(error.downcast_ref::<ProviderError>(), Some(ProviderError::Explained { explanation, .. })
-            if explanation.as_str() == "Antigravity could not read the saved conversation.")
+        let error = error.downcast::<ProviderError>().unwrap();
+        assert_eq!(error.primary_failure().unwrap().kind(), ProviderFailureKind::Initialization);
+        assert_eq!(
+            error.message(),
+            Some("Failed to read session history-id; retry, or load it with session/load\nAntigravity could not read the saved conversation.")
         );
 
         for message in [

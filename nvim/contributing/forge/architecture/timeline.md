@@ -154,6 +154,11 @@ commits the summary and the closing record together before publishing the
 collapsed exchange to Lua. Subsequent changes to its collapsed presentation
 update the summary under the same exchange identity.
 
+For a failed exchange the transcript renders the saved close diagnostic once as
+plain text in the results, preserving line breaks. The workspace comparison
+uses the recorded checkpoints independently. A provider refusal can accompany
+a valid comparison, and its explanation says nothing about which edits landed.
+
 Opening or reopening a document reads every current local exchange summary in
 order, along with the active exchange and any standalone notices. This read
 needs no replay of completed exchange contents. Rust retains full details for

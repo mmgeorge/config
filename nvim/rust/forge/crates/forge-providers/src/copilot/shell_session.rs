@@ -461,7 +461,7 @@ impl ShellSession {
             .trace_request("session.tasks.cancel")
             .await
             .map(|_| ())
-            .map_err(|_| failure(operation, ProviderFailureKind::Runtime));
+            .map_err(|error| super::error::sdk_failure(operation, ProviderFailureKind::Runtime, &error));
         // The inventory is re-read even after a failed stop, so it reports what still runs.
         let refreshed = self.refresh(shell).await;
         stopped.and(refreshed)
@@ -545,7 +545,7 @@ impl ShellSession {
                 match native_tasks(&shell).await {
                     Ok(tasks) => {
                         for id in tasks {
-                            if shell
+                            if let Err(error) = shell
                                 .session
                                 .rpc()
                                 .tasks()
@@ -554,11 +554,11 @@ impl ShellSession {
                                 })
                                 .trace_request("session.tasks.cancel")
                                 .await
-                                .is_err()
                             {
-                                task_failures.push(failure(
+                                task_failures.push(super::error::sdk_failure(
                                     ProviderOperation::ThreadClose,
                                     ProviderFailureKind::Runtime,
+                                    &error,
                                 ));
                             }
                         }
@@ -652,9 +652,10 @@ impl ShellSession {
                     .await
                 {
                     Ok(()) => cleanup.disconnect = CollectionPhase::Complete,
-                    Err(_) => failures.push(failure(
+                    Err(error) => failures.push(super::error::sdk_failure(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Transport,
+                        &error,
                     )),
                 }
             }
@@ -1115,7 +1116,7 @@ impl ShellSession {
             });
         }
         let value = reply
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))?;
+            .map_err(|error| super::error::sdk_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport, &error))?;
         serde_json::from_value(value)
             .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
     }
@@ -1130,7 +1131,7 @@ impl ShellSession {
         let tasks_api = shell.session.rpc().tasks();
         let tasks = tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            result = tasks_api.list().trace_request("session.tasks.list") => result.map_err(|_| failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport))?,
+            result = tasks_api.list().trace_request("session.tasks.list") => result.map_err(|error| super::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, &error))?,
         };
         let native = crate::terminal::parse_snapshot(
             &serde_json::to_value(tasks).map_err(|_| {
@@ -1207,9 +1208,10 @@ async fn open(
             ))
         )
     {
-        return Err(failure(
+        return Err(super::error::sdk_failure(
             ProviderOperation::ThreadOpen,
             ProviderFailureKind::Transport,
+            &error,
         ));
     }
     let mut config = SessionConfig::default();
@@ -1262,10 +1264,11 @@ async fn open(
             .create_session(config)
             .trace_request("session.create")
             .await
-            .map_err(|_| {
-                failure(
+            .map_err(|error| {
+                super::error::sdk_failure(
                     ProviderOperation::ThreadOpen,
                     ProviderFailureKind::Initialization,
+                    &error,
                 )
             })?,
     );
@@ -1276,7 +1279,7 @@ async fn open(
     )
     .await
     .map(|_| ())
-    .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol));
+    .map_err(|error| super::error::sdk_failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol, &error));
     let mut subscription = session.subscribe();
     let (shutdown, mut stopped) = watch::channel(false);
     let (inventory, _) = watch::channel(TerminalInventory::observed(Vec::new()));
@@ -1359,10 +1362,11 @@ async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderEr
         .list()
         .trace_request("session.tasks.list")
         .await
-        .map_err(|_| {
-            failure(
+        .map_err(|error| {
+            super::error::sdk_failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Transport,
+                &error,
             )
         })?;
     crate::terminal::copilot_task_identities(&tasks.tasks).map_err(|error| {
@@ -1444,7 +1448,7 @@ async fn stop_surviving_processes(processes: Vec<forge_shell::process_tree::Proc
 async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> {
     let mut failures = Vec::new();
     for id in native_tasks(shell).await? {
-        if shell
+        if let Err(error) = shell
             .session
             .rpc()
             .tasks()
@@ -1453,11 +1457,11 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
             })
             .trace_request("session.tasks.cancel")
             .await
-            .is_err()
         {
-            failures.push(failure(
+            failures.push(super::error::sdk_failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Runtime,
+                &error,
             ));
         }
     }
@@ -1511,9 +1515,10 @@ async fn delete_native_history(
         {
             Ok(())
         }
-        Err(_) => Err(failure(
+        Err(error) => Err(super::error::sdk_failure(
             ProviderOperation::ThreadClose,
             ProviderFailureKind::Transport,
+            &error,
         )),
     }
 }

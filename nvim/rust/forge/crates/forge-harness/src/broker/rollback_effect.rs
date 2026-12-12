@@ -118,7 +118,7 @@ impl RollbackEffect {
         };
         let failure = match &mut self.rewind {
             Some(rewind) => rewind.run().await.err().map(|error| {
-                let cause = format!("{error:#}");
+                let cause = crate::provider::lifecycle_error::display(&error);
                 // An unsupported rewind target changes nothing, so repeating it cannot succeed.
                 if journal.is_none()
                     && matches!(

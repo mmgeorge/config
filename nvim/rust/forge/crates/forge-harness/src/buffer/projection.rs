@@ -3100,6 +3100,11 @@ impl<'profile> TimelineRenderer<'profile> {
         checks: Vec<&crate::checks::CheckRun>,
     ) -> Result<()> {
         let identity = format!("{}:results", section.id());
+        if section.state() == ExchangeState::Failed
+            && let Some(diagnostic) = section.finalization_error()
+        {
+            self.literal(&format!("{identity}:failure"), diagnostic, None)?;
+        }
         self.workspace_changes(&format!("{identity}:changes"), section)?;
         self.check_group(&identity, checks.into_iter())
     }
@@ -5462,7 +5467,9 @@ impl<'source> ExchangeHeadingFrame<'source> {
             id,
             clock: section.tool_clock(),
             finished: section.is_finished(),
-            finalization_error: section.finalization_error(),
+            finalization_error: section
+                .finalization_error()
+                .filter(|_| section.state() != ExchangeState::Failed),
         }
     }
 }

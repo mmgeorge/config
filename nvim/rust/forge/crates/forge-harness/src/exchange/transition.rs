@@ -1575,11 +1575,14 @@ fn collection_failure(error: anyhow::Error) -> ProviderError {
         forge_provider_api::ProviderOperation::TurnInterrupt,
         error,
     );
-    if let ProviderError::Failure(failure) = error {
-        return ProviderError::Failure(failure.at_phase(
-            forge_provider_api::ProviderPhase::Collection,
-            forge_provider_api::FailureDisposition::Uncertain,
-        ));
+    if let ProviderError::Failure { failure, message } = error {
+        return ProviderError::from_failure(
+            failure.at_phase(
+                forge_provider_api::ProviderPhase::Collection,
+                forge_provider_api::FailureDisposition::Uncertain,
+            ),
+            message,
+        );
     }
     error
 }

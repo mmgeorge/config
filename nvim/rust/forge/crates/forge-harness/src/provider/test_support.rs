@@ -92,10 +92,10 @@ pub(crate) async fn wait_gate(gate: &tokio::sync::Semaphore) -> Result<(), super
     gate.acquire()
         .await
         .map_err(|_| {
-            super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            super::ProviderError::failure(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Rejected,
-            ))
+            )
         })?
         .forget();
     Ok(())
@@ -331,7 +331,9 @@ pub(crate) fn activity(
             event,
         } => {
             let event = match event {
-                TurnEvent::Error { error } => TurnMetadataEvent::Error { error },
+                TurnEvent::Error { error, message } => {
+                    TurnMetadataEvent::Error { error, message }
+                }
                 TurnEvent::ModelResolved(model) => TurnMetadataEvent::ModelResolved(model),
                 TurnEvent::Usage(usage) => TurnMetadataEvent::Usage(usage),
                 TurnEvent::InstructionRead(read) => TurnMetadataEvent::InstructionRead(read),

@@ -149,7 +149,7 @@ impl CoreProviderEvidence {
                 ProviderConnectionEvent::CapabilitiesChanged(_) => None,
             },
             ProviderEvent::Thread { thread_id, event } => match event {
-                ThreadEvent::Error { error } => Some(Self::ThreadError {
+                ThreadEvent::Error { error, .. } => Some(Self::ThreadError {
                     thread_id: thread_id.clone(),
                     error: *error,
                 }),
@@ -177,7 +177,7 @@ impl CoreProviderEvidence {
                     turn_id: turn_id.clone(),
                     completed: completed.clone(),
                 }),
-                TurnEvent::Error { error } => Some(Self::TurnError {
+                TurnEvent::Error { error, .. } => Some(Self::TurnError {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
                     error: *error,
@@ -301,7 +301,7 @@ impl CoreOutcome {
             Err(CommandFailure::Interrupted | CommandFailure::OwnerStopping) => Self::Interrupted,
             Err(CommandFailure::DispatchLost | CommandFailure::StopFailed) => Self::ObservationLost,
             Err(CommandFailure::ProviderFailed) => Self::Interrupted,
-            Err(CommandFailure::ConfigurationReconcileFailed { kind }) => {
+            Err(CommandFailure::ConfigurationReconcileFailed { kind, .. }) => {
                 Self::ProviderReason { kind: *kind }
             }
             Err(

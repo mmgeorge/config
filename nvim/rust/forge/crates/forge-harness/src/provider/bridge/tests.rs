@@ -84,6 +84,7 @@ struct BridgeFixtureProvider {
         Vec<(
             forge_provider_api::OperationId,
             forge_provider_api::SessionRequestIdentity,
+            forge_provider_api::SessionHistory,
         )>,
     >,
     open_instructions: Mutex<Vec<String>>,
@@ -333,14 +334,14 @@ impl NativeProvider for BridgeFixtureProvider {
             let identity = request.identity();
             if attempts
                 .iter()
-                .any(|(id, prior)| id == operation.id() && prior != &identity)
+                .any(|(id, prior, _)| id == operation.id() && prior != &identity)
             {
                 return Err(provider_failure(
                     ProviderOperation::ThreadOpen,
                     ProviderFailureKind::OperationConflict,
                 ));
             }
-            attempts.push((operation.id().clone(), identity));
+            attempts.push((operation.id().clone(), identity, request.history.clone()));
         }
         if let Some(error) = self.open_failure.lock().unwrap().take() {
             return Err(error);
@@ -590,7 +591,7 @@ impl NativeProvider for BridgeFixtureProvider {
 }
 
 fn provider_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
+    ProviderError::failure(operation, kind)
 }
 
 fn provider_request(root: &std::path::Path) -> ProviderRequest {
@@ -873,16 +874,23 @@ async fn native_input_rejection_preserves_delivery_proof_and_exact_collection(
     disposition: forge_provider_api::FailureDisposition,
     unconsumed: bool,
 ) -> anyhow::Result<()> {
+    let failure = ProviderFailure::new(
+        ProviderOperation::TurnStart,
+        ProviderFailureKind::WrongInvocation,
+    )
+    .at_phase(phase, disposition);
+    for message in [None, Some("native input rejected by fixture")] {
+        let rejection = ProviderError::from_failure(failure, message.map(str::to_owned));
+        assert_native_rejection(rejection, unconsumed).await?;
+    }
+    Ok(())
+}
+
+/// Verify collection, foreground ownership and the returned proof for one native refusal.
+async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
-    *native.input_failure.lock().unwrap() = Some(
-        ProviderFailure::new(
-            ProviderOperation::TurnStart,
-            ProviderFailureKind::WrongInvocation,
-        )
-        .at_phase(phase, disposition)
-        .into(),
-    );
+    *native.input_failure.lock().unwrap() = Some(rejection.clone());
     let bridge = bridge(root.path(), native.clone()).await?;
     let store = super::super::submission::SubmissionStore::open(
         root.path(),
@@ -901,15 +909,20 @@ async fn native_input_rejection_preserves_delivery_proof_and_exact_collection(
         "native-rejection",
     )?;
     let error = bridge.turn_start(request, scope.clone()).await.unwrap_err();
-    let cause = match error {
-        ProviderError::PreparationFailed(cause) if unconsumed => *cause,
-        error if !unconsumed => error,
-        error => panic!("positive native admission proof was lost: {error:?}"),
-    };
-    assert!(matches!(cause, ProviderError::Failure(failure)
-        if failure.operation() == ProviderOperation::TurnStart
-            && failure.kind() == ProviderFailureKind::WrongInvocation
-            && failure.phase() == phase && failure.disposition() == disposition));
+    match rejection {
+        ProviderError::Failure { failure, message } => {
+            let cause = match error {
+                ProviderError::PreparationFailed(cause) if unconsumed => *cause,
+                error if !unconsumed => error,
+                error => panic!("positive native admission proof was lost: {error:?}"),
+            };
+            assert!(matches!(cause, ProviderError::Failure { .. }));
+            assert_eq!(cause.primary_failure(), Some(&failure));
+            assert_eq!(cause.message(), message.as_deref());
+        }
+        ProviderError::NotConsumed => assert!(matches!(error, ProviderError::NotConsumed)),
+        other => panic!("unexpected fixture rejection: {other:?}"),
+    }
     assert_eq!(
         native.cancel_calls.load(Ordering::Acquire),
         usize::from(unconsumed)
@@ -930,6 +943,11 @@ async fn native_input_rejection_preserves_delivery_proof_and_exact_collection(
     );
     bridge.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn native_input_rejection_by_explicit_negative_acknowledgement() -> anyhow::Result<()> {
+    assert_native_rejection(ProviderError::NotConsumed, true).await
 }
 
 #[tokio::test]
@@ -1243,6 +1261,55 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     Ok(())
 }
 
+/// Release an unchanged writer rejection before the next explicit resume.
+#[tokio::test]
+async fn provider_error_message_active_writer_conflict_releases_resume() -> anyhow::Result<()> {
+    for message in [
+        Some("thread fixture-thread already has an active writer"),
+        None,
+    ] {
+        let root = tempfile::tempdir()?;
+        let native = BridgeFixtureProvider::new(false);
+        let failure = ProviderFailure::new(
+            ProviderOperation::ThreadOpen,
+            ProviderFailureKind::ResourceConflict,
+        )
+        .at_phase(
+            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::FailureDisposition::Unchanged,
+        );
+        *native.open_failure.lock().unwrap() =
+            Some(ProviderError::from_failure(failure, message.map(str::to_owned)));
+        native.accept_input.store(true, Ordering::Release);
+        let bridge = bridge(root.path(), native.clone()).await?;
+        let mut request = provider_request(root.path());
+        request.provider_session_id = Some("fixture-thread".to_owned().try_into()?);
+        let history = forge_provider_api::SessionHistory::Durable {
+            resume: request.provider_session_id.clone(),
+        };
+        let owner = request.owner()?;
+        let error = bridge
+            .thread_open(request.clone())
+            .await
+            .expect_err("writer conflict");
+        assert_eq!(error.primary_failure(), Some(&failure));
+        assert_eq!(error.message(), message);
+        assert!(!bridge.opening_pending(&owner).await);
+        assert_eq!(native.open_attempts.lock().unwrap().len(), 1);
+
+        bridge.thread_open(request).await?;
+        bridge.shutdown().await?;
+        let attempts = native.open_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0].0, attempts[1].0);
+        assert_eq!(attempts[0].2, history);
+        assert_eq!(attempts[1].2, history);
+        assert!(native.accepted_context.lock().unwrap().is_empty());
+        assert_eq!(native.terminal_calls.load(Ordering::Acquire), 0);
+    }
+    Ok(())
+}
+
 /// A rejected resume must not be replayed as native cleanup during shutdown.
 #[tokio::test]
 async fn shutdown_does_not_reopen_a_rejected_writer() -> anyhow::Result<()> {
@@ -1264,7 +1331,7 @@ async fn shutdown_does_not_reopen_a_rejected_writer() -> anyhow::Result<()> {
         .thread_open(provider_request(root.path()))
         .await
         .expect_err("the writer conflict must reach the caller");
-    assert!(matches!(error, ProviderError::Failure(failure)
+    assert!(matches!(error, ProviderError::Failure { failure, .. }
         if failure.kind() == ProviderFailureKind::ResourceConflict));
     bridge.shutdown().await?;
     assert_eq!(native.open_attempts.lock().unwrap().len(), 1);
@@ -1288,14 +1355,16 @@ async fn shutdown_revokes_pending_open_before_waiting_for_admission() -> anyhow:
         .await?
         .expect_err("shutdown must interrupt the held open");
     assert!(
-        matches!(error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Cancelled)
+        matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Cancelled)
     );
     let error = bridge
         .thread_open(provider_request(root.path()))
         .await
         .expect_err("closed admission must reject reopening");
     assert!(
-        matches!(error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::BindingClosed)
+        matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::BindingClosed)
     );
     Ok(())
 }
@@ -1369,7 +1438,7 @@ async fn configure_admission_wait_ends_at_its_deadline() -> anyhow::Result<()> {
         .await
         .expect_err("the open holds the owner's admission past the deadline");
     assert!(
-        matches!(&error, ProviderError::Failure(failure)
+        matches!(&error, ProviderError::Failure { failure, .. }
             if failure.operation() == ProviderOperation::ThreadConfigure
                 && failure.phase() == forge_provider_api::ProviderPhase::Admission),
         "{error:?}"
@@ -1416,7 +1485,8 @@ async fn shutdown_supersedes_a_provisional_open_failure_after_native_collection(
         .await?
         .expect_err("shutdown must interrupt the held open");
     assert!(
-        matches!(error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Cancelled)
+        matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Cancelled)
     );
     assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 1);
     Ok(())
@@ -1451,7 +1521,8 @@ async fn shutdown_settles_an_uncertain_open_after_native_collection() -> anyhow:
         .await?
         .expect_err("shutdown must interrupt the held open");
     assert!(
-        matches!(error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Cancelled)
+        matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Cancelled)
     );
     if let Err(error) = bridge.shutdown().await {
         panic!("a retried shutdown reported the collected open again: {error}");

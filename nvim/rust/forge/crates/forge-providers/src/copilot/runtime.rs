@@ -95,10 +95,11 @@ impl CopilotRuntime {
             ));
         }
         *client = Some(RuntimeClient::Unvalidated(CopilotClient::new(
-            Client::from_streams(reader, writer, workspace).map_err(|_| {
-                provider_failure(
+            Client::from_streams(reader, writer, workspace).map_err(|error| {
+                super::error::sdk_failure(
                     forge_provider_api::error::ProviderOperation::TurnStart,
                     forge_provider_api::error::ProviderFailureKind::Transport,
+                    &error,
                 )
             })?,
             spill_directory,
@@ -362,10 +363,7 @@ impl CopilotRuntime {
                                 forge_provider_api::ProviderOperation::Shutdown,
                                 &error,
                             );
-                            std::sync::Arc::new(provider_failure(
-                                forge_provider_api::error::ProviderOperation::Shutdown,
-                                forge_provider_api::error::ProviderFailureKind::Transport,
-                            ))
+                            std::sync::Arc::new(super::error::shutdown_failure(&error))
                         }),
                         None => Ok(()),
                     }
@@ -384,14 +382,7 @@ impl CopilotRuntime {
             *shutdown = Shutdown::Complete(result);
         }
         if let Shutdown::Complete(Err(error)) = &*shutdown {
-            let kind = match error.as_ref() {
-                ProviderError::Failure(failure) => failure.kind(),
-                _ => forge_provider_api::error::ProviderFailureKind::Unknown,
-            };
-            return Err(provider_failure(
-                forge_provider_api::error::ProviderOperation::Shutdown,
-                kind,
-            ));
+            return Err(error.as_ref().clone());
         }
         self.stop_process().await?;
         self.client.lock().await.take();
@@ -425,9 +416,10 @@ fn start_error(error: github_copilot_sdk::Error) -> ProviderError {
     } else {
         forge_provider_api::error::ProviderFailureKind::Transport
     };
-    provider_failure(
+    super::error::sdk_failure(
         forge_provider_api::error::ProviderOperation::ThreadOpen,
         kind,
+        &error,
     )
 }
 
@@ -435,7 +427,7 @@ fn provider_failure(
     operation: forge_provider_api::error::ProviderOperation,
     kind: forge_provider_api::error::ProviderFailureKind,
 ) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::error::ProviderFailure::new(
+    ProviderError::from(forge_provider_api::error::ProviderFailure::new(
         operation, kind,
     ))
 }
@@ -447,7 +439,7 @@ pub(crate) async fn validate_version(
 ) -> Result<forge_provider_api::version::ValidatedRuntime, ProviderError> {
     let requirement = forge_provider_api::version::RuntimeRequirement::new(
         crate::registry::select("copilot").map_err(|_| {
-            ProviderError::Failure(forge_provider_api::error::ProviderFailure::new(
+            ProviderError::from(forge_provider_api::error::ProviderFailure::new(
                 forge_provider_api::error::ProviderOperation::ThreadOpen,
                 forge_provider_api::error::ProviderFailureKind::Unknown,
             ))

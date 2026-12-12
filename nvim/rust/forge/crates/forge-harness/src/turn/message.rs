@@ -1,7 +1,7 @@
 use forge_provider_api::{
     AgentMessageRole, ItemCompletion, ItemEvent, ItemId, ItemStart, MessageClassification,
-    MessageItemEvent, MessageOutcome, ProviderError, ProviderFailure, ProviderFailureKind,
-    ProviderOperation, ReasoningKind, SubmissionId,
+    MessageItemEvent, MessageOutcome, ProviderError, ProviderFailureKind, ProviderOperation,
+    ReasoningKind, SubmissionId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -339,10 +339,7 @@ impl Message {
 
     /// Reject provider evidence that changes a message's admitted identity or lifecycle.
     pub(crate) fn provider_protocol_error() -> ProviderError {
-        ProviderError::Failure(ProviderFailure::new(
-            ProviderOperation::TurnStart,
-            ProviderFailureKind::Protocol,
-        ))
+        ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
     }
 
     fn provider_start_evidence(start: &ItemStart) -> Result<(MessageContent, &str), ProviderError> {

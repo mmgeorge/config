@@ -796,12 +796,21 @@ location can differ across platforms and installations. The exception does not
 include other sessions, Copilot configuration, or symlink targets outside that
 directory. Explicit deny rules and protected Harness files still apply.
 
+When a provider rejects a request or a turn fails, Forge shows the provider's
+message when available. Otherwise it describes the failure by category.
+Provider messages can include sensitive details in notices and saved exchanges.
+Review them before sharing a transcript.
+
+If Codex says a thread already has an active writer, wait for the other client
+to release the thread, then reopen the same session. Forge keeps the saved
+conversation and leaves the other client connected.
+
 Harness automatically retries recognized network and model-capacity failures
-before any tool or model output, up to five times with delays of 1, 5, 10, 30, and
-60 seconds. The status shows the retry count and a countdown, such as
+before any tool or model output, up to five times with delays of 1, 5, 30, 60, and
+300 seconds. The status shows the retry count and a countdown, such as
 `Working · retry 2/5 · retrying in 5s`. Cancellation remains available while
-waiting. If recovery fails, Forge shows the final provider error. With tracing
-set to Trace, Forge records every attempt and error. Authentication, quota, tool,
+waiting. If recovery fails, Forge shows the last attempt's error. Retry traces
+record attempts and failure categories. Authentication, quota, tool,
 unknown, and potentially partially executed failures do not trigger this retry.
 
 Failed prompt delivery preserves your input and attachments. Your next prompt

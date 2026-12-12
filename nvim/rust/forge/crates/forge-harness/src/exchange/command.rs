@@ -952,12 +952,27 @@ pub(crate) enum CommandFailure {
     #[error(transparent)]
     ConfigurationRejected(#[from] ConfigurationRejection),
     /// Native settings application failed before its host commit; execution remains fenced.
-    #[error(
-        "provider settings reconciliation failed ({kind:?}); execution remains blocked for recovery"
-    )]
+    #[error("{}", reconciliation_failure_text(*.kind, .message.as_deref()))]
     ConfigurationReconcileFailed {
         kind: forge_provider_api::ProviderFailureKind,
+        #[serde(skip)]
+        message: Option<String>,
     },
+}
+
+/// Explain why the owner cannot safely continue after a configuration change.
+fn reconciliation_failure_text(
+    kind: forge_provider_api::ProviderFailureKind,
+    message: Option<&str>,
+) -> String {
+    match message {
+        Some(message) => format!(
+            "provider settings reconciliation failed: {message}\nExecution remains blocked for recovery"
+        ),
+        None => format!(
+            "provider settings reconciliation failed ({kind:?}); execution remains blocked for recovery"
+        ),
+    }
 }
 
 impl CommandFailure {

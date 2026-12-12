@@ -113,7 +113,7 @@ impl OperationFailure {
             {
                 StoppedCommand::Failed(CommandFailure::OperationRejected {
                     operation: operation.into(),
-                    reason: format!("{error:#}"),
+                    reason: crate::provider::lifecycle_error::display(&error),
                 })
             }
             Self::Domain(_)
@@ -186,16 +186,10 @@ impl OperationFailure {
         }
     }
 
-    /// Render a bounded user-facing reason from normalized failure classes at publication.
+    /// Render the user-facing reason with its stable command code at publication.
     pub(super) fn diagnostic(&self) -> String {
         let reason = match self {
-            Self::InputObservation(error) => {
-                let diagnostic = crate::provider::lifecycle_error::diagnostic(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    error,
-                );
-                format!("Input send observation failed ({:?})", diagnostic.kind())
-            }
+            Self::InputObservation(error) => format!("Input send observation failed: {error}"),
             Self::Validation(source) => {
                 if let Some(reason) =
                     source.downcast_ref::<super::command::ConfigurationRejection>()
@@ -208,16 +202,7 @@ impl OperationFailure {
                     self.to_string()
                 }
             }
-            Self::Reconciliation(error) => {
-                let diagnostic = crate::provider::lifecycle_error::diagnostic(
-                    forge_provider_api::ProviderOperation::ThreadConfigure,
-                    error,
-                );
-                format!(
-                    "Provider settings application failed ({:?})",
-                    diagnostic.kind()
-                )
-            }
+            Self::Reconciliation(error) => format!("Provider settings application failed: {error}"),
             Self::Transition(TransitionFailure::Domain(_)) => {
                 "Owner collection state could not be committed".into()
             }
@@ -244,6 +229,29 @@ impl OperationFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_error_message_keeps_the_command_code() {
+        use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+
+        for (operation, code) in [
+            (ProviderOperation::TurnStart, "input_send_observation_failed"),
+            (ProviderOperation::ThreadConfigure, "configuration_reconciliation_failed"),
+        ] {
+            let error = ProviderError::from_failure(
+                ProviderFailure::new(operation, ProviderFailureKind::Unknown),
+                Some("α rejected\nrequest 42".into()),
+            );
+            let failure = if operation == ProviderOperation::TurnStart {
+                OperationFailure::InputObservation(error)
+            } else {
+                OperationFailure::Reconciliation(error)
+            };
+            let text = failure.diagnostic();
+            assert_eq!(text.matches("α rejected\nrequest 42").count(), 1);
+            assert!(text.ends_with(&format!("({code})")));
+        }
+    }
 
     fn busy() -> anyhow::Error {
         rusqlite::Error::SqliteFailure(

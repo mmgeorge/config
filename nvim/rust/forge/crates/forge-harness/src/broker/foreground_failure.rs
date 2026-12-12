@@ -1,5 +1,6 @@
 //! Fence a failed foreground owner before exposing its error to the caller.
 use crate::exchange::ExchangeOutcome;
+use crate::provider::lifecycle_error::display;
 
 use super::checkpoint_settlement::FinalCheckpointJob;
 use super::*;
@@ -335,6 +336,17 @@ impl std::fmt::Display for ForegroundFailureContext {
 
 impl std::error::Error for ForegroundFailureContext {}
 
+/// Keep the execution cause when the closing checkpoint also fails.
+fn append_checkpoint_diagnostic(exchange: &mut Exchange, diagnostic: String) {
+    match &mut exchange.finalization_error {
+        Some(original) => {
+            original.push('\n');
+            original.push_str(&diagnostic);
+        }
+        None => exchange.finalization_error = Some(diagnostic),
+    }
+}
+
 fn checkpoint_diagnostic(
     result: Result<checkpoint_settlement::FinalCheckpointCommit>,
 ) -> Option<String> {
@@ -386,7 +398,7 @@ impl HarnessBroker {
                 else if error.downcast_ref::<ProviderError>().is_some_and(ProviderError::is_clean_cancellation) { "provider_cancelled" }
                 else { "foreground_failure" },
             "storage_cause": crate::storage::database::storage_cause(&error),
-            "error": format!("{error:#}"),
+            "error": display(&error),
         }));
         // Cancellation revokes the old task authority before its final worker results drain.
         // Preserve scoped cancellation instead of closing the binding for that expected revocation.
@@ -417,7 +429,7 @@ impl HarnessBroker {
             {
                 return Ok(ForegroundAction::Wait);
             }
-            let message = format!("additional foreground failure: {error:#}");
+            let message = format!("additional foreground failure: {}", display(&error));
             if let Some(failure) = &mut transaction.failure {
                 failure.secondary.push(message);
             } else {
@@ -665,14 +677,14 @@ impl HarnessBroker {
                     }
                     failure
                         .secondary
-                        .push(format!("additional admission failure: {error:#}"));
+                        .push(format!("additional admission failure: {}", display(&error)));
                     return Ok(ForegroundAction::Wait);
                 }
                 // The editor receives this failure only as a provider event, so record it in the
                 // session log and put its cause text in the host log beside it, where a later
                 // diagnosis of a paused task can find it.
                 if !error.is::<TurnCancelled>() {
-                    let text = format!("{error:#}");
+                    let text = display(&error);
                     self.trace.record_info(
                         &self.session.id,
                         "foreground.admission.failed",
@@ -725,7 +737,7 @@ impl HarnessBroker {
                 if let Some(failure) = &mut admission.failure {
                     failure
                         .secondary
-                        .push(format!("additional foreground failure: {error:#}"));
+                        .push(format!("additional foreground failure: {}", display(&error)));
                     Ok(ForegroundAction::Wait)
                 } else {
                     self.fail_foreground(transaction, error)
@@ -768,7 +780,7 @@ impl HarnessBroker {
         let Some(staged) = admission.staged_interaction.as_mut() else {
             return self.prepare_foreground_failure_publication(admission);
         };
-        if let Err(error) = staged.submission.failed(format!("{:#}", failure.original)) {
+        if let Err(error) = staged.submission.failed(display(&failure.original)) {
             failure
                 .secondary
                 .push(format!("record rejected input: {error:#}"));
@@ -861,7 +873,7 @@ impl HarnessBroker {
                 staged.exchange.set_awaiting_input(false);
                 self.retire_stopped_questions(Some(&staged.exchange.id))?;
                 staged.exchange.finalization_error =
-                    (!cancelled).then(|| format!("{:#}", failure.original));
+                    (!cancelled).then(|| display(&failure.original));
                 self.finish_failed_exchange(
                     &mut staged.exchange,
                     if cancelled {
@@ -1133,7 +1145,7 @@ impl HarnessBroker {
                 .as_mut()
                 .expect("foreground cleanup installs its failure before draining observations")
                 .secondary
-                .push(format!("foreground observation drain failed: {error:#}"));
+                .push(format!("foreground observation drain failed: {}", display(&error)));
         }
         self.advance_foreground_failure(dispatch)
     }
@@ -1165,7 +1177,7 @@ impl HarnessBroker {
                 .as_mut()
                 .expect("foreground failure was checked before refilling observations")
                 .secondary
-                .push(format!("foreground observation drain failed: {error:#}"));
+                .push(format!("foreground observation drain failed: {}", display(&error)));
         }
         if !transaction.pending_session_observations.is_empty()
             || transaction.observation_publication_in_flight
@@ -1198,7 +1210,7 @@ impl HarnessBroker {
         let failure = transaction.failure.as_mut().unwrap();
         self.trace.record(&self.session.id, "foreground.failure.advance", json!({
             "exchange_id":transaction.state.interaction.id,
-            "cause":format!("{:#}",failure.original),
+            "cause":display(&failure.original),
             "cleanup":failure.cleanup.as_ref().map(ToString::to_string),
             "checkpoint_pending":failure.checkpoint_pending,
             "checkpoint_done":failure.checkpoint_done,
@@ -1303,10 +1315,10 @@ impl HarnessBroker {
                 interaction.set_awaiting_input(false);
                 interaction.finalization_error = match &failure.cleanup {
                     Some(cleanup) => Some(format!(
-                        "{:#}; native cleanup failed: {cleanup}",
-                        failure.original
+                        "{}; native cleanup failed: {cleanup}",
+                        display(&failure.original)
                     )),
-                    None => (!cancelled).then(|| format!("{:#}", failure.original)),
+                    None => (!cancelled).then(|| display(&failure.original)),
                 };
                 self.finish_failed_exchange(
                     interaction,
@@ -1360,6 +1372,20 @@ impl HarnessBroker {
                 let prepared: Result<Option<FinalCheckpointJob>> = (|| {
                     let now_ms = self.clock.now_ms();
                     interaction.begin_finalization(outcome, now_ms)?;
+                    if outcome == ExchangeOutcome::Failed
+                        && failure.original.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<ProviderError>()
+                                .and_then(ProviderError::message)
+                                .is_some()
+                        })
+                    {
+                        let mut diagnostic = display(&failure.original);
+                        if let Some(cleanup) = &failure.cleanup {
+                            diagnostic.push_str(&format!("\nnative cleanup failed: {cleanup}"));
+                        }
+                        interaction.finalization_error = Some(diagnostic);
+                    }
                     // Native cleanup has joined; a terminal it dropped will not arrive later.
                     interaction.settle_running_turns(outcome, now_ms)?;
                     self.persist_failed_exchange(interaction, now_ms)?;
@@ -1407,7 +1433,7 @@ impl HarnessBroker {
                         {
                             self.host_settlement.end_settlement(&scope);
                         }
-                        interaction.finalization_error = Some(format!("{error:#}"));
+                        append_checkpoint_diagnostic(interaction, format!("{error:#}"));
                         if let Some(outcome) = interaction.finalization_outcome()
                             && let Err(save) = self.finish_failed_exchange(interaction, outcome)
                         {
@@ -1575,7 +1601,7 @@ impl HarnessBroker {
             }
             Ok(BaselineDisposition::Retained) => {}
             Err(error) => failure.secondary.push(format!(
-                "collect failed baseline or roll back cancelled native turn: {error:#}"
+                "collect failed baseline or roll back cancelled native turn: {}", display(&error)
             )),
         }
         self.advance_foreground_failure(dispatch)
@@ -1607,7 +1633,7 @@ impl HarnessBroker {
         ) {
             failure.secondary.push(diagnostic.clone());
             if let Some(outcome) = exchange.finalization_outcome() {
-                exchange.finalization_error = Some(diagnostic);
+                append_checkpoint_diagnostic(exchange, diagnostic);
                 if let Err(error) = self.finish_failed_exchange(exchange, outcome) {
                     failure
                         .secondary
@@ -2039,7 +2065,7 @@ impl HarnessBroker {
             &self.session.id,
             "exchange.turn.failure_settled",
             json!({
-                "reason": format!("{:#}", failure.original),
+                "reason": display(&failure.original),
                 "cleanup": failure.cleanup.as_ref().map(ToString::to_string),
                 "secondary": failure.secondary,
                 "owner_collected": admission.owner_collection_complete(),
@@ -2093,7 +2119,7 @@ impl HarnessBroker {
             }
         }
         let error = if failure.cleanup.is_some() || !failure.secondary.is_empty() {
-            let original_message = format!("{:#}", failure.original);
+            let original_message = display(&failure.original);
             failure.original.context(ForegroundFailureContext {
                 original_message,
                 cleanup: failure.cleanup,

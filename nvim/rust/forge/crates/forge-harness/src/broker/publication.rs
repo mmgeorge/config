@@ -55,11 +55,16 @@ impl DiagnosticView {
         scope: crate::provider::EventScope,
         native_scope: forge_provider_api::WarningScope,
         failure: &forge_provider_api::ProviderFailure,
+        message: Option<&str>,
     ) -> Self {
         Self {
             kind: failure.kind(),
-            message: forge_provider_api::SanitizedMessage::new(failure.to_string())
-                .expect("typed failure display is nonempty"),
+            message: message
+                .and_then(|text| forge_provider_api::SanitizedMessage::new(text).ok())
+                .unwrap_or_else(|| {
+                    forge_provider_api::SanitizedMessage::new(failure.to_string())
+                        .expect("typed failure display is nonempty")
+                }),
             severity: DiagnosticSeverity::Error,
             scope,
             native_scope,
@@ -221,13 +226,14 @@ impl SessionUpdate {
                     }),
                 },
                 ProviderEvent::Thread { thread_id, event } => match event {
-                    ThreadEvent::Error { error } => Some(Self::Diagnostic {
+                    ThreadEvent::Error { error, message } => Some(Self::Diagnostic {
                         diagnostic: DiagnosticView::failure(
                             scope.clone(),
                             forge_provider_api::WarningScope::Thread {
                                 thread_id: thread_id.clone(),
                             },
                             error,
+                            message.as_deref(),
                         ),
                     }),
                     ThreadEvent::TerminalsUpdated(Ok(inventory)) => Some(Self::Terminals {
@@ -240,6 +246,7 @@ impl SessionUpdate {
                                 thread_id: thread_id.clone(),
                             },
                             error,
+                            None,
                         ),
                     }),
                     ThreadEvent::ContextUsage(report) => {
@@ -264,7 +271,7 @@ impl SessionUpdate {
                             },
                         })
                     }
-                    TurnEvent::Error { error } => Some(Self::Diagnostic {
+                    TurnEvent::Error { error, message } => Some(Self::Diagnostic {
                         diagnostic: DiagnosticView::failure(
                             scope.clone(),
                             forge_provider_api::WarningScope::Turn {
@@ -272,6 +279,7 @@ impl SessionUpdate {
                                 turn_id: turn_id.clone(),
                             },
                             error,
+                            message.as_deref(),
                         ),
                     }),
                     TurnEvent::Completed(_)

@@ -226,5 +226,5 @@ fn native_failure(
     operation: forge_provider_api::ProviderOperation,
     kind: forge_provider_api::ProviderFailureKind,
 ) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::ProviderFailure::new(operation, kind))
+    ProviderError::from(forge_provider_api::ProviderFailure::new(operation, kind))
 }

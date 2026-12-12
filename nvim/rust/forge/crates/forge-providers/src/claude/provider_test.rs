@@ -735,6 +735,52 @@ async fn isolated_text_uses_an_unpersisted_tool_free_process() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+/// Keep the failure text from the effective terminal result only.
+#[tokio::test]
+async fn provider_error_message_claude_results() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut answer = answering_peer(&["assistant response"]);
+        let mut results = [
+            ("success", true, json!([" first Ω ", " ", {"data":"marker"}, "second"])),
+            ("success", true, json!(["\t"])),
+            ("success", true, Value::Null),
+            ("error_during_execution", false, json!([])),
+            ("error_max_turns", true, json!(["limit"])),
+            ("success", false, json!([])),
+        ]
+        .into_iter();
+        Box::new(move |frame| {
+            let mut frames = answer(frame)?;
+            let (subtype, is_error, errors) = results.next().unwrap();
+            let result = frames.last_mut().unwrap();
+            result["subtype"] = json!(subtype);
+            result["is_error"] = json!(is_error);
+            result["result"] = if errors.is_null() {
+                json!({"data":"marker"})
+            } else {
+                json!("result text")
+            };
+            result["errors"] = errors;
+            Some(frames)
+        })
+    });
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    for (turn, failed, message) in [
+        ("multiple", true, Some(" first Ω \nsecond")),
+        ("fallback", true, Some("result text")),
+        ("malformed", true, None),
+        ("unmarked", true, None),
+        ("limit", false, None),
+        ("success", false, None),
+    ] {
+        let completed = run_turn(&provider, &mut opened, turn, false).await;
+        assert_eq!(completed.result().failure_error().is_some(), failed, "{turn}");
+        assert_eq!(completed.result().failure_message(), message, "{turn}");
+    }
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A steer still queued at the CLI's result starts another CLI turn, and the Forge turn spans both.
 #[tokio::test]
 async fn late_steer_extends_the_turn_through_the_follow_up_result() {
@@ -752,10 +798,13 @@ async fn late_steer_extends_the_turn_through_the_follow_up_result() {
                 }
                 Some(original) => {
                     // The steer arrives after the model finished: it stays queued across the result.
+                    let mut superseded = result_success();
+                    superseded["is_error"] = json!(true);
+                    superseded["errors"] = json!(["superseded failure"]);
                     let mut frames = vec![
                         lifecycle(&uuid, "queued"),
                         lifecycle(&original, "completed"),
-                        result_success(),
+                        superseded,
                         lifecycle(&uuid, "started"),
                     ];
                     frames.extend(text_message("msg-2", &[" second"]));
@@ -792,6 +841,7 @@ async fn late_steer_extends_the_turn_through_the_follow_up_result() {
     let (events, completed) = until_completed(&mut opened.events).await;
 
     assert_eq!(streamed_text(&events), " second");
+    assert_eq!(completed.result().failure_message(), None);
     assert!(matches!(
         completed.result().outcome(),
         forge_provider_api::turn::TurnOutcome::Completed { .. }
@@ -881,9 +931,11 @@ async fn interrupt_ends_the_turn_as_interrupted() {
                 return Some(frames);
             }
             if frame["request"]["subtype"] == "interrupt" {
+                let mut interrupted = result_interrupted();
+                interrupted["errors"] = json!(["interrupted failure"]);
                 return Some(vec![
                     success(frame["request_id"].clone(), json!({})),
-                    result_interrupted(),
+                    interrupted,
                 ]);
             }
             None
@@ -915,6 +967,7 @@ async fn interrupt_ends_the_turn_as_interrupted() {
         .await
         .unwrap();
     let (_, completed) = until_completed(&mut opened.events).await;
+    assert_eq!(completed.result().failure_message(), None);
 
     assert_eq!(
         completed.result().outcome(),
@@ -1909,49 +1962,59 @@ async fn rewind_keeps_the_live_cli_when_the_cut_is_known() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// Preserve the binding and report the native reason when the CLI detects an unseen turn.
+/// Keep live rewind explanations independent of the binding's disposition.
 #[tokio::test]
-async fn rewind_refusal_does_not_bypass_the_live_history_guard() {
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| {
-        let mut answer = answering_peer(&["ok"]);
-        Box::new(move |frame| {
-            if frame["request"]["subtype"] == "rewind_conversation" {
-                return Some(vec![success(
-                    frame["request_id"].clone(),
-                    json!({
-                        "rewound": false,
-                        "reason": "unseen_later_turn",
-                        "error": "unseen later turn",
-                    }),
-                )]);
-            }
-            answer(frame)
-        })
-    });
-    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
-    let binding = opened.binding.id.clone();
-    let kept = run_turn(&provider, &mut opened, "keep", false)
-        .await
-        .result()
-        .checkpoint_id()
-        .cloned()
-        .unwrap();
-    run_turn(&provider, &mut opened, "discard", false).await;
+async fn provider_error_message_claude_rewind() {
+    use forge_provider_api::FailureDisposition;
 
-    let error = provider
-        .thread_rewind(
-            operation_context(),
-            &binding,
-            forge_provider_api::ThreadRewindRequest { after: Some(kept) },
-        )
-        .await
-        .unwrap_err();
+    for (reason, disposition) in [
+        ("unseen_later_turn", FailureDisposition::Unchanged),
+        ("persist_failed", FailureDisposition::Invalidated),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let launcher = PeerLauncher::new(move || {
+            let mut answer = answering_peer(&["ok"]);
+            Box::new(move |frame| {
+                if frame["request"]["subtype"] == "rewind_conversation" {
+                    return Some(vec![success(
+                        frame["request_id"].clone(),
+                        json!({
+                            "rewound": false,
+                            "reason": reason,
+                            "error": "unseen later turn",
+                        }),
+                    )]);
+                }
+                answer(frame)
+            })
+        });
+        let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
+        let binding = opened.binding.id.clone();
+        let kept = run_turn(&provider, &mut opened, "keep", false)
+            .await
+            .result()
+            .checkpoint_id()
+            .cloned()
+            .unwrap();
+        run_turn(&provider, &mut opened, "discard", false).await;
 
-    assert!(error.to_string().contains("unseen later turn"), "{error}");
-    run_turn(&provider, &mut opened, "after refusal", false).await;
-    assert_eq!(launcher.record.lock().unwrap().launches.len(), 1);
-    provider.shutdown(operation_context()).await.unwrap();
+        let error = provider
+            .thread_rewind(
+                operation_context(),
+                &binding,
+                forge_provider_api::ThreadRewindRequest { after: Some(kept) },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.message(), Some("unseen later turn"));
+        assert_eq!(error.primary_failure().unwrap().disposition(), disposition);
+        if disposition == FailureDisposition::Unchanged {
+            run_turn(&provider, &mut opened, "after refusal", false).await;
+        }
+        assert_eq!(launcher.record.lock().unwrap().launches.len(), 1);
+        provider.shutdown(operation_context()).await.unwrap();
+    }
 }
 
 /// Rewinding restarts the process; the deliberate exit of the old process must not invalidate the
@@ -3862,7 +3925,7 @@ async fn a_conversation_that_ran_a_turn_is_never_started_again() {
 
     assert!(matches!(
         reopened,
-        Err(ProviderError::Failure(failure))
+        Err(ProviderError::Failure { failure, .. })
             if failure.kind() == forge_provider_api::ProviderFailureKind::Initialization
     ));
     assert_eq!(
@@ -4760,7 +4823,7 @@ async fn a_refused_rewind_logs_the_cli_reason() {
         .with_subscriber(subscriber)
         .await;
 
-    assert!(rewound.is_err());
+    assert_eq!(rewound.unwrap_err().message(), Some(super::test_peer::LAUNCH_REFUSAL));
     let recorded = captured.lock().unwrap().join("\n");
     // The host's log keeps `error` among an event's free-text fields and drops other names.
     assert!(

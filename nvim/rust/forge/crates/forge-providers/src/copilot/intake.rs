@@ -429,7 +429,7 @@ fn native_failure(
     operation: forge_provider_api::ProviderOperation,
     kind: forge_provider_api::ProviderFailureKind,
 ) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::ProviderFailure::new(operation, kind))
+    ProviderError::from(forge_provider_api::ProviderFailure::new(operation, kind))
 }
 
 #[cfg(test)]
@@ -484,6 +484,37 @@ mod tests {
             })),
             stream,
         )
+    }
+
+    /// Report each idle diagnostic once, without assigning it to a turn.
+    #[tokio::test]
+    async fn provider_error_message_idle_session_keeps_binding_scope() -> anyhow::Result<()> {
+        let thread_id = forge_provider_api::testing::root_thread("session");
+        let (sink, mut stream) = forge_provider_api::events::channel(
+            BindingId::new("intake").unwrap(),
+            forge_provider_api::EventScope::Binding { thread_id: thread_id.clone() },
+        );
+        let writer = sink.activity_writer();
+        let mut observed = HashMap::new();
+        let diagnostic = event(
+            "native-id",
+            "session.error",
+            json!({"errorType":"unfamiliar", "message":"  δ\nnext  ", "data":"private"}),
+        );
+        for _ in 0..2 {
+            publish_session_error(&writer, &mut observed, &diagnostic).await?;
+        }
+        let forge_provider_api::ProviderEvent::Thread {
+            thread_id: owner,
+            event: forge_provider_api::ThreadEvent::Error { error, message },
+        } = stream.try_recv().unwrap().event else {
+            panic!("expected a nonterminal thread diagnostic");
+        };
+        assert_eq!(owner, thread_id);
+        assert_eq!(error.kind(), forge_provider_api::ProviderFailureKind::Unknown);
+        assert_eq!(message.as_deref(), Some("  δ\nnext  "));
+        assert!(stream.try_recv().is_err());
+        Ok(())
     }
 
     /// Publish root occupancy on the Harness thread, not Copilot's native session ID.

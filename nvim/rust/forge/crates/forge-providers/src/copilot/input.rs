@@ -154,7 +154,7 @@ fn acknowledgement(
             _ => (ProviderFailureKind::Unknown, None),
         };
         trace.failure(DeliveryStage::Send, kind, code);
-        acknowledgement_failure(trace.operation, kind)
+        acknowledgement_failure(trace.operation, kind, super::error::sdk_message(&error))
     })?;
     reply
         .get("messageId")
@@ -167,19 +167,21 @@ fn acknowledgement(
                 ProviderFailureKind::Protocol,
                 None,
             );
-            acknowledgement_failure(trace.operation, ProviderFailureKind::Protocol)
+            acknowledgement_failure(trace.operation, ProviderFailureKind::Protocol, None)
         })
 }
 
 fn acknowledgement_failure(
     operation: ProviderOperation,
     kind: ProviderFailureKind,
+    message: Option<&str>,
 ) -> ProviderError {
-    ProviderError::Failure(
+    ProviderError::from_failure(
         forge_provider_api::ProviderFailure::new(operation, kind).at_phase(
             forge_provider_api::ProviderPhase::Observation,
             forge_provider_api::FailureDisposition::Uncertain,
         ),
+        message.map(str::to_owned),
     )
 }
 
@@ -215,7 +217,7 @@ mod tests {
 
     /// Distinguish RPC rejection from malformed success without disclosing either payload.
     #[tokio::test]
-    async fn delivery_failure_records_only_correlated_metadata() {
+    async fn provider_error_message_delivery_failure_records_only_correlated_metadata() {
         let records = Records::default();
         let subscriber =
             tracing::Dispatch::new(tracing_subscriber::registry().with(records.clone()));
@@ -235,7 +237,7 @@ mod tests {
             match request["params"]["fixture"].as_str().unwrap() {
                 "rpc" => {
                     response["error"] =
-                        serde_json::json!({"code":-32001,"message":"private-native-detail"})
+                        serde_json::json!({"code":-32001,"message":"Request session.send failed with message: private-native-detail","data":{"token":"private-data"}})
                 }
                 "malformed" => {
                     response["result"] =
@@ -258,6 +260,9 @@ mod tests {
             if case == "success" {
                 assert_eq!(result.unwrap(), "private-native-id");
             } else {
+                let error = result.as_ref().unwrap_err();
+                assert_eq!(error.message(), (case == "rpc").then_some("private-native-detail"));
+                assert!(!error.to_string().contains("private-data"));
                 let kind = if case == "rpc" {
                     ProviderFailureKind::Rejected
                 } else {
@@ -265,7 +270,7 @@ mod tests {
                 };
                 assert!(matches!(
                     result,
-                    Err(ProviderError::Failure(failure))
+                    Err(ProviderError::Failure { failure, .. })
                         if failure.kind() == kind
                             && failure.disposition() == forge_provider_api::FailureDisposition::Uncertain
                 ));

@@ -42,7 +42,7 @@ impl<T> RetainedTask<T> {
         let mut state = self.state.lock().await;
         let result = match &mut *state {
             TaskState::Running(task) => task.await.unwrap_or_else(|_| {
-                Err(ProviderError::Failure(
+                Err(ProviderError::from(
                     ProviderFailure::new(self.operation, ProviderFailureKind::Runtime).at_phase(
                         forge_provider_api::ProviderPhase::Collection,
                         forge_provider_api::FailureDisposition::Invalidated,

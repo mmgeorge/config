@@ -778,10 +778,10 @@ impl crate::provider::events::EventObserver for SessionObservationInbox {
 
 /// Preserve typed inbox synchronization failures at the engine boundary.
 fn inbox_poisoned(_component: &'static str) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::error::ProviderFailure::new(
+    ProviderError::failure(
         forge_provider_api::error::ProviderOperation::TurnStart,
         forge_provider_api::ProviderFailureKind::Runtime,
-    ))
+    )
 }
 
 #[cfg(test)]

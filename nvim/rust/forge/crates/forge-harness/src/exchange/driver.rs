@@ -860,7 +860,7 @@ impl ProviderObservationError {
 /// Retry only a native child guard which certifies that configuration performed no mutation.
 fn configuration_waits_for_child(error: &crate::provider::ProviderError) -> bool {
     match error {
-        crate::provider::ProviderError::Failure(failure) => {
+        crate::provider::ProviderError::Failure { failure, .. } => {
             failure.operation() == forge_provider_api::ProviderOperation::ThreadConfigure
                 && failure.kind() == forge_provider_api::ProviderFailureKind::ExecutionActive
                 && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
@@ -1807,11 +1807,9 @@ async fn collect_failed_foreground(
                 .await;
                 drop(quiescence);
                 terminated.unwrap_or_else(|_| {
-                    Err(crate::provider::ProviderError::Failure(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::ThreadClose,
-                            forge_provider_api::ProviderFailureKind::Timeout,
-                        ),
+                    Err(crate::provider::ProviderError::failure(
+                        forge_provider_api::ProviderOperation::ThreadClose,
+                        forge_provider_api::ProviderFailureKind::Timeout,
                     ))
                 })
             }
@@ -2286,11 +2284,9 @@ impl ActiveTurn {
         if matches!(commit, ForegroundCommit::Unavailable) {
             match signal {
                 ForegroundSignal::LiveHost(request) => {
-                    request.reject(crate::provider::ProviderError::Failure(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Runtime,
-                        ),
+                    request.reject(crate::provider::ProviderError::failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::Runtime,
                     ));
                 }
                 signal => self.uncommitted_signals.push(signal),
@@ -2640,4 +2636,32 @@ fn record_owner_core(
         return Err(TransitionFailure::Domain(error.into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configuration_waits_for_child;
+    use forge_provider_api::{
+        FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        ProviderPhase,
+    };
+
+    /// Defer only a busy child that left the configuration unchanged.
+    #[test]
+    fn provider_error_message_configuration_deferral() {
+        for message in [None, Some("busy child")] {
+            for (operation, disposition, defer) in [
+                (ProviderOperation::ThreadConfigure, FailureDisposition::Unchanged, true),
+                (ProviderOperation::ThreadConfigure, FailureDisposition::Invalidated, false),
+                (ProviderOperation::ThreadOpen, FailureDisposition::Unchanged, false),
+            ] {
+                let error = ProviderError::from_failure(
+                    ProviderFailure::new(operation, ProviderFailureKind::ExecutionActive)
+                        .at_phase(ProviderPhase::Admission, disposition),
+                    message.map(str::to_owned),
+                );
+                assert_eq!(configuration_waits_for_child(&error), defer);
+            }
+        }
+    }
 }

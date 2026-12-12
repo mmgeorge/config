@@ -52,4 +52,6 @@ The live exchange owner keeps the retry schedule and its elapsed clock in memory
 
 With Harness tracing enabled, `/log` keeps `provider.retry` entries for failed, scheduled, started, recovered, stopped, exhausted, and cancelled retries. Failed entries retain normalized categories and correlation identities; native codes, payloads, error text, and opaque recovery bytes do not cross this boundary. Provider-specific reproduction data belongs in a private adapter fixture.
 
-The final UI error preserves the normalized failure category rather than replacing it with a retry-limit message.
+When retries run out or completed effects prevent continuation, Harness shows the last failed attempt's own message. If that attempt has no nonblank explanation, Harness falls back to its typed failure. A later success clears the retry status and carries no earlier error into the answer.
+
+Test exhaustion with distinct messages on successive attempts and again with a blank final message. Check that the schedule and submission identities follow the same rules in both cases, that only the final attempt supplies the terminal explanation, and that retry traces omit the messages.

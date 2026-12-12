@@ -537,7 +537,7 @@ impl HostInvocation {
                 || completion.question_withdrawal.is_some()
             {
                 let owner = owner.ok_or_else(|| {
-                    ProviderError::Failure(ProviderFailure::new(
+                    ProviderError::from(ProviderFailure::new(
                         ProviderOperation::TurnStart,
                         ProviderFailureKind::Rejected,
                     ))
@@ -598,7 +598,7 @@ impl HostInvocation {
             Ok(result) => {
                 if let Some(effect) = &result.invocation {
                     crate::tools::apply_invocation(effect, &mut completion).map_err(|_| {
-                        ProviderError::Failure(ProviderFailure::new(
+                        ProviderError::from(ProviderFailure::new(
                             ProviderOperation::TurnStart,
                             ProviderFailureKind::Rejected,
                         ))
@@ -822,15 +822,13 @@ impl TurnControl for HostInvocation {
                             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                         match cause {
                             crate::checkpoint::CheckpointGateError::TimedOut => {
-                                ProviderError::PreparationFailed(Box::new(ProviderError::Explained {
-                                    cause: Box::new(ProviderFailure::new(
+                                ProviderError::PreparationFailed(Box::new(ProviderError::from_failure(
+                                    ProviderFailure::new(
                                         ProviderOperation::TurnStart,
                                         ProviderFailureKind::Timeout,
-                                    ).into()),
-                                    explanation: forge_provider_api::SanitizedMessage::new(
-                                        "Workspace checkpoint timed out after 25 seconds. Your prompt was not sent, and Forge made no edits.",
-                                    ).expect("static checkpoint diagnostic is nonempty"),
-                                }))
+                                    ),
+                                    Some("Workspace checkpoint timed out after 25 seconds. Your prompt was not sent, and Forge made no edits.".into()),
+                                )))
                             }
                             crate::checkpoint::CheckpointGateError::Persistence
                             | crate::checkpoint::CheckpointGateError::OwnerEnded => rejected(),
@@ -852,7 +850,7 @@ impl TurnControl for HostInvocation {
 
     async fn close(&self, scope: &InvocationScope) -> Result<(), ProviderError> {
         self.settle(scope).await.map_err(|_| {
-            ProviderError::Failure(ProviderFailure::new(
+            ProviderError::from(ProviderFailure::new(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Unknown,
             ))
@@ -870,7 +868,7 @@ impl TurnControl for HostInvocation {
             replay_safe: super::retry::replay_safe(&completion),
             cancelled: matches!(state.admission, Admission::Cancelled),
             error: completion.control_error.map(|_| {
-                ProviderError::Failure(ProviderFailure::new(
+                ProviderError::from(ProviderFailure::new(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::Rejected,
                 ))
@@ -881,7 +879,7 @@ impl TurnControl for HostInvocation {
 
 /// Reject callbacks without exposing host storage or provider implementation state.
 fn rejected() -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(
+    ProviderError::from(ProviderFailure::new(
         ProviderOperation::TurnStart,
         ProviderFailureKind::Rejected,
     ))

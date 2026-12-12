@@ -712,7 +712,7 @@ impl ProviderBridge {
         let session = self.session(owner).await;
         let result = session.receiver.lock().await.take();
         result.ok_or_else(|| {
-            ProviderError::Failure(ProviderFailure::new(
+            ProviderError::from(ProviderFailure::new(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Rejected,
             ))
@@ -744,7 +744,7 @@ impl ProviderBridge {
     ) -> Result<SessionBinding, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadOpen)?;
         let owner = request.owner().map_err(|_| {
-            ProviderError::Failure(ProviderFailure::new(
+            ProviderError::from(ProviderFailure::new(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Rejected,
             ))
@@ -797,12 +797,10 @@ impl ProviderBridge {
                             descriptor.capability.integration.compact_tool_definitions,
                         ));
                         let server = ControlServer::start(control.clone()).await.map_err(|error| {
-                            ProviderError::Explained {
-                                cause: Box::new(failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)),
-                                explanation: forge_provider_api::diagnostic::SanitizedMessage::new(
-                                    format!("Could not open the local Forge tool endpoint. {error}"),
-                                ).expect("the endpoint diagnostic has a fixed nonempty prefix"),
-                            }
+                            ProviderError::from_failure(
+                                ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime),
+                                Some(format!("Could not open the local Forge tool endpoint. {error}")),
+                            )
                         })?;
                         Ok::<_, ProviderError>(BindingEndpoint { server, control })
                     }).await?;
@@ -1091,7 +1089,7 @@ impl ProviderBridge {
                         );
                         let failure = match &primary {
                             ProviderError::PreparationFailed(cause) => match cause.as_ref() {
-                                ProviderError::Failure(failure) => *failure,
+                                ProviderError::Failure { failure, .. } => *failure,
                                 _ => rejected,
                             },
                             _ => rejected.at_phase(
@@ -1138,7 +1136,7 @@ impl ProviderBridge {
         scope: forge_provider_api::InvocationScope,
     ) -> Result<PreparedOperation, ProviderError> {
         let owner = request.owner().map_err(|_| {
-            ProviderError::Failure(ProviderFailure::new(
+            ProviderError::from(ProviderFailure::new(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
             ))
@@ -1191,7 +1189,7 @@ impl ProviderBridge {
         let binding = self.binding_under_admission(&request).await?;
         let host = self.session(owner.clone()).await;
         let bound = host.initialized.get().ok_or_else(|| {
-            ProviderError::Failure(ProviderFailure::new(
+            ProviderError::from(ProviderFailure::new(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::SessionMissing,
             ))
@@ -1323,7 +1321,7 @@ impl ProviderBridge {
                 Some(sink.clone()),
             )
             .map_err(|_| {
-                ProviderError::Failure(ProviderFailure::new(
+                ProviderError::from(ProviderFailure::new(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::Rejected,
                 ))
@@ -1335,7 +1333,7 @@ impl ProviderBridge {
             })?;
         }
         permissions.bind_context(Some(&context)).map_err(|_| {
-            ProviderError::Failure(ProviderFailure::new(
+            ProviderError::from(ProviderFailure::new(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
             ))
@@ -1983,7 +1981,7 @@ impl ProviderBridge {
         let configured = match configured {
             Ok(configured) => configured,
             Err(error) => {
-                if super::operation::primary_failure(&error).is_some_and(|failure| {
+                if error.primary_failure().is_some_and(|failure| {
                     failure.kind() == ProviderFailureKind::Persistence
                         && failure.disposition()
                             == forge_provider_api::FailureDisposition::Invalidated
@@ -2921,7 +2919,7 @@ impl ProviderBridge {
                 Ok(_) => Err(ProviderError::Observation(
                     forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
                 )),
-                Err(ProviderError::Failure(failure))
+                Err(ProviderError::Failure { failure, .. })
                     if failure.operation() == ProviderOperation::TurnInterrupt
                         && failure.kind() == ProviderFailureKind::WrongInvocation =>
                 {
@@ -3826,7 +3824,7 @@ impl ProviderBridge {
             .map(forge_provider_api::CheckpointId::new)
             .transpose()
             .map_err(|_| {
-                ProviderError::Failure(ProviderFailure::new(
+                ProviderError::from(ProviderFailure::new(
                     ProviderOperation::ThreadFork,
                     ProviderFailureKind::Rejected,
                 ))
@@ -3983,19 +3981,13 @@ async fn prepare_attachments(
             .iter()
             .map(|attachment| {
                 attachment.prepare(image_delivery).map_err(|error| {
-                    ProviderError::PreparationFailed(Box::new(ProviderError::Explained {
-                        cause: Box::new(ProviderError::Failure(
-                            ProviderFailure::new(operation, ProviderFailureKind::Rejected)
-                                .at_phase(
-                                    forge_provider_api::ProviderPhase::Preparation,
-                                    forge_provider_api::FailureDisposition::Unchanged,
-                                ),
-                        )),
-                        explanation: forge_provider_api::diagnostic::SanitizedMessage::new(
-                            format!("{error:#}"),
-                        )
-                        .expect("attachment errors have a nonempty diagnostic"),
-                    }))
+                    ProviderError::PreparationFailed(Box::new(ProviderError::from_failure(
+                        ProviderFailure::new(operation, ProviderFailureKind::Rejected).at_phase(
+                            forge_provider_api::ProviderPhase::Preparation,
+                            forge_provider_api::FailureDisposition::Unchanged,
+                        ),
+                        Some(format!("{error:#}")),
+                    )))
                 })
             })
             .collect::<Result<Arc<[_]>, ProviderError>>()
@@ -4006,12 +3998,12 @@ async fn prepare_attachments(
 
 /// Keep host failures typed and independent of native diagnostics.
 fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
+    ProviderError::from(ProviderFailure::new(operation, kind))
 }
 
 /// Preserve positive native admission evidence in the owner's input-delivery result vocabulary.
 fn input_rejection(operation: ProviderOperation, error: ProviderError) -> ProviderError {
-    if matches!(&error, ProviderError::Failure(failure)
+    if matches!(&error, ProviderError::Failure { failure, .. }
         if failure.operation() == operation
             && matches!(failure.phase(), forge_provider_api::ProviderPhase::Admission | forge_provider_api::ProviderPhase::Preparation)
             && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)

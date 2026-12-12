@@ -196,6 +196,11 @@ pub enum TestPromptTerminal {
     Completed,
     Cancelled,
     Failed(ProviderFailureKind),
+    /// Fail the accepted prompt with a provider-supplied explanation.
+    FailedWithMessage {
+        kind: ProviderFailureKind,
+        message: String,
+    },
     ObservationLost(crate::lifecycle::ObservationFailure),
     RejectedBeforeDispatch(ProviderFailureKind),
     AcknowledgementDisconnected,

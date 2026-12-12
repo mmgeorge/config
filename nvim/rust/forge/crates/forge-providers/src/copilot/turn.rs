@@ -635,7 +635,7 @@ impl CopilotTurnEvent {
             changed.as_mut().enable();
             {
                 let state = self.state.lock().map_err(|_| {
-                    forge_provider_api::ProviderError::Failure(
+                    forge_provider_api::ProviderError::from(
                         forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::TurnInterrupt,
                             forge_provider_api::ProviderFailureKind::Runtime,
@@ -1185,7 +1185,7 @@ impl NativeSendAuthority<'_> {
         handoff: impl FnOnce() -> T,
     ) -> std::result::Result<T, forge_provider_api::ProviderError> {
         let state = self.0.state.lock().map_err(|_| {
-            forge_provider_api::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderError::from(forge_provider_api::ProviderFailure::new(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Runtime,
             ))

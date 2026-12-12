@@ -82,7 +82,10 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
             &ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
-                event: TurnEvent::Error { error: failure },
+                event: TurnEvent::Error {
+                    error: failure,
+                    message: None,
+                },
             },
             10,
             Vec::new(),
@@ -209,14 +212,19 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     );
     let event = TurnEvent::Error {
         error: late_failure,
+        message: Some("first live diagnostic".into()),
     };
     assert!(matches!(
         store.save_settled_turn_metadata("session", &address, &event, 22)?,
         crate::storage::SettledTurnMetadata::Committed { exchange_id, turn_id, .. }
             if exchange_id == "1" && turn_id == recovered_turn.id()
     ));
+    let reworded = TurnEvent::Error {
+        error: late_failure,
+        message: Some("reworded live diagnostic".into()),
+    };
     assert!(matches!(
-        store.save_settled_turn_metadata("session", &address, &event, 23)?,
+        store.save_settled_turn_metadata("session", &address, &reworded, 23)?,
         crate::storage::SettledTurnMetadata::Duplicate
     ));
     let recovered = store
@@ -272,13 +280,14 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn late_native_collection_keeps_the_finish_and_adds_the_fork_boundary() -> Result<()> {
+/// Settle a started turn before the provider collects its native receipt.
+fn settle_before_collection(
+    store: &mut SqliteStore,
+    outcome: TurnOutcome,
+    cause: Option<super::super::turn::InterruptionCause>,
+) -> Result<forge_provider_api::TurnAddress> {
     use crate::session::SessionStore;
-    use crate::storage::SettledTerminal;
 
-    let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&fixture_session("session", "/workspace"))?;
     let mut exchange = crate::storage::test::running_exchange("1");
     store.save_event_exchange_opening(&exchange)?;
@@ -311,14 +320,87 @@ fn late_native_collection_keeps_the_finish_and_adds_the_fork_boundary() -> Resul
         15,
         None,
         &TurnFinish {
-            outcome: TurnOutcome::Interrupted,
+            outcome,
             checkpoint_id: None,
             observed_duration_ms: Some(5),
             reported_duration_ms: None,
-            cause: Some(super::super::turn::InterruptionCause::OwnerLost),
+            cause,
         },
     )?);
     transaction.commit()?;
+    Ok(address)
+}
+
+/// Keep live failure wording outside the receipt digest and persisted retry facts.
+#[tokio::test]
+async fn provider_error_message_does_not_change_late_settlement() -> Result<()> {
+    use forge_provider_api::{
+        BindingId, CompletedTurn, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        events, turn::RetryDecision,
+    };
+    use crate::storage::SettledTerminal;
+
+    let directory = tempfile::tempdir()?;
+    let mut store = SqliteStore::open(directory.path())?;
+    let error = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown);
+    let retry = RetryDecision::NotAllowed;
+    let outcome = TurnOutcome::Failed { error, retry };
+    let address = settle_before_collection(&mut store, outcome, None)?;
+    let receipt = async |message: &str| -> Result<CompletedTurn> {
+        let (sink, mut stream) = events::channel(BindingId::new("test")?, address.scope.clone());
+        let publisher = sink.turn_publisher(address.clone())?;
+        publisher.start_handle().observed(10).await?;
+        stream.recv().await?.context("missing turn start")?;
+        let result = TurnResult::new(outcome, 13, Some(3), vec![], vec![], None)?
+            .with_failure_message(Some(message.to_owned()));
+        Ok(publisher.completed(result, 16).await?)
+    };
+    let first = receipt("unfamiliar Ω").await?;
+    let second = receipt("reworded failure").await?;
+    assert_eq!(first.result().failure_message(), Some("unfamiliar Ω"));
+    assert_eq!(second.result().failure_message(), Some("reworded failure"));
+    assert_eq!(first, second);
+    let bytes = serde_json::to_vec(&first)?;
+    assert_eq!(bytes, serde_json::to_vec(&second)?);
+    let saved: CompletedTurn = serde_json::from_slice(&bytes)?;
+    assert_eq!(saved.result().failure_message(), None);
+    assert_eq!(saved.result().outcome(), outcome);
+
+    let failure_json = |store: &SqliteStore| {
+        store.connection().query_row(
+            "SELECT failure_json FROM turn WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    let expected = serde_json::to_string(&(error, retry))?;
+    assert_eq!(failure_json(&store)?, expected);
+    assert!(matches!(
+        store.save_settled_terminal_turn("session", &address, &first, 16)?,
+        SettledTerminal::Committed { .. }
+    ));
+    assert!(store.settled_terminal_replay("session", &address, &second)?);
+    assert!(store.settled_terminal_replay("session", &address, &saved)?);
+    assert_eq!(failure_json(&store)?, expected);
+    Ok(())
+}
+
+#[test]
+fn late_native_collection_keeps_the_finish_and_adds_the_fork_boundary() -> Result<()> {
+    use crate::storage::SettledTerminal;
+
+    let directory = tempfile::tempdir()?;
+    let mut store = SqliteStore::open(directory.path())?;
+    let address = settle_before_collection(
+        &mut store,
+        TurnOutcome::Interrupted,
+        Some(super::super::turn::InterruptionCause::OwnerLost),
+    )?;
+    let owner = TurnOwner {
+        session_id: "session",
+        exchange_id: "1",
+        turn_id: address.turn_id.as_str(),
+    };
 
     let checkpoint = CheckpointId::new("late-native-boundary")?;
     let receipt = crate::provider::test_support::completed_turn(

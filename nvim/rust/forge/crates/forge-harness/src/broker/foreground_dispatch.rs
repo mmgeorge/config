@@ -207,7 +207,7 @@ impl TurnTransaction {
         if scope.owner() != transaction.state.scope.owner()
             || scope.exchange_id != transaction.state.scope.exchange_id
         {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnInterrupt,
                     forge_provider_api::ProviderFailureKind::WrongInvocation,

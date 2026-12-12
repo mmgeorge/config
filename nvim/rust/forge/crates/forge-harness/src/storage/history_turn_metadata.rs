@@ -181,7 +181,7 @@ mod tests {
         )?;
         let error =
             ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Rejected);
-        let diagnostic = TurnEvent::Error { error };
+        let diagnostic = TurnEvent::Error { error, message: None };
         let failed = store
             .save_settled_turn_metadata(&exchange.session_id, &address, &diagnostic, 21)
             .unwrap_err();

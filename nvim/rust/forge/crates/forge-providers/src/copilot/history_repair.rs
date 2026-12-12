@@ -37,7 +37,7 @@ pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<Hi
         .truncate(HistoryTruncateRequest { event_id })
         .trace_request("session.history.truncate")
         .await
-        .map_err(|_| failure(ProviderFailureKind::Transport))?;
+        .map_err(|error| super::error::sdk_failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Transport, &error))?;
     if result.events_removed == 0 {
         return Err(failure(ProviderFailureKind::Protocol));
     }
@@ -96,7 +96,7 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
             })
             .trace_request("session.eventLog.read")
             .await
-            .map_err(|_| failure(ProviderFailureKind::Transport))?;
+            .map_err(|error| super::error::sdk_failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Transport, &error))?;
         if page.cursor_status != EventsCursorStatus::Ok {
             return Err(failure(ProviderFailureKind::Protocol));
         }
@@ -715,7 +715,7 @@ mod tests {
             ),
         ];
         assert!(
-            matches!(incomplete_suffix(&history), Err(ProviderError::Failure(error))
+            matches!(incomplete_suffix(&history), Err(ProviderError::Failure { failure: error, .. })
             if error.operation() == ProviderOperation::ThreadOpen
                 && error.kind() == ProviderFailureKind::HistoryConflict)
         );

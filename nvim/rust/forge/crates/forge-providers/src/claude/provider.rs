@@ -2,7 +2,7 @@
 
 use crate::error::{
     LockUnpoisoned, combine_errors, failure, now_ms, operation_failure, reject_before_dispatch,
-    with_cleanup, with_operation,
+    with_cleanup,
 };
 use super::conversation::{ClaudeConversation, ConversationOptions, wait_command};
 use super::process::{ClaudeLauncher, ProcessLauncher, SessionStart};
@@ -203,11 +203,10 @@ impl ClaudeBinding {
         }
         match self.state.ensure_admission(operation) {
             Ok(()) => Ok(()),
-            Err(ProviderError::Failure(failure)) => {
-                Err(ProviderFailure::new(operation, failure.kind())
-                    .at_phase(ProviderPhase::Observation, failure.disposition())
-                    .into())
-            }
+            Err(ProviderError::Failure { failure, message }) => Err(ProviderError::from_failure(
+                failure.at_phase(ProviderPhase::Observation, failure.disposition()),
+                message,
+            )),
             Err(error) => Err(error),
         }
     }
@@ -636,7 +635,7 @@ impl ClaudeProvider {
             .await
         {
             Ok(_) => Ok(()),
-            Err(ProviderError::Failure(failure))
+            Err(ProviderError::Failure { failure, .. })
                 if failure.kind() == ProviderFailureKind::WrongInvocation =>
             {
                 Ok(())
@@ -1139,7 +1138,7 @@ impl ClaudeProvider {
         .await
         {
             if matches!(&error, ProviderError::Unsupported(_))
-                || matches!(&error, ProviderError::Failure(failure) if failure.disposition() == FailureDisposition::Unchanged)
+                || matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == FailureDisposition::Unchanged)
             {
                 return Err(error);
             }
@@ -1411,7 +1410,7 @@ impl ClaudeProvider {
             Ok(()) => ended.await.ok(),
             Err(error) => {
                 session.state.finish_compaction().await;
-                return Err(with_operation(ProviderOperation::ThreadCompact, error));
+                return Err(error.for_operation(ProviderOperation::ThreadCompact));
             }
         };
         session.state.finish_compaction().await;
@@ -1430,7 +1429,7 @@ impl ClaudeProvider {
                 )
             });
         let Some(compaction) = compaction else {
-            let cause = ProviderError::Failure(
+            let cause = ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::ThreadCompact,
                     ProviderFailureKind::Protocol,
@@ -1624,7 +1623,7 @@ impl ClaudeProvider {
         if let Err(error) = delivered {
             session.state.forget_command(&uuid).await;
             // A written steer the CLI never acknowledged leaves its consumption unknown.
-            if matches!(&error, ProviderError::Failure(failure) if failure.disposition() == FailureDisposition::Invalidated)
+            if matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == FailureDisposition::Invalidated)
             {
                 session.invalidate(error.clone()).await;
             }
@@ -1837,20 +1836,14 @@ impl ClaudeProvider {
                 Ok(session.conversation.models().await)
             }
             forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
-                self.validate_runtime(&context)
-                    .await
-                    .map_err(|error| with_operation(ProviderOperation::ModelList, error))?;
+                self.validate_runtime(&context).await?;
                 let result = super::conversation::workspace_models(
                     &*self.launcher,
                     &workspace.workspace,
                     &cleanup,
                 )
-                .await
-                .map_err(|error| with_operation(ProviderOperation::ModelList, error));
-                let collected = cleanup
-                    .shutdown()
-                    .await
-                    .map_err(|error| with_operation(ProviderOperation::ModelList, error));
+                .await;
+                let collected = cleanup.shutdown().await;
                 match (result, collected) {
                     (Ok(models), Ok(())) => Ok(models),
                     (Err(cause), Ok(())) => Err(cause),
@@ -2005,8 +1998,9 @@ async fn reconcile_or_release_stopped_input(
 /// Identify a stopped-input repair that failed its proof rather than its transport.
 fn repair_unproven(error: &ProviderError) -> bool {
     match error {
-        ProviderError::Failure(failure) => failure.kind() == ProviderFailureKind::HistoryConflict,
-        ProviderError::Explained { cause, .. } => repair_unproven(cause),
+        ProviderError::Failure { failure, .. } => {
+            failure.kind() == ProviderFailureKind::HistoryConflict
+        }
         _ => false,
     }
 }
@@ -2108,20 +2102,11 @@ async fn rewind_live(
                 }
                 _ => FailureDisposition::Unchanged,
             };
-            let cause = ProviderError::Failure(
+            let cause = ProviderError::from_failure(
                 ProviderFailure::new(OPERATION, ProviderFailureKind::Rejected)
                     .at_phase(ProviderPhase::Observation, disposition),
+                response.error,
             );
-            let cause = match response
-                .error
-                .and_then(|reason| forge_provider_api::SanitizedMessage::new(reason).ok())
-            {
-                Some(explanation) => ProviderError::Explained {
-                    cause: Box::new(cause),
-                    explanation,
-                },
-                None => cause,
-            };
             if disposition == FailureDisposition::Invalidated {
                 session.invalidate(cause.clone()).await;
             }
@@ -2129,7 +2114,7 @@ async fn rewind_live(
         }
         Err(error) => error,
     };
-    if matches!(&cause, ProviderError::Failure(failure) if failure.disposition() == FailureDisposition::Unchanged)
+    if matches!(&cause, ProviderError::Failure { failure, .. } if failure.disposition() == FailureDisposition::Unchanged)
     {
         return Err(cause);
     }
@@ -2190,9 +2175,10 @@ async fn rewind_by_resume(
                 )
                 .await;
             return Err(match restored {
-                Ok(()) => ProviderError::Failure(
+                Ok(()) => ProviderError::from_failure(
                     ProviderFailure::new(OPERATION, ProviderFailureKind::Rejected)
                         .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
+                    error.message().map(str::to_owned),
                 ),
                 Err(restore) => {
                     let cause = with_cleanup(
@@ -3174,7 +3160,7 @@ async fn close_binding(session: Arc<ClaudeBinding>) -> Result<(), ProviderError>
     let collected = match session.cleanup.shutdown().await {
         Ok(()) => true,
         Err(error) => {
-            errors.push(with_operation(ProviderOperation::ThreadClose, error));
+            errors.push(error.for_operation(ProviderOperation::ThreadClose));
             false
         }
     };
@@ -3186,7 +3172,7 @@ async fn close_binding(session: Arc<ClaudeBinding>) -> Result<(), ProviderError>
     }
     let _operation = session.operation.lock().await;
     if collected && let Err(error) = session.cleanup.shutdown().await {
-        errors.push(with_operation(ProviderOperation::ThreadClose, error));
+        errors.push(error.for_operation(ProviderOperation::ThreadClose));
     }
     if errors.is_empty() && session.cleanup.is_collected() {
         session.state.mark_collected();
@@ -3280,10 +3266,11 @@ async fn deliver_input(
                 .record_accepted(accepted)
                 .await
                 .map_err(|error| match error {
-                    ProviderError::Failure(failure) => ProviderError::Failure(
+                    ProviderError::Failure { failure, message } => ProviderError::from_failure(
                         failure
                             .for_operation(operation)
                             .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain),
+                        message,
                     ),
                     error => ProviderError::Combined {
                         primary: Box::new(
@@ -3373,8 +3360,8 @@ async fn run_prompt(
         )
         .await
         {
-            let error = with_operation(ProviderOperation::TurnStart, error);
-            if matches!(&error, ProviderError::Failure(failure) if failure.disposition() == FailureDisposition::Invalidated)
+            let error = error.for_operation(ProviderOperation::TurnStart);
+            if matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == FailureDisposition::Invalidated)
             {
                 session.invalidate(error.clone()).await;
             }
@@ -3578,7 +3565,11 @@ async fn run_prompt(
             Vec::new(),
             checkpoint,
         )
-        .map(|result| result.with_native_tool_waits(native_tool_waits))
+        .map(|result| {
+            result
+                .with_native_tool_waits(native_tool_waits)
+                .with_failure_message(end.failure_message)
+        })
         .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
     }
     .await;

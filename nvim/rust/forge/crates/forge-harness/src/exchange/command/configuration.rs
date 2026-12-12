@@ -309,8 +309,8 @@ impl InvocationDisposition {
     };
 }
 
-/// Describe a rejected configuration without exposing adapter errors or native diagnostics.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+/// Describe a rejected configuration while persisting only its classification.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ConfigurationRejection {
     /// The requested model is absent from the normalized catalog.
@@ -359,11 +359,32 @@ pub(crate) enum ConfigurationRejection {
     #[error("check definitions changed before preferences could apply")]
     CheckDefinitionsChanged,
     /// The provider positively rejected the change without altering its configuration.
-    #[error("{}", provider_rejection_text(*.0))]
-    Provider(forge_provider_api::ProviderFailureKind),
+    #[error("{0}")]
+    Provider(ProviderRejection),
     /// A prerequisite could not be read or validated before any execution effect.
     #[error("configuration prerequisites are unavailable; execution was not changed")]
     Unavailable,
+}
+
+/// Keep the provider's explanation only for the live command response.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub(crate) struct ProviderRejection {
+    kind: forge_provider_api::ProviderFailureKind,
+    #[serde(skip)]
+    message: Option<String>,
+}
+
+impl std::fmt::Display for ProviderRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.message {
+            Some(message) => write!(
+                formatter,
+                "configuration was rejected: {message}\nExisting settings remain active"
+            ),
+            None => formatter.write_str(&provider_rejection_text(self.kind)),
+        }
+    }
 }
 
 /// Describe a provider rejection by the condition the user can act on.
@@ -375,8 +396,19 @@ fn provider_rejection_text(kind: forge_provider_api::ProviderFailureKind) -> Str
 }
 
 impl ConfigurationRejection {
+    /// Preserve the reason for a rejected catalog lookup or unchanged settings change.
+    pub(in crate::exchange) fn provider(
+        operation: forge_provider_api::ProviderOperation,
+        error: &crate::provider::ProviderError,
+    ) -> Self {
+        Self::Provider(ProviderRejection {
+            kind: crate::provider::lifecycle_error::diagnostic(operation, error).kind(),
+            message: error.message().map(str::to_owned),
+        })
+    }
+
     /// Get a stable failure code without interpreting a provider's message text.
-    pub(crate) fn code(self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::ModelUnavailable => "configuration_model_unavailable",
             Self::EffortUnavailable => "configuration_effort_unavailable",

@@ -23,10 +23,10 @@ impl forge_provider_api::TextValidator for TextGeneration {
         text: &str,
     ) -> std::result::Result<String, forge_provider_api::ProviderError> {
         TextGeneration::validate(*self, text).map_err(|_| {
-            forge_provider_api::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderError::failure(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Rejected,
-            ))
+            )
         })
     }
 }

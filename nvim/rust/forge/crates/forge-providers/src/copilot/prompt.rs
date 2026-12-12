@@ -252,8 +252,8 @@ pub async fn run(
         .read_sql_todos_with_dependencies()
         .trace_request("session.plan.readSqlTodosWithDependencies")
         .await
-        .map_err(|_| {
-            native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+        .map_err(|error| {
+            super::error::sdk_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport, &error)
         })?;
     let initial_task_data = serde_json::to_value(initial_task_snapshot).unwrap_or(Value::Null);
     if initial_task_data
@@ -449,7 +449,7 @@ pub async fn run(
                             .read_sql_todos_with_dependencies()
                             .trace_request("session.plan.readSqlTodosWithDependencies")
                             .await
-                            .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))?;
+                            .map_err(|error| super::error::sdk_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport, &error))?;
                         decoder.publish_task_snapshot(
                             serde_json::to_value(task_snapshot).unwrap_or(Value::Null),
                             provider_event
@@ -575,7 +575,7 @@ fn normalized_result(
 }
 
 fn native_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
+    ProviderError::from(ProviderFailure::new(operation, kind))
 }
 
 #[derive(Deserialize, Serialize)]

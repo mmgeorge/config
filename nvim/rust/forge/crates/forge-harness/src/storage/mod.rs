@@ -118,13 +118,8 @@ pub fn reclaim_pending_objects(root: &Path) -> Result<Option<u64>> {
 
 /// Keeps storage failures explicit at the host boundary, including the configured contention wait.
 pub fn error_message(error: &anyhow::Error) -> String {
-    if let Some(provider) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::provider::ProviderError>())
-    {
-        // Normalized provider errors already render their operation and cause.
-        // Expanding their source chain repeats that same failure at each layer.
-        return provider.to_string();
+    if let Some(message) = crate::provider::lifecycle_error::provider_display(error) {
+        return message;
     }
     let sqlite = error
         .chain()

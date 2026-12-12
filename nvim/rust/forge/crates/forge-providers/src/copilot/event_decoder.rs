@@ -210,7 +210,7 @@ impl CopilotEventDecoder {
     }
 
     fn protocol(_message: impl Into<String>) -> ProviderError {
-        ProviderError::Failure(
+        ProviderError::from(
             forge_provider_api::error::ProviderFailure::new(
                 forge_provider_api::error::ProviderOperation::TurnStart,
                 forge_provider_api::error::ProviderFailureKind::Protocol,

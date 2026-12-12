@@ -298,12 +298,7 @@ async fn verify_selected(
 
 /// Extract the SDK's display message without including the RPC code or response data.
 pub(super) fn rpc_error_detail(error: &github_copilot_sdk::Error) -> Option<SanitizedMessage> {
-    let message = error.message()?;
-    let reason = message
-        .strip_prefix("Request ")
-        .and_then(|request| request.split_once(" failed with message: "))
-        .map_or(message, |(_, reason)| reason);
-    SanitizedMessage::mcp_detail(reason)
+    super::error::sdk_message(error).and_then(SanitizedMessage::mcp_detail)
 }
 
 /// Create one selected server's startup request with an explicit default tool set.

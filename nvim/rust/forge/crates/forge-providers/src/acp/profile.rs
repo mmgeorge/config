@@ -1,6 +1,6 @@
 use forge_provider_api::catalog::SkillDefinition;
 use forge_provider_api::{
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SanitizedMessage,
+    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
     SessionHistory,
 };
 use std::path::{Path, PathBuf};
@@ -115,20 +115,23 @@ fn write_native_settings(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             let cause = ProfileError::Io(error).into_provider_error(operation);
-            return Err(settings_error(
-                cause,
-                "Could not read Antigravity CLI settings.json".into(),
-            ));
+            return Err(match cause {
+                ProviderError::Failure { failure, .. } => ProviderError::from_failure(
+                    failure,
+                    Some("Could not read Antigravity CLI settings.json".into()),
+                ),
+                other => other,
+            });
         }
     };
     let mut settings = serde_json::from_slice::<NativeSettings>(&settings).map_err(|error| {
-        settings_error(
-            ProviderFailure::new(operation, ProviderFailureKind::Rejected).into(),
-            format!(
+        ProviderError::from_failure(
+            ProviderFailure::new(operation, ProviderFailureKind::Rejected),
+            Some(format!(
                 "Antigravity CLI settings.json has invalid content at line {}, column {}",
                 error.line(),
                 error.column()
-            ),
+            )),
         )
     })?;
     settings.tool_permission = settings.tool_permission.filter(|mode| mode == "strict");
@@ -139,25 +142,14 @@ fn write_native_settings(
     let file = std::fs::File::create(directory.join("settings.json"))
         .map_err(|error| ProfileError::Io(error).into_provider_error(operation))?;
     serde_json::to_writer(file, &settings).map_err(|error| {
-        settings_error(
-            ProviderFailure::new(operation, ProviderFailureKind::Runtime).into(),
-            format!(
+        ProviderError::from_failure(
+            ProviderFailure::new(operation, ProviderFailureKind::Runtime),
+            Some(format!(
                 "Could not write private Antigravity CLI settings.json: {:?}",
                 error.classify()
-            ),
+            )),
         )
     })
-}
-
-/// Render a settings failure without exposing file content or authentication values.
-fn settings_error(cause: ProviderError, explanation: String) -> ProviderError {
-    match SanitizedMessage::new(explanation) {
-        Ok(explanation) => ProviderError::Explained {
-            cause: Box::new(cause),
-            explanation,
-        },
-        Err(_) => cause,
-    }
 }
 
 /// Keep temporary history in its private profile and link durable history to the state version.

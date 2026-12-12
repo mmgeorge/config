@@ -791,22 +791,20 @@ impl ExchangeDriver {
                             }
 
                             let reason = error
-                                    .downcast_ref::<ConfigurationRejection>()
-                                    .copied()
-                                    .or_else(|| {
-                                        error.downcast_ref::<crate::provider::ProviderError>().map(|error| {
-                                            ConfigurationRejection::Provider(
-                                                crate::provider::lifecycle_error::diagnostic(
-                                                    forge_provider_api::ProviderOperation::ThreadConfigure,
-                                                    error,
-                                                ).kind(),
-                                            )
-                                        })
+                                .downcast_ref::<ConfigurationRejection>()
+                                .cloned()
+                                .or_else(|| {
+                                    error.downcast_ref::<crate::provider::ProviderError>().map(|error| {
+                                        ConfigurationRejection::provider(
+                                            forge_provider_api::ProviderOperation::ThreadConfigure,
+                                            error,
+                                        )
                                     })
-                                    .unwrap_or(ConfigurationRejection::Unavailable);
+                                })
+                                .unwrap_or(ConfigurationRejection::Unavailable);
                             trace.record(session_id, "exchange.configuration.rejected", serde_json::json!({
-                                    "command_id":id.as_str(),"update_step":step,"reason":error.to_string(),
-                                }));
+                                "command_id":id.as_str(),"update_step":step,"reason":reason.code(),
+                            }));
                             self.commands.finish(
                                 run.command,
                                 Err(CommandFailure::ConfigurationRejected(reason)),
@@ -852,6 +850,7 @@ impl ExchangeDriver {
                                         queued,
                                         Err(CommandFailure::ConfigurationReconcileFailed {
                                             kind: diagnostic.kind(),
+                                            message: error.message().map(str::to_owned),
                                         }),
                                         trace,
                                         session_id,
@@ -937,7 +936,9 @@ impl ExchangeDriver {
                                     self.failed_parking_reason = Some("The original turn settled, but the steer was not sent.".into());
                                     self.commands.finish(
                                         queued,
-                                        Err(CommandFailure::SteeringReplacementFailed(format!("{error:#}"))),
+                                        Err(CommandFailure::SteeringReplacementFailed(
+                                            crate::provider::lifecycle_error::display(&error),
+                                        )),
                                         trace,
                                         session_id,
                                         step,

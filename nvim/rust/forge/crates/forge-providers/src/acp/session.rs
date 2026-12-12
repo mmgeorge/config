@@ -487,9 +487,9 @@ impl AcpSessionState {
                 FailureDisposition::Invalidated,
             )
         };
-        Err(ProviderError::Failure(
-            ProviderFailure::new(operation, kind).at_phase(ProviderPhase::Admission, disposition),
-        ))
+        Err(ProviderFailure::new(operation, kind)
+            .at_phase(ProviderPhase::Admission, disposition)
+            .into())
     }
 
     /// Revoke a failed native binding without waiting on the callback currently reporting it.
@@ -1115,10 +1115,10 @@ impl AcpSessionState {
                 permission.authorize(address, request).await?
             } else {
                 return Err(
-                    ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                    ProviderError::failure(
                         forge_provider_api::ProviderOperation::TurnStart,
                         forge_provider_api::ProviderFailureKind::Rejected,
-                    ))
+                    )
                     .into(),
                 );
             };

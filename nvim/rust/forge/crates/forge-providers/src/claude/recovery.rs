@@ -312,17 +312,10 @@ fn interrupt_marker(entry: &Entry) -> bool {
 
 /// Attach a safe local diagnostic to a recovery failure.
 pub(super) fn failure(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
-    let cause = ProviderError::from(ProviderFailure::new(
-        operation,
-        ProviderFailureKind::HistoryConflict,
-    ));
-    match forge_provider_api::SanitizedMessage::new(error.to_string()) {
-        Ok(explanation) => ProviderError::Explained {
-            cause: Box::new(cause),
-            explanation,
-        },
-        Err(_) => cause,
-    }
+    ProviderError::from_failure(
+        ProviderFailure::new(operation, ProviderFailureKind::HistoryConflict),
+        Some(error.to_string()),
+    )
 }
 
 #[cfg(test)]

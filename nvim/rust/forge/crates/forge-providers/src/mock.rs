@@ -402,6 +402,7 @@ impl MockProvider {
                 TestPromptTerminal::Completed
                 | TestPromptTerminal::Cancelled
                 | TestPromptTerminal::Failed(_)
+                | TestPromptTerminal::FailedWithMessage { .. }
                 | TestPromptTerminal::ObservationLost(_) => {}
             }
         }
@@ -1529,7 +1530,7 @@ impl MockProvider {
             .await
         {
             Ok(session) => session,
-            Err(ProviderError::Failure(cause))
+            Err(ProviderError::Failure { failure: cause, .. })
                 if matches!(
                     cause.kind(),
                     ProviderFailureKind::SessionMissing | ProviderFailureKind::BindingClosed
@@ -1576,7 +1577,7 @@ impl MockProvider {
             .lock_unpoisoned()
             .contains(&session.owner)
         {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
                     .at_phase(
                         forge_provider_api::ProviderPhase::Collection,
@@ -1611,8 +1612,9 @@ impl MockProvider {
                 .retain(|_, owner| Some(&*owner) != session.binding.provider_session_id.as_ref());
         }
         let result = match settlement_failure {
-            Some(ProviderError::Failure(failure)) => Err(ProviderError::Failure(
+            Some(ProviderError::Failure { failure, message }) => Err(ProviderError::from_failure(
                 failure.at_phase(failure.phase(), FailureDisposition::Closed),
+                message,
             )),
             Some(error) => Err(error),
             None => Ok(()),
@@ -3040,7 +3042,7 @@ async fn run_prompt_inner(
             .as_mut()
             .filter(|active| active.scope == scope)
             .ok_or_else(|| {
-                ProviderError::Failure(
+                ProviderError::from(
                     ProviderFailure::new(
                         ProviderOperation::TurnStart,
                         ProviderFailureKind::WrongInvocation,
@@ -3464,25 +3466,25 @@ async fn run_prompt_inner(
             }
         }
     }
-    let terminal = script.terminal.clone();
-    let outcome = match &terminal {
-        TestPromptTerminal::Completed => TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        },
-        TestPromptTerminal::Cancelled => TurnOutcome::Interrupted,
-        TestPromptTerminal::Failed(_) => TurnOutcome::uncertain_failure(),
-        TestPromptTerminal::ObservationLost(_) => TurnOutcome::Interrupted,
+    let (outcome, failure) = match script.terminal {
+        TestPromptTerminal::Completed => (
+            TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            },
+            None,
+        ),
+        TestPromptTerminal::Cancelled => (TurnOutcome::Interrupted, None),
+        TestPromptTerminal::Failed(kind) => (TurnOutcome::uncertain_failure(), Some((kind, None))),
+        TestPromptTerminal::FailedWithMessage { kind, message } => {
+            (TurnOutcome::uncertain_failure(), Some((kind, Some(message))))
+        }
+        TestPromptTerminal::ObservationLost(failure) => {
+            return Err(ProviderError::Observation(failure));
+        }
         TestPromptTerminal::RejectedBeforeDispatch(_)
         | TestPromptTerminal::AcknowledgementDisconnected => {
             unreachable!("pre-dispatch terminals are handled before task creation")
         }
-    };
-    if let TestPromptTerminal::ObservationLost(failure) = terminal.clone() {
-        return Err(ProviderError::Observation(failure));
-    }
-    let failure = match terminal {
-        TestPromptTerminal::Failed(kind) => Some(kind),
-        _ => None,
     };
     retain_terminal(
         &session,
@@ -4196,7 +4198,7 @@ async fn retain_terminal(
     _address: Option<TurnAddress>,
     outcome: TurnOutcome,
     covered: &[CoveredInput],
-    failure_kind: Option<ProviderFailureKind>,
+    scripted_failure: Option<(ProviderFailureKind, Option<String>)>,
 ) -> Result<(), ProviderError> {
     if matches!(outcome, TurnOutcome::Interrupted) {
         *session.cancelled_submission.lock().await =
@@ -4213,13 +4215,19 @@ async fn retain_terminal(
             history.push(checkpoint.clone());
         }
     }
-    let outcome = match outcome {
-        TurnOutcome::Failed { error, retry } => TurnOutcome::Failed {
-            error: ProviderFailure::new(error.operation(), failure_kind.unwrap_or(error.kind()))
-                .at_phase(error.phase(), error.disposition()),
-            retry,
-        },
-        TurnOutcome::Completed { .. } | TurnOutcome::Interrupted => outcome,
+    let (outcome, message) = match (outcome, scripted_failure) {
+        (TurnOutcome::Failed { error, retry }, Some((kind, message))) => (
+            TurnOutcome::Failed {
+                error: ProviderFailure::new(error.operation(), kind)
+                    .at_phase(error.phase(), error.disposition()),
+                retry,
+            },
+            message,
+        ),
+        (outcome, None) => (outcome, None),
+        (TurnOutcome::Completed { .. } | TurnOutcome::Interrupted, Some(_)) => {
+            unreachable!("only a failed prompt supplies a scripted failure")
+        }
     };
     *session.terminal.lock().await = Some(
         TurnResult::new(
@@ -4230,7 +4238,8 @@ async fn retain_terminal(
             vec![],
             checkpoint,
         )
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?,
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?
+        .with_failure_message(message),
     );
     Ok(())
 }

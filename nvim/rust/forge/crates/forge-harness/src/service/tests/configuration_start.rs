@@ -10,12 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Report the normalized catalog failure and allow another configuration before the first prompt.
+/// Keep live rejection details separate from the command record and fence only invalidated work.
 #[tokio::test]
-async fn model_catalog_failure_does_not_fence_session_configuration() -> Result<()> {
-    use crate::exchange::command::{CommandFailure, ConfigurationRejection, ExecuteCommandError};
+async fn provider_error_message_configuration_start() -> Result<()> {
+    use crate::exchange::command::{CommandFailure, ExecuteCommandError};
     use forge_provider_api::{
-        ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        ProviderPhase,
     };
 
     let root = tempfile::tempdir()?;
@@ -38,21 +39,22 @@ async fn model_catalog_failure_does_not_fence_session_configuration() -> Result<
             let fail = fail_catalog.load(Ordering::Acquire);
             async move {
                 if fail {
-                    Err(ProviderError::Failure(ProviderFailure::new(
-                        ProviderOperation::ModelList,
-                        ProviderFailureKind::Timeout,
-                    )))
+                    Err(ProviderError::from_failure(
+                        ProviderFailure::new(ProviderOperation::ModelList, ProviderFailureKind::Timeout),
+                        Some("Catalog Ω\nrequest expired".into()),
+                    ))
                 } else {
                     Ok(())
                 }
             }
         }
     });
-    let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+    let provider = crate::provider::test_support::ProviderTestSession::from_native(native.clone())?;
     let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
     broker.set_provider_for_test(provider.provider_handle());
     let controller = SessionController::new(broker).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
+    let (responses, mut replies) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
         Ok::<(), anyhow::Error>(())
@@ -71,14 +73,19 @@ async fn model_catalog_failure_does_not_fence_session_configuration() -> Result<
             &sink,
         )
         .await;
-    ensure!(matches!(
-        result,
-        Err(ExecuteCommandError::Failed(
-            CommandFailure::ConfigurationRejected(ConfigurationRejection::Provider(
-                ProviderFailureKind::Timeout
-            ))
-        ))
-    ));
+    let Err(ExecuteCommandError::Failed(failure)) = result else {
+        anyhow::bail!("catalog refusal must reject configuration");
+    };
+    assert_eq!(failure.code(), "configuration_provider_rejected");
+    assert_eq!(failure.to_string().matches("Catalog Ω\nrequest expired").count(), 1);
+    assert!(failure.to_string().contains("Existing settings remain active"));
+    let record = serde_json::to_value(&failure)?;
+    assert_eq!(record, json!({
+        "failure":"configuration_rejected","reason":{"provider":"timeout"}
+    }));
+    let replay: CommandFailure = serde_json::from_value(record)?;
+    assert!(replay.to_string().contains("Timeout"));
+    assert!(!replay.to_string().contains("Catalog Ω"));
     fail_catalog.store(false, Ordering::Release);
     controller
         .execute_command(
@@ -87,12 +94,83 @@ async fn model_catalog_failure_does_not_fence_session_configuration() -> Result<
         )
         .await?;
     ensure!(controller.broker.lock().await.snapshot()?.session.effort == "high");
+    controller.wait_for_provider(&sink).await?;
+
+    for (disposition, message, code, reminder) in [
+        (
+            FailureDisposition::Unchanged,
+            "another client holds the model lock",
+            "configuration_provider_rejected",
+            "Existing settings remain active",
+        ),
+        (
+            FailureDisposition::Invalidated,
+            "binding revoked by the server",
+            "configuration_reconciliation_failed",
+            "Execution remains blocked for recovery",
+        ),
+    ] {
+        native.with_session_configure(move |_, _| async move {
+            Err(ProviderError::from_failure(
+                ProviderFailure::new(
+                    ProviderOperation::ThreadConfigure,
+                    ProviderFailureKind::ResourceConflict,
+                )
+                .at_phase(ProviderPhase::Observation, disposition),
+                Some(message.into()),
+            ))
+        });
+        let config = json!({"model":"fixture-model","effort":"low","session_policy":true});
+        let request = if disposition == FailureDisposition::Unchanged {
+            Request { id: 2, method: "session.active.configure".into(), params: config }
+        } else {
+            Request {
+                id: 3,
+                method: "session.active.command.apply".into(),
+                params: json!({"action":"configure","config":config}),
+            }
+        };
+        super::super::native_settings::apply(&controller, &request, &responses).await?;
+        let reply = super::response_for(&mut replies, request.id).await?;
+        let text = if disposition == FailureDisposition::Unchanged {
+            assert_eq!(reply["error"]["code"], code, "{reply}");
+            &reply["error"]["message"]
+        } else {
+            assert_eq!(reply["result"]["state"], "failed", "{reply}");
+            assert_eq!(reply["result"]["error_code"], code);
+            &reply["result"]["error"]
+        };
+        let text = text.as_str().context("missing settings failure")?;
+        assert_eq!(text.matches(message).count(), 1, "{text}");
+        assert!(text.contains(reminder), "{text}");
+        assert!(!text.contains("background terminal"));
+        assert_eq!(controller.broker.lock().await.snapshot()?.session.effort, "high");
+    }
     controller.input_stopping.store(true, Ordering::Release);
     controller.coordinator.submissions.changed.notify_one();
     controller.finish_exchange_owner().await?;
     provider.provider_handle().shutdown().await?;
     controller.finish_session_events().await?;
     reader.abort();
+    Ok(())
+}
+
+/// Keep the recovery warning on replay without storing native text in the typed record.
+#[test]
+fn provider_error_message_configuration_reconciliation_record() -> Result<()> {
+    use crate::exchange::command::CommandFailure;
+    let failure = CommandFailure::ConfigurationReconcileFailed {
+        kind: forge_provider_api::ProviderFailureKind::ResourceConflict,
+        message: Some("binding revoked".into()),
+    };
+    let record = serde_json::to_value(&failure)?;
+    assert_eq!(record, json!({
+        "failure":"configuration_reconcile_failed","reason":{"kind":"resource_conflict"}
+    }));
+    let replay: CommandFailure = serde_json::from_value(record)?;
+    assert_eq!(replay.code(), failure.code());
+    assert!(replay.to_string().contains("ResourceConflict"));
+    assert!(replay.to_string().contains("execution remains blocked for recovery"));
     Ok(())
 }
 

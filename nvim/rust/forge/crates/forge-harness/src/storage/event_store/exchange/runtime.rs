@@ -624,7 +624,9 @@ mod tests {
     }
 
     #[test]
-    fn foreground_failure_closes_requested_work_without_fabricating_a_start() -> Result<()> {
+    fn provider_error_message_closes_requested_work_without_fabricating_a_start() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "workspace"))?;
@@ -663,7 +665,7 @@ mod tests {
         transaction.commit()?;
         seed_event_turn_request(&store, &uncertain.scope, 4)?;
 
-        exchange.finalization_error = Some("provider state unavailable".into());
+        exchange.finalization_error = Some("provider state unavailable Ω\nretry later".into());
         exchange.finish(ExchangeOutcome::Failed, 5)?;
         store.save_event_foreground_failure(&exchange, 5)?;
         let saved = store
@@ -679,6 +681,18 @@ mod tests {
         let finish = lineage::turn_finish(store.connection(), uncertain.scope.turn_id.as_str())?
             .context("uncertain turn was not settled")?;
         assert_eq!(finish.details.outcome, TurnOutcome::Interrupted);
+
+        drop(store);
+        let reopened = SqliteStore::open(root.path())?;
+        reopened.connection().flush_prepared_statement_cache();
+        reopened.connection().authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "session_event", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        let metadata = reopened
+            .load_exchange_metadata(&exchange.id)?
+            .context("missing reopened failed exchange")?;
+        assert_eq!(metadata.finalization_error, exchange.finalization_error);
         Ok(())
     }
 

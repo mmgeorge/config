@@ -320,7 +320,7 @@ impl crate::resource_cleanup::NativeResource for TransportResources {
                 let exited = tokio::time::timeout(EXIT_GRACE, process.wait()).await;
                 if !matches!(exited, Ok(Ok(_))) {
                     Box::into_pin(process.kill()).await.map_err(|_| {
-                        ProviderError::Failure(
+                        ProviderError::from(
                             forge_provider_api::ProviderFailure::new(
                                 forge_provider_api::ProviderOperation::Shutdown,
                                 forge_provider_api::ProviderFailureKind::Runtime,
@@ -355,7 +355,7 @@ impl crate::resource_cleanup::NativeResource for TransportResources {
         if !state.process_collected {
             if let Some(process) = state.process.as_mut() {
                 Box::into_pin(process.kill()).await.map_err(|_| {
-                    ProviderError::Failure(
+                    ProviderError::from(
                         forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::ThreadClose,
                             forge_provider_api::ProviderFailureKind::Runtime,

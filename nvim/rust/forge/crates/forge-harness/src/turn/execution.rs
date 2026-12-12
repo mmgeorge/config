@@ -146,7 +146,7 @@ impl TurnMetadataChange {
                     model: model.clone(),
                 }))
             }
-            forge_provider_api::TurnEvent::Error { error } => Ok((!errors.contains(error))
+            forge_provider_api::TurnEvent::Error { error, .. } => Ok((!errors.contains(error))
                 .then_some(Self::Diagnostic {
                     position: errors.len(),
                     error: *error,
@@ -1498,7 +1498,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            forge_provider_api::ProviderError::Failure(failure)
+            forge_provider_api::ProviderError::Failure { failure, .. }
                 if failure.operation() == forge_provider_api::ProviderOperation::TurnStart
                     && failure.kind() == forge_provider_api::ProviderFailureKind::Protocol
         ));

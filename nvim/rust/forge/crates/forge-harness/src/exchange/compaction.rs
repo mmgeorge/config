@@ -4,9 +4,7 @@ use super::command::{CommandFailure, ContextCompactionFailure, ContextCompaction
 use super::failure::OperationFailure;
 use super::transition::{ChildCollectionPolicy, RetainedTransition, TransitionFailure};
 use crate::broker::publication::SessionUpdate;
-use crate::broker::{
-    CompactionEvidenceError, CompactionProvenance, CompactionResult, HarnessBroker,
-};
+use crate::broker::{CompactionProvenance, CompactionResult, HarnessBroker};
 
 /// Own one manual compaction's preflight, native work, and confirmed terminal history.
 pub(super) struct ContextCompactionRun {
@@ -203,30 +201,7 @@ impl ContextCompactionRun {
                 assert!(matches!(provenance, CompactionProvenance::Manual));
                 self.stage = match error {
                     Some(error) => {
-                        let failure = match error.downcast_ref::<CompactionEvidenceError>() {
-                            Some(
-                                CompactionEvidenceError::AuthorityChanged
-                                | CompactionEvidenceError::ConversationChanged,
-                            ) => ContextCompactionFailure::AuthorityChanged,
-                            Some(CompactionEvidenceError::Unconfirmed) => {
-                                ContextCompactionFailure::Unconfirmed
-                            }
-                            Some(CompactionEvidenceError::Declined { explanation }) => {
-                                ContextCompactionFailure::Declined {
-                                    explanation: explanation.clone(),
-                                }
-                            }
-                            Some(CompactionEvidenceError::Failed { kind }) => {
-                                ContextCompactionFailure::Provider { kind: *kind }
-                            }
-                            None => ContextCompactionFailure::Provider {
-                                kind: crate::provider::lifecycle_error::diagnostic(
-                                    forge_provider_api::ProviderOperation::ThreadCompact,
-                                    error.as_ref(),
-                                )
-                                .kind(),
-                            },
-                        };
+                        let failure = ContextCompactionFailure::from_error(&error);
                         CompactionStage::Unsuccessful {
                             id,
                             failure,

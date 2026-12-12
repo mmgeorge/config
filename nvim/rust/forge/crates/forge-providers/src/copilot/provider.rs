@@ -1189,7 +1189,7 @@ impl BindingState {
             })
             .map(|cause| super::error::trace_failure_kind(&cause))
             .unwrap_or(fallback);
-        ProviderError::Failure(
+        ProviderError::from(
             ProviderFailure::new(ProviderOperation::ThreadConfigure, kind).at_phase(
                 forge_provider_api::ProviderPhase::Observation,
                 forge_provider_api::FailureDisposition::Invalidated,
@@ -1510,7 +1510,7 @@ impl CopilotProvider {
             .expect("closed binding registry is not poisoned")
             .contains(id)
         {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(operation, ProviderFailureKind::BindingClosed).at_phase(
                     forge_provider_api::ProviderPhase::Admission,
                     forge_provider_api::FailureDisposition::Closed,
@@ -1589,7 +1589,7 @@ impl CopilotProvider {
             super::operation::wait(self.pending_inputs.cancel_binding(&state.binding.id))
                 .await
                 .map_err(|_| {
-                    ProviderError::Failure(
+                    ProviderError::from(
                         ProviderFailure::new(
                             ProviderOperation::ThreadClose,
                             ProviderFailureKind::Timeout,
@@ -1658,12 +1658,13 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                         Ok(opened) => Ok(opened),
                         Err(error) => match provider.retire_unbound_runtime(&owner).await {
                             Ok(()) => Err(match error {
-                                ProviderError::Failure(failure) => failure
-                                    .at_phase(
+                                ProviderError::Failure { failure, message } => ProviderError::from_failure(
+                                    failure.at_phase(
                                         forge_provider_api::ProviderPhase::Collection,
                                         forge_provider_api::FailureDisposition::Closed,
-                                    )
-                                    .into(),
+                                    ),
+                                    message,
+                                ),
                                 error => error,
                             }),
                             Err(cleanup) => Err(ProviderError::Combined {
@@ -2161,7 +2162,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                 ))
                 .await?;
                 let metrics = serde_json::from_value(
-                    reply.map_err(|_| native_failure(operation, ProviderFailureKind::Runtime))?,
+                    reply.map_err(|error| super::error::sdk_failure(operation, ProviderFailureKind::Runtime, &error))?,
                 )
                 .map_err(|_| native_failure(operation, ProviderFailureKind::Runtime))?;
                 let mut breakdown = super::usage::breakdown(metrics);
@@ -2505,7 +2506,7 @@ impl CopilotProvider {
         )
         .await
         .map_err(|_| native_failure(operation, ProviderFailureKind::Timeout))?
-        .map_err(|_| native_failure(operation, ProviderFailureKind::Transport))?
+        .map_err(|error| super::error::sdk_failure(operation, ProviderFailureKind::Transport, &error))?
         .sources;
         Ok(super::workspace_config::catalog(&workspace, sources))
     }
@@ -2612,10 +2613,11 @@ impl CopilotProvider {
         let state = self
             .binding(binding, ProviderOperation::TerminalList)
             .await?;
-        let snapshot = self.sessions.terminals(&state.owner).await.map_err(|_| {
-            failure(
+        let snapshot = self.sessions.terminals(&state.owner).await.map_err(|error| {
+            super::error::contextual_failure(
                 ProviderOperation::TerminalList,
                 ProviderFailureKind::Runtime,
+                &error,
             )
         })?;
         if let Some(shell) = state.callbacks.shell() {
@@ -2653,10 +2655,11 @@ impl CopilotProvider {
         self.sessions
             .terminate(&state.owner, &native)
             .await
-            .map_err(|_| {
-                failure(
+            .map_err(|error| {
+                super::error::contextual_failure(
                     ProviderOperation::TerminalTerminate,
                     ProviderFailureKind::Runtime,
+                    &error,
                 )
             })?;
         state.terminals.lock().await.retire(terminal);
@@ -2862,10 +2865,11 @@ impl CopilotProvider {
             )
             .await
             .map_err(|error| {
-                error.downcast::<ProviderError>().unwrap_or_else(|_| {
-                    failure(
+                error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                    super::error::contextual_failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::Initialization,
+                        &error,
                     )
                 })
             })?;
@@ -2934,7 +2938,7 @@ impl CopilotProvider {
             .insert(state.owner.clone(), binding_id);
         if self.closed.load(Ordering::Acquire) {
             self.close_binding(&binding.id).await?;
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::ThreadOpen,
                     ProviderFailureKind::BindingClosed,
@@ -3051,12 +3055,8 @@ impl CopilotProvider {
                 )
                 .await
             {
-                return Err(ProviderError::Combined {
-                    primary: Box::new(
-                        state.invalidate_configuration(super::error::trace_failure_kind(&cause)),
-                    ),
-                    secondary: vec![cause],
-                });
+                let primary = state.invalidate_configuration(super::error::trace_failure_kind(&cause));
+                return Err(super::error::configuration_failure(primary, cause));
             }
             next_request.configuration = configuration.clone();
             *state.request.lock().await = next_request;
@@ -3083,8 +3083,8 @@ impl CopilotProvider {
             session
                 .terminal_snapshot()
                 .await
-                .map_err(|cause| ProviderError::Combined {
-                    primary: Box::new(ProviderError::Failure(
+                .map_err(|cause| super::error::configuration_failure(
+                    ProviderError::from(
                         ProviderFailure::new(
                             ProviderOperation::ThreadConfigure,
                             super::error::trace_failure_kind(&cause),
@@ -3093,9 +3093,9 @@ impl CopilotProvider {
                             forge_provider_api::ProviderPhase::Observation,
                             forge_provider_api::FailureDisposition::Unchanged,
                         ),
-                    )),
-                    secondary: vec![cause],
-                })?;
+                    ),
+                    cause,
+                ))?;
         let helper_has_terminals = match state.callbacks.shell() {
             Some(shell) => !shell.snapshot().await?.terminal.is_empty(),
             None => false,
@@ -3268,10 +3268,11 @@ impl CopilotProvider {
         let session = match acquired {
             Ok(session) => session,
             Err(error) => {
-                let cause = error.downcast::<ProviderError>().unwrap_or_else(|_| {
-                    failure(
+                let cause = error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                    super::error::contextual_failure(
                         ProviderOperation::ThreadConfigure,
                         ProviderFailureKind::Runtime,
+                        &error,
                     )
                 });
                 if super::operation::current().is_some_and(|operation| !operation.dispatched()) {
@@ -3284,8 +3285,8 @@ impl CopilotProvider {
                     .lock()
                     .await
                     .get_or_insert(cause.clone());
-                return Err(ProviderError::Combined {
-                    primary: Box::new(ProviderError::Failure(
+                return Err(super::error::configuration_failure(
+                    ProviderError::from(
                         ProviderFailure::new(
                             ProviderOperation::ThreadConfigure,
                             super::error::trace_failure_kind(&cause),
@@ -3294,9 +3295,9 @@ impl CopilotProvider {
                             forge_provider_api::ProviderPhase::Preparation,
                             forge_provider_api::FailureDisposition::Invalidated,
                         ),
-                    )),
-                    secondary: vec![cause],
-                });
+                    ),
+                    cause,
+                ));
             }
         };
         state.callbacks.retire_all(&state.binding.id).await?;
@@ -3350,8 +3351,8 @@ impl CopilotProvider {
                 .lock()
                 .await
                 .get_or_insert(cause.clone());
-            return Err(ProviderError::Combined {
-                primary: Box::new(ProviderError::Failure(
+            return Err(super::error::configuration_failure(
+                ProviderError::from(
                     ProviderFailure::new(
                         ProviderOperation::ThreadConfigure,
                         super::error::trace_failure_kind(&cause),
@@ -3360,9 +3361,9 @@ impl CopilotProvider {
                         forge_provider_api::ProviderPhase::Collection,
                         forge_provider_api::FailureDisposition::Invalidated,
                     ),
-                )),
-                secondary: vec![cause],
-            });
+                ),
+                cause,
+            ));
         }
         state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
         if identity_changed
@@ -3423,7 +3424,7 @@ impl CopilotProvider {
             }
         });
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::TurnSteer,
                     ProviderFailureKind::BindingClosed,
@@ -3435,7 +3436,7 @@ impl CopilotProvider {
             ));
         }
         if state.unsafe_history.load(Ordering::Acquire) {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::TurnSteer,
                     ProviderFailureKind::BindingInvalidated,
@@ -3573,7 +3574,7 @@ impl CopilotProvider {
             return super::operation::wait(pending_preparation)
                 .await
                 .map_err(|_| {
-                    ProviderError::Failure(
+                    ProviderError::from(
                         ProviderFailure::new(
                             ProviderOperation::ThreadClose,
                             ProviderFailureKind::Timeout,
@@ -3601,7 +3602,7 @@ impl CopilotProvider {
                 .as_ref()
                 .is_some_and(|active| !active.task.is_finished()),
             Err(_) => {
-                failures.push(ProviderError::Failure(
+                failures.push(ProviderError::from(
                     ProviderFailure::new(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Timeout,
@@ -3655,10 +3656,11 @@ impl CopilotProvider {
                     state.native_retired.store(true, Ordering::Release);
                 }
                 Ok(Err(error)) => {
-                    failures.push(error.downcast::<ProviderError>().unwrap_or_else(|_| {
-                        failure(
+                    failures.push(error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                        super::error::contextual_failure(
                             ProviderOperation::ThreadClose,
                             ProviderFailureKind::Transport,
+                            &error,
                         )
                     }))
                 }
@@ -3688,11 +3690,12 @@ impl CopilotProvider {
                 .await
                 {
                     Ok(Ok(())) => state.history_deleted.store(true, Ordering::Release),
-                    Ok(Err(_)) => failures.push(failure(
+                    Ok(Err(error)) => failures.push(super::error::sdk_failure(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Transport,
+                        &error,
                     )),
-                    Err(_) => failures.push(ProviderError::Failure(
+                    Err(_) => failures.push(ProviderError::from(
                         ProviderFailure::new(
                             ProviderOperation::ThreadClose,
                             ProviderFailureKind::Timeout,
@@ -3709,7 +3712,7 @@ impl CopilotProvider {
         let preparations_collected = match super::operation::wait(pending_preparation).await {
             Ok(()) => true,
             Err(_) => {
-                failures.push(ProviderError::Failure(
+                failures.push(ProviderError::from(
                     ProviderFailure::new(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Timeout,
@@ -3818,13 +3821,11 @@ impl CopilotProvider {
             if self.generation_only {
                 self.collect_failed_runtime(&runtime).await?;
                 self.sessions.retire(thread).await.map_err(|error| {
-                    super::handle::log_native_failure(
-                        ProviderOperation::ThreadClose,
-                        error.as_ref(),
-                    );
-                    failure(
+                    super::handle::log_native_failure(ProviderOperation::ThreadClose, error.as_ref());
+                    super::error::contextual_failure(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Transport,
+                        &error,
                     )
                 })?;
                 self.sessions.clear_retired_temporary_slot(thread).await;
@@ -4075,7 +4076,7 @@ impl CopilotProvider {
         } else {
             (self.runtime.client(&workspace).await?, persisted_successor)
         };
-        let unknown = ProviderError::Failure(
+        let unknown = ProviderError::from(
             ProviderFailure::new(
                 ProviderOperation::ThreadFork,
                 ProviderFailureKind::Transport,
@@ -4167,7 +4168,7 @@ impl CopilotProvider {
         }
         state.compactions.lock().await.insert(
             operation_id.clone(),
-            Err(ProviderError::Failure(
+            Err(ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::ThreadCompact,
                     ProviderFailureKind::Transport,
@@ -4450,7 +4451,7 @@ impl CopilotProvider {
         };
         pending.check_admission(ProviderOperation::TurnStart)?;
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::BindingClosed,
@@ -4462,7 +4463,7 @@ impl CopilotProvider {
             ));
         }
         if state.unsafe_history.load(Ordering::Acquire) {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::BindingInvalidated,
@@ -4521,7 +4522,7 @@ impl CopilotProvider {
             .validate_access(&request.configuration.access)
             .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
         if state.stream.lock().await.is_some() {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from(
                 ProviderFailure::new(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::BindingInvalidated,
@@ -6027,7 +6028,7 @@ mod retained_recovery_tests {
         );
 
         let unreserved_tip = provider.thread_fork(context("unreserved-tip"), tip).await;
-        assert!(matches!(unreserved_tip, Err(ProviderError::Failure(error))
+        assert!(matches!(unreserved_tip, Err(ProviderError::Failure { failure: error, .. })
             if error.kind() == ProviderFailureKind::Rejected));
         assert_eq!(
             persisted_peer

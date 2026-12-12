@@ -206,10 +206,7 @@ impl ClientGeneration {
                                 forge_provider_api::ProviderOperation::Shutdown,
                                 &error,
                             );
-                            Arc::new(native_failure(
-                                forge_provider_api::error::ProviderOperation::Shutdown,
-                                forge_provider_api::error::ProviderFailureKind::Transport,
-                            ))
+                            Arc::new(super::error::shutdown_failure(&error))
                         })
                 }
                 .in_current_span()
@@ -259,7 +256,7 @@ fn native_failure(
     operation: forge_provider_api::error::ProviderOperation,
     kind: forge_provider_api::error::ProviderFailureKind,
 ) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::error::ProviderFailure::new(
+    ProviderError::from(forge_provider_api::error::ProviderFailure::new(
         operation, kind,
     ))
 }

@@ -2158,11 +2158,9 @@ fn cleanup_retry_provider(
         let signals = cleanup_signals.clone();
         async move {
             if signals.attempt.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(forge_provider_api::ProviderError::Failure(
-                    forge_provider_api::ProviderFailure::new(
-                        forge_provider_api::ProviderOperation::TurnInterrupt,
-                        forge_provider_api::ProviderFailureKind::Timeout,
-                    ),
+                return Err(forge_provider_api::ProviderError::failure(
+                    forge_provider_api::ProviderOperation::TurnInterrupt,
+                    forge_provider_api::ProviderFailureKind::Timeout,
                 ));
             }
             signals.complete.notify_one();
@@ -2244,20 +2242,16 @@ fn failing_provider_fixture(broker: &HarnessBroker, workspace: PathBuf) -> Arc<P
                 let nested = workspace.join("failed/deep/write.txt");
                 std::fs::create_dir_all(nested.parent().expect("nested path has parent")).map_err(
                     |_| {
-                        crate::provider::ProviderError::Failure(
-                            forge_provider_api::ProviderFailure::new(
-                                forge_provider_api::ProviderOperation::TurnStart,
-                                forge_provider_api::ProviderFailureKind::Unknown,
-                            ),
+                        crate::provider::ProviderError::failure(
+                            forge_provider_api::ProviderOperation::TurnStart,
+                            forge_provider_api::ProviderFailureKind::Unknown,
                         )
                     },
                 )?;
                 std::fs::write(&nested, "written before provider failure\n").map_err(|_| {
-                    crate::provider::ProviderError::Failure(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Unknown,
-                        ),
+                    crate::provider::ProviderError::failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::Unknown,
                     )
                 })?;
                 let native_outcome = forge_provider_api::turn::TurnOutcome::Failed {
@@ -2364,11 +2358,9 @@ async fn plan_fixture_tool(
         }
     }
     if !request.tools.iter().any(|tool| tool.name == "plan_edit") {
-        return Err(forge_provider_api::ProviderError::Failure(
-            forge_provider_api::ProviderFailure::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Authorization,
-            ),
+        return Err(forge_provider_api::ProviderError::failure(
+            forge_provider_api::ProviderOperation::TurnStart,
+            forge_provider_api::ProviderFailureKind::Authorization,
         ));
     }
     let patch = format!(
@@ -2400,11 +2392,9 @@ async fn plan_fixture_tool(
     if submit {
         let version = shared_version(&edited).unwrap_or(version);
         if !request.tools.iter().any(|tool| tool.name == "plan_submit") {
-            return Err(forge_provider_api::ProviderError::Failure(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Authorization,
-                ),
+            return Err(forge_provider_api::ProviderError::failure(
+                forge_provider_api::ProviderOperation::TurnStart,
+                forge_provider_api::ProviderFailureKind::Authorization,
             ));
         }
         request
@@ -3742,6 +3732,68 @@ fn idle_provider_warning_does_not_hydrate_its_invocation() -> Result<()> {
     Ok(())
 }
 
+/// Publish native diagnostic text only at the address that reported it.
+#[test]
+fn provider_error_message_preserves_diagnostic_scope_and_fallback() {
+    use forge_provider_api::{
+        ProviderFailure, ProviderFailureKind, ProviderOperation, ThreadEvent, TurnEvent, WarningScope,
+    };
+
+    let exchange = completed_interaction("diagnostic-owner", "diagnostic-session", Vec::new());
+    let address = crate::turn::test_support::address(&exchange, "diagnostic-turn");
+    let error = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown);
+    let project = |event| {
+        let observation = crate::provider::test_support::native_event(address.scope.clone(), event);
+        let Some(SessionUpdate::Diagnostic { diagnostic }) =
+            SessionUpdate::from_observation(&observation)
+        else {
+            panic!("expected a scoped diagnostic");
+        };
+        assert_eq!(diagnostic.kind, error.kind());
+        assert_eq!(
+            diagnostic.scope,
+            crate::provider::EventScope::from(address.scope.clone())
+        );
+        assert!(matches!(
+            diagnostic.severity,
+            publication::DiagnosticSeverity::Error
+        ));
+        diagnostic
+    };
+    let detail = "  Thread λ refused\n  fixture-id  ";
+    let thread = project(ProviderEvent::Thread {
+        thread_id: address.thread_id.clone(),
+        event: ThreadEvent::Error {
+            error,
+            message: Some(detail.into()),
+        },
+    });
+    assert_eq!(thread.message.as_str(), detail);
+    assert!(matches!(
+        thread.native_scope,
+        WarningScope::Thread { thread_id } if thread_id == address.thread_id
+    ));
+
+    let fallback = error.to_string();
+    for (message, expected) in [
+        (None, fallback.as_str()),
+        (Some("  \n".into()), fallback.as_str()),
+        (Some(detail.into()), detail),
+    ] {
+        let turn = project(ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Error { error, message },
+        });
+        assert_eq!(turn.message.as_str(), expected);
+        assert!(matches!(
+            turn.native_scope,
+            WarningScope::Turn { thread_id, turn_id }
+                if thread_id == address.thread_id && turn_id == address.turn_id
+        ));
+    }
+}
+
 /// Route late accounting, diagnostics, and completion to the original admitted turn.
 #[tokio::test]
 async fn late_usage_diagnostics_and_completion_update_the_original_exchange() -> Result<()> {
@@ -3851,33 +3903,39 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
     assert_eq!(payload["cached_input_tokens"], 96);
     assert_eq!(payload["cached"], true);
 
-    let diagnostic = crate::provider::test_support::native_event(
-        address.scope.clone(),
-        ProviderEvent::Turn {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            event: TurnEvent::Error {
-                error: forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Rejected,
-                ),
+    let diagnostic = |message| {
+        crate::provider::test_support::native_event(
+            address.scope.clone(),
+            ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Error {
+                    error: forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::Rejected,
+                    ),
+                    message,
+                },
             },
-        },
-    );
+        )
+    };
+    let original = diagnostic(Some("late rejection".into()));
     events.clear();
     assert!(
         broker
-            .test_apply_settled_parent_event(&current, &diagnostic, &mut events)
+            .test_apply_settled_parent_event(&current, &original, &mut events)
             .await?
     );
     assert_eq!(events.len(), 2);
     events.clear();
-    assert!(
-        broker
-            .test_apply_settled_parent_event(&current, &diagnostic, &mut events)
-            .await?
-    );
-    assert!(events.is_empty());
+    for replay in [original, diagnostic(None)] {
+        assert!(
+            broker
+                .test_apply_settled_parent_event(&current, &replay, &mut events)
+                .await?
+        );
+        assert!(events.is_empty());
+    }
     let terminal = crate::turn::test_support::completed_event(&address, outcome, 8);
     assert!(
         broker
@@ -5090,7 +5148,7 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
 }
 
 fn preference_provider() -> anyhow::Result<crate::provider::test_support::ProviderTestSession> {
-    use forge_provider_api::{ProviderFailure, ProviderFailureKind, ProviderOperation};
+    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
     let descriptor = forge_provider_api::ProviderDescriptor {
         kind: forge_providers::registry::default_id(),
         label: "Preference fixture".into(),
@@ -5099,8 +5157,9 @@ fn preference_provider() -> anyhow::Result<crate::provider::test_support::Provid
     let fixture = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         |_request, _sink, _start, _cancelled| async {
-            Err(crate::provider::ProviderError::Failure(
-                ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Rejected),
+            Err(crate::provider::ProviderError::failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Rejected,
             ))
         },
     )

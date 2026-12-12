@@ -113,6 +113,9 @@ pub enum TurnEvent {
     /// Observe native failure explicitly correlated to this turn without completing it.
     Error {
         error: crate::ProviderFailure,
+        /// Live explanation scoped to this turn notification.
+        #[serde(skip)]
+        message: Option<String>,
     },
     /// Apply a native plan observation to its owning turn.
     ChecklistUpdated(crate::ProviderChecklistUpdate),

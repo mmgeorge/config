@@ -272,12 +272,6 @@ impl std::error::Error for ProviderFailure {
     }
 }
 
-impl From<ProviderFailure> for ProviderError {
-    fn from(failure: ProviderFailure) -> Self {
-        Self::Failure(failure)
-    }
-}
-
 /// Identify user cancellation across broker and task-coordinator error boundaries.
 #[derive(Debug)]
 pub struct TurnCancelled;
@@ -427,7 +421,12 @@ pub enum ProviderError {
     /// A normalized identity, coverage, or lifecycle invariant was rejected.
     Contract(crate::lifecycle::LifecycleError),
     /// The actual requested operation failed with a typed cause, phase, and disposition.
-    Failure(ProviderFailure),
+    Failure {
+        /// Normalized evidence for lifecycle and recovery decisions.
+        failure: ProviderFailure,
+        /// Optional explanation for display, preserved verbatim when nonblank.
+        message: Option<String>,
+    },
     /// The requested operation failed together with independently scoped cleanup work.
     Combined {
         /// Original requested-operation cause.
@@ -473,29 +472,88 @@ pub enum ProviderError {
     Retryable(Box<retry::RetryableFailure>),
     /// Normalized event delivery failed and its typed transport/observation cause is retained.
     Delivery(events::EventDeliveryError),
-    /// The host or native runtime refused the operation with an actionable diagnostic.
-    ///
-    /// The cause keeps every normalized classification. The sanitized explanation adds
-    /// context that the classification cannot express, such as which admission barrier timed out.
-    Explained {
-        /// Normalized cause, classified as if no explanation existed.
-        cause: Box<ProviderError>,
-        /// The producer's sanitized statement of the refusal.
-        explanation: crate::diagnostic::SanitizedMessage,
-    },
 }
 
 impl ProviderError {
-    /// Build a typed failure for `operation` without a phase or disposition.
+    /// Create an admission failure with unchanged effects and no explanation.
     pub fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> Self {
-        Self::Failure(ProviderFailure::new(operation, kind))
+        ProviderFailure::new(operation, kind).into()
+    }
+
+    /// Preserve the supplied explanation verbatim unless it consists entirely of whitespace.
+    pub fn from_failure(failure: ProviderFailure, message: Option<String>) -> Self {
+        Self::Failure {
+            failure,
+            message: message.filter(|text| !text.trim().is_empty()),
+        }
+    }
+
+    /// Follow the requested operation through combined and preparation errors.
+    /// Stop at cleanup reports so callers can classify observation loss independently.
+    pub fn primary_cause(&self) -> &Self {
+        match self {
+            Self::Combined { primary, .. } => primary.primary_cause(),
+            Self::PreparationFailed(cause) | Self::PreparationCleanup { cause, .. } => {
+                cause.primary_cause()
+            }
+            Self::Contract(_)
+            | Self::Failure { .. }
+            | Self::Cleanup(_)
+            | Self::Unsupported(_)
+            | Self::Observation(_)
+            | Self::RuntimeVersion(_)
+            | Self::RuntimeLaunch { .. }
+            | Self::NotConsumed
+            | Self::MutationUnconfirmed
+            | Self::Cancelled
+            | Self::Interrupted
+            | Self::Retryable(_)
+            | Self::Delivery(_) => self,
+        }
+    }
+
+    /// Borrow normalized facts from the primary cause, following any recorded cleanup origin.
+    /// Specialized outcomes such as retry authorization have no bare failure here.
+    pub fn primary_failure(&self) -> Option<&ProviderFailure> {
+        let Self::Failure { failure, .. } = self.primary_diagnostic() else {
+            return None;
+        };
+        Some(failure)
+    }
+
+    /// Borrow the primary explanation, including a retryable turn's retained message.
+    /// Independent cleanup failures never supply a missing message.
+    pub fn message(&self) -> Option<&str> {
+        match self.primary_diagnostic() {
+            Self::Failure { message, .. } => {
+                message.as_deref().filter(|text| !text.trim().is_empty())
+            }
+            Self::Retryable(error) => error.result().failure_message(),
+            Self::Contract(_)
+            | Self::Combined { .. }
+            | Self::Cleanup(_)
+            | Self::Unsupported(_)
+            | Self::Observation(_)
+            | Self::RuntimeVersion(_)
+            | Self::RuntimeLaunch { .. }
+            | Self::PreparationFailed(_)
+            | Self::PreparationCleanup { .. }
+            | Self::NotConsumed
+            | Self::MutationUnconfirmed
+            | Self::Cancelled
+            | Self::Interrupted
+            | Self::Delivery(_) => None,
+        }
     }
 
     /// Attribute the primary normalized cause to the operation actually requested.
     /// Preserve independent cleanup causes and all non-normalized typed evidence unchanged.
     pub fn for_operation(self, operation: ProviderOperation) -> Self {
         match self {
-            Self::Failure(failure) => Self::Failure(failure.for_operation(operation)),
+            Self::Failure { failure, message } => Self::Failure {
+                failure: failure.for_operation(operation),
+                message,
+            },
             Self::Combined { primary, secondary } => Self::Combined {
                 primary: Box::new(primary.for_operation(operation)),
                 secondary,
@@ -506,10 +564,6 @@ impl ProviderError {
             Self::PreparationCleanup { cause, cleanup } => Self::PreparationCleanup {
                 cause: Box::new(cause.for_operation(operation)),
                 cleanup,
-            },
-            Self::Explained { cause, explanation } => Self::Explained {
-                cause: Box::new(cause.for_operation(operation)),
-                explanation,
             },
             unchanged @ (Self::Contract(_)
             | Self::Cleanup(_)
@@ -530,14 +584,12 @@ impl ProviderError {
     pub fn is_clean_cancellation(&self) -> bool {
         match self {
             Self::Cancelled => true,
-            Self::PreparationFailed(cause) | Self::Explained { cause, .. } => {
-                cause.is_clean_cancellation()
-            }
+            Self::PreparationFailed(cause) => cause.is_clean_cancellation(),
             Self::Combined { primary, secondary } => {
                 primary.is_clean_cancellation() && secondary.iter().all(Self::is_clean_cancellation)
             }
             Self::Contract(_)
-            | Self::Failure(_)
+            | Self::Failure { .. }
             | Self::Cleanup(_)
             | Self::Unsupported(_)
             | Self::Observation(_)
@@ -551,13 +603,30 @@ impl ProviderError {
             | Self::Delivery(_) => false,
         }
     }
+
+    /// Resolve facts and text from the same cause even through nested cleanup reports.
+    fn primary_diagnostic(&self) -> &Self {
+        let mut cause = self.primary_cause();
+        while let Self::Cleanup(report) = cause {
+            let Some(origin) = report.origin() else {
+                break;
+            };
+            cause = origin.primary_cause();
+        }
+        cause
+    }
 }
 
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Contract(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Failure(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Failure { failure, .. } => match self.message() {
+                Some(message) => {
+                    write!(formatter, "provider {:?} failed: {message}", failure.operation())
+                }
+                None => std::fmt::Display::fmt(failure, formatter),
+            },
             Self::Combined { primary, secondary } => {
                 std::fmt::Display::fmt(primary, formatter)?;
                 for error in secondary {
@@ -593,16 +662,6 @@ impl std::fmt::Display for ProviderError {
             Self::Interrupted => formatter.write_str("provider execution interrupted"),
             Self::Retryable(error) => std::fmt::Display::fmt(error, formatter),
             Self::Delivery(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Explained { cause, explanation } => match cause.as_ref() {
-                Self::Failure(failure) if failure.kind() == ProviderFailureKind::Authentication => {
-                    write!(
-                        formatter,
-                        "provider {:?} failed: {explanation}",
-                        failure.operation()
-                    )
-                }
-                _ => write!(formatter, "{cause}: {explanation}"),
-            },
         }
     }
 }
@@ -611,7 +670,7 @@ impl std::error::Error for ProviderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Contract(error) => Some(error),
-            Self::Failure(error) => Some(error),
+            Self::Failure { failure, .. } => Some(failure),
             Self::Combined { primary, .. } => Some(primary.as_ref()),
             Self::Cleanup(error) => Some(error.as_ref()),
             Self::Unsupported(error) => Some(error),
@@ -619,15 +678,19 @@ impl std::error::Error for ProviderError {
             Self::RuntimeVersion(error) => Some(error),
             Self::RuntimeLaunch { failure, .. } => Some(failure),
             Self::PreparationFailed(error) => Some(error.as_ref()),
-            Self::PreparationCleanup { cause, .. } | Self::Explained { cause, .. } => {
-                Some(cause.as_ref())
-            }
+            Self::PreparationCleanup { cause, .. } => Some(cause.as_ref()),
             Self::Retryable(error) => Some(error.as_ref()),
             Self::Delivery(error) => Some(error),
             Self::NotConsumed | Self::MutationUnconfirmed | Self::Cancelled | Self::Interrupted => {
                 None
             }
         }
+    }
+}
+
+impl From<ProviderFailure> for ProviderError {
+    fn from(failure: ProviderFailure) -> Self {
+        Self::from_failure(failure, None)
     }
 }
 
@@ -666,10 +729,10 @@ impl From<crate::identity::IdentityError> for ProviderError {
 
 impl From<crate::session::RecoveryTokenError> for ProviderError {
     fn from(_error: crate::session::RecoveryTokenError) -> Self {
-        Self::Failure(ProviderFailure::new(
+        Self::failure(
             ProviderOperation::ThreadOpen,
             ProviderFailureKind::Rejected,
-        ))
+        )
     }
 }
 
@@ -682,6 +745,102 @@ impl From<TurnCancelled> for ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error;
+
+    /// Preserve the typed fallback for absent and blank explanations.
+    #[test]
+    fn provider_error_message_blank_uses_failure_display() {
+        for kind in [
+            ProviderFailureKind::Authentication,
+            ProviderFailureKind::HistoryConflict,
+            ProviderFailureKind::Unknown,
+        ] {
+            let failure = ProviderFailure::new(ProviderOperation::ThreadOpen, kind);
+            for message in [None, Some(String::new()), Some(" \n\t\u{2003}".into())] {
+                let error = ProviderError::from_failure(failure, message);
+                assert!(matches!(error, ProviderError::Failure { message: None, .. }));
+                assert_eq!(error.message(), None);
+                assert_eq!(error.to_string(), failure.to_string());
+                assert_eq!(error.primary_failure(), Some(&failure));
+            }
+        }
+    }
+
+    /// Keep the original text and typed source when only the requested operation changes.
+    #[test]
+    fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
+        let text = "  未知のエラー\nthread α-42!  ";
+        for failure in [
+            ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown),
+            ProviderFailure::terminal_inventory(
+                ProviderOperation::ThreadOpen,
+                crate::terminal::TerminalInventoryError::MissingIdentity,
+            ),
+        ] {
+            let failure =
+                failure.at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+            let original = ProviderError::from_failure(failure, Some(text.into()));
+            let error = original.clone().for_operation(ProviderOperation::TurnStart);
+            let expected = failure.for_operation(ProviderOperation::TurnStart);
+            assert_eq!(original.primary_failure(), Some(&failure));
+            assert_eq!(error.message(), Some(text));
+            assert_eq!(error.to_string(), format!("provider TurnStart failed: {text}"));
+            assert_eq!(error.primary_failure(), Some(&expected));
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<ProviderFailure>(),
+                Some(&expected)
+            );
+        }
+    }
+
+    /// Keep independent cleanup causes out of the requested operation's diagnostic.
+    #[test]
+    fn provider_error_message_follows_only_the_primary_cause() {
+        let failure = ProviderFailure::new(
+            ProviderOperation::TurnStart,
+            ProviderFailureKind::ResourceConflict,
+        )
+        .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged);
+        let cleanup = ProviderError::from_failure(
+            ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime),
+            Some("close refused".into()),
+        );
+        for message in [None, Some("writer busy")] {
+            let cause = ProviderError::from_failure(failure, message.map(String::from));
+            let error = ProviderError::Combined {
+                primary: Box::new(ProviderError::PreparationFailed(Box::new(cause))),
+                secondary: vec![cleanup.clone()],
+            }
+            .for_operation(ProviderOperation::ThreadOpen);
+            let expected = failure.for_operation(ProviderOperation::ThreadOpen);
+            assert_eq!(error.primary_failure(), Some(&expected));
+            assert_eq!(error.message(), message);
+            let primary = message.unwrap_or("ResourceConflict");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "provider preparation failed: provider ThreadOpen failed: {primary}; cleanup: provider ThreadClose failed: close refused"
+                )
+            );
+
+            let report = ObservationCleanup::new(
+                crate::lifecycle::ObservationFailure::LifecycleUnavailable,
+                None,
+                None,
+                None,
+            )
+            .with_origin(error);
+            let wrapped = ProviderError::PreparationCleanup {
+                cause: Box::new(ProviderError::Cleanup(report.into())),
+                cleanup: Box::new(cleanup.clone()),
+            }
+            .for_operation(ProviderOperation::TurnStart);
+            assert!(matches!(wrapped.primary_cause(), ProviderError::Cleanup(_)));
+            assert_eq!(wrapped.primary_failure(), Some(&expected));
+            assert_eq!(wrapped.message(), message);
+            assert!(!wrapped.is_clean_cancellation());
+        }
+    }
 
     /// A thread whose saved history cannot be resumed names the remedy instead of a bare kind.
     #[test]

@@ -301,14 +301,13 @@ impl RetainedProfile {
             tracing::warn!(target: "forge::provider", event_name = "provider.profile.close_failed",
                 operation = ?operation, error = %format_args!("{:?}: {error}", error.io_kind()));
             return Err(match error.into_provider_error(operation) {
-                ProviderError::Failure(failure) => {
-                    forge_provider_api::ProviderFailure::new(operation, failure.kind())
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::Collection,
-                            forge_provider_api::FailureDisposition::Invalidated,
-                        )
-                        .into()
-                }
+                ProviderError::Failure { failure, message } => ProviderError::from_failure(
+                    failure.at_phase(
+                        forge_provider_api::ProviderPhase::Collection,
+                        forge_provider_api::FailureDisposition::Invalidated,
+                    ),
+                    message,
+                ),
                 error => error,
             });
         }
@@ -436,7 +435,7 @@ mod tests {
         let retried = provider.shutdown().await.unwrap_err();
         assert!(matches!(
             retried,
-            ProviderError::Failure(failure)
+            ProviderError::Failure { failure, .. }
                 if failure.operation() == ProviderOperation::Shutdown
                     && failure.kind() == ProviderFailureKind::Runtime
         ));
@@ -469,7 +468,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Runtime
+            ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::Runtime
         ));
         assert!(!native.is_collected());
         assert!(!binding.natives_collected());

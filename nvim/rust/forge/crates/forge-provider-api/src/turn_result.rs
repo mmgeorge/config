@@ -46,6 +46,8 @@ pub struct TurnResult {
     checkpoint_id: Option<CheckpointId>,
     #[serde(skip)]
     native_tool_waits: Option<Arc<[(Instant, Instant)]>>,
+    #[serde(skip)]
+    failure_message: Option<String>,
 }
 
 impl PartialEq for TurnResult {
@@ -90,6 +92,11 @@ impl CompletedTurn {
     /// Restore live monotonic intervals delivered outside the durable receipt.
     pub(crate) fn set_native_tool_waits(&mut self, waits: Vec<(Instant, Instant)>) {
         self.result.native_tool_waits = Some(Arc::from(waits));
+    }
+
+    /// Restore the failed turn's explanation from the live provider queue.
+    pub(crate) fn set_failure_message(&mut self, message: String) {
+        self.result.set_failure_message(Some(message));
     }
 
     /// Copy the retained outcome without the live input and attempt identities.
@@ -163,7 +170,30 @@ impl TurnResult {
             final_usage: reports,
             checkpoint_id,
             native_tool_waits: None,
+            failure_message: None,
         })
+    }
+
+    /// Keep nonblank provider text for a failed turn without changing receipt identity.
+    pub fn with_failure_message(mut self, message: Option<String>) -> Self {
+        self.set_failure_message(message);
+        self
+    }
+
+    /// Get the live explanation for this failure, if the provider supplied one.
+    pub fn failure_message(&self) -> Option<&str> {
+        self.failure_message.as_deref()
+    }
+
+    /// Convert a failed outcome to an operation error while retaining its original facts.
+    pub fn failure_error(&self) -> Option<crate::ProviderError> {
+        match self.outcome {
+            TurnOutcome::Failed { error, .. } => Some(crate::ProviderError::from_failure(
+                error,
+                self.failure_message.clone(),
+            )),
+            TurnOutcome::Completed { .. } | TurnOutcome::Interrupted => None,
+        }
     }
 
     /// Attach complete monotonic tool-wait observations without changing receipt identity.
@@ -205,6 +235,13 @@ impl TurnResult {
     /// Get the native checkpoint boundary established by this result.
     pub fn checkpoint_id(&self) -> Option<&CheckpointId> {
         self.checkpoint_id.as_ref()
+    }
+
+    /// Apply the same outcome and text checks on creation and live delivery.
+    fn set_failure_message(&mut self, message: Option<String>) {
+        if matches!(self.outcome, TurnOutcome::Failed { .. }) {
+            self.failure_message = message.filter(|text| !text.trim().is_empty());
+        }
     }
 }
 

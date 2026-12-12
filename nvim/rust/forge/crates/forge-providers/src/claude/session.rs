@@ -36,6 +36,8 @@ enum TurnProgress {
 #[derive(Clone, Debug)]
 pub(crate) struct TurnEnd {
     pub outcome: turn::TurnOutcome,
+    /// The CLI's explanation for the failed result that ended this turn.
+    pub failure_message: Option<String>,
     pub completed_at_ms: i64,
     /// The summed time of the CLI turns that reported the turn's token usage.
     pub duration_ms: Option<u64>,
@@ -316,7 +318,7 @@ impl ClaudeSessionState {
                 FailureDisposition::Invalidated,
             )
         };
-        Err(ProviderError::Failure(
+        Err(ProviderError::from(
             ProviderFailure::new(operation, kind).at_phase(ProviderPhase::Admission, disposition),
         ))
     }
@@ -823,6 +825,7 @@ impl ClaudeSessionState {
         }
         self.end_turn(Ok(TurnEnd {
             outcome: turn::TurnOutcome::Interrupted,
+            failure_message: None,
             completed_at_ms: now_ms(),
             duration_ms,
             checkpoint,
@@ -1709,6 +1712,11 @@ impl ClaudeSessionState {
             .await?;
         }
         let outcome = result_outcome(&result);
+        let failure_message = if matches!(outcome, turn::TurnOutcome::Failed { .. }) {
+            result.failure_message()
+        } else {
+            None
+        };
         let (checkpoint, unanswered, duration_ms) = {
             let mut decoder = self.decoder.lock().await;
             decoder.last_result = Some(result);
@@ -1730,13 +1738,14 @@ impl ClaudeSessionState {
         if !active.interrupting && self.awaits_native_start(active) {
             return Ok(());
         }
-        let outcome = if active.interrupting || interrupted {
-            turn::TurnOutcome::Interrupted
+        let (outcome, failure_message) = if active.interrupting || interrupted {
+            (turn::TurnOutcome::Interrupted, None)
         } else {
-            outcome
+            (outcome, failure_message)
         };
         self.end_turn(Ok(TurnEnd {
             outcome,
+            failure_message,
             completed_at_ms: now_ms(),
             duration_ms,
             checkpoint,
@@ -2060,7 +2069,7 @@ impl FrameHandler for ClaudeSessionState {
             Some(TransportFailure::Decode(_)) => ProviderFailureKind::Protocol,
             _ => ProviderFailureKind::Transport,
         };
-        let cause = ProviderError::Failure(
+        let cause = ProviderError::from(
             ProviderFailure::new(ProviderOperation::TurnStart, kind)
                 .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
         );

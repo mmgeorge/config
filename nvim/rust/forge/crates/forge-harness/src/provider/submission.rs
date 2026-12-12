@@ -42,7 +42,7 @@ impl SendAttemptState {
             Self::Prepared => Ok(()),
             Self::Cancelled | Self::Discarded => Err(super::ProviderError::Cancelled),
             Self::Sending { .. } => Err(super::ProviderError::MutationUnconfirmed),
-            Self::Accepted { .. } => Err(super::ProviderError::Failure(
+            Self::Accepted { .. } => Err(super::ProviderError::from(
                 forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::WrongInvocation,
@@ -373,7 +373,7 @@ impl SubmissionStore {
             let mut existing = attempt.record.as_ref().clone();
             ensure!(
                 attempt.provider == provider,
-                super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Protocol,
                 ))
@@ -391,7 +391,7 @@ impl SubmissionStore {
                             existing.delivery,
                             SendAttemptState::Prepared | SendAttemptState::Cancelled
                         ),
-                    super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                    super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                         forge_provider_api::ProviderOperation::TurnStart,
                         forge_provider_api::ProviderFailureKind::Protocol,
                     ))
@@ -724,7 +724,7 @@ impl Submission {
         self.update(move |record| {
             ensure!(
                 invocation.matches_request(&record.request)?,
-                super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Protocol,
                 ))
@@ -735,7 +735,7 @@ impl Submission {
                     return Err(super::ProviderError::MutationUnconfirmed.into());
                 }
                 SendAttemptState::Accepted { .. } => {
-                    return Err(super::ProviderError::Failure(
+                    return Err(super::ProviderError::from(
                         forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::TurnStart,
                             forge_provider_api::ProviderFailureKind::Rejected,
@@ -763,7 +763,7 @@ impl Submission {
     ) -> Result<forge_provider_api::submission::DispatchReporter, forge_provider_api::ProviderError>
     {
         let invalid = || {
-            forge_provider_api::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderError::from(forge_provider_api::ProviderFailure::new(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Protocol,
             ))
@@ -1000,7 +1000,7 @@ impl Submission {
         let mut record = self.record()?;
         ensure!(
             attempt.is_none_or(|attempt| attempt == &record.attempt_id),
-            super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::WrongInvocation,
             ))
@@ -1014,7 +1014,7 @@ impl Submission {
                     record.delivery,
                     SendAttemptState::Sending { .. } | SendAttemptState::Accepted { .. }
                 ),
-            super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Protocol,
             ))
@@ -1203,7 +1203,7 @@ impl Submission {
         self.update(|record| {
             ensure!(
                 attempt.is_none_or(|attempt| attempt == &record.attempt_id),
-                super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnInterrupt,
                     forge_provider_api::ProviderFailureKind::WrongInvocation,
                 ))
@@ -1317,7 +1317,7 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
                 submission.update(|record| {
                     ensure!(
                         record.attempt_id == attempt_id,
-                        super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                        super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::TurnStart,
                             forge_provider_api::ProviderFailureKind::WrongInvocation,
                         ))
@@ -1381,7 +1381,7 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
                 submission.update(|record| {
                     ensure!(
                         record.attempt_id == attempt_id,
-                        super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                        super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::TurnStart,
                             forge_provider_api::ProviderFailureKind::WrongInvocation,
                         ))
@@ -1415,47 +1415,38 @@ pub(crate) fn journal_failure(error: anyhow::Error) -> super::ProviderError {
                     forge_provider_api::FailureDisposition::Unchanged,
                 )
             };
-            super::ProviderError::Failure(failure)
+            super::ProviderError::from(failure)
         }
     }
 }
 
 /// Preserve accepted-or-uncertain delivery when recording its evidence fails after native effects.
 fn uncertain_journal_failure(error: anyhow::Error) -> super::ProviderError {
-    match error.downcast::<super::ProviderError>() {
-        Ok(super::ProviderError::Failure(failure)) => super::ProviderError::Failure(
-            forge_provider_api::ProviderFailure::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                failure.kind(),
-            )
-            .at_phase(
-                forge_provider_api::ProviderPhase::Persistence,
-                forge_provider_api::FailureDisposition::Uncertain,
-            ),
-        ),
-        Ok(error) => super::ProviderError::Combined {
-            primary: Box::new(super::ProviderError::Failure(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Persistence,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Persistence,
-                    forge_provider_api::FailureDisposition::Uncertain,
-                ),
-            )),
+    use forge_provider_api::{
+        FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        ProviderPhase,
+    };
+
+    let uncertain = |failure: ProviderFailure| {
+        failure
+            .for_operation(ProviderOperation::TurnStart)
+            .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain)
+    };
+    let persistence = || {
+        ProviderError::from(uncertain(ProviderFailure::new(
+            ProviderOperation::TurnStart,
+            ProviderFailureKind::Persistence,
+        )))
+    };
+    match error.downcast::<ProviderError>() {
+        Ok(ProviderError::Failure { failure, message }) => {
+            ProviderError::from_failure(uncertain(failure), message)
+        }
+        Ok(error) => ProviderError::Combined {
+            primary: Box::new(persistence()),
             secondary: vec![error],
         },
-        Err(_) => super::ProviderError::Failure(
-            forge_provider_api::ProviderFailure::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Persistence,
-            )
-            .at_phase(
-                forge_provider_api::ProviderPhase::Persistence,
-                forge_provider_api::FailureDisposition::Uncertain,
-            ),
-        ),
+        Err(_) => persistence(),
     }
 }
 
@@ -1463,6 +1454,29 @@ fn uncertain_journal_failure(error: anyhow::Error) -> super::ProviderError {
 mod tests {
     use super::*;
     use crate::provider::{PromptMode, ProviderInput};
+
+    #[test]
+    fn provider_error_message_survives_uncertain_journal_failure() {
+        use forge_provider_api::{
+            FailureDisposition, ProviderError, ProviderFailure, ProviderOperation, ProviderPhase,
+            terminal::TerminalInventoryError,
+        };
+
+        let failure = ProviderFailure::terminal_inventory(
+            ProviderOperation::TurnSteer,
+            TerminalInventoryError::MissingIdentity,
+        );
+        for message in [None, Some("missing identity α")] {
+            let source = ProviderError::from_failure(failure, message.map(str::to_owned));
+            let error = uncertain_journal_failure(source.into());
+            let facts = error.primary_failure().unwrap();
+            assert_eq!(facts.operation(), ProviderOperation::TurnStart);
+            assert_eq!(facts.phase(), ProviderPhase::Persistence);
+            assert_eq!(facts.disposition(), FailureDisposition::Uncertain);
+            assert_eq!(facts.terminal_inventory_error(), failure.terminal_inventory_error());
+            assert_eq!(error.message(), message);
+        }
+    }
 
     fn request(text: &str) -> ProviderRequest {
         ProviderRequest {

@@ -79,7 +79,7 @@ impl CompactionJob {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| {
-                Err(crate::provider::ProviderError::Failure(
+                Err(crate::provider::ProviderError::from(
                     forge_provider_api::ProviderFailure::new(
                         forge_provider_api::ProviderOperation::ThreadCompact,
                         forge_provider_api::ProviderFailureKind::Runtime,
@@ -655,6 +655,10 @@ impl HarnessBroker {
             Ok(evidence) => evidence,
             Err(error) => {
                 state.compaction.state = crate::provider::CompactionState::Failed;
+                if let Some(message) = error.message() {
+                    state.compaction.result.provider_explanation =
+                        Some(forge_provider_api::SanitizedMessage::new(message)?);
+                }
                 state.compaction.result.error = Some(crate::provider::lifecycle_error::diagnostic(
                     forge_provider_api::ProviderOperation::ThreadCompact,
                     &error,
@@ -1015,6 +1019,71 @@ mod tests {
         Ok(())
     }
 
+    /// Keep command classification independent of the explanation saved with a failed row.
+    #[tokio::test]
+    async fn provider_error_message_compaction_preserves_failure_and_saved_text() -> Result<()> {
+        use crate::exchange::command::ContextCompactionFailure;
+        use forge_provider_api::{ProviderFailure, ProviderFailureKind, ProviderOperation};
+
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        broker.capability.native_compact = true;
+        broker.session.native_compact = true;
+        broker.session.provider_session_id = Some("context-conversation".into());
+        let facts =
+            ProviderFailure::new(ProviderOperation::ThreadCompact, ProviderFailureKind::Unknown);
+        let fallback = ContextCompactionFailure::Provider {
+            kind: facts.kind(),
+            message: None,
+        };
+        for message in [Some("Résumé unavailable\nthread 42"), None] {
+            let (job, _started) =
+                broker.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
+            let id = job.state.compaction.id.clone();
+            let thread = job.state.compaction.thread_id.clone();
+            let (_, failure, _) = broker.commit_owned_compaction(CompactionResult {
+                state: job.state,
+                output: Err(ProviderError::from_failure(facts, message.map(str::to_owned))),
+            })?;
+            let error = failure.context("provider failure missing")?;
+            let provider = error.downcast_ref::<ProviderError>().context("typed error missing")?;
+            assert_eq!(provider.primary_failure(), Some(&facts));
+            let command = ContextCompactionFailure::from_error(&error);
+            assert_eq!(command.code(), "compaction_provider_failed");
+            assert_eq!(
+                serde_json::to_value(&command)?,
+                serde_json::to_value(&fallback)?
+            );
+            assert_eq!(
+                command.to_string(),
+                match message {
+                    Some(text) => format!("context compaction failed: {text}"),
+                    None => "context compaction failed (Unknown)".into(),
+                }
+            );
+            let recorded = broker
+                .store
+                .load_session_compaction(&broker.session.id, &thread, &id)?
+                .context("compaction attempt disappeared")?;
+            let SessionEventKind::Compaction { compaction } = recorded.detail else {
+                anyhow::bail!("compaction evidence missing");
+            };
+            assert_eq!(compaction.state, crate::provider::CompactionState::Failed);
+            assert_eq!(compaction.result.error, Some(facts));
+            assert_eq!(
+                compaction
+                    .result
+                    .provider_explanation
+                    .as_ref()
+                    .map(|text| text.as_str()),
+                message
+            );
+        }
+        Ok(())
+    }
+
     /// A declined request keeps the provider's own words, and notifications applied while the
     /// request ran fill what its result omits.
     ///
@@ -1053,6 +1122,10 @@ mod tests {
             Some(CompactionEvidenceError::Declined { explanation })
                 if explanation.as_str() == "Nothing to compact."
         ));
+        let command = crate::exchange::command::ContextCompactionFailure::from_error(
+            failure.as_ref().unwrap(),
+        );
+        assert_eq!(command.code(), "compaction_declined");
         let recorded = broker
             .store
             .load_session_compaction(&broker.session.id, &thread, &id)?

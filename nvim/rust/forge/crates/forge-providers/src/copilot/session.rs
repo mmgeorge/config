@@ -5,7 +5,7 @@ use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::trace::ProviderTrace;
 use forge_provider_api::{
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SanitizedMessage,
+    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
 };
 use github_copilot_sdk::session_events::ReasoningSummary;
 use github_copilot_sdk::types::ToolSearchConfig;
@@ -183,9 +183,10 @@ pub async fn open(
                     .map_err(|error| match error.kind() {
                         github_copilot_sdk::ErrorKind::Session(
                             github_copilot_sdk::SessionErrorKind::NotFound(_),
-                        ) => anyhow::Error::new(native_failure(
+                        ) => anyhow::Error::new(super::error::sdk_failure(
                             ProviderOperation::ThreadOpen,
                             ProviderFailureKind::SessionMissing,
+                            &error,
                         )),
                         _ => error.into(),
                     })
@@ -268,9 +269,10 @@ pub async fn open(
                 .map_err(|error| match error.kind() {
                     github_copilot_sdk::ErrorKind::Session(
                         github_copilot_sdk::SessionErrorKind::NotFound(_),
-                    ) => anyhow::Error::new(native_failure(
+                    ) => anyhow::Error::new(super::error::sdk_failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::SessionMissing,
+                        &error,
                     )),
                     _ => error.into(),
                 })
@@ -290,31 +292,7 @@ pub async fn open(
                     generation
                         .failure()
                         .map(ProviderError::Observation)
-                        .unwrap_or_else(|| {
-                            let cause = native_failure(
-                                ProviderOperation::ThreadOpen,
-                                ProviderFailureKind::Initialization,
-                            );
-                            let explanation = error
-                                .downcast_ref::<github_copilot_sdk::Error>()
-                                .filter(|error| {
-                                    matches!(
-                                        error.kind(),
-                                        github_copilot_sdk::ErrorKind::Rpc { .. }
-                                    )
-                                })
-                                .and_then(super::mcp::rpc_error_detail)
-                                .and_then(|explanation| {
-                                    crate::error::native_error_detail(explanation.as_str())
-                                });
-                            match explanation {
-                                Some(explanation) => ProviderError::Explained {
-                                    cause: Box::new(cause),
-                                    explanation,
-                                },
-                                None => cause,
-                            }
-                        })
+                        .unwrap_or_else(|| startup_failure(&error))
                 });
                 if let Err(_cleanup) = events.close().await {
                     return Err(ProviderError::PreparationCleanup {
@@ -367,13 +345,17 @@ pub async fn open(
     result.map_err(|error| {
         tracing::error!(target: "forge::provider", event_name = "provider.session.failed",
             provider = "copilot", error = %format_args!("{error:#}"));
-        error.downcast::<ProviderError>().unwrap_or_else(|_| {
-            native_failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Initialization,
-            )
-        })
+        error.downcast::<ProviderError>().unwrap_or_else(|error| startup_failure(&error))
     })
+}
+
+/// Keep only SDK-provided message text from a failed native open.
+fn startup_failure(error: &anyhow::Error) -> ProviderError {
+    super::error::contextual_failure(
+        ProviderOperation::ThreadOpen,
+        ProviderFailureKind::Initialization,
+        error,
+    )
 }
 
 /// Report a workspace config failure without forwarding a native response body.
@@ -382,17 +364,13 @@ pub(super) fn workspace_config_failure(error: anyhow::Error) -> ProviderError {
         Ok(error) => return error,
         Err(error) => error,
     };
-    let cause = native_failure(
-        ProviderOperation::ThreadOpen,
-        ProviderFailureKind::Initialization,
-    );
-    match SanitizedMessage::new(error.to_string()) {
-        Ok(explanation) => ProviderError::Explained {
-            cause: Box::new(cause),
-            explanation,
-        },
-        Err(_) => cause,
+    if error.is::<github_copilot_sdk::Error>() {
+        return startup_failure(&error);
     }
+    ProviderError::from_failure(
+        ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Initialization),
+        Some(error.to_string()),
+    )
 }
 
 #[cfg(test)]
@@ -439,10 +417,7 @@ mod startup_diagnostic_tests {
     /// Refuse a prepared session on the SDK wire and verify the notification-facing error.
     #[tokio::test]
     async fn startup_diagnostic_copilot_sdk_rejection() {
-        for (message, expected) in [
-            ("Working directory does not exist", true),
-            ("unexpected secret-marker", false),
-        ] {
+        for message in ["Working directory does not exist", "Unfamiliar refusal — δ\nline two"] {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().to_owned();
             let (client_write, peer_read) = tokio::io::duplex(1 << 16);
@@ -472,7 +447,7 @@ mod startup_diagnostic_tests {
                     let response = if method == "mcp.discover" {
                         json!({"jsonrpc":"2.0","id":request["id"],"result":{"servers":[]}})
                     } else {
-                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message}})
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message,"data":{"token":"private-rpc-data"}}})
                     };
                     let body = serde_json::to_vec(&response).unwrap();
                     peer_write
@@ -507,13 +482,11 @@ mod startup_diagnostic_tests {
             .err()
             .expect("session creation was refused");
             let _transport = peer.await.unwrap();
-            assert_eq!(error.to_string().contains(message), expected, "{error}");
-            let cause = match &error {
-                ProviderError::Explained { cause, .. } => cause.as_ref(),
-                cause => cause,
-            };
+            assert_eq!(error.message(), Some(message));
+            assert_eq!(error.to_string().matches(message).count(), 1);
+            assert!(!error.to_string().contains("private-rpc-data"));
             assert!(
-                matches!(cause, ProviderError::Failure(failure)
+                matches!(&error, ProviderError::Failure { failure, .. }
                     if failure.kind() == ProviderFailureKind::Initialization),
                 "{error}"
             );
@@ -538,17 +511,18 @@ pub(super) async fn confirm_isolated_instructions(
         .update(patch)
         .trace_request("session.options.update")
         .await
-        .map_err(|_| {
-            ProviderError::Failure(
+        .map_err(|error| {
+            ProviderError::from_failure(
                 ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Policy)
                     .at_phase(
                         forge_provider_api::ProviderPhase::Preparation,
                         forge_provider_api::FailureDisposition::Invalidated,
                     ),
+                super::error::sdk_message(&error).map(str::to_owned),
             )
         })?;
     if !result.success {
-        return Err(ProviderError::Failure(
+        return Err(ProviderError::from(
             ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Policy)
                 .at_phase(
                     forge_provider_api::ProviderPhase::Preparation,
@@ -557,8 +531,4 @@ pub(super) async fn confirm_isolated_instructions(
         ));
     }
     Ok(())
-}
-
-fn native_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
 }

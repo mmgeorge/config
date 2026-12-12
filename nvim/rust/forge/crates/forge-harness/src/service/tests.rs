@@ -604,9 +604,9 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
     )
     .await
     .unwrap_err();
-    let diagnostic = format!("{failure:#}");
+    let diagnostic = crate::provider::lifecycle_error::display(&failure);
     assert!(diagnostic.contains("TurnStart"), "{diagnostic}");
-    assert!(!diagnostic.contains("fixture generation failure"));
+    assert_eq!(diagnostic.matches("fixture generation failure").count(), 1);
     assert!(shutdown.load(Ordering::Acquire));
     Ok(())
 }
@@ -654,8 +654,12 @@ fn generation_provider(
             assert!(request.recovered_inputs.is_empty());
             drop(calls);
             if fail {
-                return Err(forge_provider_api::ProviderError::Failure(
-                    forge_provider_api::ProviderFailure::new(forge_provider_api::ProviderOperation::TurnStart, forge_provider_api::ProviderFailureKind::Runtime),
+                return Err(forge_provider_api::ProviderError::from_failure(
+                    forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::Runtime,
+                    ),
+                    Some("fixture generation failure".into()),
                 ));
             }
             let address = crate::provider::TurnAddress { scope: request.scope.clone(), thread_id: request.thread_id.clone(), turn_id: request.turn_id.clone() };

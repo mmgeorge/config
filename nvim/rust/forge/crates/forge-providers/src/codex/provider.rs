@@ -748,7 +748,7 @@ impl CodexProvider {
         {
             Ok(pending_request) => pending_request,
             Err(error) => {
-                if matches!(&error, ProviderError::Failure(failure) if failure.phase() == forge_provider_api::ProviderPhase::Admission && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+                if matches!(&error, ProviderError::Failure { failure, .. } if failure.phase() == forge_provider_api::ProviderPhase::Admission && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
                 {
                     admitting.native_may_exist.store(false, Ordering::Release);
                     request
@@ -771,7 +771,7 @@ impl CodexProvider {
         } = match await_admission(&session, &request, pending_request).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                if matches!(&error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+                if matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
                 {
                     admitting.native_may_exist.store(false, Ordering::Release);
                     request
@@ -1344,7 +1344,7 @@ impl CodexProvider {
             // A runtime without `thread/revert` rejects it through the generic invalid-request
             // path before touching history. A positive rejection proves the cancelled turn
             // remains, so the binding stays live and the turn stays cancelled.
-            if matches!(&error, ProviderError::Failure(failure) if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+            if matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
             {
                 if !session.closing.load(Ordering::Acquire)
                     && !session.invalidated.load(Ordering::Acquire)
@@ -1512,7 +1512,7 @@ impl CodexProvider {
             .request("turn/steer", params, ProviderOperation::TurnSteer)
             .await;
         if let Err(error) = result {
-            if matches!(&error, ProviderError::Failure(failure) if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged && (failure.kind() == ProviderFailureKind::Rejected || failure.phase() == forge_provider_api::ProviderPhase::Admission))
+            if matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged && (failure.kind() == ProviderFailureKind::Rejected || failure.phase() == forge_provider_api::ProviderPhase::Admission))
             {
                 if let Some(receipt) = receipt {
                     receipt.record_rejected(error.clone()).await?;
@@ -1609,7 +1609,7 @@ impl CodexProvider {
         super::operations::check()?;
         stop_background_reader(&session).await?;
         let result = compact_session(&session, operation.context.id(), request).await;
-        if matches!(&result, Err(ProviderError::Failure(failure))
+        if matches!(&result, Err(ProviderError::Failure { failure, .. })
             if matches!(failure.kind(), ProviderFailureKind::Timeout | ProviderFailureKind::Transport | ProviderFailureKind::Protocol | ProviderFailureKind::Cancelled)
                 && failure.disposition() != forge_provider_api::FailureDisposition::Unchanged)
         {
@@ -2656,7 +2656,7 @@ impl CodexProvider {
         };
         if let Some(scope) = scope
             && let Err(error) = self.cancel_invocation(binding, &scope).await
-            && !matches!(&error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::WrongInvocation && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+            && !matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::WrongInvocation && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
         {
             errors.push(error);
         }
@@ -2891,10 +2891,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .open_session(request)
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::ThreadOpen))
+                        provider.open_session(request).await
                     })
                     .await
                 },
@@ -2931,12 +2928,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .configure_binding(&binding, configuration)
-                            .await
-                            .map_err(|error| {
-                                operation_error(error, ProviderOperation::ThreadConfigure)
-                            })
+                        provider.configure_binding(&binding, configuration).await
                     })
                     .await
                 },
@@ -2966,10 +2958,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .fork_history(request)
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::ThreadFork))
+                        provider.fork_history(request).await
                     })
                     .await
                 },
@@ -3027,12 +3016,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .compact_binding(&binding, request)
-                            .await
-                            .map_err(|error| {
-                                operation_error(error, ProviderOperation::ThreadCompact)
-                            })
+                        provider.compact_binding(&binding, request).await
                     })
                     .await
                 },
@@ -3066,7 +3050,6 @@ impl Provider for CodexProvider {
                         super::operations::check()?;
                         super::operations::cleanup(provider.close_binding(&binding))
                             .await
-                            .map_err(|error| operation_error(error, ProviderOperation::ThreadClose))
                     })
                     .await
                 },
@@ -3134,7 +3117,6 @@ impl Provider for CodexProvider {
                             turn_id: collected.address.turn_id,
                             watermark: collected.watermark,
                         })
-                        .map_err(|error| operation_error(error, ProviderOperation::TurnInterrupt))
                     })
                     .await
                 },
@@ -3173,10 +3155,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .submit_input(&binding, request, pending)
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::TurnStart))
+                        provider.submit_input(&binding, request, pending).await
                     })
                     .await
                 },
@@ -3211,10 +3190,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .steer_input(&binding, request)
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::TurnSteer))
+                        provider.steer_input(&binding, request).await
                     })
                     .await
                 },
@@ -3249,12 +3225,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .rewind_binding(&binding, request)
-                            .await
-                            .map_err(|error| {
-                                operation_error(error, ProviderOperation::ThreadRewind)
-                            })
+                        provider.rewind_binding(&binding, request).await
                     })
                     .await
                 },
@@ -3289,12 +3260,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .retract_input(&binding, request)
-                            .await
-                            .map_err(|error| {
-                                operation_error(error, ProviderOperation::InputRetract)
-                            })
+                        provider.retract_input(&binding, request).await
                     })
                     .await
                 },
@@ -3320,10 +3286,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .shutdown_native()
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::Shutdown))
+                        provider.shutdown_native().await
                     })
                     .await
                 },
@@ -3381,10 +3344,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .read_codex_usage(&binding)
-                            .await
-                            .map_err(|error| operation_error(error, operation))
+                        provider.read_codex_usage(&binding).await
                     })
                     .await
                 },
@@ -3416,10 +3376,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .read_models(query)
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::ModelList))
+                        provider.read_models(query).await
                     })
                     .await
                 },
@@ -3449,10 +3406,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .read_skills(query)
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::SkillList))
+                        provider.read_skills(query).await
                     })
                     .await
                 },
@@ -3482,10 +3436,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .read_mcp(query)
-                            .await
-                            .map_err(|error| operation_error(error, ProviderOperation::McpList))
+                        provider.read_mcp(query).await
                     })
                     .await
                 },
@@ -3516,9 +3467,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider.read_terminals(&binding).await.map_err(|error| {
-                            operation_error(error, ProviderOperation::TerminalList)
-                        })
+                        provider.read_terminals(&binding).await
                     })
                     .await
                 },
@@ -3553,12 +3502,7 @@ impl Provider for CodexProvider {
                 async move {
                     super::operations::scope(worker_native, async move {
                         super::operations::check()?;
-                        provider
-                            .terminate_binding_terminal(&binding, &terminal)
-                            .await
-                            .map_err(|error| {
-                                operation_error(error, ProviderOperation::TerminalTerminate)
-                            })
+                        provider.terminate_binding_terminal(&binding, &terminal).await
                     })
                     .await
                 },
@@ -4370,7 +4314,7 @@ impl CodexBinding {
 ///
 /// Only this failure is answered by starting a new thread: Codex has no conversation to lose.
 pub(super) fn lacks_saved_conversation(error: &ProviderError) -> bool {
-    matches!(error, ProviderError::Failure(failure)
+    matches!(error, ProviderError::Failure { failure, .. }
         if failure.kind() == ProviderFailureKind::SessionMissing)
 }
 
@@ -4443,21 +4387,22 @@ async fn invalidate_retraction(session: &CodexBinding, error: ProviderError) {
     ));
     let mut retained = session.close_failure.lock().await;
     if retained.is_none() {
-        *retained = Some(operation_error(error, ProviderOperation::InputRetract));
+        *retained = Some(error.for_operation(ProviderOperation::InputRetract));
     }
 }
 
 /// Preserve the live observer and unchanged binding disposition after read-only configuration preflight fails.
 fn configuration_preflight_error(error: ProviderError) -> ProviderError {
     match error {
-        ProviderError::Failure(cause) => {
-            ProviderFailure::new(ProviderOperation::ThreadConfigure, cause.kind())
+        ProviderError::Failure { failure, message } => ProviderError::from_failure(
+            failure
+                .for_operation(ProviderOperation::ThreadConfigure)
                 .at_phase(
                     forge_provider_api::error::ProviderPhase::Admission,
                     forge_provider_api::error::FailureDisposition::Unchanged,
-                )
-                .into()
-        }
+                ),
+            message,
+        ),
         ProviderError::Combined { primary, secondary } => ProviderError::Combined {
             primary: Box::new(configuration_preflight_error(*primary)),
             secondary: secondary
@@ -4483,15 +4428,17 @@ fn invalidate_configuration(
         forge_provider_api::ObservationFailure::LifecycleUnavailable,
     ));
     match error {
-        ProviderError::Failure(cause) => {
-            let phase = match cause.phase() {
+        ProviderError::Failure { failure, message } => {
+            let phase = match failure.phase() {
                 forge_provider_api::ProviderPhase::Admission => fallback_phase,
                 phase => phase,
             };
-            cause
-                .for_operation(ProviderOperation::ThreadConfigure)
-                .at_phase(phase, forge_provider_api::FailureDisposition::Invalidated)
-                .into()
+            ProviderError::from_failure(
+                failure
+                    .for_operation(ProviderOperation::ThreadConfigure)
+                    .at_phase(phase, forge_provider_api::FailureDisposition::Invalidated),
+                message,
+            )
         }
         ProviderError::Combined { primary, secondary } => ProviderError::Combined {
             primary: Box::new(invalidate_configuration(session, *primary, fallback_phase)),
@@ -4524,7 +4471,7 @@ fn configuration_failure(
     use forge_provider_api::version::{RuntimeProbeFailure, RuntimeVersionError};
     use forge_provider_api::{ObservationFailure as Observation, ProviderPhase as Phase};
     let (kind, phase) = match error {
-        ProviderError::Failure(cause) => (
+        ProviderError::Failure { failure: cause, .. } => (
             cause.kind(),
             match cause.phase() {
                 Phase::Admission => fallback_phase,
@@ -4534,8 +4481,7 @@ fn configuration_failure(
         ProviderError::Combined { primary, .. } | ProviderError::PreparationFailed(primary) => {
             return configuration_failure(primary, fallback_phase);
         }
-        ProviderError::PreparationCleanup { cause, .. }
-        | ProviderError::Explained { cause, .. } => {
+        ProviderError::PreparationCleanup { cause, .. } => {
             return configuration_failure(cause, fallback_phase);
         }
         ProviderError::Cleanup(report) => {
@@ -4625,7 +4571,7 @@ async fn invalidate_background_observer(
     }
     drop(cause);
     let failure = match &error {
-        ProviderError::Failure(failure) => *failure,
+        ProviderError::Failure { failure, .. } => *failure,
         _ => ProviderFailure::new(
             ProviderOperation::TurnStart,
             match observation {
@@ -4806,7 +4752,7 @@ async fn interrupt_native(
 /// two windows: after acknowledging `turn/start` but before registering the turn, and after the
 /// turn finished natively. Neither window leaves native work for the interrupt to stop.
 fn interrupt_found_no_active_turn(error: &ProviderError) -> bool {
-    matches!(error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+    matches!(error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
 }
 
 /// Record one root interrupt attempt for the turn driver.
@@ -5069,7 +5015,7 @@ fn start_terminal_observer(session: &Arc<CodexBinding>) -> tokio::task::JoinHand
                     }
                     previous = None;
                     let failure = match error {
-                        ProviderError::Failure(failure) => failure,
+                        ProviderError::Failure { failure, .. } => failure,
                         _ => ProviderFailure::new(
                             ProviderOperation::TerminalList,
                             ProviderFailureKind::Runtime,
@@ -5278,7 +5224,7 @@ async fn observe_compaction(
                 // the normalizer lifts to the thread because the operation owns no turn.
                 AdapterActivity::Thread {
                     thread_id,
-                    event: forge_provider_api::ThreadEvent::Error { error },
+                    event: forge_provider_api::ThreadEvent::Error { error, .. },
                 } if thread_id == &session.owner.clone() => {
                     completed = Some(failed_compaction(session, operation_id, error));
                 }
@@ -5760,6 +5706,9 @@ async fn observe_execution(
             )?,
         ),
     )
+    .map(|turn| {
+        turn.with_failure_message(result["error"]["message"].as_str().map(str::to_owned))
+    })
     .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
 }
 
@@ -5774,7 +5723,7 @@ async fn lose_observation(
     if session.forced.load(Ordering::Acquire)
         && matches!(
             &primary,
-            ProviderError::Failure(failure)
+            ProviderError::Failure { failure, .. }
                 if matches!(failure.kind(), ProviderFailureKind::Transport | ProviderFailureKind::BindingClosed)
         )
     {
@@ -5885,12 +5834,12 @@ async fn start_background_reader(
                         | ProviderError::Delivery(events::EventDeliveryError::Observation(
                             observation,
                         )) => observation.clone(),
-                        ProviderError::Failure(cause)
+                        ProviderError::Failure { failure: cause, .. }
                             if cause.kind() == ProviderFailureKind::Transport =>
                         {
                             forge_provider_api::ObservationFailure::Disconnected
                         }
-                        ProviderError::Failure(cause)
+                        ProviderError::Failure { failure: cause, .. }
                             if cause.kind() == ProviderFailureKind::Protocol =>
                         {
                             forge_provider_api::ObservationFailure::Protocol
@@ -6520,24 +6469,7 @@ fn delivery_token(
         .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
 }
 
-/// Preserve typed nested failure causes while assigning the operation requested by the caller.
-fn operation_error(error: ProviderError, operation: ProviderOperation) -> ProviderError {
-    match error {
-        ProviderError::Failure(cause) => ProviderFailure::new(operation, cause.kind())
-            .at_phase(cause.phase(), cause.disposition())
-            .into(),
-        ProviderError::Combined { primary, secondary } => ProviderError::Combined {
-            primary: Box::new(operation_error(*primary, operation)),
-            secondary: secondary
-                .into_iter()
-                .map(|error| operation_error(error, operation))
-                .collect(),
-        },
-        other => other,
-    }
-}
-
-/// Classify a native failure without leaking provider protocol text across the adapter boundary.
+/// Classify a local failure using the operation’s established effects.
 fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
     use forge_provider_api::error::{FailureDisposition as Disposition, ProviderPhase as Phase};
     let (phase, disposition) = match (operation, kind) {
@@ -6816,7 +6748,7 @@ mod continuation_tests {
         );
         assert!(matches!(
             error,
-            ProviderError::Failure(failure)
+            ProviderError::Failure { failure, .. }
                 if failure.kind() == ProviderFailureKind::Transport
         ));
     }
@@ -7035,6 +6967,36 @@ mod continuation_tests {
         )
     }
 
+    /// Keep native configuration text independent of observer ownership and effect classification.
+    #[tokio::test]
+    async fn provider_error_message_survives_configuration_handoff() {
+        use forge_provider_api::{FailureDisposition, ProviderPhase};
+
+        for message in [None, Some("configuration refused")] {
+            let (_provider, session, _events, _socket) =
+                compaction_fixture(forge_provider_api::SessionHistory::Temporary).await;
+            let error = ProviderError::from_failure(
+                ProviderFailure::new(ProviderOperation::ModelList, ProviderFailureKind::Rejected),
+                message.map(str::to_owned),
+            );
+            let preflight = configuration_preflight_error(error.clone());
+            assert_eq!(preflight.message(), message);
+            let failure = preflight.primary_failure().unwrap();
+            assert_eq!(failure.operation(), ProviderOperation::ThreadConfigure);
+            assert_eq!(failure.phase(), ProviderPhase::Admission);
+            assert_eq!(failure.disposition(), FailureDisposition::Unchanged);
+            assert!(!session.is_fenced());
+
+            let invalidated = invalidate_configuration(&session, error, ProviderPhase::Preparation);
+            assert_eq!(invalidated.message(), message);
+            let failure = invalidated.primary_failure().unwrap();
+            assert_eq!(failure.operation(), ProviderOperation::ThreadConfigure);
+            assert_eq!(failure.phase(), ProviderPhase::Preparation);
+            assert_eq!(failure.disposition(), FailureDisposition::Invalidated);
+            assert!(session.is_fenced());
+        }
+    }
+
     /// Concurrent resumes under different owners cannot acquire the same retained durable history.
     #[tokio::test]
     async fn duplicate_resume_is_excluded_until_invalidated_history_owner_is_collected() {
@@ -7070,7 +7032,7 @@ mod continuation_tests {
                 Err(error) => error,
             };
             assert!(
-                matches!(error, ProviderError::Failure(failure) if failure.operation() == ProviderOperation::ThreadOpen && failure.kind() == ProviderFailureKind::ResourceConflict)
+                matches!(error, ProviderError::Failure { failure, .. } if failure.operation() == ProviderOperation::ThreadOpen && failure.kind() == ProviderFailureKind::ResourceConflict)
             );
         }
         assert_eq!(provider.bindings.lock().await.len(), 1);
@@ -7298,7 +7260,7 @@ mod continuation_tests {
         .await
         .expect("the cancel waited for the unanswered preparation request");
         assert!(
-            matches!(&interrupted, Err(ProviderError::Failure(failure)) if failure.kind() == ProviderFailureKind::WrongInvocation),
+            matches!(&interrupted, Err(ProviderError::Failure { failure, .. }) if failure.kind() == ProviderFailureKind::WrongInvocation),
             "{interrupted:?}"
         );
         let submitted = tokio::time::timeout(bounded, submitting)
@@ -7448,7 +7410,9 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             matches!(completed.result().outcome(), forge_provider_api::turn::TurnOutcome::Failed { error, .. }
             if error.kind() == ProviderFailureKind::Unknown)
         );
+        assert_eq!(completed.result().failure_message(), Some(reason));
         let recorded = fields.lock().unwrap().join("\n");
+        assert_eq!(recorded.matches("provider.turn.failed").count(), 1);
         for expected in [
             "provider.turn.failed",
             reason,
@@ -7468,25 +7432,12 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
     /// Canonical failure and legacy publication share the same retained retry permission.
     #[tokio::test]
     async fn canonical_native_failure_preserves_coverage_and_retry_decision() {
-        for (code, sensitive, allowed, kind) in [
-            (
-                "serverOverloaded",
-                false,
-                true,
-                ProviderFailureKind::Transport,
-            ),
-            (
-                "serverOverloaded",
-                true,
-                false,
-                ProviderFailureKind::Transport,
-            ),
-            (
-                "unauthorized",
-                false,
-                false,
-                ProviderFailureKind::Authentication,
-            ),
+        let reason = Some("  Native failure Ω\nrequest 45  ");
+        for (code, sensitive, allowed, kind, reason) in [
+            ("serverOverloaded", false, true, ProviderFailureKind::Transport, reason),
+            ("serverOverloaded", false, true, ProviderFailureKind::Transport, None),
+            ("serverOverloaded", true, false, ProviderFailureKind::Transport, reason),
+            ("unauthorized", false, false, ProviderFailureKind::Authentication, reason),
         ] {
             let (_provider, session, mut events, _socket) =
                 compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None })
@@ -7518,17 +7469,39 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                 .admit_turn("compaction-thread", "failed-turn", &request.scope)
                 .unwrap();
             let collected = observe_execution(NativeTurnObservation {
-session: session.clone(),
-request: request.clone(),
-address,
-native_address: NativeTurnAddress { thread_id: "compaction-thread".into(), turn_id: NativeTurnId::new("failed-turn").unwrap() },
-submissions: Arc::new(Mutex::new(vec![original.clone(), steering.clone(), original.clone()])),
-cancel: receiver,
-initial_messages: vec![json!({"method":"turn/completed", "params":{"threadId":"compaction-thread", "turn":{"id":"failed-turn", "status":"failed", "error":{"codexErrorInfo":code,"message":"private native error"}}}})],
-retained_cleanup: Arc::new(Mutex::new(Vec::new())),
-
-}).await.unwrap();
+                session: session.clone(),
+                request: request.clone(),
+                address,
+                native_address: NativeTurnAddress {
+                    thread_id: "compaction-thread".into(),
+                    turn_id: NativeTurnId::new("failed-turn").unwrap(),
+                },
+                submissions: Arc::new(Mutex::new(vec![
+                    original.clone(),
+                    steering.clone(),
+                    original.clone(),
+                ])),
+                cancel: receiver,
+                initial_messages: vec![
+                    json!({"method":"error","params":{
+                        "threadId":"compaction-thread","turnId":"failed-turn",
+                        "willRetry":true,"error":{"message":"superseded request"}
+                    }}),
+                    json!({"method":"turn/completed","params":{
+                        "threadId":"child-thread","turn":{"id":"failed-turn","status":"failed",
+                            "error":{"message":"child failure"}}
+                    }}),
+                    json!({"method":"turn/completed","params":{
+                        "threadId":"compaction-thread","turn":{"id":"failed-turn","status":"failed",
+                            "error":{"codexErrorInfo":code,"message":reason}}
+                    }}),
+                ],
+                retained_cleanup: Arc::new(Mutex::new(Vec::new())),
+            })
+            .await
+            .unwrap();
             assert_eq!(collected.covered_inputs(), &[original, steering]);
+            assert_eq!(collected.failure_message(), reason);
             assert!(
                 matches!(collected.outcome(), forge_provider_api::turn::TurnOutcome::Failed { error, retry }
                 if error.kind() == kind && matches!(retry, forge_provider_api::turn::RetryDecision::Allowed { .. }) == allowed)
@@ -7556,7 +7529,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             };
             assert!(
                 matches!(event, ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Completed(completed), .. }
-                if completed.result() == &native)
+                if completed.result() == &native && completed.result().failure_message() == reason)
             );
             let settlement = session
                 .settlements
@@ -7566,6 +7539,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                 .cloned()
                 .unwrap()
                 .unwrap();
+            assert_eq!(settlement.completed.result().failure_message(), reason);
             assert!(
                 matches!(
                     settlement.completed.result().outcome(),
@@ -7613,7 +7587,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             let mut substituted = request;
             substituted.submission_id = "newer-input".try_into().unwrap();
             let error = provider.input_retract(operation, &session.binding.id, substituted).await.unwrap_err();
-            assert!(matches!(error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::OperationConflict));
+            assert!(matches!(error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::OperationConflict));
             let _ = session.rpc.lock().await.close().await;
         }.await;
     }

@@ -152,7 +152,7 @@ impl FrameHandler for ProcessFrames {
             StdoutFrame::Result(result) if !self.serving.load(Ordering::Acquire) => {
                 self.startup_errors
                     .lock_unpoisoned()
-                    .extend(result.errors.iter().cloned());
+                    .extend(result.failure_message());
             }
             StdoutFrame::Result(result) => {
                 if let Some(session_id) = &self.session_id {
@@ -841,8 +841,9 @@ async fn launch_conversation(
 /// not the CLI stated why.
 fn failed_initialization(error: &ProviderError) -> bool {
     match error {
-        ProviderError::Failure(failure) => failure.kind() == ProviderFailureKind::Initialization,
-        ProviderError::Explained { cause, .. } => failed_initialization(cause),
+        ProviderError::Failure { failure, .. } => {
+            failure.kind() == ProviderFailureKind::Initialization
+        }
         _ => false,
     }
 }
@@ -892,27 +893,7 @@ async fn launch(
             // The reader delivers every frame before it reports the closed output, so a reason
             // the CLI printed before it exited is already recorded. The host log keeps an event's
             // `error` text, and the explanation carries it to the user.
-            let refusal = frames
-                .startup_refusal()
-                .and_then(|reason| forge_provider_api::SanitizedMessage::new(reason).ok())
-                .or_else(|| match &error {
-                    TransportFailure::Rejected { message, .. } => {
-                        crate::error::native_error_detail(message)
-                    }
-                    _ => None,
-                });
-            let cause = initialization_failure(error);
-            return Err(match refusal {
-                Some(explanation) => {
-                    tracing::error!(target: "forge::provider", event_name = "provider.startup.refused",
-                        provider = "claude", error = %explanation);
-                    ProviderError::Explained {
-                        cause: Box::new(cause),
-                        explanation,
-                    }
-                }
-                None => cause,
-            });
+            return Err(initialization_failure(error, frames.startup_refusal()));
         }
     };
     let initialized: InitializeResponse = serde_json::from_value(initialized).map_err(|_| {
@@ -938,7 +919,10 @@ async fn launch(
     // line above and went unreported is still visible here.
     if transport.is_closed() {
         let _ = transport.shutdown().await;
-        return Err(initialization_failure(TransportFailure::Closed));
+        return Err(initialization_failure(
+            TransportFailure::Closed,
+            frames.startup_refusal(),
+        ));
     }
     Ok(LiveProcess {
         usage,
@@ -1382,59 +1366,97 @@ pub(crate) fn transport_error(
 ) -> ProviderError {
     tracing::error!(target: "forge::provider", event_name = "provider.failure",
         provider = "claude", operation = ?operation, error = %error);
-    let (kind, disposition) = match error {
+    let (kind, disposition, message) = match error {
         TransportFailure::Encode => return failure(operation, ProviderFailureKind::Protocol),
-        TransportFailure::Rejected { code, .. } => (
+        TransportFailure::Rejected { code, message, .. } => (
             match code.as_deref() {
                 Some("not_found") => ProviderFailureKind::SessionMissing,
                 Some("restricted_by_org") => ProviderFailureKind::Policy,
                 _ => ProviderFailureKind::Rejected,
             },
             FailureDisposition::Unchanged,
+            Some(message),
         ),
         TransportFailure::Decode(_) => {
-            (ProviderFailureKind::Protocol, FailureDisposition::Uncertain)
+            (ProviderFailureKind::Protocol, FailureDisposition::Uncertain, None)
         }
         TransportFailure::Closed | TransportFailure::Write => (
             ProviderFailureKind::Transport,
             FailureDisposition::Uncertain,
+            None,
         ),
     };
-    ProviderError::Failure(
+    ProviderError::from_failure(
         ProviderFailure::new(operation, kind).at_phase(ProviderPhase::Observation, disposition),
+        message,
     )
 }
 
-fn initialization_failure(error: TransportFailure) -> ProviderError {
+/// Prefer the CLI's startup result over a rejection of the initialize control.
+fn initialization_failure(error: TransportFailure, refusal: Option<String>) -> ProviderError {
     tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
         provider = "claude", error = %error);
-    let kind = match error {
-        TransportFailure::Rejected { .. } => ProviderFailureKind::Initialization,
-        TransportFailure::Closed | TransportFailure::Write => ProviderFailureKind::Initialization,
-        TransportFailure::Decode(_) | TransportFailure::Encode => ProviderFailureKind::Protocol,
+    let (kind, message) = match error {
+        TransportFailure::Rejected { message, .. } => {
+            (ProviderFailureKind::Initialization, Some(message))
+        }
+        TransportFailure::Closed | TransportFailure::Write => {
+            (ProviderFailureKind::Initialization, None)
+        }
+        TransportFailure::Decode(_) | TransportFailure::Encode => {
+            (ProviderFailureKind::Protocol, None)
+        }
     };
-    ProviderError::Failure(
+    let cause = ProviderError::from_failure(
         ProviderFailure::new(ProviderOperation::ThreadOpen, kind)
             .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged),
-    )
+        refusal.or(message),
+    );
+    if let Some(explanation) = cause.message() {
+        tracing::error!(target: "forge::provider", event_name = "provider.startup.refused",
+            provider = "claude", error = %explanation);
+    }
+    cause
 }
 
 #[cfg(test)]
 mod startup_diagnostic_tests {
     use super::*;
 
+    /// Preserve control classification independently of the displayed explanation.
+    #[test]
+    fn provider_error_message_claude_control() {
+        let rejection = TransportFailure::Rejected {
+            subtype: "set_model",
+            code: Some("restricted_by_org".into()),
+            message: "policy Ω".into(),
+        };
+        let startup = initialization_failure(rejection.clone(), Some("startup refusal".into()));
+        assert_eq!(startup.message(), Some("startup refusal"));
+        assert!(failed_initialization(&startup));
+        let control = transport_error(ProviderOperation::ThreadConfigure, rejection);
+        assert_eq!(control.message(), Some("policy Ω"));
+        let failure = control.primary_failure().unwrap();
+        assert_eq!(failure.kind(), ProviderFailureKind::Policy);
+        assert_eq!(failure.disposition(), FailureDisposition::Unchanged);
+        let decode = transport_error(
+            ProviderOperation::ThreadConfigure,
+            TransportFailure::Decode("payload-marker".into()),
+        );
+        assert_eq!(decode.message(), None);
+        assert!(!decode.to_string().contains("payload-marker"));
+    }
+
     /// Carry the initialize rejection through launch when no result frame arrives.
     #[tokio::test]
     async fn startup_diagnostic_claude_control_rejection() {
-        for (message, expected) in [
-            ("Working directory does not exist", true),
-            ("unexpected secret-marker", false),
-        ] {
+        for message in ["Working directory does not exist", "unexpected Ω", "  "] {
             let launcher = super::super::test_peer::PeerLauncher::new(move || {
                 Box::new(move |frame| {
                     (frame["request"]["subtype"] == "initialize").then(|| vec![json!({
                         "type":"control_response",
-                        "response":{"subtype":"error","request_id":frame["request_id"],"error":message},
+                        "response":{"subtype":"error","request_id":frame["request_id"],
+                            "error":message, "data":"payload-marker"},
                     })])
                 })
             });
@@ -1463,16 +1485,9 @@ mod startup_diagnostic_tests {
             .await
             .err()
             .expect("initialize was refused");
-            assert_eq!(error.to_string().contains(message), expected, "{error}");
-            let cause = match &error {
-                ProviderError::Explained { cause, .. } => cause.as_ref(),
-                cause => cause,
-            };
-            assert!(
-                matches!(cause, ProviderError::Failure(failure)
-                if failure.kind() == ProviderFailureKind::Initialization),
-                "{error}"
-            );
+            assert_eq!(error.message(), (!message.trim().is_empty()).then_some(message));
+            assert!(!error.to_string().contains("payload-marker"));
+            assert!(failed_initialization(&error), "{error}");
         }
     }
 }

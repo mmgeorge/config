@@ -352,10 +352,10 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<Vec<InstructionSource>, ProviderError> {
         context.check_admission(ProviderOperation::Inspect)?;
         let _ = binding;
-        Err(ProviderError::Failure(ProviderFailure::new(
+        Err(ProviderError::failure(
             ProviderOperation::Inspect,
             ProviderFailureKind::Rejected,
-        )))
+        ))
     }
 
     /// Inspect context accounting for the exact binding when the adapter supports it.

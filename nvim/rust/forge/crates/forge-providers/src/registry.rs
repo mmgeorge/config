@@ -114,10 +114,10 @@ fn create_provider(
 ) -> Result<RegisteredProvider, forge_provider_api::ProviderError> {
     let id = &launch.kind;
     resolve(id).map_err(|_| {
-        forge_provider_api::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+        forge_provider_api::ProviderError::failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
             forge_provider_api::ProviderFailureKind::Initialization,
-        ))
+        )
     })?;
     let metadata = descriptor(id).expect("resolved identities have metadata");
     let mut test_control = None;

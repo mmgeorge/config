@@ -169,9 +169,17 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
         {
             outgoing.push(json!({
                 "id":request_id,
-                "error":{"code":-32000,"message":"Authentication required with fixture-private detail"},
+                "error":{"code":-32000,"message":"Authentication required with fixture detail",
+                    "data":{"token":"fixture-private"}},
             }));
             return outgoing;
+        }
+        if method == "session/set_model" && mode == "model_rejected" {
+            return vec![json!({
+                "id":request_id,
+                "error":{"code":-32602,"message":"No quota for other",
+                    "data":{"token":"fixture-private"}},
+            })];
         }
         if method == "session/load" && mode == "load_applied_error" {
             outgoing.push(json!({
@@ -307,10 +315,12 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                 held_prompt = Some(request_id);
                 return outgoing;
             }
-            if mode == "remote_error" {
+            if matches!(mode.as_str(), "remote_error" | "unknown_error") {
+                let code = if mode == "unknown_error" { -32123 } else { -32603 };
                 outgoing.push(json!({
                     "id":request_id,
-                    "error":{"code":-32603,"message":"private native error"},
+                    "error":{"code":code,"message":"Native prompt error λ\nsecond line",
+                        "data":{"token":"fixture-private"}},
                 }));
                 return outgoing;
             }
@@ -476,6 +486,41 @@ impl forge_provider_api::session::ProviderHostEffects for InstructionTurnHost {
         _: &forge_provider_api::InvocationScope,
     ) -> Result<(), forge_provider_api::session::HostEffectFailure> {
         Ok(())
+    }
+}
+
+/// Preserve remote explanations and keep one native prompt even for an unknown code.
+#[tokio::test]
+async fn provider_error_message_acp_prompt() {
+    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
+
+    for (mode, kind) in [
+        ("remote_error", ProviderFailureKind::Protocol),
+        ("unknown_error", ProviderFailureKind::Unknown),
+    ] {
+        let fixture = WireFixture::start(mode).await.unwrap();
+        fixture.ready().await.unwrap();
+        let error = fixture.connection.submit(
+            AcpSubmission::Prompt,
+            json!({"sessionId":"fixture","prompt":[{"type":"text","text":"prompt"}]}),
+            Some(FixtureReceipt::new()),
+            None,
+            None,
+            None,
+            None,
+        ).await.err().expect("fixture rejects the prompt");
+        let failure = error.primary_failure().unwrap();
+        assert_eq!(failure.operation(), ProviderOperation::TurnStart);
+        assert_eq!(failure.kind(), kind);
+        assert_eq!(error.message(), Some("Native prompt error λ\nsecond line"));
+        assert!(!error.to_string().contains("fixture-private"));
+        assert_eq!(
+            fixture.peer.requests().iter()
+                .filter(|request| request["method"] == "session/prompt")
+                .count(),
+            1
+        );
+        fixture.connection.shutdown().await.unwrap();
     }
 }
 
@@ -1847,20 +1892,42 @@ fn assert_antigravity_login(
     operation: forge_provider_api::ProviderOperation,
 ) {
     let rendered = error.to_string();
-    let ProviderError::Explained { cause, .. } = error else {
+    let ProviderError::Failure { failure, .. } = error else {
         panic!("unexpected login-required failure: {error:?}");
-    };
-    let ProviderError::Failure(failure) = *cause else {
-        panic!("unexpected login-required cause: {cause:?}");
     };
     assert_eq!(failure.operation(), operation);
     assert_eq!(
         failure.kind(),
         forge_provider_api::ProviderFailureKind::Authentication
     );
-    assert!(rendered.contains("agy acp --login"));
+    assert_eq!(rendered.matches("agy acp --login").count(), 1);
+    assert_eq!(rendered.matches("Authentication required with fixture detail").count(), 1);
     assert!(!rendered.contains("claude"));
     assert!(!rendered.contains("fixture-private"));
+}
+
+/// Keep the model rejection attached to the invalidated configuration.
+#[tokio::test]
+async fn provider_error_message_acp_configuration() {
+    use forge_provider_api::provider::Provider;
+    use forge_provider_api::{FailureDisposition, ProviderFailureKind, ProviderOperation, ProviderPhase};
+
+    let (fixture, provider, opened) = provider_fixture("model_rejected", "").await;
+    let mut configuration = resume_request(&fixture, "fixture-owner").configuration;
+    configuration.model.model = Some("other".into());
+    let error = provider
+        .thread_configure(operation_context(), &opened.binding.id, configuration)
+        .await
+        .err()
+        .expect("fixture rejects the model");
+    let failure = error.primary_failure().unwrap();
+    assert_eq!(failure.operation(), ProviderOperation::ThreadConfigure);
+    assert_eq!(failure.kind(), ProviderFailureKind::Protocol);
+    assert_eq!(failure.phase(), ProviderPhase::Preparation);
+    assert_eq!(failure.disposition(), FailureDisposition::Invalidated);
+    assert_eq!(error.message(), Some("No quota for other"));
+    assert!(!error.to_string().contains("fixture-private"));
+    provider.thread_close(operation_context(), &opened.binding.id).await.unwrap();
 }
 
 /// Collect each rejected open before a different owner attempts that history again.
@@ -1885,10 +1952,16 @@ async fn rejected_resume_releases_private_profile_and_history() {
             .await
             .err()
             .expect("the fixture has no saved conversation");
-        assert!(matches!(error, ProviderError::Explained { explanation, .. }
-            if explanation.as_str() == "Antigravity could not read the saved conversation."));
+        assert_eq!(
+            error.message(),
+            Some("Failed to read session fixture; retry, or load it with session/load\nAntigravity could not read the saved conversation.")
+        );
         assert!(retained.upgrade().is_none());
     }
+    let requests = fixture.peer.requests();
+    assert_eq!(requests.iter().filter(|r| r["method"] == "session/new").count(), 1);
+    assert_eq!(requests.iter().filter(|r| r["method"] == "session/resume").count(), 2);
+    assert!(!requests.iter().any(|r| r["method"] == "session/prompt"));
     let runtime = fixture
         ._directory
         .path()
@@ -1908,7 +1981,8 @@ async fn rejected_native_close_releases_collected_history() {
     let result = provider
         .thread_close(operation_context(), &opened.binding.id)
         .await;
-    assert!(matches!(result, Err(ProviderError::Failure(failure))
+    assert_eq!(result.as_ref().unwrap_err().message(), Some("native close failed"));
+    assert!(matches!(result, Err(ProviderError::Failure { failure, .. })
         if failure.operation() == forge_provider_api::ProviderOperation::ThreadClose
             && failure.kind() == forge_provider_api::ProviderFailureKind::Protocol));
     let replacement = provider
@@ -1989,7 +2063,7 @@ async fn close_after_forced_termination_only_retries_the_retained_profile() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&retained, ProviderError::Failure(failure)
+        matches!(&retained, ProviderError::Failure { failure, .. }
             if failure.operation() == ProviderOperation::ThreadClose
                 && failure.kind() == ProviderFailureKind::Runtime),
         "the close must report only the profile it could not remove: {retained:?}",
@@ -2020,7 +2094,7 @@ async fn unanswered_native_close_reaches_force_collection_within_host_shutdown()
     let result = provider
         .thread_close(operation_context(), &opened.binding.id)
         .await;
-    assert!(matches!(result, Err(ProviderError::Failure(failure))
+    assert!(matches!(result, Err(ProviderError::Failure { failure, .. })
         if failure.operation() == forge_provider_api::ProviderOperation::ThreadClose
             && failure.kind() == forge_provider_api::ProviderFailureKind::Timeout));
     assert!(started_at.elapsed() < std::time::Duration::from_secs(2));
@@ -2057,7 +2131,7 @@ async fn concurrent_resumes_admit_only_one_history_owner() {
         _ => panic!("one exact durable history must admit only one writable owner"),
     };
     assert!(
-        matches!(rejected, ProviderError::Failure(failure) if failure.operation() == forge_provider_api::ProviderOperation::ThreadOpen && failure.kind() == forge_provider_api::ProviderFailureKind::HistoryConflict)
+        matches!(rejected, ProviderError::Failure { failure, .. } if failure.operation() == forge_provider_api::ProviderOperation::ThreadOpen && failure.kind() == forge_provider_api::ProviderFailureKind::HistoryConflict)
     );
     assert_eq!(
         fixture

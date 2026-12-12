@@ -171,10 +171,7 @@ impl OperationControl {
         let (cancellation, observer) = OperationCancellation::channel();
         let context = match timeout {
             Some(timeout) => OperationContext::new(id, timeout, observer).map_err(|_| {
-                ProviderError::Failure(ProviderFailure::new(
-                    operation,
-                    ProviderFailureKind::Rejected,
-                ))
+                ProviderError::failure(operation, ProviderFailureKind::Rejected)
             })?,
             None => OperationContext::unbounded(id, observer),
         };
@@ -345,12 +342,16 @@ pub(super) async fn observe_owned<T>(
         use tracing::{Instrument, instrument::WithSubscriber};
         work.instrument(span).with_subscriber(dispatch).await
     };
+    let failure = result.as_ref().err().and_then(ProviderError::primary_failure).copied();
+    let kind = result.as_ref().err().map(|error| {
+        super::lifecycle_error::diagnostic(operation, error).kind()
+    });
     tracing::dispatcher::with_default(&observation.trace.dispatch(), || {
         let owner = observation.target.owner();
         let session_id = owner.session_id().as_str();
-        if let Err(error) = &result {
+        if let Some(kind) = kind {
             tracing::error!(target: "forge::provider", event_name = "provider.operation.failed",
-                session_id, operation_id = observation.id.as_str(), operation = ?operation, error = %error);
+                session_id, operation_id = observation.id.as_str(), operation = ?operation, kind = ?kind);
         } else if matches!(
             operation,
             ProviderOperation::ThreadOpen
@@ -366,15 +367,10 @@ pub(super) async fn observe_owned<T>(
                 session_id, operation_id = observation.id.as_str(), operation = ?operation);
         }
     });
-    let failure = result.as_ref().err().and_then(primary_failure);
-    let outcome = match &result {
-        Ok(_) => CoreOutcome::Succeeded,
-        Err(error) => match primary_failure(error) {
-            Some(failure) => CoreOutcome::ProviderFailed { failure },
-            None => CoreOutcome::ProviderReason {
-                kind: super::lifecycle_error::diagnostic(operation, error).kind(),
-            },
-        },
+    let outcome = match (failure, kind) {
+        (Some(failure), _) => CoreOutcome::ProviderFailed { failure },
+        (None, Some(kind)) => CoreOutcome::ProviderReason { kind },
+        (None, None) => CoreOutcome::Succeeded,
     };
     let completion_log_failure = core
         .append(
@@ -420,7 +416,7 @@ pub(super) async fn observe_owned<T>(
         "operation_id": observation.id.as_str(), "operation": operation,
         "scope": observation.target, "binding_id": observation.binding,
         "success": result.is_ok(),
-        "kind": result.as_ref().err().map(|error| super::lifecycle_error::diagnostic(operation, error).kind()),
+        "kind": kind,
         "terminal_inventory_error": failure.and_then(ProviderFailure::terminal_inventory_error),
         "phase": failure.map(ProviderFailure::phase),
         "disposition": failure.map(ProviderFailure::disposition),
@@ -442,29 +438,6 @@ fn persistence_failure(
         .into()
 }
 
-/// Read the primary typed phase while retaining independent cleanup causes separately.
-pub(super) fn primary_failure(error: &ProviderError) -> Option<ProviderFailure> {
-    match error {
-        ProviderError::Failure(failure) => Some(*failure),
-        ProviderError::Combined { primary, .. } | ProviderError::PreparationFailed(primary) => {
-            primary_failure(primary)
-        }
-        ProviderError::PreparationCleanup { cause, .. }
-        | ProviderError::Explained { cause, .. } => primary_failure(cause),
-        ProviderError::Cleanup(report) => report.origin().and_then(primary_failure),
-        ProviderError::Contract(_)
-        | ProviderError::Unsupported(_)
-        | ProviderError::Observation(_)
-        | ProviderError::RuntimeVersion(_)
-        | ProviderError::RuntimeLaunch { .. }
-        | ProviderError::NotConsumed
-        | ProviderError::MutationUnconfirmed
-        | ProviderError::Cancelled
-        | ProviderError::Interrupted
-        | ProviderError::Retryable(_)
-        | ProviderError::Delivery(_) => None,
-    }
-}
 
 /// Reject operation identity reassignment before dispatch.
 #[track_caller]

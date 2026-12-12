@@ -1086,7 +1086,7 @@ impl EventFixtureProvider {
                         | ProviderError::Interrupted
                         | ProviderError::PreparationFailed(_),
                     ) => true,
-                    Err(ProviderError::Failure(failure)) => {
+                    Err(ProviderError::Failure { failure, .. }) => {
                         failure.disposition() == FailureDisposition::Unchanged
                     }
                     Ok(_)
@@ -1101,8 +1101,7 @@ impl EventFixtureProvider {
                         | ProviderError::MutationUnconfirmed
                         | ProviderError::Retryable(_)
                         | ProviderError::Combined { .. }
-                        | ProviderError::PreparationCleanup { .. }
-                        | ProviderError::Explained { .. },
+                        | ProviderError::PreparationCleanup { .. },
                     ) => false,
                 };
             if result.is_ok() || unconsumed {
@@ -1221,7 +1220,7 @@ impl EventFixtureProvider {
             let definitely_not_delivered = matches!(
                 &error,
                 ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
-            ) || matches!(&error, ProviderError::Failure(failure)
+            ) || matches!(&error, ProviderError::Failure { failure, .. }
                 if failure.operation() == ProviderOperation::TurnSteer
                     && matches!(failure.phase(), ProviderPhase::Admission | ProviderPhase::Preparation)
                     && failure.disposition() == FailureDisposition::Unchanged);
@@ -1949,7 +1948,7 @@ impl Provider for EventFixtureProvider {
 
 /// Construct a normalized failure at the operation which actually rejected fixture work.
 fn fixture_error(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::Failure(ProviderFailure::new(operation, kind))
+    ProviderError::failure(operation, kind)
 }
 
 /// Invoke one host-owned test tool through the normalized per-invocation callback.

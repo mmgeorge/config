@@ -59,7 +59,11 @@ impl<'source> ConversationSection<'source> {
             }),
             _ => None,
         };
-        if let Some(reason) = self.finalization_error() {
+        // A failed exchange records its execution diagnostic in the close record.
+        // Checkpoint evidence determines whether its edits are available.
+        if self.state() != ExchangeState::Failed
+            && let Some(reason) = self.finalization_error()
+        {
             return ExchangeChangeResult::Unavailable { previous, reason };
         }
         if matches!(
@@ -140,6 +144,21 @@ mod tests {
                 reason: "checkpoint identities are missing"
             }
         );
+    }
+
+    /// Keep the captured comparison available beside a failed execution's diagnostic.
+    #[test]
+    fn provider_error_message_keeps_checkpoint_comparison() {
+        let mut exchange = crate::storage::test::running_exchange("failed");
+        exchange.checkpoint_before = Some("before".into());
+        exchange.checkpoint_after = Some("after".into());
+        exchange.checkpoint_diff_text = Some("changes".into());
+        exchange.finish(ExchangeOutcome::Failed, 40).unwrap();
+        let original = exchange.change_result();
+        let mut explained = exchange.clone();
+        explained.finalization_error = Some("thread already in use".into());
+        assert!(matches!(original, ExchangeChangeResult::Captured(_)));
+        assert_eq!(original, explained.change_result());
     }
 
     /// A managed child never captures checkpoints of its own: the exchange that delegated to it

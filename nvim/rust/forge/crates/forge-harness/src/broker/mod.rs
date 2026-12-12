@@ -45,6 +45,7 @@ mod execution;
 mod execution_progress;
 mod foreground_completion;
 mod foreground_failure;
+pub(crate) use foreground_failure::ForegroundFailureContext;
 mod foreground_finalization;
 mod foreground_goal_effect;
 mod foreground_local;
@@ -2352,7 +2353,7 @@ impl BrokerRuntime {
         let failures: Vec<_> = outcomes
             .into_iter()
             .filter_map(Result::err)
-            .map(|error| format!("{error:#}"))
+            .map(|error| crate::provider::lifecycle_error::display(&error))
             .collect();
         anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
@@ -6303,7 +6304,7 @@ impl HarnessBroker {
         // reads to the parent model as a provider failure.
         task.error = match (&output, interrupted_by) {
             (Err(_), Some(source)) => Some(source.cancellation_reason().to_owned()),
-            (output, _) => output.as_ref().err().map(|error| format!("{error:#}")),
+            (output, _) => output.as_ref().err().map(crate::provider::lifecycle_error::display),
         };
         task.cancelled_by = interrupted_by.filter(|_| output.is_err());
         // The presentation draws a running child's clock from its last snapshot and the current
@@ -13928,7 +13929,7 @@ fn aggregate_failures(mut failures: Vec<anyhow::Error>) -> Result<()> {
         count => {
             let detail = failures
                 .iter()
-                .map(|failure| format!("{failure:#}"))
+                .map(crate::provider::lifecycle_error::display)
                 .collect::<Vec<_>>()
                 .join("; ");
             Err(anyhow::anyhow!("{count} child operations failed: {detail}"))

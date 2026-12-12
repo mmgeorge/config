@@ -20,12 +20,12 @@ enum LiveHostRejection {
 fn live_host_failure(error: &anyhow::Error) -> ProviderError {
     use forge_provider_api::error::{ProviderFailure, ProviderFailureKind, ProviderOperation};
     if error.is::<LiveHostRejection>() {
-        ProviderError::Failure(ProviderFailure::new(
+        ProviderError::from(ProviderFailure::new(
             ProviderOperation::TurnStart,
             ProviderFailureKind::Rejected,
         ))
     } else if error.is::<rusqlite::Error>() {
-        ProviderError::Failure(
+        ProviderError::from(
             ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
                 .at_phase(
                     forge_provider_api::ProviderPhase::Persistence,

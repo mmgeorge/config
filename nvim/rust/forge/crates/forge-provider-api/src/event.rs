@@ -53,6 +53,9 @@ pub enum ProviderConnectionEvent {
 pub enum ThreadEvent {
     Error {
         error: ProviderFailure,
+        /// Live explanation scoped to this thread notification.
+        #[serde(skip)]
+        message: Option<String>,
     },
     IdentityResolved(ProviderSessionId),
     ContextUsage(crate::context::ContextUsage),
@@ -179,6 +182,8 @@ impl AdapterActivity {
 pub enum TurnMetadataEvent {
     Error {
         error: ProviderFailure,
+        /// Live explanation scoped to this turn notification.
+        message: Option<String>,
     },
     ModelResolved(crate::model::ResolvedModel),
     Usage(TurnUsageReport),
@@ -209,7 +214,7 @@ impl From<AdapterActivity> for ProviderEvent {
                 thread_id,
                 turn_id,
                 event: match event {
-                    TurnMetadataEvent::Error { error } => TurnEvent::Error { error },
+                    TurnMetadataEvent::Error { error, message } => TurnEvent::Error { error, message },
                     TurnMetadataEvent::ModelResolved(model) => TurnEvent::ModelResolved(model),
                     TurnMetadataEvent::Usage(usage) => TurnEvent::Usage(usage),
                     TurnMetadataEvent::ChecklistUpdated(checklist) => {

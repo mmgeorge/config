@@ -1430,8 +1430,8 @@ fn state_label(state: ToolState) -> &'static str {
 }
 /// Classify a contradictory normalized item observation without retaining native payloads.
 fn protocol() -> crate::provider::ProviderError {
-    crate::provider::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+    crate::provider::ProviderError::failure(
         forge_provider_api::ProviderOperation::TurnStart,
         forge_provider_api::ProviderFailureKind::Protocol,
-    ))
+    )
 }

@@ -141,11 +141,9 @@ impl ProviderTestSession {
             None => InvocationScope::new(owner.clone(), uuid::Uuid::new_v4().to_string()),
         };
         if scope.owner() != owner {
-            return Err(ProviderError::Failure(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Rejected,
-                ),
+            return Err(ProviderError::failure(
+                forge_provider_api::ProviderOperation::TurnStart,
+                forge_provider_api::ProviderFailureKind::Rejected,
             ));
         }
         let execution = self.owner(owner).await?;

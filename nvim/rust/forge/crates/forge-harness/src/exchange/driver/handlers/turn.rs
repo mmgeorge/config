@@ -229,7 +229,7 @@ impl ExchangeDriver {
                         if let Some(command) = command.as_mut() {
                             let refusal = match &outcome {
                                 _ if !unsent => None,
-                                Err(error) => Some(format!("{error:#}")),
+                                Err(error) => Some(crate::provider::lifecycle_error::display(error)),
                                 Ok(result) => {
                                     result.response.error().map(|error| error.message.clone())
                                 }
@@ -250,7 +250,10 @@ impl ExchangeDriver {
                             .expect("active runtime produced this failure");
                         if let Some(command) = command.as_mut() {
                             if matches!(runtime.handoff, TurnDispatch::NotStarted) {
-                                command.dispatch_refused(runtime.id, format!("{error:#}"));
+                                command.dispatch_refused(
+                                    runtime.id,
+                                    crate::provider::lifecycle_error::display(&error),
+                                );
                             } else {
                                 command.dispatch_lost(runtime.id);
                             }

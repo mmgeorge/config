@@ -87,7 +87,10 @@ impl RetainedTurn {
                     },
                 };
                 publisher
-                    .unavailable(normalized_failure(&original, ProviderPhase::Collection))
+                    .unavailable(
+                        normalized_failure(&original, ProviderPhase::Collection),
+                        original.message(),
+                    )
                     .await;
                 return Err(original);
             }
@@ -97,7 +100,10 @@ impl RetainedTurn {
                     let started = publisher.has_started().await;
                     if started || invalidates_binding(&error) {
                         publisher
-                            .unavailable(normalized_failure(&error, ProviderPhase::Observation))
+                            .unavailable(
+                                normalized_failure(&error, ProviderPhase::Observation),
+                                error.message(),
+                            )
                             .await;
                     }
                     if !started {
@@ -186,7 +192,9 @@ fn left_no_native_work(error: &ProviderError) -> bool {
 /// Preserve explicit invalidation while leaving ordinary pre-start operation errors local.
 fn invalidates_binding(error: &ProviderError) -> bool {
     match error {
-        ProviderError::Failure(failure) => failure.disposition() == FailureDisposition::Invalidated,
+        ProviderError::Failure { failure, .. } => {
+            failure.disposition() == FailureDisposition::Invalidated
+        }
         ProviderError::Delivery(_)
         | ProviderError::Contract(_)
         | ProviderError::Observation(_)
@@ -194,9 +202,7 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         ProviderError::Combined { primary, secondary } => {
             invalidates_binding(primary) || secondary.iter().any(invalidates_binding)
         }
-        ProviderError::PreparationFailed(cause) | ProviderError::Explained { cause, .. } => {
-            invalidates_binding(cause)
-        }
+        ProviderError::PreparationFailed(cause) => invalidates_binding(cause),
         ProviderError::PreparationCleanup { cause, cleanup } => {
             invalidates_binding(cause) || invalidates_binding(cleanup)
         }
@@ -213,12 +219,13 @@ fn invalidates_binding(error: &ProviderError) -> bool {
 
 /// Preserve an existing typed failure and normalize nonfailure operation errors at this boundary.
 fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFailure {
-    match error {
-        ProviderError::Failure(failure) => *failure,
-        ProviderError::Combined { primary, .. } => normalized_failure(primary, phase),
-        ProviderError::PreparationFailed(cause) => normalized_failure(cause, phase),
-        ProviderError::PreparationCleanup { cause, .. }
-        | ProviderError::Explained { cause, .. } => normalized_failure(cause, phase),
+    match error.primary_cause() {
+        ProviderError::Failure { failure, .. } => *failure,
+        ProviderError::Combined { .. }
+        | ProviderError::PreparationFailed(_)
+        | ProviderError::PreparationCleanup { .. } => {
+            unreachable!("primary cause unwraps preparation and combined errors")
+        }
         ProviderError::Delivery(_)
         | ProviderError::Contract(_)
         | ProviderError::Observation(_)
@@ -377,6 +384,42 @@ mod tests {
                 ..
             }
         ));
+        assert!(stream.recv().await.is_err());
+    }
+
+    /// Keep the run failure first when collection independently fails.
+    #[tokio::test]
+    async fn provider_error_message_survives_collection_and_fencing() {
+        let failure = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
+            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+        let cleanup = ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
+            .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
+        let driver = Arc::new(Driver::new(
+            true,
+            Some(ProviderError::from_failure(failure, Some("original Ω".into()))),
+            Some(ProviderError::from_failure(cleanup, Some("cleanup".into()))),
+        ));
+        let (turn, mut stream, _) = fixture(driver.clone());
+        driver.cleanup_release.notify_one();
+        let Err(ProviderError::Combined { primary, secondary }) = turn.join().await else {
+            panic!("expected run and collection failures");
+        };
+        assert_eq!(primary.primary_failure(), Some(&failure));
+        assert_eq!(primary.message(), Some("original Ω"));
+        assert_eq!(secondary.len(), 1);
+        assert_eq!(secondary[0].primary_failure(), Some(&cleanup));
+        assert_eq!(secondary[0].message(), Some("cleanup"));
+        assert!(matches!(
+            stream.recv().await.unwrap().unwrap().event,
+            ProviderEvent::Turn { event: TurnEvent::Started(_), .. }
+        ));
+        let ProviderEvent::Provider {
+            event: forge_provider_api::ProviderConnectionEvent::Unavailable(notice),
+        } = stream.recv().await.unwrap().unwrap().event else {
+            panic!("expected an unavailable notice");
+        };
+        assert_eq!(notice.failure, failure);
+        assert_eq!(notice.message.as_str(), "original Ω");
         assert!(stream.recv().await.is_err());
     }
 

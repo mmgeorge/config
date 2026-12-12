@@ -47,17 +47,10 @@ impl ProfileError {
             ),
             Self::InvalidDestination => (ProviderFailureKind::Rejected, None),
         };
-        let cause = forge_provider_api::ProviderError::Failure(
+        forge_provider_api::ProviderError::from_failure(
             forge_provider_api::ProviderFailure::new(operation, kind),
-        );
-        match remedy {
-            Some(remedy) => forge_provider_api::ProviderError::Explained {
-                cause: Box::new(cause),
-                explanation: forge_provider_api::SanitizedMessage::new(format!("{self}. {remedy}"))
-                    .expect("skill diagnostic has a fixed remedy"),
-            },
-            None => cause,
-        }
+            remedy.map(|remedy| format!("{self}. {remedy}")),
+        )
     }
 
     /// Get the OS condition behind a filesystem failure, which the typed provider error drops.
@@ -242,9 +235,8 @@ mod tests {
             assert!(text.contains(&format!("{:?}", skills[0].name)), "{text}");
             assert!(text.contains(expected), "{text}");
             assert!(!text.contains('\x1b'), "{text:?}");
-            assert!(matches!(error, ProviderError::Explained { cause, .. }
-                if matches!(*cause, ProviderError::Failure(failure)
-                    if failure.kind() == ProviderFailureKind::Rejected && failure.operation() == operation)));
+            assert!(matches!(error, ProviderError::Failure { failure, message: Some(_) }
+                if failure.kind() == ProviderFailureKind::Rejected && failure.operation() == operation));
         }
         let error = ProfileError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -252,7 +244,7 @@ mod tests {
         ))
         .into_provider_error(operation);
         assert!(!error.to_string().contains("/private/fixture-path"));
-        assert!(matches!(error, ProviderError::Failure(failure)
+        assert!(matches!(error, ProviderError::Failure { failure, message: None }
             if failure.kind() == ProviderFailureKind::Authorization));
     }
 

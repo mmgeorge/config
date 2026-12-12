@@ -1502,11 +1502,9 @@ impl SessionExecution {
                     | crate::provider::submission::SendAttemptState::Cancelled
             )
         {
-            return Err(ProviderError::Failure(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::WrongInvocation,
-                ),
+            return Err(ProviderError::failure(
+                forge_provider_api::ProviderOperation::TurnStart,
+                forge_provider_api::ProviderFailureKind::WrongInvocation,
             ));
         }
         self.commands
@@ -1518,10 +1516,10 @@ impl SessionExecution {
                 },
             })
             .map_err(|_| {
-                ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                ProviderError::failure(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Rejected,
-                ))
+                )
             })
     }
     /// Authorize an explicit configuration replacement after the prior exchange's native and host collection.
@@ -2398,10 +2396,10 @@ impl Driver {
         origin: ReservationOrigin,
     ) -> Result<(), ProviderError> {
         let invalid = || {
-            ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+            ProviderError::failure(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::WrongInvocation,
-            ))
+            )
         };
         if scope.owner() != self.owner || self.failed {
             return Err(invalid());
@@ -2907,20 +2905,16 @@ impl Driver {
                         "admitted":admitted, "previous_collected":previous_collected,
                         "current_fence":current_fence, "latest_reservation":latest,
                     }));
-                    let _ = reply.send(Err(ProviderError::Failure(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::ThreadConfigure,
-                            forge_provider_api::ProviderFailureKind::WrongInvocation,
-                        ),
+                    let _ = reply.send(Err(ProviderError::failure(
+                        forge_provider_api::ProviderOperation::ThreadConfigure,
+                        forge_provider_api::ProviderFailureKind::WrongInvocation,
                     )));
                     return;
                 }
                 if self.state.active_scope().is_some() || !all_collected {
-                    let _ = reply.send(Err(ProviderError::Failure(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::ThreadConfigure,
-                            forge_provider_api::ProviderFailureKind::ExecutionActive,
-                        ),
+                    let _ = reply.send(Err(ProviderError::failure(
+                        forge_provider_api::ProviderOperation::ThreadConfigure,
+                        forge_provider_api::ProviderFailureKind::ExecutionActive,
                     )));
                     return;
                 }
@@ -3498,10 +3492,10 @@ impl Driver {
                     {
                         ProviderError::Cancelled
                     } else {
-                        ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+                        ProviderError::failure(
                             forge_provider_api::ProviderOperation::TurnStart,
                             forge_provider_api::ProviderFailureKind::WrongInvocation,
-                        ))
+                        )
                     };
                     let _ = reply.send(Err(result));
                     return;
@@ -3530,11 +3524,9 @@ impl Driver {
                 if reservation.submission.receipt_id() != receipt.receipt_id()
                     || reservation.attempt_id != record.attempt_id
                 {
-                    let _ = reply.send(Err(ProviderError::Failure(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::WrongInvocation,
-                        ),
+                    let _ = reply.send(Err(ProviderError::failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::WrongInvocation,
                     )));
                     return;
                 }
@@ -4050,13 +4042,16 @@ impl Driver {
                 event: ProviderConnectionEvent::Unavailable(unavailable),
             } = boxed_native_event.as_ref()
         {
-            let failure = unavailable.failure;
+            let failure = ProviderError::from_failure(
+                unavailable.failure,
+                Some(unavailable.message.as_str().to_owned()),
+            );
             self.idle_event(event);
             self.state
                 .unavailable(ObservationFailure::LifecycleUnavailable);
             self.fail_observation_with_origin(
                 ObservationFailure::LifecycleUnavailable,
-                FailureOrigin::Error(ProviderError::Failure(failure)),
+                FailureOrigin::Error(failure),
             );
             return;
         }
@@ -4618,13 +4613,13 @@ impl Driver {
         };
         if invocation.observed_output
             && matches!(outcome, Err(ProviderError::Retryable(_)))
-            && let forge_provider_api::turn::TurnOutcome::Failed { error, .. } = terminal
+            && let Some(error) = terminal
                 .as_ref()
                 .expect("retryable native outcome has a completed turn")
                 .result()
-                .outcome()
+                .failure_error()
         {
-            outcome = Err(ProviderError::Failure(error));
+            outcome = Err(error);
         }
         if let Some(failure) = &invocation.publication_failure {
             outcome = Err(failure.clone());
@@ -5002,18 +4997,16 @@ fn event_category(event: &HarnessEvent) -> &'static str {
 }
 
 fn protocol(_message: &str) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::ProviderFailure::new(
+    ProviderError::failure(
         forge_provider_api::ProviderOperation::TurnStart,
         forge_provider_api::ProviderFailureKind::Protocol,
-    ))
+    )
 }
 
 fn not_admitted() -> ProviderError {
-    ProviderError::PreparationFailed(Box::new(ProviderError::Failure(
-        forge_provider_api::ProviderFailure::new(
-            forge_provider_api::ProviderOperation::TurnSteer,
-            forge_provider_api::ProviderFailureKind::Rejected,
-        ),
+    ProviderError::PreparationFailed(Box::new(ProviderError::failure(
+        forge_provider_api::ProviderOperation::TurnSteer,
+        forge_provider_api::ProviderFailureKind::Rejected,
     )))
 }
 
@@ -5437,7 +5430,7 @@ mod tests {
             let Err(ProviderError::PreparationFailed(cause)) = response else {
                 panic!("collected owner admitted stale child control: {response:?}");
             };
-            assert!(matches!(cause.as_ref(), ProviderError::Failure(failure)
+            assert!(matches!(cause.as_ref(), ProviderError::Failure { failure, .. }
             if failure.operation() == forge_provider_api::ProviderOperation::TurnSteer
                 && failure.kind() == forge_provider_api::ProviderFailureKind::Rejected
                 && failure.phase() == forge_provider_api::ProviderPhase::Admission

@@ -214,7 +214,7 @@ impl ToolHandler for ShellHandler {
             Err(error) => {
                 let message = match error {
                     forge_provider_api::ProviderError::Cancelled => "Shell operation was cancelled",
-                    forge_provider_api::ProviderError::Failure(failure)
+                    forge_provider_api::ProviderError::Failure { failure, .. }
                         if matches!(
                             failure.kind(),
                             forge_provider_api::ProviderFailureKind::Authorization

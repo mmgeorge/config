@@ -202,12 +202,13 @@ impl AcpConnection {
                     .record_accepted(accepted_checkpoint)
                     .await
                     .map_err(|error| match error {
-                        ProviderError::Failure(failure) => {
-                            ProviderError::Failure(failure.for_operation(operation).at_phase(
+                        ProviderError::Failure { failure, message } => ProviderError::from_failure(
+                            failure.for_operation(operation).at_phase(
                                 ProviderPhase::Persistence,
                                 FailureDisposition::Uncertain,
-                            ))
-                        }
+                            ),
+                            message,
+                        ),
                         error => ProviderError::Combined {
                             primary: Box::new(
                                 ProviderFailure::new(operation, ProviderFailureKind::Unknown)

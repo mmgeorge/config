@@ -224,6 +224,7 @@ pub(crate) struct RewindResponse {
     pub rewound: bool,
     pub target_message_uuid: Option<String>,
     pub reason: Option<RewindRefusal>,
+    #[serde(default, deserialize_with = "super::optional_message")]
     pub error: Option<String>,
 }
 

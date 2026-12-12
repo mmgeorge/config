@@ -113,9 +113,10 @@ impl CopilotClient {
         result.map_err(|error| {
             tracing::error!(target: "forge::provider", event_name = "provider.catalog.failed",
                 provider = "copilot", operation = "model_list", error = %format_args!("{error:#}"));
-            native_failure(
-                forge_provider_api::error::ProviderOperation::TurnStart,
-                forge_provider_api::error::ProviderFailureKind::Transport,
+            super::error::contextual_failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Transport,
+                &error,
             )
         })
     }
@@ -196,11 +197,8 @@ impl CopilotClient {
         result.map_err(|error| {
             tracing::error!(target: "forge::provider", event_name = "provider.fork.failed",
                 provider = "copilot", error = %format_args!("{error:#}"));
-            error.downcast::<ProviderError>().unwrap_or_else(|_| {
-                native_failure(
-                    forge_provider_api::ProviderOperation::ThreadFork,
-                    forge_provider_api::ProviderFailureKind::Transport,
-                )
+            error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                super::error::contextual_failure(ProviderOperation::ThreadFork, ProviderFailureKind::Transport, &error)
             })
         })
     }
@@ -386,7 +384,7 @@ impl CopilotSession {
             .await
             .map_err(|error| {
                 log_native_failure(forge_provider_api::ProviderOperation::TurnInterrupt, &error);
-                ProviderError::Failure(
+                ProviderError::from_failure(
                     forge_provider_api::ProviderFailure::new(
                         forge_provider_api::ProviderOperation::TurnInterrupt,
                         forge_provider_api::ProviderFailureKind::Transport,
@@ -395,10 +393,11 @@ impl CopilotSession {
                         forge_provider_api::ProviderPhase::Interruption,
                         forge_provider_api::FailureDisposition::Uncertain,
                     ),
+                    super::error::sdk_message(&error).map(str::to_owned),
                 )
             })?;
         if !result.success {
-            return Err(ProviderError::Failure(
+            return Err(ProviderError::from_failure(
                 forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnInterrupt,
                     forge_provider_api::ProviderFailureKind::Rejected,
@@ -407,6 +406,7 @@ impl CopilotSession {
                     forge_provider_api::ProviderPhase::Interruption,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
+                result.error,
             ));
         }
         Ok(())
@@ -559,9 +559,9 @@ impl CopilotSession {
         }
         .await;
         result.map_err(|error| {
-            transport_failure(
+            contextual_transport_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,
-                error.as_ref(),
+                &error,
             )
         })
     }
@@ -708,9 +708,9 @@ impl CopilotSession {
         .await;
         result.map_err(|error| {
             error.downcast::<ProviderError>().unwrap_or_else(|error| {
-                transport_failure(
+                contextual_transport_failure(
                     forge_provider_api::ProviderOperation::TerminalTerminate,
-                    error.as_ref(),
+                    &error,
                 )
             })
         })
@@ -840,9 +840,9 @@ impl CopilotSession {
         .await;
         result.map_err(|error| {
             error.downcast::<ProviderError>().unwrap_or_else(|error| {
-                transport_failure(
+                contextual_transport_failure(
                     forge_provider_api::ProviderOperation::InputRetract,
-                    error.as_ref(),
+                    &error,
                 )
             })
         })
@@ -867,15 +867,11 @@ impl CopilotSession {
             .trace_request("session.history.truncate")
             .await;
         if result.is_err() || self.first_input_after(after).await?.is_some() {
-            return Err(forge_provider_api::ProviderFailure::new(
-                OPERATION,
-                forge_provider_api::ProviderFailureKind::Transport,
-            )
-            .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
-                forge_provider_api::FailureDisposition::Uncertain,
-            )
-            .into());
+            return Err(ProviderError::from_failure(
+                forge_provider_api::ProviderFailure::new(OPERATION, ProviderFailureKind::Transport)
+                    .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
+                result.as_ref().err().and_then(super::error::sdk_message).map(str::to_owned),
+            ));
         }
         Ok(())
     }
@@ -992,7 +988,8 @@ impl CopilotSession {
                             OPERATION,
                             forge_provider_api::ProviderFailureKind::Rejected,
                         )),
-                        provider_explanation: error.message().and_then(declined_compaction_reason),
+                        provider_explanation: super::error::sdk_message(&error)
+                            .and_then(|reason| forge_provider_api::SanitizedMessage::new(reason.trim()).ok()),
                         ..Default::default()
                     },
                 ))
@@ -1133,9 +1130,9 @@ impl CopilotSession {
         }
         .await;
         result.map_err(|error| {
-            transport_failure(
+            contextual_transport_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,
-                error.as_ref(),
+                &error,
             )
         })
     }
@@ -1143,19 +1140,25 @@ impl CopilotSession {
 
 /// Admit only an authoritative applied acknowledgement for the requested model.
 fn confirm_model_switch(model: &str, result: &ModelSwitchToResult) -> Result<(), ProviderError> {
-    if result.persistence_error.is_some() {
-        return Err(native_failure(
-            forge_provider_api::ProviderOperation::ThreadConfigure,
-            forge_provider_api::ProviderFailureKind::Runtime,
+    if let Some(message) = &result.persistence_error {
+        return Err(ProviderError::from_failure(
+            forge_provider_api::ProviderFailure::new(
+                ProviderOperation::ThreadConfigure,
+                ProviderFailureKind::Runtime,
+            ),
+            Some(message.clone()),
         ));
     }
     if result.status.as_deref() != Some("applied")
         || result.deferred == Some(true)
         || result.model_id.as_deref() != Some(model)
     {
-        return Err(native_failure(
-            forge_provider_api::ProviderOperation::ThreadConfigure,
-            forge_provider_api::ProviderFailureKind::Protocol,
+        return Err(ProviderError::from_failure(
+            forge_provider_api::ProviderFailure::new(
+                ProviderOperation::ThreadConfigure,
+                ProviderFailureKind::Protocol,
+            ),
+            result.message.clone(),
         ));
     }
     Ok(())
@@ -1422,32 +1425,8 @@ fn native_compaction_result(
     }
 }
 
-/// Keep the CLI's explanation of a declined compaction without its JSON-RPC request wrapper.
-///
-/// The CLI reports a handler error as "Request <method> failed with message: <reason>"; only
-/// the reason is the CLI's answer to the user.
-fn declined_compaction_reason(message: &str) -> Option<forge_provider_api::SanitizedMessage> {
-    let reason = message
-        .split_once(" failed with message: ")
-        .map_or(message, |(_, reason)| reason);
-    forge_provider_api::SanitizedMessage::new(reason.trim()).ok()
-}
-
 fn mcp_query_failure(error: anyhow::Error) -> ProviderError {
-    let cause = transport_failure(
-        forge_provider_api::ProviderOperation::McpList,
-        error.as_ref(),
-    );
-    match error
-        .downcast_ref::<github_copilot_sdk::Error>()
-        .and_then(super::mcp::rpc_error_detail)
-    {
-        Some(explanation) => ProviderError::Explained {
-            cause: Box::new(cause),
-            explanation,
-        },
-        None => cause,
-    }
+    contextual_transport_failure(ProviderOperation::McpList, &error)
 }
 
 async fn resolve_fork_cut<F>(
@@ -1500,15 +1479,19 @@ where
     }
 }
 
+/// Extract native messages through the context attached to a typed SDK error.
+fn contextual_transport_failure(operation: ProviderOperation, error: &anyhow::Error) -> ProviderError {
+    log_native_failure(operation, error.as_ref());
+    super::error::contextual_failure(operation, ProviderFailureKind::Transport, error)
+}
+
+/// Preserve SDK transport diagnostics without including structured response data.
 fn transport_failure(
     operation: forge_provider_api::ProviderOperation,
-    error: &(dyn std::error::Error + 'static),
+    error: &github_copilot_sdk::Error,
 ) -> ProviderError {
     log_native_failure(operation, error);
-    native_failure(
-        operation,
-        forge_provider_api::ProviderFailureKind::Transport,
-    )
+    super::error::sdk_failure(operation, ProviderFailureKind::Transport, error)
 }
 
 /// Record native display causes without serializing SDK response payloads.
@@ -1524,7 +1507,7 @@ fn native_failure(
     operation: forge_provider_api::error::ProviderOperation,
     kind: forge_provider_api::error::ProviderFailureKind,
 ) -> ProviderError {
-    ProviderError::Failure(forge_provider_api::ProviderFailure::new(operation, kind))
+    ProviderError::from(forge_provider_api::ProviderFailure::new(operation, kind))
 }
 
 #[cfg(test)]
@@ -1557,6 +1540,20 @@ mod tests {
         ) {
             event.record(&mut CapturedError(self.0.clone()));
         }
+    }
+
+    /// Keep the native reason for a failed model switch without changing the rejection category.
+    #[test]
+    fn provider_error_message_model_switch() {
+        let mut reply = ModelSwitchToResult::default();
+        reply.message = Some("No applicable model".into());
+        let error = confirm_model_switch("model", &reply).unwrap_err();
+        assert_eq!(error.message(), Some("No applicable model"));
+        assert_eq!(error.primary_failure().unwrap().kind(), ProviderFailureKind::Protocol);
+        reply.persistence_error = Some("Settings could not be saved".into());
+        let error = confirm_model_switch("model", &reply).unwrap_err();
+        assert_eq!(error.message(), Some("Settings could not be saved"));
+        assert_eq!(error.primary_failure().unwrap().kind(), ProviderFailureKind::Runtime);
     }
 
     /// Publish each tier's context limit without adding the model's output budget.
@@ -1673,7 +1670,8 @@ mod tests {
             .with_subscriber(subscriber)
             .await
             .unwrap_err();
-        assert!(!error.to_string().contains("native-catalog-cause"));
+        assert_eq!(error.message(), Some("native-catalog-cause"));
+        assert!(!error.to_string().contains("private-rpc-data"));
         let recorded = captured.lock().unwrap().join("\n");
         assert!(
             recorded.contains("list Copilot models") && recorded.contains("native-catalog-cause"),

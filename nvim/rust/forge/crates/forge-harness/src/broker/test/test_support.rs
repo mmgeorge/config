@@ -94,11 +94,9 @@ pub(super) fn checkpoint_fixture(
                 tool_ran.store(true, Ordering::SeqCst);
                 std::fs::write(workspace.join("seed.txt"), "tool changed workspace\n").map_err(
                     |_| {
-                        crate::provider::ProviderError::Failure(
-                            forge_provider_api::ProviderFailure::new(
-                                forge_provider_api::ProviderOperation::TurnStart,
-                                forge_provider_api::ProviderFailureKind::Unknown,
-                            ),
+                        crate::provider::ProviderError::failure(
+                            forge_provider_api::ProviderOperation::TurnStart,
+                            forge_provider_api::ProviderFailureKind::Unknown,
                         )
                     },
                 )?;
@@ -138,11 +136,9 @@ pub(super) fn checkpoint_fixture(
                 probe.started.notify_one();
                 probe.release.notified().await;
                 if probe.fail || kind == forge_provider_api::ProviderFailureKind::Rejected {
-                    return Err(crate::provider::ProviderError::Failure(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            kind,
-                        ),
+                    return Err(crate::provider::ProviderError::failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        kind,
                     ));
                 }
             }
@@ -151,11 +147,9 @@ pub(super) fn checkpoint_fixture(
     });
     let fixture = if cleanup_error {
         fixture.with_cleanup(|_| async {
-            Err(crate::provider::ProviderError::Failure(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnInterrupt,
-                    forge_provider_api::ProviderFailureKind::Transport,
-                ),
+            Err(crate::provider::ProviderError::failure(
+                forge_provider_api::ProviderOperation::TurnInterrupt,
+                forge_provider_api::ProviderFailureKind::Transport,
             ))
         })
     } else {

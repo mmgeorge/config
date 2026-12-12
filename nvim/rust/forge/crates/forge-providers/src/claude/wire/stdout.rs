@@ -174,9 +174,9 @@ pub(crate) struct ResultFrame {
     pub subtype: String,
     #[serde(default)]
     pub is_error: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_message")]
     pub result: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "result_errors")]
     pub errors: Vec<String>,
     #[serde(default)]
     pub stop_reason: Option<String>,
@@ -199,6 +199,22 @@ pub(crate) struct ResultFrame {
     pub session_id: Option<String>,
 }
 
+/// Keep only native strings in the optional list of result errors.
+fn result_errors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let Value::Array(errors) = Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(errors
+        .into_iter()
+        .filter_map(|error| match error {
+            Value::String(message) => Some(message),
+            _ => None,
+        })
+        .collect())
+}
+
 /// Decode optional usage cost without making result delivery depend on it.
 fn optional_cost<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -207,6 +223,23 @@ fn optional_cost<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResultFrame {
+    /// Collect the CLI's errors in order, using its answer only for an explicit error.
+    pub(crate) fn failure_message(&self) -> Option<String> {
+        let errors = self
+            .errors
+            .iter()
+            .map(String::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>();
+        if !errors.is_empty() {
+            return Some(errors.join("\n"));
+        }
+        self.result
+            .as_ref()
+            .filter(|text| self.is_error && !text.trim().is_empty())
+            .cloned()
+    }
+
     /// Report whether the turn ended because the client interrupted it.
     pub(crate) fn interrupted(&self) -> bool {
         self.subtype == "error_during_execution"
