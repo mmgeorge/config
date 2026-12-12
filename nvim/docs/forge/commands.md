@@ -1027,6 +1027,8 @@ preparation again.
 `/fork-at` lists finished exchanges in transcript order, including inherited
 exchanges through each branch point. It starts on the newest one that can be
 forked. You can select an earlier exchange without reopening the original chat.
+Once the provider finishes copying a fork, using `/undo` in the original chat
+leaves those copied checkpoints available in the fork.
 Moving the selection scrolls to and highlights that exchange. Press Enter to open
 a child whose provider conversation continues from the exchange's final turn.
 It works while the source is running and while it has running child agents.

@@ -151,14 +151,19 @@ pub(super) fn admit(
             stops_at_compaction,
         } => {
             let exchange = admission::row_id(exchange_id)?;
+            let mut exchange_owner = source.id.clone();
             if ordinary_fork
                 && source.fork.is_some()
                 && let Some((owner, _)) = fork_lineage::inherited_exchanges(transaction, source_id)?
                     .into_iter()
                     .find(|(_, id)| *id == exchange)
             {
-                source = session::get(transaction, &owner)?
-                    .context("the session that owns this exchange is unavailable")?;
+                let native = fork_lineage::checkpoint_source(transaction, source_id, &owner)?;
+                if native != source_id {
+                    source = session::get(transaction, native)?
+                        .context("the session that owns this exchange is unavailable")?;
+                }
+                exchange_owner = owner;
                 ensure!(
                     source.provider == child.provider,
                     "this exchange uses a different provider"
@@ -178,10 +183,15 @@ pub(super) fn admit(
                             )
                      FROM turn JOIN exchange ON exchange.id = turn.exchange_id
                      WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3
-                       AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL",
+                       AND (exchange.history_disposition = 0 OR ?4) AND exchange.retracted_at_ms IS NULL",
                 )?
                 .query_row(
-                    params![admission::row_id(turn_id)?, exchange, source.id],
+                    params![
+                        admission::row_id(turn_id)?,
+                        exchange,
+                        exchange_owner,
+                        exchange_owner != source.id
+                    ],
                     |row| Ok((read_turn(row)?, row.get::<_, bool>(3)?, row.get::<_, bool>(4)?)),
                 )
                 .optional()?
@@ -315,12 +325,14 @@ fn inherited_tip(
             current = &ancestor;
             continue;
         };
+        // An indirect pin names a turn copied into the parent. Admission validates
+        // membership in that copy even if the original chat has since rolled back.
         let turn = connection
             .prepare_cached(
                 "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
                  FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-                 WHERE turn.id = ?1 AND exchange.session_id = ?2
-                   AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL
+                 WHERE turn.id = ?1 AND (exchange.session_id <> ?2 OR exchange.history_disposition = 0)
+                   AND exchange.retracted_at_ms IS NULL
                    AND turn.finished_at_ms IS NOT NULL AND turn.provider_boundary_id IS NOT NULL",
             )?
             .query_row(params![pin, parent], read_turn)

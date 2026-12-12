@@ -539,9 +539,9 @@ Pass both `exchange_id` and `turn_id` from `session.fork.turn.list` for an exact
 historical boundary. Both IDs are decimal strings. The host checks that the
 turn belongs to the selected exchange in the source's visible history and that
 the provider can fork at that point. For an inherited exchange, the child uses
-the issuing session's settings and the checkpoint owner's conversation. The
-first provider attempt and any retry
-use the same checkpoint.
+the issuing session's settings. A completed native fork supplies its own
+conversation and the original turn's checkpoint ID, even after the original
+chat rolls back. The first provider attempt and any retry use the same checkpoint.
 
 The child transcript starts with the completed ancestral exchanges through the
 selected boundary, oldest first, followed by the child's own exchanges. An

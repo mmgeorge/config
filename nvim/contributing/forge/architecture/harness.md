@@ -153,16 +153,18 @@ The controller publishes its initial snapshot and opens native history independe
 `/fork-at` lists the completed exchanges the transcript inherits, then the
 chat's own finished exchanges. The writer resolves the selected exchange
 against that same lineage inside the admission transaction. It verifies that
-the exchange is still current in its owner's history and the addressed turn
-is its final completed turn. A deleted owner, a different provider, a missing
-checkpoint or a compaction that replaced the history disables the selection.
+the addressed turn is the exchange's final completed turn. Native copies
+preserve checkpoint IDs, so undo or deletion in an ancestor leaves a completed
+copy usable. The picker and admission check compaction in the conversation
+that supplies the copy. A provider handoff carries no native checkpoints.
 
 `/fork` uses the newest completed local turn with a native checkpoint. Until an
 ordinary fork has one, the writer follows its saved source turn back to the
 owner. A second fork can therefore start while the first copy prepares or its
 first turn runs. Both commands keep the issuing chat's settings and record the
-checkpoint owner as the new child's parent. The provider receives that owner's
-conversation and the exact checkpoint, even if the owner has since advanced.
+session supplying the native conversation as the new child's parent. When the
+selected turn belongs to an earlier ancestor, the lineage reader truncates
+the parent's inherited exchanges at that turn before adding the child's own rows.
 
 Each child starts with no exchanges of its own. Every fork and aside saves its
 source turn in `fork.source_turn_id`: the selected turn for `/fork`, `/fork-at`,

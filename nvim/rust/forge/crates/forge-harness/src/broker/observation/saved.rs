@@ -124,9 +124,12 @@ impl SavedReads<'_> {
         let exchanges = self.store.fork_exchanges(&self.session.id)?;
         let capability = self.provider_capability()?;
         let mut choices = Vec::new();
-        for segment in exchanges.chunk_by(|left, right| left.session_id == right.session_id) {
+        for segment in exchanges.chunk_by(|left, right| {
+            left.session_id == right.session_id && left.disposition() == right.disposition()
+        }) {
             let checkpoints = self.store.fork_checkpoints(
-                &segment[0].session_id,
+                &self.session.id,
+                &segment[0],
                 &self.session.provider,
                 &capability,
             )?;
@@ -160,7 +163,7 @@ impl SavedReads<'_> {
                 opening: &exchange.opening,
                 prompt: &exchange.prompt,
                 elapsed_ms: Some(exchange.duration_ms()),
-                fork_unavailable: checkpoints.unavailable(exchange, turn),
+                fork_unavailable: checkpoints.unavailable(turn),
             });
         }
     }

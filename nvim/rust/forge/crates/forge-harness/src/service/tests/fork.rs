@@ -1339,9 +1339,64 @@ async fn fork_of_a_fork_uses_the_inherited_checkpoint_until_its_first_finish() -
     fixture.finish(scenario).await
 }
 
-/// Resolve a grandparent's exchange through two branches and recheck stale selections.
+/// Undo in the original chat leaves a native branch's checkpoints intact.
 #[tokio::test]
-async fn fork_at_rechecks_the_ancestor_after_listing_multiple_generations() -> Result<()> {
+async fn fork_at_copies_a_retained_checkpoint_after_source_undo() -> Result<()> {
+    let fixture = RunningSourceFixture::start().await?;
+    let scenario = async {
+        fixture.release(&fixture.session_id, &fixture.hold_id).await?;
+        settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
+        let hold = fixture
+            .hold_turn(&fixture.controller, &fixture.session_id, 30, "Later work")
+            .await?;
+        fixture.release(&fixture.session_id, &hold).await?;
+        settle_exchanges(&fixture.controller, &fixture.session_id, 3).await?;
+        let expected = fixture.native_checkpoints(&fixture.session_id).await?;
+        let (branch, branch_id) = fixture.fork().await?;
+        assert_child_connected(&branch).await?;
+        let options = fixture.fork_options(&branch_id, 31).await?;
+        fixture
+            .service
+            .dispatch(
+                Some(fixture.session_id.clone()),
+                Request {
+                    id: 32,
+                    method: "session.active.command.apply".into(),
+                    params: json!({"operation_id":"undo-32","action":"undo","rollback":{
+                        "scope":"conversation","exchange_id":options[1]["id"],
+                        "latest_exchange_id":options[2]["id"]}}),
+                },
+                &fixture.sink,
+            )
+            .await?;
+        let reply = tokio::time::timeout(Duration::from_secs(4), fixture.response(32)).await?;
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_eq!(
+            fixture.native_checkpoints(&fixture.session_id).await?,
+            expected[..1]
+        );
+        assert_eq!(fixture.fork_options(&branch_id, 34).await?, options);
+        let (_, nested) = fixture
+            .fork_with(json!({
+                "session_id":branch_id,"exchange_id":options[1]["id"],"turn_id":options[1]["turn_id"]
+            }))
+            .await?;
+        assert_eq!(fixture.native_checkpoints(&nested).await?, expected[..2]);
+        assert_eq!(fixture.fork_options(&nested, 35).await?, options[..2]);
+        let transcript = fixture.transcript(&nested).await?;
+        assert!(transcript.contains("Keep working on the task"), "{transcript}");
+        assert!(!transcript.contains("Later work"), "{transcript}");
+        let (_, next) = fixture.fork_with(json!({"session_id": nested})).await?;
+        assert_eq!(fixture.native_checkpoints(&next).await?, expected[..2]);
+        assert_eq!(fixture.fork_options(&next, 36).await?, options[..2]);
+        Ok(())
+    }
+    .await;
+    fixture.finish(scenario).await
+}
+
+#[tokio::test]
+async fn fork_at_keeps_the_native_copy_after_deleting_a_grandparent() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let (branch, branch_id) = fixture.fork().await?;
@@ -1381,14 +1436,13 @@ async fn fork_at_rechecks_the_ancestor_after_listing_multiple_generations() -> R
         let after = fixture.fork_options(&nested_id, 33).await?;
         assert_eq!(after.len(), 2);
         assert_eq!(after[0]["id"], options[0]["id"]);
-        assert!(after[0]["fork_unavailable"].is_string());
+        assert!(after[0].get("fork_unavailable").is_none());
         assert!(after[1].get("fork_unavailable").is_none());
-        let refused = fixture
-            .fork_with(selection)
-            .await
-            .err()
-            .context("deleted owner accepted")?;
-        assert!(refused.to_string().contains("unavailable"), "{refused:#}");
+        let (_, retained) = fixture.fork_with(selection).await?;
+        assert_eq!(
+            fixture.native_checkpoints(&retained).await?,
+            fixture.native_checkpoints(&selected).await?
+        );
         Ok(())
     }
     .await;

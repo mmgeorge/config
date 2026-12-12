@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
@@ -14,6 +14,7 @@ use super::{
 pub(super) struct LineageStep {
     pub(super) parent_id: String,
     pub(super) source_turn_id: Option<i64>,
+    inherited_cut: Option<i64>,
     pub(super) created_at_ms: i64,
     pub(super) changes_provider: bool,
     pub(super) state: ForkState,
@@ -35,10 +36,13 @@ pub(super) fn direct_parent(connection: &Connection, session_id: &str) -> Result
     let mut statement = connection.prepare_cached(
         "SELECT child.session_type, child.parent_id, fork.source_turn_id, child.created_at_ms,
                 child.provider <> parent.provider, fork.state,
-                fork.provider_session_id IS NOT NULL AND fork.provider_checkpoint_id IS NULL
+                fork.provider_session_id IS NOT NULL AND fork.provider_checkpoint_id IS NULL,
+                CASE WHEN owner.session_id <> parent.id THEN owner.id END
          FROM session AS child
          JOIN fork ON fork.session_id = child.id
          JOIN session AS parent ON parent.id = child.parent_id
+         LEFT JOIN turn ON turn.id = fork.source_turn_id
+         LEFT JOIN exchange AS owner ON owner.id = turn.exchange_id
          WHERE child.id = ?1",
     )?;
     let step = statement
@@ -55,10 +59,30 @@ pub(super) fn direct_parent(connection: &Connection, session_id: &str) -> Result
                 changes_provider: row.get(4)?,
                 state: row.get::<_, StateCode<ForkState>>(5)?.0,
                 has_native_head: row.get(6)?,
+                inherited_cut: row.get(7)?,
             }))
         })
         .optional()?;
     Ok(step.flatten())
+}
+
+/// A native fork preserves checkpoint IDs. Provider handoffs carry only transcript rows.
+pub(super) fn checkpoint_source<'a>(
+    connection: &Connection,
+    session: &'a str,
+    owner: &'a str,
+) -> Result<&'a str> {
+    let mut current = session.to_owned();
+    let mut seen = HashSet::new();
+    while current != owner {
+        let step = direct_parent(connection, &current)?.context("missing fork ancestor")?;
+        ensure!(seen.insert(current), "fork lineage has a cycle");
+        if step.changes_provider || !matches!(step.state, ForkState::ReadyCopied) {
+            return Ok(owner);
+        }
+        current = step.parent_id;
+    }
+    Ok(session)
 }
 
 /// List the completed root exchanges `session_id` inherits through its lineage, oldest first.
@@ -78,16 +102,25 @@ pub(super) fn inherited_exchanges(
         if !step.inherits_ancestors() {
             break;
         }
-        if step.source_turn_id.is_some() || step.changes_provider {
+        if let Some(cut) = step.inherited_cut {
+            segments.push((step.parent_id.clone(), Vec::new(), Some(cut)));
+        } else if step.source_turn_id.is_some() || step.changes_provider {
             let ids = completed_prefix(connection, &step)?;
             if !ids.is_empty() {
-                segments.push((step.parent_id.clone(), ids));
+                segments.push((step.parent_id.clone(), ids, None));
             }
         }
         current = step.parent_id;
     }
     let mut inherited = Vec::new();
-    for (owner, ids) in segments.into_iter().rev() {
+    for (owner, ids, cut) in segments.into_iter().rev() {
+        if let Some(cut) = cut {
+            let index = inherited
+                .iter()
+                .position(|(_, id)| *id == cut)
+                .context("fork checkpoint is outside the inherited transcript")?;
+            inherited.truncate(index + 1);
+        }
         for id in ids {
             inherited.push((owner.clone(), id));
         }

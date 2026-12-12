@@ -58,18 +58,11 @@ pub(crate) enum ForkCheckpoints {
 
 impl ForkCheckpoints {
     /// Get the reason this specific finished turn cannot supply a native fork boundary.
-    pub(crate) fn unavailable(
-        &self,
-        exchange: &Exchange,
-        turn: &crate::turn::Turn,
-    ) -> Option<&'static str> {
+    pub(crate) fn unavailable(&self, turn: &crate::turn::Turn) -> Option<&'static str> {
         let newest_compaction_ms = match self {
             Self::Unavailable(reason) => return Some(reason),
             Self::Available { newest_compaction_ms } => newest_compaction_ms,
         };
-        if exchange.disposition() != HistoryDisposition::Current {
-            return Some("This exchange is no longer current");
-        }
         let Some(finished_at) = turn.completed_at_ms() else {
             return Some("The selected turn has not finished");
         };

@@ -139,16 +139,25 @@ impl SqliteStore {
         Ok(exchanges)
     }
 
-    /// Check the original conversation, including compactions after the branch point.
+    /// Check compactions in the conversation that will supply the native copy.
     pub(crate) fn fork_checkpoints(
         &self,
-        id: &str,
+        session: &str,
+        exchange: &crate::exchange::Exchange,
         provider: &str,
         capability: &crate::provider::ProviderCapability,
     ) -> Result<ForkCheckpoints> {
         if !capability.native_fork {
             return Ok(ForkCheckpoints::Unavailable(
                 "The current provider does not support session fork",
+            ));
+        }
+        let id = fork_lineage::checkpoint_source(&self.connection, session, &exchange.session_id)?;
+        if id == exchange.session_id
+            && exchange.disposition() != crate::exchange::HistoryDisposition::Current
+        {
+            return Ok(ForkCheckpoints::Unavailable(
+                "Undo removed this checkpoint from the source conversation",
             ));
         }
         let owner = self

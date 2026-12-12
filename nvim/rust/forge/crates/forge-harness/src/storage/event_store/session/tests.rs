@@ -327,8 +327,11 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
     assert_eq!(
         nested.provider_fork_state,
         ProviderForkState::Preparing {
-            source_session_id: "source".into(),
-            point,
+            source_session_id: "fork".into(),
+            point: crate::session::ProviderForkPoint {
+                provider_session_id: Some("native-fork".into()),
+                checkpoint_id: point.checkpoint_id,
+            },
         }
     );
     Ok(())

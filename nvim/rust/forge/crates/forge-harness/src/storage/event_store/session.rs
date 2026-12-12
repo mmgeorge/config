@@ -389,7 +389,7 @@ pub(super) fn create_with_settings_source(
             (Some(ForkState::Preparing { point }), source_turn_id) => {
                 validate_native_point(point)?;
                 if let Some(source_turn_id) = source_turn_id {
-                    validate_turn_owner(transaction, &fork.parent_id, source_turn_id)?;
+                    validate_checkpoint(transaction, &fork.parent_id, source_turn_id)?;
                 }
                 ForkRecord::Preparing {
                     source_turn_id,
@@ -752,6 +752,24 @@ fn waiting_fork(transaction: &Connection, id: &str, source_turn_id: i64) -> Resu
     ensure!(
         pinned == Some(source_turn_id),
         "session {id} is not waiting for pinned turn {source_turn_id}",
+    );
+    Ok(())
+}
+
+fn validate_checkpoint(connection: &Connection, session: &str, turn_id: i64) -> Result<()> {
+    let (owner, exchange): (String, i64) = connection.query_row(
+        "SELECT exchange.session_id, exchange.id FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+         WHERE turn.id = ?1",
+        [turn_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if owner == session {
+        return validate_turn_owner(connection, session, turn_id);
+    }
+    ensure!(
+        super::fork_lineage::inherited_exchange_ids(connection, session)?.contains(&exchange)
+            && super::fork_lineage::checkpoint_source(connection, session, &owner)? == session,
+        "turn {turn_id} is outside session {session}'s native history"
     );
     Ok(())
 }
