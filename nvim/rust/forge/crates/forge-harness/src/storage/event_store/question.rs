@@ -189,6 +189,27 @@ fn retain_plan_answer(
     Ok(())
 }
 
+/// Restore the Stop fence for answers that must wait for a later invocation.
+pub(crate) fn stopped_sources(
+    connection: &Connection,
+    session: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    use crate::exchange::ExchangeState;
+
+    let mut statement = connection.prepare_cached(
+        "SELECT DISTINCT exchange.id FROM exchange
+         JOIN question ON question.exchange_id = exchange.id
+         WHERE exchange.session_id = ?1 AND exchange.state IN (?2, ?3)
+           AND question.delivery IS NOT NULL",
+    )?;
+    Ok(statement
+        .query_map(
+            params![session, StateCode(ExchangeState::Cancelled), StateCode(ExchangeState::Interrupted)],
+            |row| read_id(row, 0),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Read current operational questions, optionally constrained to one local exchange.
 pub(crate) fn records(
     connection: &Connection,

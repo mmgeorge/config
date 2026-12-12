@@ -590,15 +590,21 @@ impl SqliteStore {
                         previous.id.as_str(),
                         now_ms,
                     )?;
-                    (
-                        retired,
+                    // A resume can replace the entry and retire its unanswered questions.
+                    // Committed replies belong to the task, even across entry changes.
+                    let removed = if active.as_ref().is_some_and(|task| {
+                        task.id == previous.id && task.kind() == previous.kind()
+                    }) {
+                        None
+                    } else {
                         Some(crate::question::prepare_task_question_retirement(
                             writer,
                             session_id,
                             previous.id.as_str(),
                             &transaction,
-                        )?),
-                    )
+                        )?)
+                    };
+                    (retired, removed)
                 } else {
                     (super::question::RetiredTaskQuestions::default(), None)
                 };

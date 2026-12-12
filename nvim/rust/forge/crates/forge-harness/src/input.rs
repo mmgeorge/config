@@ -175,6 +175,11 @@ pub enum InputPurpose {
     QuestionContinuation {
         exchange_id: String,
     },
+    /// Notify only the captured invocation. The actual entry stays on the task.
+    #[serde(skip)]
+    TaskNotice {
+        revision: crate::task::TaskRevision,
+    },
     TaskEntry {
         revision: crate::task::TaskRevision,
         id: crate::task::TaskInputId,
@@ -191,6 +196,53 @@ pub enum InputPurpose {
 }
 
 impl InputPurpose {
+    /// Bind a native send to its owner before any attempt can cross the provider boundary.
+    pub(crate) fn submission_policy(
+        &self,
+        id: crate::exchange::command::InputId,
+    ) -> crate::provider::submission::SubmissionPolicy {
+        use crate::provider::submission::SubmissionPolicy;
+        match self {
+            Self::User => SubmissionPolicy::Editable(id),
+            Self::TaskNotice { .. } => SubmissionPolicy::Notice(id),
+            Self::TaskEntry { .. }
+            | Self::TaskContinuation { .. }
+            | Self::CheckResult { .. }
+            | Self::ChildResults { .. }
+            | Self::Question { .. }
+            | Self::Clarification { .. }
+            | Self::QuestionContinuation { .. }
+            | Self::ExplicitQuestionContinuation { .. } => SubmissionPolicy::Immutable(id),
+            Self::Compact => unreachable!("compaction has no provider input"),
+        }
+    }
+
+    /// Get the workflow input acknowledged by delivery, independently of its route.
+    pub(crate) fn task_receipt(
+        &self,
+    ) -> Option<(
+        crate::task::TaskReceiptInput,
+        &crate::task::TaskRevision,
+        &crate::task::TaskInputId,
+    )> {
+        use crate::task::TaskReceiptInput;
+        match self {
+            Self::TaskEntry { revision, id, .. } => Some((TaskReceiptInput::Entry, revision, id)),
+            Self::TaskContinuation { revision, id, .. } => {
+                Some((TaskReceiptInput::Continuation, revision, id))
+            }
+            Self::TaskNotice { .. }
+            | Self::User
+            | Self::Compact
+            | Self::CheckResult { .. }
+            | Self::ChildResults { .. }
+            | Self::Question { .. }
+            | Self::Clarification { .. }
+            | Self::QuestionContinuation { .. }
+            | Self::ExplicitQuestionContinuation { .. } => None,
+        }
+    }
+
     /// Identify composer input subject to user queue ordering and Stop.
     pub(crate) fn is_composer_input(&self) -> bool {
         matches!(self, Self::User | Self::Compact)
@@ -1442,6 +1494,7 @@ impl SessionInputQueue {
             | InputPurpose::ExplicitQuestionContinuation { .. }
             | InputPurpose::QuestionContinuation { .. }
             | InputPurpose::TaskEntry { .. }
+            | InputPurpose::TaskNotice { .. }
             | InputPurpose::TaskContinuation { .. } => false,
         };
         mutation.advance(&mut update);

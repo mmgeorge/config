@@ -16,6 +16,11 @@ pub enum SteeringInput {
         /// Durable input ownership retained through queueing and native acknowledgment.
         submission: Option<Arc<super::submission::Submission>>,
     },
+    /// Best-effort notification for this invocation only.
+    TaskNotice {
+        text: String,
+        submission: Arc<super::submission::Submission>,
+    },
     TaskEntry {
         start: crate::exchange::TaskStart,
         text: String,
@@ -31,7 +36,7 @@ impl SteeringInput {
     /// Returns the user's or task entry's text; a child result has no text of its own.
     pub fn text(&self) -> &str {
         match self {
-            Self::User { text, .. } | Self::TaskEntry { text, .. } => text,
+            Self::User { text, .. } | Self::TaskNotice { text, .. } | Self::TaskEntry { text, .. } => text,
             Self::AgentResult(_) => "",
             Self::AgentMessage(message) => message,
         }
@@ -41,7 +46,7 @@ impl SteeringInput {
     pub(crate) fn agent_result(&self) -> Option<&forge_provider_api::forge::AgentResult> {
         match self {
             Self::AgentResult(result) => Some(result),
-            Self::User { .. } | Self::TaskEntry { .. } | Self::AgentMessage(_) => None,
+            Self::User { .. } | Self::TaskNotice { .. } | Self::TaskEntry { .. } | Self::AgentMessage(_) => None,
         }
     }
 
@@ -49,14 +54,14 @@ impl SteeringInput {
     pub(crate) fn attachments(&self) -> &[crate::attachment::InputAttachment] {
         match self {
             Self::User { attachments, .. } => attachments,
-            Self::TaskEntry { .. } | Self::AgentResult(_) | Self::AgentMessage(_) => &[],
+            Self::TaskEntry { .. } | Self::TaskNotice { .. } | Self::AgentResult(_) | Self::AgentMessage(_) => &[],
         }
     }
 
     pub(crate) fn submission(&self) -> Option<Arc<super::submission::Submission>> {
         match self {
             Self::User { submission, .. } => submission.clone(),
-            Self::TaskEntry { submission, .. } => Some(submission.clone()),
+            Self::TaskEntry { submission, .. } | Self::TaskNotice { submission, .. } => Some(submission.clone()),
             Self::AgentResult(_) | Self::AgentMessage(_) => None,
         }
     }
@@ -126,7 +131,7 @@ impl SteeringTarget {
         &self,
         input: SteeringInput,
     ) -> std::result::Result<(), ProviderError> {
-        SteeringLane::submit_to(self.sender.clone(), ActiveTurnOperation::Steer, Some(input))
+        SteeringLane::submit_to(self.sender.clone(), input)
             .await
             .map_err(|error| {
                 super::lifecycle_error::classify(
@@ -148,22 +153,10 @@ pub struct ActiveSteering {
 /// Carries one steering input and its provider acknowledgement.
 pub struct SteerCommand {
     _admission: OwnedSemaphorePermit,
-    pub text: String,
-    pub attachments: Vec<crate::attachment::InputAttachment>,
-    /// Durable input ownership shared with the native adapter.
-    pub submission: Option<Arc<super::submission::Submission>>,
-    pub operation: ActiveTurnOperation,
+    /// Keep the typed payload through queueing and native settlement.
+    pub(crate) input: SteeringInput,
     completion: Option<oneshot::Sender<std::result::Result<(), ProviderError>>>,
     event_sink: Option<HarnessEventSink>,
-    publish_input: bool,
-    task_start: Option<crate::exchange::TaskStart>,
-    agent_result: Option<forge_provider_api::forge::AgentResult>,
-}
-
-/// Defines the active-turn operation carried over the shared provider process.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActiveTurnOperation {
-    Steer,
 }
 
 impl SteeringLane {
@@ -218,15 +211,6 @@ impl SteeringLane {
     /// Delivers input to the active turn and publishes only acknowledged user additions.
     #[cfg(test)]
     pub async fn steer(&self, input: SteeringInput) -> Result<()> {
-        self.submit(ActiveTurnOperation::Steer, Some(input)).await
-    }
-
-    #[cfg(test)]
-    async fn submit(
-        &self,
-        operation: ActiveTurnOperation,
-        input: Option<SteeringInput>,
-    ) -> Result<()> {
         let sender = self
             .state
             .lock()
@@ -236,55 +220,27 @@ impl SteeringLane {
         let Some(sender) = sender else {
             return Err(not_admitted().into());
         };
-        Self::submit_to(sender, operation, input).await
+        Self::submit_to(sender, input).await
     }
 
     /// Admit a control to one captured receiver without consulting the lane's later generation.
     async fn submit_to(
         sender: SteeringSender,
-        operation: ActiveTurnOperation,
-        input: Option<SteeringInput>,
+        input: SteeringInput,
     ) -> Result<()> {
-        let admission = match operation {
-            ActiveTurnOperation::Steer => sender
-                .ordinary
-                .acquire_owned()
-                .await
-                .context("active turn control admission is closed")?,
-        };
+        let admission = sender.ordinary.acquire_owned().await
+            .context("active turn control admission is closed")?;
         let (completion, response) = oneshot::channel();
-        let publish_input = input
-            .as_ref()
-            .is_some_and(|input| !matches!(input, SteeringInput::AgentResult(_)));
-        let text = input
-            .as_ref()
-            .map(|input| input.text().to_owned())
-            .unwrap_or_default();
-        let attachments = input
-            .as_ref()
-            .map(|input| input.attachments().to_vec())
-            .unwrap_or_default();
-        let submission = input.as_ref().and_then(SteeringInput::submission);
-        let task_start = input.as_ref().and_then(SteeringInput::task_start).cloned();
-        let agent_result = input
-            .as_ref()
-            .and_then(SteeringInput::agent_result)
-            .cloned();
+        let submission = input.submission();
         let slot = sender.sender.try_reserve().map_err(|_| not_admitted())?;
         if let Some(submission) = &submission {
             submission.mark_steering_queued();
         }
         slot.send(SteerCommand {
             _admission: admission,
-            text,
-            attachments,
-            submission,
-            operation,
+            input,
             completion: Some(completion),
             event_sink: None,
-            publish_input,
-            task_start,
-            agent_result,
         });
         response
             .await
@@ -336,20 +292,25 @@ impl Drop for ActiveSteering {
 }
 
 impl SteerCommand {
-    /// Return undispatched user input and deliverables to the session owner for admission.
+    /// Return follow-ups for new admission. A check result continues its owning exchange.
     pub(crate) fn release_as_follow_up(mut self) -> Result<Option<Self>> {
-        let Some(submission) = &self.submission else {
+        let Some(submission) = self.input.submission() else {
             return Ok(Some(self));
         };
         let record = submission.record()?;
         use forge_provider_api::forge::TurnKind;
-        if self.task_start.is_some()
+        if record.transient() {
+            if let Some(completion) = self.completion.take() {
+                let _ = completion.send(Err(ProviderError::NotConsumed));
+            }
+            return Ok(None);
+        }
+        if self.input.task_start().is_some()
             || !matches!(
                 record.request.input.turn().kind(),
                 TurnKind::UserMessage { .. }
                     | TurnKind::PendingQuestions { .. }
                     | TurnKind::PlanDiscussion { .. }
-                    | TurnKind::CheckResult { .. }
                     | TurnKind::ChildResults
             )
         {
@@ -370,7 +331,7 @@ impl SteerCommand {
 
     /// Release a terminal owner's undispatched input without authorizing automatic replay.
     pub(crate) async fn cancel_undispatched(self) -> Result<()> {
-        if let Some(submission) = &self.submission {
+        if let Some(submission) = self.input.submission() {
             submission.persist(|submission| submission.cancel()).await?;
         }
         self.complete(Err(ProviderError::Cancelled.into())).await;
@@ -394,23 +355,6 @@ impl SteerCommand {
         Ok(())
     }
 
-    pub(crate) fn input(&self) -> SteeringInput {
-        if let Some(result) = &self.agent_result {
-            return SteeringInput::AgentResult(result.clone());
-        }
-        match (&self.task_start, &self.submission) {
-            (Some(start), Some(submission)) => SteeringInput::TaskEntry {
-                start: start.clone(),
-                text: self.text.clone(),
-                submission: submission.clone(),
-            },
-            _ => SteeringInput::User {
-                text: self.text.clone(),
-                attachments: self.attachments.clone(),
-                submission: self.submission.clone(),
-            },
-        }
-    }
     /// Retain continuation ownership until provider acceptance or a terminal failure.
     pub(crate) async fn complete_with(
         mut self,
@@ -419,7 +363,7 @@ impl SteerCommand {
     ) -> Result<(super::retry::RetryAttempt, Option<Self>)> {
         self.event_sink = Some(event_sink);
         let mut operation = Box::pin(operation);
-        let result = if let Some(submission) = &self.submission {
+        let result = if let Some(submission) = self.input.submission() {
             let mut acceptance = submission.acceptance();
             tokio::select! {
                 biased;
@@ -438,8 +382,7 @@ impl SteerCommand {
             return Ok((result?, Some(self)));
         }
         let accepted = self
-            .submission
-            .as_ref()
+            .input.submission()
             .map(|submission| submission.record())
             .transpose()?
             .is_some_and(|record| {
@@ -477,9 +420,19 @@ impl SteerCommand {
                         ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
                     )
                 });
-                let prepared = self
-                    .submission
-                    .as_ref()
+                // A refusal ends only the notice. Observation and persistence failures
+                // still reach foreground recovery, even for an optional notification.
+                if matches!(self.input, SteeringInput::TaskNotice { .. })
+                    && (not_consumed || matches!(
+                        error.downcast_ref::<ProviderError>(),
+                        Some(ProviderError::Failure(failure))
+                            if failure.kind() == forge_provider_api::ProviderFailureKind::Rejected
+                    ))
+                {
+                    self.complete(Err(error)).await;
+                    return Ok(None);
+                }
+                let prepared = self.input.submission()
                     .map(|submission| submission.record())
                     .transpose()?
                     .is_some_and(|record| {
@@ -505,7 +458,7 @@ impl SteerCommand {
     /// Resolve the originating Harness request with the provider result.
     pub async fn complete(mut self, mut result: Result<()>) {
         if let Err(error) = &result
-            && let Some(submission) = &self.submission
+            && let Some(submission) = self.input.submission()
         {
             let failure = format!("{error:#}");
             if let Err(persist) = submission
@@ -516,14 +469,12 @@ impl SteerCommand {
             }
         }
         if result.is_ok()
-            && self.publish_input
-            && self.operation == ActiveTurnOperation::Steer
+            && !matches!(self.input, SteeringInput::AgentResult(_) | SteeringInput::TaskNotice { .. })
             && let Some(event_sink) = self.event_sink.take()
         {
             let publication = async {
                 let receipt = self
-                    .submission
-                    .clone()
+                    .input.submission()
                     .context("successful steering requires its journal receipt")?;
                 let record = receipt.record()?;
                 let (scope, delivery) = record
@@ -536,16 +487,16 @@ impl SteerCommand {
                 } else {
                     event_sink.successor_invocation_sink(scope)?
                 };
-                let presentation = match self.task_start.take() {
+                let presentation = match self.input.task_start().cloned() {
                     Some(start) => super::session_execution::InputPresentation::TaskStarted {
                         start,
-                        prompt: self.text.clone(),
+                        prompt: self.input.text().to_owned(),
                     },
                     None => {
                         use super::session_execution::InputPresentation;
                         InputPresentation::Message {
                             turn: record.request.input.turn().clone(),
-                            text: self.text.clone(),
+                            text: self.input.text().to_owned(),
                             delivery,
                         }
                     }
@@ -582,8 +533,7 @@ impl Drop for SteerCommand {
 
         if let Some(completion) = self.completion.take() {
             let delivery = self
-                .submission
-                .as_ref()
+                .input.submission()
                 .and_then(|submission| submission.record().ok())
                 .map(|record| record.delivery);
             let error = match delivery {

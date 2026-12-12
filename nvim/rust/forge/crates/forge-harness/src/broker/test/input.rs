@@ -45,7 +45,7 @@ async fn foreground_steers_wait_for_prior_publication() -> Result<()> {
     let ForegroundSignal::UserInput(input) = transaction.next().await? else {
         anyhow::bail!("the owner did not admit the first steer");
     };
-    assert_eq!(input.text, "first");
+    assert_eq!(input.input.text(), "first");
     let ForegroundAction::Effect(ForegroundJob::UserSteering { flight, .. }) =
         broker.prepare_foreground_input(&mut transaction, input)
     else {
@@ -56,7 +56,7 @@ async fn foreground_steers_wait_for_prior_publication() -> Result<()> {
     let ForegroundSignal::UserInput(input) = transaction.next().await? else {
         anyhow::bail!("the owner did not release the next steer");
     };
-    assert_eq!(input.text, "next");
+    assert_eq!(input.input.text(), "next");
     assert!(!transaction.steering.pending_deliveries.is_empty());
     drop(flight);
     Ok(())

@@ -170,25 +170,30 @@ pub(super) fn save(
     }
     // Retain exact provider input until the recipient confirms acceptance.
     let mut changes = PendingChanges::default();
+    let retained: std::collections::HashSet<_> =
+        state.outbox.iter().map(|reply| reply.id.as_str()).collect();
     for id in &state.original_replies {
-        if !state.outbox.iter().any(|message| message.id == *id) {
+        if !retained.contains(id.as_str()) {
             let key = pending_key(session, id);
             pending_messages::remove(connection, session, &key)?;
             changes.removed.push(key);
         }
     }
+    let mut owners = std::collections::HashMap::new();
     for reply in &state.outbox {
         if !state.original_replies.contains(&reply.id) {
+            if owners.is_empty() {
+                owners.extend(state.snapshot.questions.iter().map(|question| {
+                    (question.id.as_str(), question.exchange_id.as_str())
+                }));
+            }
             let mut exchange_ids = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for response in std::iter::once(&reply.reply).chain(&reply.additional_replies) {
-                let question = state
-                    .snapshot
-                    .questions
-                    .iter()
-                    .find(|question| question.id.as_str() == response.question_id)
+                let &exchange = owners.get(response.question_id.as_str())
                     .context("queued question reply has no owning exchange")?;
-                if !exchange_ids.contains(&question.exchange_id) {
-                    exchange_ids.push(question.exchange_id.clone());
+                if seen.insert(exchange) {
+                    exchange_ids.push(exchange.to_owned());
                 }
             }
             let pending = PendingMessage::prepare_question(

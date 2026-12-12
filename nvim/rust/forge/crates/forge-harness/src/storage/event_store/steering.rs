@@ -1,7 +1,7 @@
 //! Commit accepted user steering under its original prompt and invocation.
 
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{InvocationScope, SubmissionId, forge::TurnKind};
+use forge_provider_api::{InvocationScope, SubmissionId};
 use rusqlite::{Connection, params};
 
 use crate::{
@@ -54,14 +54,9 @@ pub(in crate::storage) fn retain_accepted(
                         && matches!(record.delivery, SendAttemptState::Discarded)),
         "steering receipt has no provider acceptance"
     );
-    if !authored_steering(record) {
+    let Some(prompt) = record.authored_prompt() else {
         return Ok(());
-    }
-    let prompt = record
-        .request
-        .input
-        .authored_prompt_id()
-        .context("an accepted user steer has no original authored prompt")?;
+    };
     retain_row(
         connection,
         scope,
@@ -101,7 +96,7 @@ pub(in crate::storage) fn confirm_resumed_steering_at_start(
     let accepted = retain_carried_steering(
         connection, exchange, scope, &receipt, pending, &carried, now_ms,
     )?;
-    let prepared = if authored_steering(record)
+    let prepared = if let Some(prompt) = record.authored_prompt()
         && record.steering_target() == Some((scope, AcceptedInputDelivery::TurnPrompt))
         && let Some(input_id) = &record.input_message_id
     {
@@ -112,11 +107,6 @@ pub(in crate::storage) fn confirm_resumed_steering_at_start(
             record.request.input.text(),
             now_ms,
         )?;
-        let prompt = record
-            .request
-            .input
-            .authored_prompt_id()
-            .context("a deferred steer has no original authored prompt")?;
         retain_row(
             connection,
             scope,
@@ -131,14 +121,6 @@ pub(in crate::storage) fn confirm_resumed_steering_at_start(
         None
     };
     Ok(((!carried.is_empty()).then_some(receipt), prepared, accepted))
-}
-
-fn authored_steering(record: &SubmissionRecord) -> bool {
-    record.is_user_input()
-        && matches!(
-            record.request.input.turn().kind(),
-            TurnKind::UserMessage { .. } | TurnKind::PlanDiscussion { .. }
-        )
 }
 
 /// Keep adopted drafts accepted by this successor without duplicating earlier steers.

@@ -1860,8 +1860,11 @@ Closing the picker or
 switching sessions retains each session's pending answers and text drafts. Pending questions branch beneath the
 status text, with previews capped at two display lines and the answer hotkey beside
 interrupt. The picker retains the full text. Optional questions remain answerable
-after work finishes or chat execution is cancelled; late answers do not restart the
-cancelled work. The agent can retract a pending question with `question_withdraw`
+after work finishes or chat execution is cancelled. Late answers do not restart
+cancelled work. If you answer a paused task's question, Forge holds the reply
+for that task's resume. You can chat without sending the reply. Clearing or
+replacing the task removes the queued reply and keeps the answer in history.
+The agent can retract a pending question with `question_withdraw`
 and a reason. `H` in the picker includes answered history and allows explicit corrections.
 Submitted answers appear as a blue, collapsed **Answered N questions** transcript row.
 When an answer starts a new exchange, that row opens the exchange before its Thought

@@ -10,6 +10,11 @@ Return `NotConsumed` only when the adapter has positive proof that the attempt c
 
 ## Acceptance and consumption
 
+`InputPurpose` selects the submission policy. An authored steer needs its
+original prompt ID before dispatch. Workflow inputs keep their own receipt
+identities. An optional task notice has no follow-up, composer draft, or
+task receipt. A declined notice leaves the scheduled task entry intact.
+
 Acceptance proves native admission. Consumption identifies where the model reads a steer. The live owner keeps an accepted steer awaiting consumption until a correlated native user item arrives. The item carries the submission identity and arrives on the admitted invocation. Harness uses the observed placement even when the acknowledgement arrives later. Saved history records accepted steering under its original turn.
 
 The exchange owner selects ready check results and child reports by exchange

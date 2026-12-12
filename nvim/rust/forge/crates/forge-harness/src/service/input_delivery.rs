@@ -156,6 +156,7 @@ impl SessionController {
                     while jobs.join_next().await.is_some() {}
                     break;
                 }
+                let inbox = controller.observer.session_events();
                 let progress = controller.admit_input(&sink, &mut jobs).await;
                 let wait_execution = match progress {
                     Ok(InputProgress::Started) => continue,
@@ -171,11 +172,15 @@ impl SessionController {
                         while jobs.join_next().await.is_some() {}
                         break;
                     }
+                    // The session listener reports this generation's terminal failure.
+                    // Queue wakeups can observe it repeatedly while recovery runs.
+                    Err(error) if inbox.is_terminal_failure(&error) => false,
                     Err(error) => {
+                        let reason = crate::storage::error_message(&error);
                         let _ = sink.send_event(SessionEvent {
                             session_id: controller.catalog_request.read().await.harness_session_id.clone(),
                             event: "provider_event".into(),
-                            payload: json!({"kind":"error","text":format!("Input delivery failed: {error:#}")}),
+                            payload: json!({"kind":"error","text":format!("Input delivery failed: {reason}")}),
                         }).await;
                         false
                     }

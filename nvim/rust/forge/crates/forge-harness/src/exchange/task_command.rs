@@ -2096,10 +2096,8 @@ fn task_change_notice(
              longer applies.",
             goal.objective
         ),
-        purpose: crate::input::InputPurpose::TaskEntry {
+        purpose: crate::input::InputPurpose::TaskNotice {
             revision: task.revision.clone(),
-            id,
-            start: None,
         },
         attachments: Vec::new(),
         config: None,

@@ -97,10 +97,11 @@ impl Fixture {
 
     async fn submit(&self, id: u64, text: &str) -> Result<()> {
         let input = format!("input-{id}");
+        let revision = self.controller.coordinator.submissions.snapshot()?.control_revision;
         self.dispatch(
             id,
             "session.active.input.apply",
-            json!({"id":input,"action":{"kind":"submit","message":{
+            json!({"id":input,"control_revision":revision,"action":{"kind":"submit","message":{
                 "id":input,"text":text,"intent":"auto","attachments":[]}}}),
         )
         .await
@@ -167,6 +168,7 @@ async fn start_task_during_a_turn(
     params: serde_json::Value,
 ) -> Result<(Fixture, crate::exchange::Exchange, String, String)> {
     let fixture = Fixture::start().await?;
+    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
     let chat = fixture.hold().await?;
     fixture.submit(2, "Inspect startup").await?;
     fixture.wait_hold(&chat).await?;
@@ -219,6 +221,91 @@ async fn finish_turn_and_reach_successor(
     Ok(next)
 }
 
+/// Commit an answer after Stop has released the original invocation.
+async fn stopped_goal_with_answer() -> Result<Fixture> {
+    use crate::question::{QuestionDraft, QuestionOrigin, QuestionRequirement};
+
+    let fixture = Fixture::start().await?;
+    let first = fixture.hold().await?;
+    fixture.dispatch(2, "session.active.goal.set",
+        json!({"operation_id":"start","objective":"Choose a storage format"})).await?;
+    fixture.wait_hold(&first).await?;
+    let running = fixture.running_exchange().await?;
+    let questions = &fixture.controller.questions;
+    let ids = questions.ask(
+        "storage-choice",
+        &running.id,
+        QuestionOrigin::Task(&fixture.task()?),
+        vec![QuestionDraft {
+            header: "Storage".into(),
+            question: "Which format?".into(),
+            requirement: QuestionRequirement::Optional,
+            options: Vec::new(),
+        }],
+    )?;
+    fixture.dispatch(3, "session.active.turn.cancel", json!({})).await?;
+    let stopped = fixture.response(3).await?;
+    assert!(stopped.get("error").is_none(), "{stopped}");
+    fixture.dispatch(4, "session.active.question.answer_batch", json!({
+        "operation_id":"storage-answer",
+        "answers":[{"question_id":ids[0],"revision":1,"action":{
+            "kind":"answer","answer":{"kind":"other","text":"Use format Delta"}}}]
+    })).await?;
+    let answer = fixture.response(4).await?;
+    assert_eq!(answer["result"]["questions"][0]["resolution"]["kind"], "answered", "{answer}");
+    assert_eq!(questions.outbox()?.len(), 1, "lost the answer after Stop");
+    assert_eq!(fixture.task()?.status(), crate::task::TaskStatus::Paused);
+    Ok(fixture)
+}
+
+/// Deliver an optional answer on the first resumed goal request after Stop.
+#[tokio::test]
+async fn stopped_goal_answer_accompanies_resume() -> Result<()> {
+    let fixture = stopped_goal_with_answer().await?;
+    let questions = &fixture.controller.questions;
+    let reopened = crate::question::QuestionController::open(
+        &fixture.controller.data_root,
+        &fixture.session,
+    )?;
+    assert_eq!(reopened.outbox()?.len(), 1);
+    assert!(!reopened.replies_block_work()?);
+    drop(reopened);
+    let resumed = fixture.hold().await?;
+    fixture.dispatch(5, "session.active.goal.resume", json!({"operation_id":"resume"})).await?;
+    let response = fixture.response(5).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    let held = fixture.control(MockResponseCommand::Wait { id: resumed.clone() }).await?;
+    let prompt = held["prompt"].as_str().context("missing resume prompt")?;
+    assert_eq!(prompt.matches("Use format Delta").count(), 1, "{prompt}");
+    assert!(questions.outbox()?.is_empty());
+    fixture.control(MockResponseCommand::Cancel { id: resumed }).await?;
+    fixture.finish().await
+}
+
+/// Paused answers must neither leak into unrelated chat nor survive the owning task.
+#[tokio::test]
+async fn stopped_goal_answer_stays_with_its_task() -> Result<()> {
+    let fixture = stopped_goal_with_answer().await?;
+    let chat = fixture.hold().await?;
+    fixture.submit(6, "Inspect startup").await?;
+    let held = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.control(MockResponseCommand::Wait { id: chat }),
+    )
+    .await
+    .context("unrelated chat never reached the provider")??;
+    let prompt = held["prompt"].as_str().context("missing chat prompt")?;
+    assert!(prompt.contains("Inspect startup") && !prompt.contains("Use format Delta"), "{prompt}");
+    assert_eq!(fixture.controller.questions.outbox()?.len(), 1);
+    fixture
+        .dispatch(7, "session.active.goal.clear", json!({"operation_id":"clear-7"}))
+        .await?;
+    let cleared = fixture.response(7).await?;
+    assert!(cleared.get("error").is_none(), "{cleared}");
+    assert!(fixture.controller.questions.outbox()?.is_empty());
+    fixture.finish().await
+}
+
 /// `/goal` sent while a turn runs commits at once and leaves that turn running.
 ///
 /// The goal change used to interrupt and collect the running turn, park its exchange, and start
@@ -239,6 +326,26 @@ async fn goal_set_during_a_turn_commits_without_stopping_it() -> Result<()> {
         "{:?}",
         task.workflow
     );
+    // Keep the original invocation open until the provider has actually accepted the notice.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let trace = &fixture.controller.trace;
+        let path = trace.session_status(&fixture.session).path;
+        loop {
+            trace.flush()?;
+            for line in std::fs::read_to_string(&path)?.lines() {
+                let event: serde_json::Value = serde_json::from_str(line)?;
+                if event["event"] == "provider.operation.completed"
+                    && event["payload"]["operation"] == "turn_steer"
+                    && event["payload"]["success"] == true
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the provider never accepted the task notice")??;
     assert_eq!(task.status(), crate::task::TaskStatus::Running);
     assert_eq!(
         task.entry.as_ref().map(|entry| entry.delivery),

@@ -1522,10 +1522,9 @@ async fn cancelled_deferred_input_is_retracted_without_replay() -> Result<()> {
     controller.attach_input(&sink).await?;
     let command = active.receive().await.context("missing deferred input")?;
     let submission = command
-        .submission
-        .as_ref()
-        .context("missing deferred receipt")?
-        .clone();
+        .input
+        .submission()
+        .context("missing deferred receipt")?;
     assert_eq!(
         submission.record()?.delivery,
         crate::provider::submission::SendAttemptState::Prepared
@@ -1606,10 +1605,9 @@ async fn retired_lane_returns_undispatched_steering_to_the_queue() -> Result<()>
     controller.attach_input(&sink).await?;
     let command = active.receive().await.context("missing steering input")?;
     let submission = command
-        .submission
-        .as_ref()
-        .context("missing steering receipt")?
-        .clone();
+        .input
+        .submission()
+        .context("missing steering receipt")?;
     // Hold delivery while the turn ends so the requeued message stays observable.
     controller.coordinator.submissions.suspend(true, None)?;
     active.retire();

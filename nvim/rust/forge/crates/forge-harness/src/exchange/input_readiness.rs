@@ -101,10 +101,7 @@ pub(crate) fn questions_block_task_work(
         .snapshot()
         .map_err(InputOfferError::Queue)?
         .required_pending()
-        || !questions
-            .outbox_for_delivery(false)
-            .map_err(InputOfferError::Queue)?
-            .is_empty()
+        || questions.replies_block_work().map_err(InputOfferError::Queue)?
         || input.messages.iter().any(|message| {
             matches!(
                 message.purpose,

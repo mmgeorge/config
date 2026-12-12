@@ -1406,8 +1406,13 @@ ordinary reply. The owner holds it from ordinary delivery while the tool waits
 and while native tool completion is unconfirmed. A confirmed tool result
 settles the exact held rows with the tool's terminal update. Abandonment,
 interruption, or replacement releases the live hold so the next eligible turn
-can carry a committed reply. Stop holds a committed reply while the session is
-idle. The next prompt can carry it in the opening native request. The
+can carry a committed reply. Stop holds committed replies while the session is
+idle. The question controller restores the stopped exchange IDs on attachment.
+A late answer to a stopped chat stays in history. A late answer to a paused
+task also enters its pending inbox. The task ID owns the reply across changes
+to the entry ID. An opening request needs a matching task permit to carry it.
+The owner checks every revision in a batch against the resident question index
+before delivery. A held batch cannot start work or block resume. The
 recipient deletes each sent row only after acceptance. If the provider
 accepted a reply just before the owner died, the replacement can send that
 same input again.

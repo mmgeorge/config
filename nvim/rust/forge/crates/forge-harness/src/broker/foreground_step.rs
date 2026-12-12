@@ -771,7 +771,7 @@ impl HarnessBroker {
                 .submission_store
                 .submission(receipt.as_str())?
                 .record()?;
-            if !record.is_user_input()
+            if !record.belongs_to_queue()
                 || record.steering_target()
                     != Some((
                         &address.scope,

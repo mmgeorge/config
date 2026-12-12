@@ -165,7 +165,7 @@ pub(super) fn pending_reply(
         }
         let (input, source) = payload.into_input_and_source()?;
         let PendingSource::Question(QuestionSource {
-            exchange_ids,
+            exchange_ids: _,
             task_id,
             message_kind,
             text,
@@ -173,21 +173,7 @@ pub(super) fn pending_reply(
         else {
             continue;
         };
-        if services.questions.pending_reply_waits_for_turn(
-            &exchange_ids,
-            active.map(|scope| scope.exchange_id.as_str()),
-        ) {
-            continue;
-        }
-        if let Some(owner) = &task_id
-            && services
-                .tasks
-                .current()?
-                .as_ref()
-                .is_none_or(|task| task.id.as_str() != owner)
-        {
-            continue;
-        }
+        use crate::question::{ReplyContext, ReplyDisposition};
         let (reply, additional_replies) = match input.turn().kind() {
             TurnKind::QuestionResponse { response } => (response, &[][..]),
             TurnKind::QuestionBatch { responses } => responses
@@ -195,16 +181,19 @@ pub(super) fn pending_reply(
                 .ok_or_else(|| anyhow::anyhow!("pending question reply batch is empty"))?,
             _ => anyhow::bail!("pending question reply has a different provider input kind"),
         };
+        let task = services.tasks.current()?;
+        let disposition = services.questions.reply_disposition(
+            task_id.as_deref(),
+            std::iter::once(reply).chain(additional_replies),
+            ReplyContext::Direct {
+                task: task.as_ref(),
+                active_exchange: active.map(|scope| scope.exchange_id.as_str()),
+            },
+        )?;
+        if !matches!(disposition, ReplyDisposition::StartTurn | ReplyDisposition::Steer) {
+            continue;
+        }
         let question_id = reply.question_id.clone().try_into()?;
-        if services.questions.has_live_wait(&question_id) {
-            continue;
-        }
-        if additional_replies.iter().any(|reply| {
-            crate::question::QuestionId::try_from(reply.question_id.clone())
-                .is_ok_and(|id| services.questions.has_live_wait(&id))
-        }) {
-            continue;
-        }
         let offer = InputMessage::queued(crate::input::InputDraft {
             id: message.id.clone(),
             text,
@@ -232,6 +221,19 @@ pub(super) fn delivery_is_current(
     direct: bool,
 ) -> anyhow::Result<bool> {
     if direct && services.pending.contains(&message.id) {
+        if let InputPurpose::Question {
+            task_id, reply, additional_replies, ..
+        } = &message.purpose
+        {
+            use crate::question::{ReplyContext, ReplyDisposition};
+            let task = services.tasks.current()?;
+            return Ok(!services.pending.awaits_tool_confirmation(&message.id)
+                && services.questions.reply_disposition(
+                    task_id.as_deref(),
+                    std::iter::once(reply).chain(additional_replies),
+                    ReplyContext::Claimed { task: task.as_ref() },
+                )? == ReplyDisposition::IncludeWithTurn);
+        }
         return Ok(true);
     }
     if direct && matches!(message.purpose, InputPurpose::Question { .. }) {

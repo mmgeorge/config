@@ -26,7 +26,7 @@ async fn reopening_keeps_an_opening_retracted_after_a_committed_stop() -> Result
         InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
         InputRoute, SessionInputQueue,
     };
-    use crate::provider::submission::SubmissionOrigin;
+    use crate::provider::submission::SubmissionPolicy;
 
     let root = tempfile::tempdir()?;
     let data = root.path().join("data");
@@ -69,7 +69,7 @@ async fn reopening_keeps_an_opening_retracted_after_a_committed_stop() -> Result
     let submission = broker.submission_store.prepare_input_request(
         &broker.provider_request(input.clone(), PromptMode::Chat)?,
         broker.provider.descriptor().kind.clone(),
-        SubmissionOrigin::QueuedInput(crate::exchange::command::InputId::new(input_id)?),
+        SubmissionPolicy::Editable(crate::exchange::command::InputId::new(input_id)?),
     )?;
     broker.input_submission = Some(Arc::clone(&submission));
     let staged = broker.stage_foreground_interaction(

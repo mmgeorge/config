@@ -30,7 +30,7 @@ use crate::{
     },
     command::ExecutionPermit,
     input::{InputDelivery, InputDeliveryGuard, InputMessage, InputUpdate},
-    provider::submission::{SendAttemptState, Submission, SubmissionOrigin},
+    provider::submission::{SendAttemptState, Submission},
 };
 
 /// Retain owner-acquired root capabilities until a queue claim installs its delivery stages.
@@ -174,12 +174,7 @@ pub(super) struct InputDeliveryRun {
 
 impl InputDeliveryRun {
     pub(super) fn direct_task(&self) -> bool {
-        self.message.route().is_none()
-            && matches!(
-                self.message.purpose,
-                crate::input::InputPurpose::TaskEntry { .. }
-                    | crate::input::InputPurpose::TaskContinuation { .. }
-            )
+        self.message.route().is_none() && self.message.purpose.task_receipt().is_some()
     }
 
     fn direct_source(&self) -> bool {
@@ -192,6 +187,7 @@ impl InputDeliveryRun {
                         | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
                         | crate::input::InputPurpose::Clarification { .. }
                         | crate::input::InputPurpose::Question { .. }
+                        | crate::input::InputPurpose::TaskNotice { .. }
                 )
     }
 
@@ -199,10 +195,6 @@ impl InputDeliveryRun {
         &self,
         services: &OwnerServices,
     ) -> Result<(), super::input_receipts::InputReceiptError> {
-        // A steered task input is a task-change notice; the task's entry is still pending.
-        if self.direct_task() && matches!(self.destination, InputDestination::Steering { .. }) {
-            return Ok(());
-        }
         if self.direct_source() {
             super::input_receipts::fail_direct_source(
                 services,
@@ -709,6 +701,7 @@ impl InputDeliveryRun {
                         | crate::input::InputPurpose::ChildResults { .. }
                         | crate::input::InputPurpose::QuestionContinuation { .. }
                         | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
+                        | crate::input::InputPurpose::TaskNotice { .. }
                         | crate::input::InputPurpose::TaskEntry { .. }
                         | crate::input::InputPurpose::TaskContinuation { .. } => {
                             crate::provider::ProviderInput::from_message(&self.message)
@@ -720,37 +713,21 @@ impl InputDeliveryRun {
                 let request = broker
                     .input_submission_request(input, crate::provider::PromptMode::Chat)
                     .map_err(OperationFailure::Domain)?;
-                let origin = match &self.message.purpose {
-                    crate::input::InputPurpose::TaskEntry { id, .. }
-                    | crate::input::InputPurpose::TaskContinuation { id, .. } => {
-                        SubmissionOrigin::TaskInput(id.clone())
-                    }
-                    crate::input::InputPurpose::QuestionContinuation { .. }
-                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
-                    | crate::input::InputPurpose::Clarification { .. }
-                    | crate::input::InputPurpose::Question { .. }
-                        if self.direct_source() =>
-                    {
-                        SubmissionOrigin::QuestionInput(self.input.id.clone())
-                    }
-                    crate::input::InputPurpose::Compact => {
-                        unreachable!("compaction has no prompt submission")
-                    }
-                    crate::input::InputPurpose::Clarification { .. }
-                    | crate::input::InputPurpose::User
-                    | crate::input::InputPurpose::CheckResult { .. }
-                    | crate::input::InputPurpose::ChildResults { .. }
-                    | crate::input::InputPurpose::Question { .. }
-                    | crate::input::InputPurpose::QuestionContinuation { .. }
-                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. } => {
-                        SubmissionOrigin::QueuedInput(self.input.id.clone())
-                    }
-                };
+                if matches!(self.destination, InputDestination::Steering { .. })
+                    && matches!(self.message.purpose, crate::input::InputPurpose::User)
+                    && matches!(request.input.turn().kind(),
+                        forge_provider_api::forge::TurnKind::UserMessage { .. }
+                        | forge_provider_api::forge::TurnKind::PlanDiscussion { .. })
+                    && request.input.authored_prompt_id().is_none()
+                {
+                    return Err(OperationFailure::Domain(anyhow::anyhow!(
+                        "user steering requires its original authored prompt before dispatch"
+                    )));
+                }
+                let policy = self.message.purpose.submission_policy(self.input.id.clone());
                 let journal = services.submissions.clone();
                 let task = tokio::spawn(async move {
-                    journal
-                        .persist_input_request(request, provider, origin)
-                        .await
+                    journal.prepare_input_request(&request, provider, policy)
                 });
                 self.stage = DeliveryStage::Receipt { task, attachments };
                 Ok(InputDeliveryProgress::waiting())
@@ -897,14 +874,14 @@ impl InputDeliveryRun {
                             text: message.text,
                             submission: submission.clone(),
                         },
-                        crate::input::InputPurpose::TaskEntry { start: None, .. } => {
-                            crate::provider::SteeringInput::User {
+                        crate::input::InputPurpose::TaskNotice { .. } => {
+                            crate::provider::SteeringInput::TaskNotice {
                                 text: message.text,
-                                attachments: Vec::new(),
-                                submission: Some(submission.clone()),
+                                submission: submission.clone(),
                             }
                         }
-                        crate::input::InputPurpose::Clarification { .. }
+                        crate::input::InputPurpose::TaskEntry { start: None, .. }
+                        | crate::input::InputPurpose::Clarification { .. }
                         | crate::input::InputPurpose::User
                         | crate::input::InputPurpose::CheckResult { .. }
                         | crate::input::InputPurpose::ChildResults { .. }
@@ -1171,11 +1148,7 @@ impl InputDeliveryRun {
                     )
                     .map_err(|error| OperationFailure::Domain(error.into()))?;
                 if matches!(record.delivery, SendAttemptState::Accepted { .. })
-                    && matches!(
-                        self.message.purpose,
-                        crate::input::InputPurpose::TaskEntry { .. }
-                            | crate::input::InputPurpose::TaskContinuation { .. }
-                    )
+                    && self.message.purpose.task_receipt().is_some()
                 {
                     events.push(SessionEvent {
                         session_id: services.observer.session_id().into(),

@@ -719,12 +719,11 @@ async fn input_readiness_owns_steering_burst_without_waiting_for_acknowledgments
         .receive()
         .await
         .context("dropped readiness waiter cancelled its admitted send")?;
-    assert_eq!(first.text, "First immediate input");
+    assert_eq!(first.input.text(), "First immediate input");
     let first_receipt = first
-        .submission
-        .as_ref()
-        .context("first input has no receipt")?
-        .clone();
+        .input
+        .submission()
+        .context("first input has no receipt")?;
     async {
         loop {
             let changed = controller.coordinator.submissions.changed.notified();
@@ -743,12 +742,11 @@ async fn input_readiness_owns_steering_burst_without_waiting_for_acknowledgments
         .receive()
         .await
         .context("second immediate input was not handed off")?;
-    assert_eq!(second.text, "Second immediate input");
+    assert_eq!(second.input.text(), "Second immediate input");
     let second_receipt = second
-        .submission
-        .as_ref()
-        .context("second input has no receipt")?
-        .clone();
+        .input
+        .submission()
+        .context("second input has no receipt")?;
     assert_eq!(
         first_receipt.record()?.delivery,
         crate::provider::submission::SendAttemptState::Prepared
@@ -824,10 +822,9 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
             .await
             .context("owned steering was not delivered")?;
         let receipt = command
-            .submission
-            .as_ref()
-            .context("steering has no durable receipt")?
-            .clone();
+            .input
+            .submission()
+            .context("steering has no durable receipt")?;
         assert_eq!(
             receipt.record()?.input_message_id.as_deref(),
             Some(input_id)
@@ -917,10 +914,9 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
             .await
             .context("receipt settlement fenced subsequent steering")?;
         let reused_receipt = reused
-            .submission
-            .as_ref()
-            .context("reused steering has no receipt")?
-            .clone();
+            .input
+            .submission()
+            .context("reused steering has no receipt")?;
         steering.accept(&controller, &reused_receipt).await?;
         controller
             .exchange_owner
@@ -1356,7 +1352,7 @@ async fn prepare_indexed_accepted_steer(
     crate::provider::InvocationScope,
 )> {
     use crate::input::{InputDelivery, InputRoute};
-    use crate::provider::submission::SubmissionOrigin;
+    use crate::provider::submission::SubmissionPolicy;
     let scope = seed_indexed_steering_turn(controller, store, exchange).await?;
     let input = queued_offer_input(controller, "accepted-steer", "Owned receipt", None)?;
     let queue = &controller.coordinator.submissions;
@@ -1371,7 +1367,7 @@ async fn prepare_indexed_accepted_steer(
     let submission = controller.submission_store.prepare_input_request(
         &request,
         controller.provider_handle().descriptor().kind.clone(),
-        SubmissionOrigin::QueuedInput(input.id.clone()),
+        SubmissionPolicy::Editable(input.id.clone()),
     )?;
     queue.delivery(
         input.id.as_str(),

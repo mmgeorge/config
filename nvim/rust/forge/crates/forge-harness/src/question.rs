@@ -1,6 +1,8 @@
 //! Durable user decisions independent of provider exchanges and workflow phases.
 
 mod batch;
+mod delivery;
+pub(crate) use delivery::{ReplyContext, ReplyDisposition};
 mod journal;
 pub(crate) use batch::QuestionBatch;
 
@@ -722,9 +724,14 @@ impl QuestionController {
         workspace: &Path,
     ) -> Result<Self> {
         let writer = crate::storage::writer::HistoryWriter::for_root(root)?;
+        let mut runtime = QuestionRuntime::default();
         let committed = {
             let connection = writer.connection()?;
             let snapshot = journal::snapshot(&connection, session_id)?;
+            if !snapshot.questions.is_empty() {
+                runtime.cancelled_exchanges =
+                    crate::storage::event_questions::stopped_sources(&connection, session_id)?;
+            }
             let interactions = load_interaction_questions(&connection, session_id)?;
             let key = (std::fs::canonicalize(root)?, session_id.to_owned());
             let mut owners = question_owners()
@@ -755,7 +762,7 @@ impl QuestionController {
         Ok(Self {
             writer,
             waiting: Mutex::new(Vec::new()),
-            runtime: Mutex::default(),
+            runtime: Mutex::new(runtime),
             changed: committed.changed.clone(),
             owner: committed,
             session_id: session_id.into(),
@@ -938,62 +945,27 @@ impl QuestionController {
         Ok(())
     }
 
-    /// Select replies held by Stop only after a new turn can accept them.
-    pub(crate) fn outbox_for_delivery(&self, can_steer: bool) -> Result<Vec<QuestionOutbox>> {
-        let mut replies = self.outbox()?;
-        let cancelled = self.runtime().cancelled_exchanges;
-        if !can_steer && !replies.is_empty() && !cancelled.is_empty() {
-            let snapshot = self.snapshot()?;
-            replies.retain(|message| {
-                !snapshot.questions.iter().any(|question| {
-                    question.id == message.question_id && cancelled.contains(&question.exchange_id)
-                })
-            });
-        }
-        Ok(replies)
-    }
-
-    /// Hold a committed answer after Stop until a different native turn can receive it.
-    pub(crate) fn pending_reply_waits_for_turn(
+    /// Decide whether a reply batch can run or accompany another turn.
+    pub(crate) fn reply_disposition<'a>(
         &self,
-        exchange_ids: &[String],
-        active_exchange: Option<&str>,
-    ) -> bool {
-        let runtime = self
-            .runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        exchange_ids.iter().any(|id| {
-            runtime.cancelled_exchanges.contains(id)
-                && active_exchange.is_none_or(|active| active == id)
-        })
+        task_id: Option<&str>,
+        replies: impl Iterator<Item = &'a forge_provider_api::QuestionReply>,
+        context: ReplyContext<'_>,
+    ) -> Result<ReplyDisposition> {
+        delivery::disposition(self, task_id, replies, context)
     }
 
-    /// Reject queued answer delivery after its originating execution was cancelled.
-    pub(crate) fn delivery_is_current(&self, id: &QuestionId) -> Result<bool> {
-        let connection = self.writer.connection()?;
-        let state = self.load_state(&connection)?;
-        let Some(question) = state
-            .snapshot
-            .questions
-            .iter()
-            .find(|question| question.id == *id)
-        else {
-            return Ok(false);
-        };
-        if state
-            .runtime
-            .cancelled_exchanges
-            .contains(&question.exchange_id)
-            || matches!(question.resolution, QuestionResolution::Retired { .. })
-        {
-            return Ok(false);
+    /// Keep task work behind independently runnable answers only.
+    pub(crate) fn replies_block_work(&self) -> Result<bool> {
+        for reply in self.outbox()? {
+            let replies = std::iter::once(&reply.reply).chain(&reply.additional_replies);
+            if self.reply_disposition(reply.task_id.as_deref(), replies, ReplyContext::Readiness)?
+                == ReplyDisposition::StartTurn
+            {
+                return Ok(true);
+            }
         }
-        Ok(task_attribution_is_current(
-            &connection,
-            &self.session_id,
-            question.task_id.as_deref(),
-        )?)
+        Ok(false)
     }
 
     /// Acknowledge a fixture reply that has no native provider confirmation.
@@ -1646,13 +1618,28 @@ impl QuestionController {
         }
         let mut state = self.load_state(&transaction)?;
         let outbox_start = state.outbox.len();
+        let positions: HashMap<_, _> = state.snapshot.questions.iter().enumerate()
+            .map(|(position, question)| (question.id.clone(), position))
+            .collect();
+        let mut required = state.snapshot.questions.iter()
+            .filter(|question| question.requirement == QuestionRequirement::Required && question.pending())
+            .count();
         for command in commands {
-            self.apply_to_state(&transaction, &mut state, command)?;
+            let &position = positions.get(&command.question_id)
+                .context("question does not belong to this session")?;
+            let question = &state.snapshot.questions[position];
+            let pending = question.requirement == QuestionRequirement::Required && question.pending();
+            let others = required - usize::from(pending);
+            self.apply_to_state(&transaction, &mut state, command, position, others != 0)?;
+            if pending && !state.snapshot.questions[position].pending() {
+                required = others;
+            }
         }
         if matches!(grouping, ReplyGrouping::ByTask) {
             // Preserve task routing while admitting each owner's complete set as one input.
             let pending = state.snapshot.required_pending();
             let mut grouped: Vec<QuestionOutbox> = Vec::new();
+            let mut by_task = HashMap::<Option<String>, usize>::new();
             let mut held = Vec::new();
             for mut message in state.outbox.split_off(outbox_start) {
                 if let forge_provider_api::QuestionReplyResponse::Answer {
@@ -1666,16 +1653,15 @@ impl QuestionController {
                     held.push(message);
                     continue;
                 }
-                if let Some(group) = grouped
-                    .iter_mut()
-                    .find(|group| group.task_id == message.task_id)
-                {
+                if let Some(&index) = by_task.get(&message.task_id) {
+                    let group = &mut grouped[index];
                     group.text.push_str("\n\n");
                     group
                         .text
                         .push_str(&format!("{}: {}", message.reply.question, message.text));
                     group.additional_replies.push(message.reply);
                 } else {
+                    by_task.insert(message.task_id.clone(), grouped.len());
                     message.id = format!("{operation_id}:delivery:{}", grouped.len());
                     message.text = format!("{}: {}", message.reply.question, message.text);
                     grouped.push(message);
@@ -1706,18 +1692,9 @@ impl QuestionController {
         connection: &Connection,
         state: &mut QuestionState,
         mut command: QuestionCommand,
+        position: usize,
+        other_required_pending: bool,
     ) -> Result<()> {
-        let other_required_pending = state.snapshot.questions.iter().any(|question| {
-            question.id != command.question_id
-                && question.requirement == QuestionRequirement::Required
-                && question.pending()
-        });
-        let position = state
-            .snapshot
-            .questions
-            .iter()
-            .position(|question| question.id == command.question_id)
-            .context("question does not belong to this session")?;
         state.changed_questions.insert(position);
         let question = &mut state.snapshot.questions[position];
         let cancelled = state
@@ -1828,8 +1805,10 @@ impl QuestionController {
                 text: text.clone(),
                 reply_to: None,
             });
-            // Optional answers remain durable history without authorizing another native turn.
-            if cancelled {
+            // A stopped chat has no remaining owner. A paused task still owns its answer.
+            if cancelled && question.task_id.is_none()
+                || !task_attribution_is_current(connection, &self.session_id, question.task_id.as_deref())?
+            {
                 return Ok(());
             }
             let response = match kind {

@@ -1710,7 +1710,7 @@ impl ForegroundJob {
             } => {
                 let result = match input.deliver_to(&scope) {
                     Ok(()) => engine
-                        .steer(scope, input.input(), flight.publication.clone())
+                        .steer(scope, input.input.clone(), flight.publication.clone())
                         .await
                         .map_err(anyhow::Error::from),
                     Err(error) => Err(error),
@@ -5643,7 +5643,7 @@ impl HarnessBroker {
                     scope.owner() == execution_owner && scope.exchange_id.as_str() == task_id,
                     "child receipt crosses original task"
                 );
-                if !receipt.record()?.is_user_input() {
+                if !receipt.record()?.belongs_to_queue() {
                     // The accepted task instruction is already the child exchange's opening.
                     receipt.mark_input_presented();
                     return Ok(AppliedProviderEvent::None);

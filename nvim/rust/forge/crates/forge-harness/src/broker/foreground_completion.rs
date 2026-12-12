@@ -471,13 +471,13 @@ impl HarnessBroker {
             if !explicit_continuation
                 && let Some(command) = transaction.steering.deferred.pop_front()
             {
-                transaction.request.input = if let Some(submission) = &command.submission {
+                transaction.request.input = if let Some(submission) = command.input.submission() {
                     submission.record()?.request.input
                 } else {
-                    ProviderInput::from_user_text(command.text.clone())
-                        .with_attachments(command.attachments.clone())
+                    ProviderInput::from_user_text(command.input.text().to_owned())
+                        .with_attachments(command.input.attachments().to_vec())
                 };
-                transaction.request.submission = command.submission.clone();
+                transaction.request.submission = command.input.submission();
                 transaction.request.recovered_input = Default::default();
                 transaction.request.pending_inputs = Default::default();
                 transaction.request.pending_message_ids.clear();

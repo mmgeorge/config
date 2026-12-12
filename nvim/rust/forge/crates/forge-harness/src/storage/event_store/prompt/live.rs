@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
-use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId, forge::TurnKind};
+use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId};
 
 use crate::attachment::PromptDraft;
 use crate::provider::{
@@ -47,12 +47,7 @@ impl SqliteStore {
                 && record.steering_target() == Some((&scope, AcceptedInputDelivery::Steering)),
             "steering receipt has no prepared target for this turn"
         );
-        let Some(id) = record.input_message_id.filter(|_| {
-            matches!(
-                record.request.input.turn().kind(),
-                TurnKind::UserMessage { .. } | TurnKind::PlanDiscussion { .. }
-            )
-        }) else {
+        let (Some(_), Some(id)) = (record.authored_prompt(), record.input_message_id) else {
             return Ok(());
         };
         let session_id = owner.session_id().as_str().to_owned();

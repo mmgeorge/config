@@ -536,7 +536,7 @@ impl HarnessBroker {
         let selected_user_resume = selected.is_some()
             && !delivers_result
             && !question_discussion
-            && submission_record.is_user_input()
+            && submission_record.belongs_to_queue()
             && input_message_id.is_some();
         let selected_result_resume = selected_user_resume || delivers_result;
         if selected_result_resume {
@@ -651,7 +651,7 @@ impl HarnessBroker {
             self.store.save_resumed_exchange(&interaction, previous)?;
         } else if new_interaction {
             let prompt_id = match interaction.input_message_id.as_deref() {
-                Some(input_id) if submission_record.is_user_input() => {
+                Some(input_id) if submission_record.belongs_to_queue() => {
                     self.authored_prompt_id(input_id)?
                 }
                 Some(_) | None => None,

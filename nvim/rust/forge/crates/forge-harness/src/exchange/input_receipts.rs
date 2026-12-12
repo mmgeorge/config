@@ -647,10 +647,7 @@ impl InputReceipts {
         };
         if direct.is_some()
             && task_permit.is_none()
-            && matches!(
-                message.purpose,
-                InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
-            )
+            && message.purpose.task_receipt().is_some()
         {
             return Err(InputReceiptError::StaleInput);
         }
@@ -693,12 +690,7 @@ impl InputReceipts {
     /// Report whether acceptance of this receipt also acknowledges task entry or continuation
     /// input, which changes task state that clients read from the session snapshot.
     pub(super) fn carries_task_input(&self, id: &SubmissionId) -> bool {
-        self.pending.get(id).is_some_and(|tracked| {
-            matches!(
-                tracked.purpose,
-                InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
-            )
-        })
+        self.pending.get(id).is_some_and(|tracked| tracked.task_permit.is_some())
     }
 
     /// Revalidate durable acceptance independently of notification ordering.
@@ -719,10 +711,8 @@ fn captured_task_receipt_authority(
     purpose: &InputPurpose,
     services: &OwnerServices,
 ) -> Result<Option<crate::task::TaskReceiptPermit>, InputReceiptError> {
-    let revision = match purpose {
-        InputPurpose::TaskEntry { revision, .. }
-        | InputPurpose::TaskContinuation { revision, .. } => revision,
-        _ => return Ok(None),
+    let Some((_, revision, _)) = purpose.task_receipt() else {
+        return Ok(None);
     };
     Ok(services
         .tasks
@@ -882,22 +872,7 @@ impl TrackedInput {
                 input_id = self.input.id.as_str(), submission_id = self.submission.receipt_id().as_str(),
                 "Provider accepted check result");
         }
-        let acknowledgement = match &self.purpose {
-            InputPurpose::TaskEntry { revision, id, .. } => {
-                Some((crate::task::TaskReceiptInput::Entry, revision, id))
-            }
-            InputPurpose::TaskContinuation { revision, id, .. } => {
-                Some((crate::task::TaskReceiptInput::Continuation, revision, id))
-            }
-            InputPurpose::Clarification { .. }
-            | InputPurpose::User
-            | InputPurpose::Compact
-            | InputPurpose::CheckResult { .. }
-            | InputPurpose::ChildResults { .. }
-            | InputPurpose::Question { .. }
-            | InputPurpose::QuestionContinuation { .. }
-            | InputPurpose::ExplicitQuestionContinuation { .. } => None,
-        };
+        let acknowledgement = self.purpose.task_receipt();
         if let Some((kind, revision, id)) = acknowledgement {
             let now = now_ms()?;
             // The acknowledgement commits through the history writer, after every write queued
@@ -922,15 +897,8 @@ impl TrackedInput {
         Ok(())
     }
 
-    /// Pause only the still-current task whose input could not be delivered.
-    ///
-    /// A task input steered into a running turn is the notice of a task change, never the
-    /// task's own entry, which stays pending and runs as the next turn. Losing the notice leaves
-    /// nothing undelivered, so it pauses nothing.
+    /// Pause only the task that owns this entry or continuation.
     fn pause_task(&self, services: &OwnerServices) -> Result<(), InputReceiptError> {
-        if self.route == InputRoute::Steering {
-            return Ok(());
-        }
         Self::pause_task_input(services, &self.purpose)
     }
 
@@ -938,17 +906,8 @@ impl TrackedInput {
         services: &OwnerServices,
         purpose: &InputPurpose,
     ) -> Result<(), InputReceiptError> {
-        let revision = match purpose {
-            InputPurpose::TaskEntry { revision, .. }
-            | InputPurpose::TaskContinuation { revision, .. } => revision,
-            InputPurpose::Clarification { .. }
-            | InputPurpose::User
-            | InputPurpose::Compact
-            | InputPurpose::CheckResult { .. }
-            | InputPurpose::ChildResults { .. }
-            | InputPurpose::Question { .. }
-            | InputPurpose::QuestionContinuation { .. }
-            | InputPurpose::ExplicitQuestionContinuation { .. } => return Ok(()),
+        let Some((_, revision, _)) = purpose.task_receipt() else {
+            return Ok(());
         };
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)
             .map_err(InputReceiptError::Task)?;

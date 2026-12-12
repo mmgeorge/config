@@ -80,6 +80,17 @@ pub(crate) struct SessionObservationInbox {
 }
 
 impl SessionObservationInbox {
+    /// Match only the native loss already owned by this generation's observer.
+    pub(crate) fn is_terminal_failure(&self, error: &anyhow::Error) -> bool {
+        let Some(ObservationEnd::Lost { failure }) = self.end() else {
+            return false;
+        };
+        error.chain().any(|cause| {
+            cause.downcast_ref::<forge_provider_api::lifecycle::ObservationFailure>()
+                == Some(&failure)
+        })
+    }
+
     /// Get terminal ownership evidence after the accepted event prefix has drained.
     pub(crate) fn end(&self) -> Option<ObservationEnd> {
         if !self.is_closed() {
@@ -779,6 +790,23 @@ mod tests {
 
     use super::*;
     use anyhow::Result;
+
+    /// Repeated queue wakes can see one native loss until the next generation opens.
+    #[test]
+    fn terminal_failure_matches_only_the_failed_generation_and_cause() {
+        use forge_provider_api::lifecycle::ObservationFailure;
+
+        let inbox = SessionObservationInbox::default();
+        let failure = ObservationFailure::LifecycleUnavailable;
+        let error = anyhow::Error::new(ProviderError::Observation(failure.clone()))
+            .context("input admission");
+        inbox.fail(failure);
+        inbox.close();
+        assert!(inbox.is_terminal_failure(&error));
+        assert!(!inbox.is_terminal_failure(&anyhow::anyhow!("queue unavailable")));
+        assert!(!SessionObservationInbox::default().is_terminal_failure(&error));
+        assert!(inbox.drain().is_err());
+    }
 
     /// Create a scoped host notification for queue ordering fixtures.
     fn notice(scope: crate::provider::EventScope, message: impl Into<String>) -> HarnessEvent {

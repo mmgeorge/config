@@ -296,7 +296,7 @@ impl TurnTransaction {
             return Ok(None);
         };
         let record = submission.record()?;
-        if !record.is_user_input() || record.task_receipt.is_some() {
+        if !record.belongs_to_queue() || record.task_receipt.is_some() {
             return Ok(None);
         }
         let Some(input_id) = record.input_message_id else {
@@ -347,7 +347,7 @@ impl TurnTransaction {
         Ok(record
             .input_message_id
             .clone()
-            .filter(|_| record.is_user_input() && record.task_receipt.is_none()))
+            .filter(|_| record.belongs_to_queue() && record.task_receipt.is_none()))
     }
 
     /// Get how far this turn's provider send has progressed.
@@ -2639,7 +2639,7 @@ mod tests {
             InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
             InputRoute,
         };
-        use crate::provider::submission::{SendAttemptState, SubmissionOrigin};
+        use crate::provider::submission::{SendAttemptState, SubmissionPolicy};
 
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
@@ -2680,7 +2680,7 @@ mod tests {
         let submission = broker.submission_store.prepare_input_request(
             &request,
             broker.provider.descriptor().kind.clone(),
-            SubmissionOrigin::QueuedInput(input.clone()),
+            SubmissionPolicy::Editable(input.clone()),
         )?;
         queue.delivery(
             input.as_str(),

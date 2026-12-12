@@ -90,8 +90,9 @@ impl From<&SendAttemptState> for SubmissionPhase {
 pub struct SubmissionRecord {
     /// Identity for the current native send attempt.
     pub(crate) attempt_id: DeliveryAttemptId,
-    /// Distinguish Harness recovery instructions from original user input.
-    origin: JournalOrigin,
+    /// Preserve history ownership across native retries.
+    #[serde(skip)]
+    retention: InputRetention,
     #[serde(default)]
     pub input_message_id: Option<String>,
     /// Exact task observation authority captured before this input can dispatch.
@@ -114,9 +115,22 @@ pub struct SubmissionRecord {
 }
 
 impl SubmissionRecord {
-    /// Get whether this attempt came from explicit user input.
-    pub(crate) fn is_user_input(&self) -> bool {
-        matches!(self.origin, JournalOrigin::User)
+    /// Get the immutable prompt for user steering and recall.
+    pub(crate) fn authored_prompt(&self) -> Option<crate::storage::PromptId> {
+        match self.retention {
+            InputRetention::Authored(prompt) => Some(prompt),
+            InputRetention::Queued | InputRetention::Workflow | InputRetention::Transient => None,
+        }
+    }
+
+    /// Check whether Stop may restore this input to the composer.
+    pub(crate) fn belongs_to_queue(&self) -> bool {
+        matches!(self.retention, InputRetention::Authored(_) | InputRetention::Queued)
+    }
+
+    /// Check whether only the captured invocation may receive this notice.
+    pub(crate) fn transient(&self) -> bool {
+        self.retention == InputRetention::Transient
     }
 
     /// Get the exchange invocation that received this delivery attempt.
@@ -175,34 +189,27 @@ struct SteeringReceiptTarget {
     delivery: super::session_execution::AcceptedInputDelivery,
 }
 
-/// Preserve the author of a logical input independently of its native delivery attempt.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum JournalOrigin {
-    User,
-    HostContinuation,
+/// Specify how the native attempt relates to the admitted input.
+pub(crate) enum SubmissionPolicy {
+    Editable(crate::exchange::command::InputId),
+    Immutable(crate::exchange::command::InputId),
+    Notice(crate::exchange::command::InputId),
 }
 
-#[derive(Clone, Copy)]
-enum PreparationIdentity {
-    Unidentified,
-    Task,
-    Question,
-    EditableInput,
+/// Keep the original prompt identity only for inputs owned by the composer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputRetention {
+    Authored(crate::storage::PromptId),
+    Queued,
+    Workflow,
+    Transient,
 }
 
-/// Bind native receipt identity to the host input whose content must survive retries.
-#[expect(
-    clippy::enum_variant_names,
-    reason = "the established variant names identify admitted input sources"
-)]
-pub(crate) enum SubmissionOrigin {
-    /// Editable queued input; changed content may replace only a provably unsent receipt.
-    QueuedInput(crate::exchange::command::InputId),
-    /// Task-owned input with immutable content at its stable task input identity.
-    TaskInput(crate::task::TaskInputId),
-    /// Question-owned input keeps its stable identity through provider receipt recovery.
-    QuestionInput(crate::exchange::command::InputId),
+impl InputRetention {
+    /// Preserve non-prompt queue entries such as typed session messages.
+    fn queued(request: &ProviderRequest) -> Self {
+        request.input.authored_prompt_id().map_or(Self::Queued, Self::Authored)
+    }
 }
 
 /// Live send attempts for a host. History records the admitted workflow input.
@@ -224,13 +231,9 @@ impl SubmissionStore {
         request: &ProviderRequest,
         provider: super::ProviderId,
     ) -> Result<Arc<Submission>> {
-        let submission = self.prepare(request, provider)?;
-        submission.update(|record| {
-            record.origin = JournalOrigin::HostContinuation;
-            Ok(())
-        })?;
-        Ok(submission)
+        self.prepare_record(request, provider, None, InputRetention::Workflow)
     }
+
     pub(crate) fn submission(self: &Arc<Self>, id: &str) -> Result<Arc<Submission>> {
         if let Some(submission) = self
             .live
@@ -329,21 +332,7 @@ impl SubmissionStore {
         request: &ProviderRequest,
         provider: super::ProviderId,
     ) -> Result<Arc<Submission>> {
-        self.prepare_identified(request, provider, None)
-    }
-
-    fn prepare_identified(
-        self: &Arc<Self>,
-        request: &ProviderRequest,
-        provider: super::ProviderId,
-        input_message_id: Option<String>,
-    ) -> Result<Arc<Submission>> {
-        self.prepare_record(
-            request,
-            provider,
-            input_message_id,
-            PreparationIdentity::Unidentified,
-        )
+        self.prepare_record(request, provider, None, InputRetention::queued(request))
     }
 
     fn prepare_record(
@@ -351,15 +340,11 @@ impl SubmissionStore {
         request: &ProviderRequest,
         provider: super::ProviderId,
         input_message_id: Option<String>,
-        identity: PreparationIdentity,
+        retention: InputRetention,
     ) -> Result<Arc<Submission>> {
         let record = SubmissionRecord {
             attempt_id: DeliveryAttemptId::new(uuid::Uuid::new_v4().to_string())?,
-            origin: if matches!(identity, PreparationIdentity::Question) {
-                JournalOrigin::HostContinuation
-            } else {
-                JournalOrigin::User
-            },
+            retention,
             input_message_id,
             task_receipt: None,
             steering: None,
@@ -375,8 +360,7 @@ impl SubmissionStore {
             .attempt_list
             .lock()
             .map_err(|_| anyhow::anyhow!("send-attempt store lock poisoned"))?;
-        if !matches!(identity, PreparationIdentity::Unidentified)
-            && let Some(input_id) = &record.input_message_id
+        if let Some(input_id) = &record.input_message_id
             && let Some(attempt) = attempt_list.iter().rev().find(|attempt| {
                 attempt.record.input_message_id.as_ref() == Some(input_id)
                     && attempt
@@ -394,7 +378,11 @@ impl SubmissionStore {
                     forge_provider_api::ProviderFailureKind::Protocol,
                 ))
             );
-            let editable = matches!(identity, PreparationIdentity::EditableInput);
+            let editable = record.belongs_to_queue();
+            ensure!(
+                existing.belongs_to_queue() == editable && existing.transient() == record.transient(),
+                "submission retry changed input ownership"
+            );
             let fresh_retry = editable && existing.error.is_some();
             if !fresh_retry && existing.request.input != request.input {
                 ensure!(
@@ -545,31 +533,15 @@ impl SubmissionStore {
         self: &Arc<Self>,
         request: &ProviderRequest,
         provider: super::ProviderId,
-        origin: SubmissionOrigin,
+        policy: SubmissionPolicy,
     ) -> std::result::Result<Arc<Submission>, super::ProviderError> {
-        let (input_message_id, identity) = match origin {
-            SubmissionOrigin::QueuedInput(id) => {
-                (Some(id.as_str().into()), PreparationIdentity::EditableInput)
-            }
-            SubmissionOrigin::TaskInput(id) => {
-                (Some(id.as_str().into()), PreparationIdentity::Task)
-            }
-            SubmissionOrigin::QuestionInput(id) => {
-                (Some(id.as_str().into()), PreparationIdentity::Question)
-            }
+        let (id, retention) = match policy {
+            SubmissionPolicy::Editable(id) => (id, InputRetention::queued(request)),
+            SubmissionPolicy::Immutable(id) => (id, InputRetention::Workflow),
+            SubmissionPolicy::Notice(id) => (id, InputRetention::Transient),
         };
-        self.prepare_record(request, provider, input_message_id, identity)
+        self.prepare_record(request, provider, Some(id.as_str().into()), retention)
             .map_err(journal_failure)
-    }
-
-    /// Capture a complete invocation snapshot under the live send owner.
-    pub(crate) async fn persist_input_request(
-        self: &Arc<Self>,
-        request: ProviderRequest,
-        provider: super::ProviderId,
-        origin: SubmissionOrigin,
-    ) -> std::result::Result<Arc<Submission>, super::ProviderError> {
-        self.prepare_input_request(&request, provider, origin)
     }
 
     /// Construct legacy catalog-only steering receipts for journal and transport fixtures.
@@ -592,12 +564,8 @@ impl SubmissionStore {
         provider: super::ProviderId,
         input_message_id: Option<String>,
     ) -> Result<Arc<Submission>> {
-        self.prepare_record(
-            &Self::input_request(catalog, input),
-            provider,
-            input_message_id,
-            PreparationIdentity::EditableInput,
-        )
+        let request = Self::input_request(catalog, input);
+        self.prepare_record(&request, provider, input_message_id, InputRetention::queued(&request))
     }
 
     /// Build a test request without adding invocation choices to discovery contracts.
@@ -1520,6 +1488,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unconsumed_task_notice_never_becomes_a_follow_up() -> Result<()> {
+        use crate::provider::{ProviderError, SteeringInput, SteeringLane};
+
+        let root = tempfile::tempdir()?;
+        let trace = Arc::new(TraceStore::open(root.path())?);
+        let store = SubmissionStore::open(root.path(), trace)?;
+        let submission = store.prepare_input_request(
+            &request("task changed"),
+            forge_providers::registry::default_id(),
+            SubmissionPolicy::Notice(crate::exchange::command::InputId::new("notice")?),
+        )?;
+        let record = submission.record()?;
+        assert!(record.transient());
+        assert!(!record.belongs_to_queue());
+        assert!(record.authored_prompt().is_none());
+        let lane = SteeringLane::default();
+        let mut active = lane.activate(None)?;
+        let mut sending = Box::pin(lane.steer(SteeringInput::TaskNotice {
+            text: "task changed".into(),
+            submission,
+        }));
+        assert!(futures_util::poll!(sending.as_mut()).is_pending());
+        let command = active.receive().await.unwrap();
+        let deferred = command.settle_delivery(Err(ProviderError::NotConsumed.into())).await?;
+        assert!(deferred.is_none());
+        assert!(matches!(
+            sending.await.unwrap_err().downcast_ref::<ProviderError>(),
+            Some(ProviderError::NotConsumed)
+        ));
+        Ok(())
+    }
+
     #[test]
     fn failed_send_retry_gets_a_fresh_attempt() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1532,7 +1533,7 @@ mod tests {
                 &request,
                 provider.clone(),
                 Some("prompt".into()),
-                PreparationIdentity::EditableInput,
+                InputRetention::queued(&request),
             )
         };
         let first = prepare()?;

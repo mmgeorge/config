@@ -62,7 +62,7 @@ impl HarnessBroker {
             }
         }
         if staged.exchange.turn.is_empty() {
-            self.include_pending_input(&mut request, sent_input.as_deref())?;
+            self.include_pending_input(&mut request, sent_input.as_deref(), task_permit.as_ref())?;
         } else {
             let mut deliverables = Vec::new();
             for pending in self.pending.snapshot() {
@@ -319,6 +319,7 @@ impl HarnessBroker {
         &self,
         request: &mut ProviderRequest,
         opening_id: Option<&str>,
+        permit: Option<&crate::task::TaskPermit>,
     ) -> Result<()> {
         let mut earlier = Vec::new();
         for pending in self.pending.snapshot() {
@@ -341,15 +342,8 @@ impl HarnessBroker {
                 continue;
             }
             if let PendingSource::Question(question) = source {
-                if let Some(task_id) = question.task_id
-                    && self
-                        .task_controller
-                        .current()?
-                        .as_ref()
-                        .is_none_or(|task| task.id.as_str() != task_id)
-                {
-                    continue;
-                }
+                use crate::question::{ReplyContext, ReplyDisposition};
+                let task = self.task_controller.current()?;
                 let replies = match input.turn().kind() {
                     forge_provider_api::forge::TurnKind::QuestionResponse { response } => {
                         std::slice::from_ref(response)
@@ -361,10 +355,13 @@ impl HarnessBroker {
                         anyhow::bail!("pending question reply has a different provider input kind")
                     }
                 };
-                if replies.iter().any(|reply| {
-                    crate::question::QuestionId::try_from(reply.question_id.clone())
-                        .is_ok_and(|id| self.questions.has_live_wait(&id))
-                }) {
+                if self.questions.reply_disposition(
+                    question.task_id.as_deref(),
+                    replies.iter(),
+                    ReplyContext::Opening { task: task.as_ref(), permit },
+                )? != ReplyDisposition::IncludeWithTurn
+                    || !self.submission_store.pending_delivery_ready(&self.session.id, &pending.id, None)?
+                {
                     continue;
                 }
             }

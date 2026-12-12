@@ -50,6 +50,13 @@ Mediated native permission callbacks consult the invocation's shared mutation se
 
 ## Provider contract and ownership
 
+Harness determines input ownership before dispatch. The steering lane retains
+the typed input through settlement. A task change notice targets only the
+captured invocation. Its acceptance creates no authored steering row and
+leaves the task entry pending. The session listener reports a terminal
+observation failure for its inbox generation. Input admission skips duplicate
+reports of that failure while continuing to report independent queue errors.
+
 The host allocates a normalized `TurnId` before dispatch. Retries and
 continuations allocate a new turn ID even when they keep the same exchange.
 Callbacks, cancellation, and settlement use that ID with the original thread

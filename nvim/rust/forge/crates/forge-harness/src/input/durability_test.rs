@@ -315,7 +315,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
     let submission = submissions.prepare_input_request(
         &request,
         forge_providers::registry::default_id(),
-        crate::provider::submission::SubmissionOrigin::QueuedInput(
+        crate::provider::submission::SubmissionPolicy::Editable(
             crate::exchange::command::InputId::new(id.as_str())?,
         ),
     )?;
@@ -353,7 +353,7 @@ fn stop_requeues_a_claimed_prompt_whose_receipt_was_retired_unsent() -> Result<(
     let submission = submissions.prepare_input_request(
         &request,
         forge_providers::registry::default_id(),
-        crate::provider::submission::SubmissionOrigin::QueuedInput(
+        crate::provider::submission::SubmissionPolicy::Editable(
             crate::exchange::command::InputId::new("unsent")?,
         ),
     )?;
@@ -400,7 +400,7 @@ fn send_in_flight(
     let submission = submissions.prepare_input_request(
         &request,
         forge_providers::registry::default_id(),
-        crate::provider::submission::SubmissionOrigin::QueuedInput(
+        crate::provider::submission::SubmissionPolicy::Editable(
             crate::exchange::command::InputId::new(id)?,
         ),
     )?;

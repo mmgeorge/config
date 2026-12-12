@@ -55,39 +55,28 @@ pub(crate) fn input_purpose_is_current(
         InputPurpose::Question {
             question_id,
             content_revision,
+            task_id,
+            reply,
             additional_replies,
             ..
         } => {
-            if let Some(revision) = content_revision {
-                let current = questions
-                    .snapshot()
-                    .map_err(InputAuthorityError::Questions)?;
-                if !current.questions.iter().any(|question| {
-                    &question.id == question_id && question.content.revision == *revision
-                }) {
-                    return Ok(false);
-                }
+            use crate::question::{ReplyContext, ReplyDisposition};
+            if question_id.as_str() != reply.question_id
+                || content_revision.is_some_and(|revision| revision != reply.revision)
+            {
+                return Ok(false);
             }
-            for reply in additional_replies {
-                let id = crate::question::QuestionId::try_from(reply.question_id.clone())
-                    .map_err(InputAuthorityError::Questions)?;
-                let current = questions
-                    .snapshot()
-                    .map_err(InputAuthorityError::Questions)?;
-                if !current.questions.iter().any(|question| {
-                    question.id == id && question.content.revision == reply.revision
-                }) || !questions
-                    .delivery_is_current(&id)
-                    .map_err(InputAuthorityError::Questions)?
-                {
-                    return Ok(false);
-                }
-            }
-            return questions
-                .delivery_is_current(question_id)
-                .map_err(InputAuthorityError::Questions);
+            let task = tasks.current().map_err(InputAuthorityError::Task)?;
+            let disposition = questions.reply_disposition(
+                task_id.as_deref(),
+                std::iter::once(reply).chain(additional_replies),
+                ReplyContext::Direct { task: task.as_ref(), active_exchange: None },
+            ).map_err(InputAuthorityError::Questions)?;
+            return Ok(disposition == ReplyDisposition::StartTurn);
         }
-        InputPurpose::TaskEntry { revision, .. } => (revision, true),
+        InputPurpose::TaskNotice { revision } | InputPurpose::TaskEntry { revision, .. } => {
+            (revision, true)
+        }
         InputPurpose::TaskContinuation { revision, .. } => (revision, false),
     };
     Ok(tasks
@@ -111,7 +100,7 @@ pub(crate) fn input_purpose_is_current(
                                     })
                             })
                     }
-                    InputPurpose::TaskEntry { .. } => true,
+                    InputPurpose::TaskNotice { .. } | InputPurpose::TaskEntry { .. } => true,
                     InputPurpose::Clarification { .. }
                     | InputPurpose::User
                     | InputPurpose::Compact
