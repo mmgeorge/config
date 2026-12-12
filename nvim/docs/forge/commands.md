@@ -161,6 +161,29 @@ timeline and read the answer or review the changes. The excerpt includes
 unsaved editor text. ForgeInline asks the agent to check that the relevant code
 matches on disk before editing an unsaved buffer.
 
+Line-wise quotes from `A` and ranged `:ForgeAsk` or `:ForgeInline` write the
+selection as a linked fence, such as ```` ```lua lua/cache.lua#L120-L145 ````,
+followed by the verbatim lines. Characterwise selections keep the quote format,
+because a fence holds whole lines. Files outside the session workspace keep
+their previous format.
+
+Agents may reply with a `suggestion START-END` fence when the request carries
+such a selection and a concrete replacement helps. The numbers are inclusive
+lines inside the linked fence. The fence body holds only the replacement lines,
+and an empty body deletes the span. Forge shows a valid suggestion as removed
+and added rows once the reply completes. A reply with more than one suggestion
+fence, or a malformed, reversed, or out-of-range one, shows the fence as code
+with a one-line reason.
+
+Start a message with `$suggest` to ask for a suggestion explicitly. The agent
+then explains its recommendation and does not edit files. Press Enter on a
+preview row to open `Replace code?`, then press `y` to replace exactly the
+suggested span as one undoable, unsaved edit. Forge first checks that the
+captured lines are still at their position, or that exactly one other exact
+match exists. If the lines changed, several matches exist, or the buffer is
+read-only, Forge explains why and changes nothing. `n`, `q`, or Esc leaves the
+preview in place.
+
 ## Git review
 
 | Command | Arguments | Behavior |
@@ -256,7 +279,11 @@ request there without changing its approval mode.
 
 Restored discussions start collapsed. Press `Tab` on a card to load its
 questions and answers, or `A` to continue the discussion. Select text in a card
-and press `A` to prefill the draft with an editable quote. Expanded cards show
+and press `A` to prefill the draft with an editable quote. When the selected
+new-side rows are contiguous in one live file, the discussion also sends them
+as a `Selected source:` linked fence, so a suggestion can target those lines.
+Press Enter on a suggestion preview in a card to apply it to the worktree buffer
+after `Replace code? [y/N]`. Expanded cards show
 the discussion's live Harness status while it is working. An interrupted exchange
 without an answer keeps its prompt and shows **Interrupted**. Staging or unstaging
 an intact hunk preserves its card. A changed base or rewritten hunk leaves the

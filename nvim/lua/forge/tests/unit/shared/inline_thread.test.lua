@@ -119,4 +119,51 @@ T["watch refreshes status without rereading history until the exchange settles"]
   eq(unsubscribed, true)
 end
 
+T["present attaches suggestion context only to answers with a suggestion fence"] = function()
+  local thread = require("forge.shared.inline_thread")
+  local card = { body = "", source_line = 1 }
+  local exchanges = {
+    { exchange_id = "1", prompt = "Question", response = "Plain answer", opening_context = "Opening context" },
+    { exchange_id = "2", prompt = "Follow-up", response = "Try this:\n\n```suggestion 1-1\nlocal x = 1\n```" },
+  }
+  thread.present(card, exchanges, "fork")
+  eq(vim.tbl_map(function(reply) return reply.heading end, card.replies), { "Answer", "Question", "Answer" })
+  eq(card.replies[1].suggestion, nil)
+  eq(card.replies[2].suggestion, nil)
+  eq(card.replies[3].suggestion, { request = "Follow-up", opening = "Opening context" })
+end
+
+T["watch reads the opening request once when an answer has a suggestion fence"] = function()
+  local thread = require("forge.shared.inline_thread")
+  local client = require("forge.client")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local wait = dofile("nvim/lua/forge/tests/support/wait.lua")
+  local requests = mock_client.record()
+  local notify
+  stub(client, "session_events_subscribe", function(listener)
+    notify = listener
+    return function() end
+  end)
+  local shown
+  local close = thread.watch({ fork_session_id = "fork" }, function(snapshot)
+    shown = snapshot
+  end, function() return { columns = 74 } end)
+  MiniTest.finally(close)
+  local fenced = "```suggestion 1-1\nlocal x = 1\n```"
+  requests[1].callback({ { exchange_id = "1", prompt = "Question", response = "Answer" } })
+  notify("input_changed", {}, "fork")
+  wait(function() return #requests == 2 end, "plain refresh was absent")
+  eq(requests[2].spec.params, {})
+  requests[2].callback({ { exchange_id = "1", prompt = "Question", response = fenced } })
+  notify("input_changed", {}, "fork")
+  wait(function() return #requests == 3 end, "fenced answer did not read the opening request")
+  eq(requests[3].spec.params, { include_handoff = true })
+  requests[3].callback({ { exchange_id = "1", prompt = "Question", response = fenced, opening_context = "Opening" } })
+  notify("input_changed", {}, "fork")
+  wait(function() return #requests == 4 end, "later refresh was absent")
+  eq(requests[4].spec.params, {})
+  requests[4].callback({ { exchange_id = "1", prompt = "Question", response = fenced } })
+  eq(shown[1].opening_context, "Opening")
+end
+
 return T

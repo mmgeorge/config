@@ -353,6 +353,24 @@ T["timeline_activation_dispatches_quickfix_and_source_columns"] = function()
   eq(received, action.questions)
 end
 
+T["suggestion_action_confirms_with_session_workspace"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  state.transcript_buf = vim.api.nvim_get_current_buf()
+  state.session = { id = "fixture", workspace = "workspace" }
+  local edit = { path = "lua/cache.lua", first_line = 3, original = { "old" }, start_line = 3, end_line = 3,
+    replacement = { "new" } }
+  state.presentation = {
+    activate = function(callback) callback({ kind = "suggestion", edit = edit }, {}) end,
+    open_output = function() return false end,
+  }
+  local confirmed
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.shared.suggestion"), "confirm_apply",
+    function(workspace, applied) confirmed = { workspace, applied } end)
+  controller.open_timeline_entry()
+  eq(confirmed, { "workspace", edit })
+end
+
 T["unavailable_owner_shows_failure_and_preserves_prompt"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")

@@ -38,29 +38,61 @@ local command_options = {
 local opening_prompts = {}
 
 ---@param buffer integer
+---@param buffer integer
 ---@param command? ForgeEditorCommandArguments
 ---@return string location
 ---@return string[] lines
+---@return integer? first_line One-based first line when the excerpt holds whole lines.
 local function excerpt(buffer, command)
   local first_line, last_line
   local mode = vim.fn.mode()
   local lines
+  local whole
   if command and command.range > 0 then
     first_line, last_line = command.line1, command.line2
     lines = vim.api.nvim_buf_get_lines(buffer, first_line - 1, last_line, true)
+    whole = true
   elseif mode == "v" or mode == "V" or mode == "\22" then
     local anchor, cursor = vim.fn.getpos("v"), vim.fn.getpos(".")
     local options = { type = mode }
     local positions = vim.fn.getregionpos(anchor, cursor, options)
     first_line, last_line = positions[1][1][2], positions[#positions][2][2]
     lines = vim.fn.getregion(anchor, cursor, options)
+    whole = mode == "V"
   else
     local cursor = vim.api.nvim_win_get_cursor(0)
     return ("line %d, byte column %d"):format(cursor[1], cursor[2] + 1), { vim.api.nvim_get_current_line() }
   end
   local location = first_line == last_line and ("line %d"):format(first_line)
     or ("lines %d–%d"):format(first_line, last_line)
-  return location, lines
+  return location, lines, whole and first_line or nil
+end
+
+---@param state table? Harness presentation state of a session.
+---@return string?
+local function state_workspace(state)
+  return state and state.session and state.session.workspace or nil
+end
+
+---@param target ForgePromptTarget
+---@return string?
+local function target_workspace(target)
+  if target.kind == "profile" then return target.workspace end
+  return state_workspace(target.session)
+end
+
+---Write whole selected lines of a workspace file as a linked fence, or nil when
+---the excerpt is characterwise or the file lies outside the workspace.
+---@param buffer integer
+---@param workspace string?
+---@param lines string[]
+---@param first_line? integer
+---@return string[]?
+local function selection_fence(buffer, workspace, lines, first_line)
+  local name = vim.api.nvim_buf_get_name(buffer)
+  if not first_line or not workspace or name == "" or vim.bo[buffer].buftype ~= "" then return nil end
+  return require("forge.shared.suggestion").source_fence({ workspace = workspace, path = name,
+    first_line = first_line, lines = lines })
 end
 
 ---Append the characterwise or linewise selection to the active session without submitting it.
@@ -78,7 +110,7 @@ function M.prefill()
   end
   local name = vim.api.nvim_buf_get_name(buffer)
   local label = name ~= "" and name or ("[Unnamed buffer %d]"):format(buffer)
-  local location, lines = excerpt(buffer)
+  local location, lines, first_line = excerpt(buffer)
   local source = {
     (vim.bo[buffer].buftype == "" and name ~= "" and "File: " or "Buffer: ") .. label,
     "Location: " .. location,
@@ -91,6 +123,11 @@ function M.prefill()
     if not (state.session and state.session.id == destination and composer and window
       and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == composer) then
       notifications.warn("The active session's composer is unavailable.", "ForgeHarness")
+      return
+    end
+    local fence = selection_fence(buffer, state_workspace(state), lines, first_line)
+    if fence then
+      require("forge.views.harness.composer_draft").append_block(composer, window, fence)
       return
     end
     require("forge.views.harness.composer_draft").append_quote(composer, window, lines, source)
@@ -213,8 +250,9 @@ function M.open(kind, command)
     kind = "profile", workspace = vim.fs.root(path, ".git") or vim.fs.dirname(path) or vim.fn.getcwd(),
     provider = require("forge.infra.config").options.harness.provider,
   }
-  local location, lines = excerpt(buffer, command)
+  local location, lines, first_line = excerpt(buffer, command)
   local code = vim.tbl_map(function(line) return "    " .. line end, lines)
+  local fence = selection_fence(buffer, target_workspace(target), lines, first_line)
   local modified = vim.bo[buffer].modified
   local function send(draft, completed, restore)
     local request = vim.trim(draft.text)
@@ -229,7 +267,7 @@ function M.open(kind, command)
       end
       context[#context + 1] = note
     end
-    context[#context + 1] = table.concat(code, "\n")
+    context[#context + 1] = table.concat(fence or code, "\n")
     local placement = require("forge.views.harness.attachment").placement_for_text(draft, request)
     if placement and not invokes_skill then
       placement = vim.tbl_map(function(point)

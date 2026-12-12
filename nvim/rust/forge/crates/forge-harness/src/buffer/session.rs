@@ -404,6 +404,11 @@ impl OpenPresentation {
             }
         }
         let width = self.transcript.views.profile().unwrap_or(&self.last_width);
+        record_indexed_suggestions(
+            &mut self.excerpts,
+            &projected.text_body,
+            &projected.entry.block,
+        );
         for block in &mut projected.entry.block {
             let Some(body) = projected.text_body.get_mut(&block.id) else {
                 continue;
@@ -525,6 +530,7 @@ impl OpenPresentation {
             .collect();
         self.action.extend(projected.action);
         self.syntax.extend(projected.syntax);
+        self.excerpts.suggestion.extend(projected.suggestion);
         self.sections.nodes.tool.extend(projected.tool);
         let history = self
             .history
@@ -2620,6 +2626,7 @@ impl SessionPresentation {
         let mut entry = HashMap::new();
         let mut action = HashMap::new();
         let mut syntax = HashMap::new();
+        let mut suggestion = HashMap::new();
         let mut tool = HashMap::new();
         let mut block = Vec::new();
         let mut staging = staging::Staging::new(&self.timeline);
@@ -2641,6 +2648,7 @@ impl SessionPresentation {
             block.push(projected.entry);
             action.extend(projected.action);
             syntax.extend(projected.syntax);
+            suggestion.extend(projected.suggestion);
             tool.extend(projected.tool);
             if let Some(history) = &mut history {
                 history.text_body.extend(projected.text_body);
@@ -2678,7 +2686,10 @@ impl SessionPresentation {
             unsettled_exchange: unsettled,
             syntax_done: HashSet::new(),
             syntax_in_flight: HashSet::new(),
-            excerpts: Default::default(),
+            excerpts: super::source_excerpt::ExcerptCache {
+                suggestion,
+                ..Default::default()
+            },
             syntax,
             agent_scope: None,
             saved_agent_scope: false,
@@ -3965,6 +3976,46 @@ fn render_indexed_text(open: &mut OpenPresentation, identity: &str, more: bool) 
     Ok(true)
 }
 
+/// Resolve suggestion targets for saved response bodies from the fully loaded
+/// prompt body of the same exchange, so a reopened timeline previews the same
+/// suggestion without reading turn or event rows.
+fn record_indexed_suggestions(
+    excerpts: &mut super::source_excerpt::ExcerptCache,
+    text_body: &HashMap<BlockId, DocumentTextBody>,
+    blocks: &[forge_buffer::block::BufferBlock],
+) {
+    let mut prompts = HashMap::new();
+    for block in blocks {
+        if let Some(body) = text_body.get(&block.id)
+            && matches!(body.role, DocumentTextRole::Prompt)
+            && !body.has_more()
+            && let Some(exchange) = &block.metadata.transcript_exchange
+            && let Ok(text) = body.text()
+        {
+            prompts.insert(exchange.as_str(), text);
+        }
+    }
+    for block in blocks {
+        let Some(body) = text_body.get(&block.id) else {
+            continue;
+        };
+        if !matches!(body.role, DocumentTextRole::Response) {
+            continue;
+        }
+        let Some(prompt) = block
+            .metadata
+            .transcript_exchange
+            .as_deref()
+            .and_then(|exchange| prompts.get(exchange))
+        else {
+            continue;
+        };
+        if let Some(target) = forge_buffer::suggestion::SuggestionTarget::resolve(prompt, None) {
+            excerpts.suggestion.insert(block.id.clone(), Arc::new(target));
+        }
+    }
+}
+
 fn project_indexed_text(
     previous: &forge_buffer::block::BufferBlock,
     body: &DocumentTextBody,
@@ -4806,6 +4857,9 @@ fn apply_projection<'operation>(
                 settle_responses(&mut entry);
             }
             status.push(std::mem::take(&mut entry.status));
+            open.excerpts
+                .suggestion
+                .extend(std::mem::take(&mut entry.suggestion));
             let info = entry_presentation(&mut entry);
             projected.push((
                 entry.entry.id.clone(),

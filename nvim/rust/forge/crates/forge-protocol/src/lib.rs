@@ -16,7 +16,9 @@ pub mod transfer;
 
 /// Wire version 75 adds the host-scoped `markdown.source_style` request, which returns
 /// rendered-mode marks for editor-owned Markdown source.
-pub const WIRE_VERSION: u32 = 75;
+/// Wire version 76 adds the optional `suggestion` context and result to
+/// `markdown.preview` and the `suggestion` transcript action.
+pub const WIRE_VERSION: u32 = 76;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVE_REQUESTS: usize = 256;

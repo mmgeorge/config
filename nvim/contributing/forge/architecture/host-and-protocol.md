@@ -64,6 +64,15 @@ activity immediately. After collection and any early rewind,
 `restored_draft_ids`, which let the editor remove the saved copies after
 it merges them into the composer.
 
+Wire version 76 adds an optional `suggestion` parameter to the host-scoped
+`markdown.preview` request. It carries `request` and `opening` context, which
+are the prompt bodies that hold the linked source fence. The host resolves a
+single `suggestion START-END` fence in the reply against that context and
+returns a suggestion result beside the rendered block. Older hosts reject the
+parameter under `deny_unknown_fields`, so the version changes with it. The
+transcript gains the `suggestion` action kind, which the editor routes to
+confirmation and a verified apply rather than to a link.
+
 Wire version 75 adds the host-scoped `markdown.source_style` request. The editor
 sends authored Markdown with an identity and a generation. The host returns the
 source rows unchanged with `source_highlight`, `conceal`, and `source_overlay`

@@ -362,4 +362,61 @@ T["an authored comment is the read-only root of its review thread"] = function()
   })
 end
 
+T["reply_preview_requests_include_suggestion_context"] = function()
+  local comments = require("forge.draft_comments")
+  local requests = mock_client.record()
+  local buf = buffer_support.scratch()
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  local function reply_requests()
+    local found = {}
+    for _, request in ipairs(requests) do
+      if request.spec.params.suggestion then found[#found + 1] = request end
+    end
+    return found
+  end
+  comments.attach(buf, win, { "Source" }, {
+    { id = "draft", source_line = 1, end_source_line = 1, body = "Question", replies = {
+      { heading = "Answer", body_lines = { "```suggestion 1-1", "x", "```" },
+        suggestion = { request = "Question", opening = "Opening" } },
+    } },
+  }, { markdown = true, popup_input = true })
+  local found = reply_requests()
+  MiniTest.expect.equality(#found, 1)
+  MiniTest.expect.equality(found[1].spec.params.suggestion, { request = "Question", opening = "Opening" })
+  comments.update(buf, { { id = "draft", replies = {
+    { heading = "Answer", body_lines = { "```suggestion 1-1", "x", "```" },
+      suggestion = { request = "Question", opening = "Other opening" } },
+  } } })
+  found = reply_requests()
+  MiniTest.expect.equality(#found, 2)
+  MiniTest.expect.equality(found[2].spec.params.suggestion.opening, "Other opening")
+end
+
+T["suggestion_at_cursor_returns_edit_on_preview_rows"] = function()
+  local comments = require("forge.draft_comments")
+  local requests = mock_client.record()
+  local buf = buffer_support.scratch()
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  local edit = { path = "a.lua", first_line = 1, original = { "old" }, start_line = 1, end_line = 1,
+    replacement = { "new" } }
+  comments.attach(buf, win, { "Source" }, {
+    { id = "draft", source_line = 1, end_source_line = 1, body = "Question", replies = {
+      { heading = "Answer", body_lines = { "Answer prose" }, suggestion = { request = "Question" } },
+    } },
+  }, { markdown = true, popup_input = true })
+  local request = requests[#requests]
+  request.callback({ generation = request.spec.params.generation, block = {
+    id = request.spec.params.id, text = { "Answer prose", "old", "new", "tail" }, metadata = {},
+  }, suggestion = { target = "suggestion", rows = { start = 1, ["end"] = 3 }, edit = edit } })
+  wait_until(function() return buffer_support.find_row(buf, "tail") end, "suggestion preview was not rendered")
+  vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "old")), 0 })
+  MiniTest.expect.equality(comments.suggestion_at_cursor(win), edit)
+  vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "Answer prose")), 0 })
+  MiniTest.expect.equality(comments.suggestion_at_cursor(win), nil)
+  vim.api.nvim_win_set_cursor(win, { assert(buffer_support.find_row(buf, "tail")), 0 })
+  MiniTest.expect.equality(comments.suggestion_at_cursor(win), nil)
+end
+
 return T

@@ -1716,6 +1716,8 @@ function M.open_timeline_entry()
     elseif action.kind == "agent_exchange" then M.select_agent_exchange(action.session_id, action.exchange_id)
     elseif action.kind == "url" then
       require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url, action.column)
+    elseif action.kind == "suggestion" then
+      require("forge.shared.suggestion").confirm_apply(state.session.workspace, action.edit)
     elseif action.kind == "declaration" then
       client.request({ session_id = state.session.id, method = "session.plan.declaration.get", params = action }, function(snapshot, failure)
         if failure then notifications.error(failure, "Plan declaration") return end

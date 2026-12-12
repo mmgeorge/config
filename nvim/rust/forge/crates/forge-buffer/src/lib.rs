@@ -15,6 +15,7 @@ pub mod markdown;
 pub mod node;
 pub mod patch;
 pub mod sequence;
+pub mod suggestion;
 pub mod text;
 pub mod view;
 pub mod width;

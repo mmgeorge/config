@@ -54,6 +54,28 @@ function M.append_quote(buffer, window, lines, source)
   if vim.api.nvim_get_current_win() == window then vim.cmd("startinsert") end
 end
 
+---Append rows verbatim after the draft, such as a linked source fence, without
+---replacing draft text or attachment marks.
+---@param buffer integer
+---@param window integer
+---@param rows string[]
+function M.append_block(buffer, window, rows)
+  local count = vim.api.nvim_buf_line_count(buffer)
+  local tail = vim.api.nvim_buf_get_lines(buffer, math.max(0, count - 2), count, true)
+  local start = count
+  local block = {}
+  if tail[#tail] ~= "" then
+    block[1] = ""
+  elseif #tail == 1 or tail[1] == "" then
+    start = count - 1
+  end
+  vim.list_extend(block, rows)
+  vim.api.nvim_buf_set_lines(buffer, start, count, true, block)
+  vim.api.nvim_win_set_cursor(window, { start + #block, 0 })
+  require("forge.views.harness.layout").resize_composer(buffer, window)
+  if vim.api.nvim_get_current_win() == window then vim.cmd("startinsert") end
+end
+
 ---Return whether the composer still holds no work newer than this moment.
 ---
 ---Text that arrives asynchronously, such as a rejected draft or a rolled-back prompt, may replace

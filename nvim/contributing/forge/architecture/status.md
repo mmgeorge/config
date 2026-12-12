@@ -104,6 +104,24 @@ exchange messages only on expansion. Card rows carry no Git target. Source
 selections use the old and new line coordinates from published diff anchors,
 and keep the selected text independently of display gutters.
 
+The discussion context adds a `Selected source:` linked fence after the diff
+excerpt when every selected new-side row is contiguous in one live file. The
+fence uses the rows' new-side text, which is the worktree for unstaged changes
+and the index for staged ones. Removed-only rows, gaps across omitted context,
+multiple files, and commit comparisons produce no fence, and the excerpt alone
+carries the selection. Apply-time verification against the live buffer covers
+any difference between the captured text and the buffer.
+
+Cards render answers through `markdown.preview`. An answer that contains a
+`suggestion` fence attaches a suggestion context holding that answer's prompt
+and, when known, the discussion's opening context, so the host can resolve the
+target and return a preview. Other card surfaces, such as pull request review,
+pass no context. Pressing Enter on a preview row calls
+`forge.shared.suggestion.confirm_apply` with the Status workspace, which asks
+`Replace code?` and applies only after `y`. Enter on a preview checks that
+suggestion before link handling. The preview stays available after a refused
+apply.
+
 The Status host fingerprints the removed and added bytes of each raw hunk and
 identifies changed rows by side and offset. Status indexes those identities by
 path as file bodies arrive. An intact hunk retains its card when staged or

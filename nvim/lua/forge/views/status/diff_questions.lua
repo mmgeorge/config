@@ -207,6 +207,45 @@ local function relocate(replica, anchor)
   return projected_row(replica, file_block, 0), best_distance == 0
 end
 
+---Collect the selection's new-side rows as one contiguous source range, or nil
+---when it spans files, gaps, a commit comparison, or only removed lines.
+---@param replica ForgeStatusReplica
+---@param first integer Zero-based first physical row.
+---@param last integer Zero-based last physical row.
+---@param workspace string
+---@return string[]? fence Linked fence rows from `forge.shared.suggestion`.
+local function source_selection(replica, first, last, workspace)
+  local rows = {}
+  for row = first, last do
+    local current = capture(replica, row)
+    if current and not current.heading and current.after ~= nil then
+      rows[#rows + 1] = current
+    end
+  end
+  local head = rows[1]
+  if not head or head.commit ~= nil then return nil end
+  local previous = head
+  for index = 2, #rows do
+    local current = rows[index]
+    if current.file ~= head.file or current.after ~= previous.after + 1 then return nil end
+    previous = current
+  end
+  local lines = {}
+  for index, current in ipairs(rows) do lines[index] = current.text end
+  return require("forge.shared.suggestion").source_fence({ workspace = workspace,
+    path = vim.fs.joinpath(workspace, head.path), first_line = head.after + 1, lines = lines })
+end
+
+---Expose the linked-fence capture to unit tests.
+---@param replica ForgeStatusReplica
+---@param first integer
+---@param last integer
+---@param workspace string
+---@return string[]?
+function M._source_fence(replica, first, last, workspace)
+  return source_selection(replica, first, last, workspace)
+end
+
 local function captured_context(replica, first, last, selection)
   local captured, location, anchor, line_range = diff_selection.capture(first, last, selection, function(row)
     return capture(replica, row)
@@ -215,7 +254,13 @@ local function captured_context(replica, first, last, selection)
   anchor.line_range = line_range
   local repository = replica.inventory.context
   local workspace = type(repository) == "table" and repository.workspace or replica.workspace or replica.display_cwd
-  return anchor, "Repository: " .. tostring(workspace) .. "\nSelection: " .. location, captured.excerpt, captured.caption
+  local excerpt_lines = captured.excerpt
+  local fence = type(workspace) == "string" and source_selection(replica, first, last, workspace) or nil
+  if fence then
+    excerpt_lines = vim.list_extend(vim.list_extend({}, captured.excerpt), { "", "Selected source:" })
+    vim.list_extend(excerpt_lines, fence)
+  end
+  return anchor, "Repository: " .. tostring(workspace) .. "\nSelection: " .. location, excerpt_lines, captured.caption
 end
 
 ---@param replica ForgeStatusReplica

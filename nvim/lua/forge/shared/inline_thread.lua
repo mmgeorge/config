@@ -98,6 +98,48 @@ function M.handoff(exchanges, reply_index, walkthrough, visit)
   end
 end
 
+---Report whether an answer contains a fence whose info string starts with
+---`suggestion`. The host still validates it against the thread's selection.
+---@param response? string
+---@return boolean
+function M.has_suggestion(response)
+  if type(response) ~= "string" then return false end
+  for line in (response .. "\n"):gmatch("([^\n]*)\n") do
+    local info = line:match("^ ? ? ?[`~][`~][`~]+(.*)$")
+    if info and vim.startswith(vim.trim(info), "suggestion") then return true end
+  end
+  return false
+end
+
+---@param exchanges? ForgeInlineThreadExchange[]
+---@return string? opening The discussion's opening request context, when read.
+local function opening_context(exchanges)
+  local first = exchanges and exchanges[1]
+  return first and first.opening_context or nil
+end
+
+---Report whether an answer with a suggestion fence needs the discussion's
+---opening request and that request has not been read yet.
+---@param exchanges? ForgeInlineThreadExchange[]
+---@return boolean
+local function needs_opening(exchanges)
+  if not exchanges or not exchanges[1] or exchanges[1].opening_context ~= nil then return false end
+  for _, exchange in ipairs(exchanges) do
+    if M.has_suggestion(exchange.response) then return true end
+  end
+  return false
+end
+
+---Keep an opening context that an earlier read delivered when a later read omits it.
+---@param snapshot ForgeInlineThreadExchange[]
+---@param previous? ForgeInlineThreadExchange[]
+local function keep_opening_context(snapshot, previous)
+  local kept = opening_context(previous)
+  if kept and snapshot[1] and snapshot[1].opening_context == nil then
+    snapshot[1].opening_context = kept
+  end
+end
+
 ---Refresh an expanded card. Live status ticks use the resident owner alone.
 ---@param link ForgeInlineThreadLink
 ---@param publish fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
@@ -141,6 +183,7 @@ function M.watch(link, publish, width)
         reading = false
         if closed then return end
         if snapshot then
+          keep_opening_context(snapshot, exchanges)
           exchanges, active_index = snapshot, nil
           for index, exchange in ipairs(exchanges) do
             if exchange.active_state then active_index = index end
@@ -158,7 +201,7 @@ function M.watch(link, publish, width)
           emit()
         end
         finish(failure)
-      end)
+      end, needs_opening(exchanges))
       return
     end
     if not status_pending then return end
@@ -222,8 +265,12 @@ function M.present(annotation, exchanges, session_id, walkthrough)
       end
     end
     if type(exchange.response) == "string" then
+      local suggestion
+      if M.has_suggestion(exchange.response) and type(exchange.prompt) == "string" then
+        suggestion = { request = exchange.prompt, opening = opening_context(exchanges) }
+      end
       replies[#replies + 1] = { heading = "Answer", body_lines = vim.split(exchange.response, "\n", { plain = true }),
-        message = address(exchange, exchange.response_stream_id) }
+        message = address(exchange, exchange.response_stream_id), suggestion = suggestion }
     elseif exchange.interrupted then
       replies[#replies + 1] = { heading = "Discussion", status = { { text = "Interrupted", group = "ForgeStatusHint" } } }
     elseif type(exchange.diagnostic) == "string" then

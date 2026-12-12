@@ -107,6 +107,11 @@ pub enum TranscriptAction {
         url: String,
         prefix: usize,
     },
+    /// Confirm and apply a reply's verified replacement to the captured source.
+    Suggestion {
+        /// Captured lines, replaced span, and replacement text.
+        edit: forge_buffer::suggestion::SuggestionEdit,
+    },
 }
 
 /// Present a saved question in the read-only historical decision picker.
@@ -149,6 +154,9 @@ pub struct ProjectedEntry {
     pub(super) checklist_tail: Option<ChecklistTail>,
     pub(super) activity_tail: Option<ActivityTail>,
     pub(crate) syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
+    /// Suggestion targets applied to settled final messages in this entry, which
+    /// the session retains so later reprojection keeps the preview.
+    pub(super) suggestion: HashMap<BlockId, Arc<forge_buffer::suggestion::SuggestionTarget>>,
 }
 
 /// Record the vacant response slot at the end of a transcript entry.
@@ -479,6 +487,7 @@ impl ProjectedEntry {
             checklist_tail: None,
             activity_tail: None,
             syntax: HashMap::new(),
+            suggestion: HashMap::new(),
         })
     }
 
@@ -611,6 +620,11 @@ struct TimelineRenderer<'profile> {
     heading_display: HeadingDisplay,
     expansion: &'profile HashMap<String, bool>,
     tool_limit: &'profile HashMap<String, usize>,
+    /// Target for the next settled final message, resolved from its exchange's
+    /// prompt's single linked fence and consumed by `markdown_block`.
+    suggestion_target: Option<Arc<forge_buffer::suggestion::SuggestionTarget>>,
+    /// Targets applied during this projection, keyed by message block.
+    suggestion: HashMap<BlockId, Arc<forge_buffer::suggestion::SuggestionTarget>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1610,6 +1624,8 @@ pub(super) fn tool_append_blocks(
         heading_display: HeadingDisplay::default(),
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
+        suggestion_target: None,
+        suggestion: HashMap::new(),
     };
     let instant = section.tool_clock().instant(now_ms);
     let (id, _) = renderer.tool(call, None, group, exchange, instant)?;
@@ -1710,6 +1726,8 @@ pub(super) fn first_tool_group(
         heading_display,
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
+        suggestion_target: None,
+        suggestion: HashMap::new(),
     };
     match placement {
         FirstToolGroup::EmptyActivity(node) => {
@@ -1854,6 +1872,8 @@ pub(crate) fn retained_checklist_blocks(
         heading_display: HeadingDisplay::default(),
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
+        suggestion_target: None,
+        suggestion: HashMap::new(),
     };
     renderer.checklist(checklist, section, finished)?;
     let mut block = renderer
@@ -1954,6 +1974,8 @@ fn render_message(
         heading_display: HeadingDisplay::default(),
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
+        suggestion_target: None,
+        suggestion: HashMap::new(),
     };
     let block = if let Some(role) = role {
         renderer.markdown_block(&id.0, text, role)?
@@ -2019,6 +2041,8 @@ pub(super) fn project_with_options(
         heading_display: options.heading_display,
         expansion,
         tool_limit,
+        suggestion_target: None,
+        suggestion: HashMap::new(),
     };
     match entry {
         ProjectionSource::Entry(entry) => projection.entry(entry, 0)?,
@@ -2205,6 +2229,7 @@ pub(super) fn project_with_options(
         checklist_tail,
         activity_tail,
         syntax: projection.syntax,
+        suggestion: projection.suggestion,
     })
 }
 
@@ -3004,7 +3029,16 @@ impl<'profile> TimelineRenderer<'profile> {
             && layout.questions.group.is_empty()
             && layout.questions.nested.is_empty();
         if let Some((node, response)) = layout.response {
-            self.markdown(node.id(), response.text(), MarkdownRole::Response)?;
+            if response.delivery() == crate::turn::MessageDelivery::Final
+                && response.state() != crate::turn::MessageState::Streaming
+            {
+                self.suggestion_target =
+                    forge_buffer::suggestion::SuggestionTarget::resolve(&interaction.prompt, None)
+                        .map(Arc::new);
+            }
+            let rendered = self.markdown(node.id(), response.text(), MarkdownRole::Response);
+            self.suggestion_target = None;
+            rendered?;
         }
         // An execution's completion or failure concludes the exchange, so it follows the response.
         self.content_nodes(
@@ -3585,7 +3619,17 @@ impl<'profile> TimelineRenderer<'profile> {
                     if message.kind() == crate::turn::MessageKind::User {
                         self.native_user_message(node.id(), message.text())?;
                     } else {
-                        self.markdown(
+                        if message.delivery() == crate::turn::MessageDelivery::Final
+                            && message.state() != crate::turn::MessageState::Streaming
+                        {
+                            self.suggestion_target =
+                                forge_buffer::suggestion::SuggestionTarget::resolve(
+                                    &interaction.prompt,
+                                    None,
+                                )
+                                .map(Arc::new);
+                        }
+                        let rendered = self.markdown(
                             node.id(),
                             message.text(),
                             if message.role().is_none()
@@ -3596,7 +3640,9 @@ impl<'profile> TimelineRenderer<'profile> {
                             } else {
                                 MarkdownRole::Commentary
                             },
-                        )?;
+                        );
+                        self.suggestion_target = None;
+                        rendered?;
                     }
                 }
                 ExchangeNode::TurnContent { .. } => {
@@ -4530,6 +4576,14 @@ impl<'profile> TimelineRenderer<'profile> {
                 None => forge_buffer::markdown::MarkdownRenderer::render(block_id, text, width)?,
             },
         };
+        let suggestion_target = self
+            .suggestion_target
+            .take()
+            .or_else(|| self.excerpts.suggestion.get(&rendered.block.id).cloned());
+        if let Some(target) = suggestion_target {
+            forge_buffer::suggestion::project(&mut rendered, &target)?;
+            self.suggestion.insert(rendered.block.id.clone(), target);
+        }
         super::source_excerpt::project(&mut rendered, self.excerpts)?;
         let metadata = &mut rendered.block.metadata;
         metadata
@@ -4609,6 +4663,14 @@ impl<'profile> TimelineRenderer<'profile> {
                         url: link.destination,
                         column: None,
                     },
+                },
+            );
+        }
+        if let Some(suggestion) = rendered.suggestion {
+            self.action.insert(
+                suggestion.target,
+                TranscriptAction::Suggestion {
+                    edit: suggestion.edit,
                 },
             );
         }
@@ -7081,6 +7143,62 @@ pub(crate) mod tests {
         )?;
         let ended = heading(&exchange)?;
         assert!(!ended.contains("tps"), "{ended}");
+        Ok(())
+    }
+
+    fn suggestion_exchange(prompt: &str, complete: bool) -> anyhow::Result<Exchange> {
+        let mut exchange: Exchange = serde_json::from_value(json!({
+            "id":"suggest", "session_id":"session", "agent_id":"primary", "ordinal":1,
+            "prompt": prompt, "state":"running", "created_at_ms":0,
+            "attributed_matches_checkpoint":false, "node_list":[]
+        }))?;
+        exchange.resume(0)?;
+        let address = crate::turn::test_support::address(&exchange, "turn");
+        exchange.start_turn(address.clone(), 0)?;
+        let reply = "Clearer.\n\n```suggestion 2-2\nTWO\n```\n";
+        exchange.observe_event(
+            &crate::turn::test_support::message(
+                &address,
+                "answer",
+                Some(forge_provider_api::AgentMessageRole::Response),
+                reply,
+            ),
+            1,
+        )?;
+        if complete {
+            exchange.observe_event(
+                &crate::turn::test_support::message_completed(&address, "answer", reply),
+                2,
+            )?;
+        }
+        Ok(exchange)
+    }
+
+    fn suggestion_actions(projected: &super::ProjectedEntry) -> usize {
+        projected
+            .action
+            .values()
+            .filter(|action| matches!(action, super::TranscriptAction::Suggestion { .. }))
+            .count()
+    }
+
+    #[test]
+    fn settled_reply_to_selection_renders_preview_and_action() -> anyhow::Result<()> {
+        let prompt = "Improve this\n\n```lua a.lua#L1-L3\none\ntwo\nthree\n```";
+        let projected = project_exchange_at(&suggestion_exchange(prompt, true)?, 3)?;
+        assert_eq!(suggestion_actions(&projected), 1);
+        assert_eq!(projected.suggestion.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_or_plain_reply_keeps_suggestion_fence_as_code() -> anyhow::Result<()> {
+        let prompt = "Improve this\n\n```lua a.lua#L1-L3\none\ntwo\nthree\n```";
+        let streaming = project_exchange_at(&suggestion_exchange(prompt, false)?, 3)?;
+        assert_eq!(suggestion_actions(&streaming), 0);
+        let plain = project_exchange_at(&suggestion_exchange("Improve this", true)?, 3)?;
+        assert_eq!(suggestion_actions(&plain), 0);
+        assert!(plain.suggestion.is_empty());
         Ok(())
     }
 

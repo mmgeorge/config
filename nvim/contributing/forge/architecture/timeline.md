@@ -618,6 +618,36 @@ anchors, and the new
 diff targets while preserving the current expansion choices. Layout changes
 and compound updates use the broader projection path.
 
+### Suggestion previews
+
+A final message that is no longer streaming can show a suggestion preview. The
+live projection decides this, because only it knows the message state. It
+resolves the target only when the message's exchange prompt contains exactly
+one linked fence, and it reads the prompt that the reply answered. A reply
+whose prompt has no such fence, or has more than one, keeps the `suggestion`
+fence as ordinary code. `markdown_block` applies `forge_buffer::suggestion`
+to the reply and maps the valid result to `TranscriptAction::Suggestion`, which
+carries the preview rows and an activation target. A malformed, reversed,
+out-of-range, or repeated fence shows as code with a one-line reason.
+
+`ExcerptCache.suggestion` keeps each projected preview by block, so a
+reprojection after a resize or fold reapplies it without recomputing the
+target. Every path that installs a projected entry merges the entry's
+suggestion map into the open presentation's cache, alongside fence context
+and math.
+
+Reopened saved history rebuilds the target from saved text.
+`replace_indexed_entry` calls `record_indexed_suggestions`, which pairs each
+saved response body with the fully loaded prompt body of the same exchange. It
+uses only bodies that hydration already read, so it adds no turn or event
+reads. A prompt body with unloaded content produces no target, and its reply
+stays plain until the prompt loads.
+
+Activating a preview emits `TranscriptAction::Suggestion`. The
+`open_timeline_entry` handler routes it to `forge.shared.suggestion.confirm_apply`
+with the session workspace. That call asks for confirmation and verifies the
+captured lines against the live buffer before replacing anything.
+
 ## Node state and paging
 
 The host lays out generated Markdown as physical buffer rows and publishes

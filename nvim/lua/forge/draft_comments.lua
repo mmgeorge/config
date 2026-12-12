@@ -86,6 +86,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field markdown boolean
 ---@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview}>
 ---@field preview_redraw boolean?
+---@field preview_row? table<integer, {id: string, source_row: integer}> Rebuilt each render; zero-based buffer row to preview row.
 ---@field sync_editability? fun() Preserve the embedding document's edit and modified state.
 ---@field thread_fold_changed? fun(root: ForgeDraftComment, collapsed: boolean)
 
@@ -368,8 +369,10 @@ end
 ---@field source_highlight_list { row: integer, start_col: integer, end_col: integer, hl: string }[]
 ---@field source_record_list { row: integer, source_line: integer, source_index: integer }[]
 ---@field line_meta_list table[]
+---@field preview_row table<integer, {id: string, source_row: integer}> Zero-based buffer row to its preview block row.
 local function add_preview_marks(projection, row, preview, source_row, prefix)
   if not preview or not preview.block.text[source_row + 1] then return end
+  projection.preview_row[row] = { id = preview.block.id, source_row = source_row }
   for _, mark in ipairs(markdown_preview.marks(preview, source_row, row, prefix)) do
     if mark.options.hl_eol then
       mark.column = prefix
@@ -432,16 +435,18 @@ local function append_card(projection, box, ancestors, continuation)
   return reply_rows
 end
 
-local function preview_body(state, annotation, part, source, profile, width, used)
+---@param suggestion? ForgeSuggestionContext Thread requests that let a reply's suggestion fence render a preview.
+local function preview_body(state, annotation, part, source, profile, width, used, suggestion)
   if not state.markdown or source == "" then return nil end
   local id = ("comment:%d:%s:%s"):format(state.buf, annotation.id, part)
   profile = vim.tbl_extend("force", profile, { columns = width })
   local previous = state.preview[id]
   used[id] = true
-  if previous and previous.source == source and vim.deep_equal(previous.profile, profile) then
+  if previous and previous.source == source and vim.deep_equal(previous.profile, profile)
+    and vim.deep_equal(previous.suggestion, suggestion) then
     return previous.result
   end
-  local pending = { source = source, profile = profile }
+  local pending = { source = source, profile = profile, suggestion = suggestion }
   state.preview[id] = pending
   local function publish(result, failure)
     vim.schedule(function()
@@ -457,7 +462,7 @@ local function preview_body(state, annotation, part, source, profile, width, use
       end
     end)
   end
-  markdown_preview.request(id, source, profile, publish, publish)
+  markdown_preview.request(id, source, profile, publish, publish, suggestion)
 end
 
 ---@param state ForgeDraftCommentState
@@ -474,6 +479,7 @@ local function build_projection(state, width, window)
     source_highlight_list = {},
     source_record_list = {},
     line_meta_list = {},
+    preview_row = {},
   }
   local used_preview = {}
   local profile = state.markdown and require("forge.width").capture(window or vim.api.nvim_get_current_win()) or {}
@@ -587,7 +593,7 @@ local function build_projection(state, width, window)
             reply_preview[index] = reply.preview
           elseif not reply.status and not reply.literal then
             reply_preview[index] = preview_body(state, annotation, "reply:" .. index,
-              table.concat(reply.body_lines or {}, "\n"), profile, content_width, used_preview)
+              table.concat(reply.body_lines or {}, "\n"), profile, content_width, used_preview, reply.suggestion)
           end
         end
       end
@@ -725,6 +731,7 @@ local function build_projection(state, width, window)
       markdown_preview.invalidate(id)
     end
   end
+  state.preview_row = projection.preview_row
   return projection
 end
 
@@ -1525,6 +1532,32 @@ function M.link_at_cursor(window)
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, { row, 0 }, { row, column }, { details = true })) do
     local options = mark[4]
     if options and options.url and options.end_col and column < options.end_col then return options.url end
+  end
+end
+
+---Get the verified edit behind a suggestion preview row under the cursor.
+---@param window integer
+---@return ForgeSuggestionEdit?
+function M.suggestion_at_cursor(window)
+  local state = state_by_buf[vim.api.nvim_win_get_buf(window)]
+  if not state then return end
+  local row = vim.api.nvim_win_get_cursor(window)[1] - 1
+  local annotation, range = annotation_at_row(state, row)
+  if not annotation or not range or range.folded then return end
+  local index
+  for reply_index, reply_row in ipairs(range.reply_start_list or {}) do
+    if row >= reply_row then index = reply_index end
+  end
+  if not index then return end
+  local entry = state.preview[("comment:%d:%s:%s"):format(state.buf, annotation.id, "reply:" .. index)]
+  local result = entry and entry.result
+  local preview = result and result.suggestion
+  if not preview then return end
+  -- The projection records each buffer row's preview source row, so duplicate line text cannot match a wrong row.
+  local mapped = state.preview_row and state.preview_row[row]
+  if mapped and mapped.id == result.block.id
+    and mapped.source_row >= preview.rows.start and mapped.source_row < preview.rows["end"] then
+    return preview.edit
   end
 end
 

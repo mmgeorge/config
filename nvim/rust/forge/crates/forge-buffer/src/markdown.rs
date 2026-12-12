@@ -13,6 +13,7 @@ use crate::block::{
     BlockMetadata, BufferBlock, Decoration, MarkdownSegment, TargetRange, TextPosition, TextRange,
 };
 use crate::identity::{BlockId, TargetId};
+use crate::suggestion::SuggestionFence;
 use crate::text::BufferText;
 use crate::width::{LayoutWidth, WidthProfile};
 
@@ -47,6 +48,10 @@ pub struct RenderedMarkdown {
     pub math: Vec<MarkdownFormula>,
     /// Completed source-linked fences whose authored code remains in the projected text.
     pub linked_fence: Vec<LinkedCodeFence>,
+    /// Closed fences whose info string starts with `suggestion`, in source order.
+    pub suggestion_fence: Vec<crate::suggestion::SuggestionFence>,
+    /// Preview installed by `suggestion::project` for a valid reply suggestion.
+    pub suggestion: Option<crate::suggestion::RenderedSuggestion>,
     /// Source offset of a top-level unindented fence reaching the end of the parse.
     pub tail_fence_start: Option<usize>,
     /// Dependencies available for a later reference definition in a flat paragraph stream.
@@ -616,6 +621,8 @@ impl MarkdownRenderer {
         rendered.source.clear();
         rendered.code.clear();
         rendered.linked_fence.clear();
+        rendered.suggestion_fence.clear();
+        rendered.suggestion = None;
         rendered.math.clear();
         rendered.link.retain(|link| {
             rendered
@@ -1014,6 +1021,8 @@ impl MarkdownRenderer {
             code: Vec::new(),
             math: Vec::new(),
             linked_fence,
+            suggestion_fence: Vec::new(),
+            suggestion: None,
             tail_fence_start,
             reference_tail,
             table_tail,
@@ -1063,6 +1072,8 @@ impl MarkdownRenderer {
                 code: Vec::new(),
                 math: Vec::new(),
                 linked_fence: Vec::new(),
+                suggestion_fence: Vec::new(),
+                suggestion: None,
                 tail_fence_start: None,
                 reference_tail: None,
                 table_tail: None,
@@ -1142,6 +1153,9 @@ impl MarkdownRenderer {
         let mut heading_start = 0;
         let mut linked_fence = Vec::new();
         let mut fence = None;
+        let mut suggestion_fence = Vec::new();
+        // Info string, first code row, indent, and body of the open `suggestion` fence.
+        let mut suggestion_open: Option<(String, usize, usize, String)> = None;
         let mut math = Vec::new();
         let (normalized, removed) = normalize_math(source);
         let authored = |offset| offset + removed.partition_point(|&boundary| boundary <= offset);
@@ -1291,6 +1305,16 @@ impl MarkdownRenderer {
                                         });
                                         state.break_row(false)?;
                                     }
+                                    if destination.is_none()
+                                        && language == Some(crate::suggestion::SUGGESTION_LANGUAGE)
+                                    {
+                                        suggestion_open = Some((
+                                            info.to_string(),
+                                            state.row.len() - 1,
+                                            source_range.start - source_start[first_source],
+                                            String::new(),
+                                        ));
+                                    }
                                     if let Some((_, path, rows)) = destination {
                                         fence = Some(LinkedCodeFence {
                                             path: path.to_owned(),
@@ -1383,11 +1407,10 @@ impl MarkdownRenderer {
                         state.break_row(false)?;
                     }
                     TagEnd::CodeBlock => {
-                        if let Some(fence) = fence.take() {
-                            state.active_link.pop();
-                            // Pulldown emits an end event for an unclosed fence as well.
-                            let opening = source[source_range.clone()].trim_start();
-                            let ends_with_fence = opening.chars().next().is_some_and(|marker| {
+                        // Pulldown emits an end event for an unclosed fence as well.
+                        let opening = source[source_range.clone()].trim_start();
+                        let closes_fence = |body: &str| {
+                            opening.chars().next().is_some_and(|marker| {
                                 let opening_width =
                                     opening.chars().take_while(|&c| c == marker).count();
                                 let closing_width = source_line[last_source]
@@ -1399,11 +1422,25 @@ impl MarkdownRenderer {
                                 matches!(marker, '`' | '~')
                                     && first_source < last_source
                                     && closing_width >= opening_width
-                                    && fence.text.lines().count() == last_source - first_source - 1
-                            });
-                            if ends_with_fence {
+                                    && body.lines().count() == last_source - first_source - 1
+                            })
+                        };
+                        if let Some(fence) = fence.take() {
+                            state.active_link.pop();
+                            if closes_fence(&fence.text) {
                                 linked_fence.push(fence);
                             }
+                        }
+                        if let Some((info, first_row, indent, text)) = suggestion_open.take()
+                            && closes_fence(&text)
+                        {
+                            let rows = first_row..first_row + text.lines().count();
+                            suggestion_fence.push(SuggestionFence {
+                                info,
+                                rows,
+                                indent,
+                                text,
+                            });
                         }
                         state.capture.pop();
                         state.code = false;
@@ -1451,6 +1488,9 @@ impl MarkdownRenderer {
                 Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                     if let Some(fence) = &mut fence {
                         fence.text.push_str(&text);
+                    }
+                    if let Some((_, _, _, body)) = &mut suggestion_open {
+                        body.push_str(&text);
                     }
                     let extent = SourceExtent::of(source, source_range, &text);
                     state.append(&text, !state.code && !soft_wrap, Some(extent))?
@@ -1556,6 +1596,8 @@ impl MarkdownRenderer {
             code: state.code_block,
             math,
             linked_fence,
+            suggestion_fence,
+            suggestion: None,
             tail_fence_start: None,
             reference_tail: None,
             table_tail: None,
@@ -1980,6 +2022,56 @@ fn source_fence_destination(info: &str) -> Option<(&str, &str, Range<usize>)> {
     let first = parse_line(first)?.get();
     let last = parse_line(last)?.get();
     (first <= last).then_some((destination, path, first - 1..last))
+}
+
+/// Read every closed linked source fence in authored Markdown, with its decoded
+/// range and verbatim body lines, for suggestion target parsing.
+pub fn linked_source_fences(source: &str) -> Vec<LinkedSourceFence> {
+    let mut fences = Vec::new();
+    let mut open: Option<(String, String, Range<usize>, String)> = None;
+    for (event, _) in Parser::new_ext(source, parser_options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                open = source_fence_destination(&info).map(|(_, path, rows)| {
+                    let language = info.split_ascii_whitespace().next().unwrap_or_default();
+                    (language.to_owned(), path.to_owned(), rows, String::new())
+                });
+            }
+            Event::Text(text) => {
+                if let Some((_, _, _, body)) = &mut open {
+                    body.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((language, path, rows, body)) = open.take() {
+                    fences.push(LinkedSourceFence {
+                        language,
+                        path,
+                        first_line: rows.start as u64 + 1,
+                        last_line: rows.end as u64,
+                        lines: body.lines().map(str::to_owned).collect(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    fences
+}
+
+/// One closed `language path#Lfirst-Llast` fence read from authored Markdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedSourceFence {
+    /// First word of the info string.
+    pub language: String,
+    /// Percent-encoded workspace-relative path.
+    pub path: String,
+    /// One-based first line from the header.
+    pub first_line: u64,
+    /// One-based, inclusive last line from the header.
+    pub last_line: u64,
+    /// Verbatim fence body lines.
+    pub lines: Vec<String>,
 }
 
 /// Bind activation to the original destination even when a refresh reuses the link's position.
@@ -2514,6 +2606,41 @@ mod tests {
             );
         }
         assert_eq!(MarkdownRenderer::sentence_preview(" \n\t "), None);
+    }
+
+    #[test]
+    fn records_closed_suggestion_fences() {
+        let source = "Intro\n\n```suggestion 2-3\nB\nC\n```\n\n```lua\nplain\n```\n";
+        let rendered =
+            MarkdownRenderer::render(BlockId("reply".into()), source, &WidthProfile::default())
+                .unwrap();
+        assert_eq!(rendered.suggestion_fence.len(), 1);
+        let fence = &rendered.suggestion_fence[0];
+        assert_eq!(fence.info, "suggestion 2-3");
+        assert_eq!(fence.text, "B\nC\n");
+        assert_eq!(fence.rows.len(), 2);
+
+        let unclosed = "```suggestion 1-1\nx\n";
+        let rendered =
+            MarkdownRenderer::render(BlockId("reply".into()), unclosed, &WidthProfile::default())
+                .unwrap();
+        assert!(rendered.suggestion_fence.is_empty());
+    }
+
+    #[test]
+    fn reads_linked_source_fences() {
+        let source = "see\n\n```lua a%20b.lua#L3-L4\none\ntwo\n```\n\n```text\nplain\n```\n";
+        let fences = linked_source_fences(source);
+        assert_eq!(
+            fences,
+            [LinkedSourceFence {
+                language: "lua".into(),
+                path: "a%20b.lua".into(),
+                first_line: 3,
+                last_line: 4,
+                lines: vec!["one".into(), "two".into()],
+            }]
+        );
     }
 
     fn labelled(source: &str) -> RenderedMarkdown {

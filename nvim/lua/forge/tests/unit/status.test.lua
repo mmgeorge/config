@@ -591,4 +591,26 @@ T["open_lifecycle"] = function()
   vim.wo[unrelated_window].winfixbuf = false
 end
 
+T["open_on_suggestion_preview_confirms_before_links"] = function()
+  local status = require("forge.status")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local edit = { path = "lua/cache.lua", first_line = 3, original = { "old" }, start_line = 3, end_line = 3,
+    replacement = { "new" } }
+  local confirmed, linked
+  stub(require("forge.status_render"), "locate", function() return nil end)
+  stub(require("forge.draft_comments"), "suggestion_at_cursor", function() return edit end)
+  stub(require("forge.draft_comments"), "link_at_cursor", function()
+    linked = true
+    return "https://example.com"
+  end)
+  stub(require("forge.shared.suggestion"), "confirm_apply", function(workspace, applied)
+    confirmed = { workspace, applied }
+  end)
+  local state = { document = "document", replica = { buffer = vim.api.nvim_get_current_buf(),
+    inventory = { context = { workspace = "/repo" } } } }
+  status.action(state, "open", false)
+  eq(confirmed, { "/repo", edit })
+  eq(linked, nil)
+end
+
 return T

@@ -11,6 +11,16 @@ local M = {}
 ---@field link? {target: string, destination: string}[]
 ---@field source? {source: {start: integer, ["end"]: integer}, output: {start: integer, ["end"]: integer}}[]
 ---@field code? {language: string, row: {position: {row: integer, column: integer}, text: string}[]}[]
+---@field suggestion? ForgeSuggestionPreview Preview rows and edit for a valid reply suggestion.
+
+---@class ForgeSuggestionPreview
+---@field target string Activation target covering the preview rows.
+---@field rows {start: integer, ["end"]: integer} Zero-based, end-exclusive preview rows in `block.text`.
+---@field edit ForgeSuggestionEdit
+
+---@class ForgeSuggestionContext
+---@field request string Prompt the reply answers.
+---@field opening? string Opening request of the discussion, used when `request` has no source fence.
 
 ---@type table<string, integer>
 local pending = {}
@@ -23,7 +33,8 @@ local generation = 0
 ---@param width table
 ---@param apply fun(result: ForgeMarkdownPreview?, failure: string?)
 ---@param progress? fun(result: ForgeMarkdownPreview) Receives readable formula source while conversion runs.
-function M.request(id, source, width, apply, progress)
+---@param suggestion? ForgeSuggestionContext Thread requests that let a reply's suggestion fence render a preview.
+function M.request(id, source, width, apply, progress, suggestion)
   generation = generation + 1
   local requested = generation
   pending[id] = requested
@@ -36,7 +47,7 @@ function M.request(id, source, width, apply, progress)
 
   require("forge.client").request({
     method = "markdown.preview",
-    params = { id = id, generation = requested, source = source, width = width },
+    params = { id = id, generation = requested, source = source, width = width, suggestion = suggestion },
   }, function(result, failure)
     if pending[id] ~= requested then return end
     pending[id] = nil

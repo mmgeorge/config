@@ -9,6 +9,14 @@ local next_document = 0
 local runner_for_test
 local host_unavailable_message = "Forge host stopped or restarted; refresh or reopen this document"
 
+---@param state ForgeNativeStatus
+---@return string workspace
+local function status_workspace(state)
+  local context = state.replica.inventory and state.replica.inventory.context
+  return type(context) == "table" and context.workspace
+    or state.replica.workspace or state.replica.display_cwd or vim.fn.getcwd()
+end
+
 ---@class ForgeStatusSourceLine
 ---@field filename string
 ---@field line integer Zero-based worktree line.
@@ -963,12 +971,15 @@ function M.action(state, action, visual)
       M.stash_action(state, "stash_activate", false)
       return
     end
-    local destination = require("forge.draft_comments").link_at_cursor(window)
+    local comments = require("forge.draft_comments")
+    local edit = comments.suggestion_at_cursor(window)
+    if edit then
+      require("forge.shared.suggestion").confirm_apply(status_workspace(state), edit)
+      return
+    end
+    local destination = comments.link_at_cursor(window)
     if destination then
-      local context = state.replica.inventory and state.replica.inventory.context
-      local workspace = type(context) == "table" and context.workspace
-        or state.replica.workspace or state.replica.display_cwd or vim.fn.getcwd()
-      require("forge.views.harness.source_actions").open_link(workspace, destination)
+      require("forge.views.harness.source_actions").open_link(status_workspace(state), destination)
       return
     end
   end

@@ -16,6 +16,9 @@ use forge_diff::workers::WorkPriority;
 pub(super) struct ExcerptCache {
     pub(super) fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
     pub(super) math: HashMap<BlockId, HashMap<String, String>>,
+    /// Suggestion targets for settled response blocks, resolved from the prompt
+    /// of the exchange that owns each response.
+    pub(super) suggestion: HashMap<BlockId, Arc<forge_buffer::suggestion::SuggestionTarget>>,
 }
 
 #[derive(Default)]

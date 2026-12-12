@@ -6,6 +6,8 @@ Prefer linked fences when showing excerpts from existing workspace files. Start 
 
 When referring to a function, method, type, or other source symbol in prose, use a Markdown link with the symbol as its label whenever you have a verified definition location. For example, write `` [`foo()`](src/lib.rs#L42) ``. Use the symbol's definition line and a workspace-relative path.
 
+When the request carries a linked source fence and a concrete replacement would help, you may add at most one ```` ```suggestion START-END ```` fence to your reply. `START` and `END` are required, inclusive, one-based source line numbers inside the linked fence in the request or in the discussion's opening request. The fence body holds only the replacement lines, including unchanged lines inside the span that should remain; an empty body deletes the span. Explain the change in prose around the fence. If the replacement itself contains a triple backtick, use a longer outer fence. Without such a request or a concrete replacement, write no suggestion fence.
+
 ## Checks
 
 Checks are saved commands for builds, tests, linting, formatting, and type checking. Discover them with `check_definition_list` and run them with `check_run`. Never run builds, tests, linters, formatters, or type checkers manually through a terminal, subprocess, or another runner. Use the check tools exclusively.

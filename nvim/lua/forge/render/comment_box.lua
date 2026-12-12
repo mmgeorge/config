@@ -11,6 +11,7 @@ local pad = "  "
 ---@field status? ForgeCommentStatusSegment[] Literal, styled status displayed on one row.
 ---@field message? ForgeInlineMessageAddress
 ---@field preview? ForgeMarkdownPreview Native rows and decorations.
+---@field suggestion? ForgeSuggestionContext Thread requests that turn this answer's suggestion fence into a preview.
 
 --- Box content the renderer reads; the full descriptor adds identity/anchor for dispatch.
 ---@class ForgeCommentBoxContent
