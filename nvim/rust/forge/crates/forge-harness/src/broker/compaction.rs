@@ -557,7 +557,7 @@ impl HarnessBroker {
         }) else {
             return Ok(None);
         };
-        let CompactionRecord::Session { row_id, .. } = &resident.record else {
+        let CompactionRecord::Session { row_id, record } = &resident.record else {
             return Ok(None);
         };
         let snapshot = self.observer.publish_resident(self)?;
@@ -567,6 +567,7 @@ impl HarnessBroker {
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .publish_resident_compaction(
                 *row_id,
+                record.created_at_ms,
                 &resident.compaction,
                 snapshot.status.clone(),
                 self.observer.status_thoughts.load(Ordering::Relaxed),

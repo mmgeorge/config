@@ -117,6 +117,7 @@ struct IndexedBodyPrefix {
 }
 
 struct EntryPresentation {
+    order: Option<crate::timeline::order::DisplayOrder>,
     prompt: Vec<forge_buffer::identity::BlockId>,
     response: Vec<forge_buffer::identity::BlockId>,
     response_exchange: Option<bool>,
@@ -370,7 +371,7 @@ impl OpenPresentation {
         if !self.unsettled_exchange.contains(&owner) {
             settle_responses(&mut projected);
         }
-        self.replace_indexed_entry(projected, &format!("{indexed_session}:status"))?;
+        self.replace_indexed_entry(projected)?;
         let history = self.history.as_mut().expect("indexed history is open");
         if choices.is_empty() {
             history.expanded.remove(&owner);
@@ -380,11 +381,7 @@ impl OpenPresentation {
         Ok(true)
     }
 
-    fn replace_indexed_entry(
-        &mut self,
-        mut projected: ProjectedEntry,
-        before_entry: &str,
-    ) -> Result<()> {
+    fn replace_indexed_entry(&mut self, mut projected: ProjectedEntry) -> Result<()> {
         let id = projected.entry.id.clone();
         let replaces = self.transcript.entry_position(&id).is_some();
         let history = self
@@ -465,12 +462,11 @@ impl OpenPresentation {
             .retain_summary_inputs(&id, &projected.entry.block);
         let entry = entry_presentation(&mut projected);
         if !replaces {
-            let before = self
-                .transcript
-                .entry_position(before_entry)
-                .map(|_| before_entry);
-            self.transcript
-                .insert_history(before, vec![projected.entry])?;
+            let index = self.transcript.insertion_index(|existing| {
+                self.entry.get(existing).and_then(|entry| entry.order)
+                    .is_some_and(|order| Some(order) <= entry.order)
+            });
+            self.transcript.insert_history(index, vec![projected.entry])?;
         } else {
             self.transcript.replace_entries(vec![projected.entry])?;
         }
@@ -593,7 +589,7 @@ impl OpenPresentation {
         if !expanded.is_empty() {
             history.expanded.insert(id.to_owned(), expanded);
         }
-        self.replace_indexed_entry(indexed, &format!("{session_id}:status"))?;
+        self.replace_indexed_entry(indexed)?;
         Ok(true)
     }
 
@@ -759,9 +755,8 @@ impl OpenPresentation {
         history.entries.clear();
         history.body.clear();
         history.text_body.clear();
-        let before_entry = format!("{session_id}:status");
         for projected in page.entries {
-            self.replace_indexed_entry(projected, &before_entry)?;
+            self.replace_indexed_entry(projected)?;
         }
         Ok(())
     }
@@ -813,11 +808,8 @@ impl OpenPresentation {
         }
         self.unsettled_exchange =
             settle_indexed_responses(&mut entries, timeline.recent_response_exchanges(None));
-        let mut before_entry = format!("{session_id}:status");
-        for entry in entries.into_iter().rev() {
-            let id = entry.entry.id.clone();
-            self.replace_indexed_entry(entry, &before_entry)?;
-            before_entry = id;
+        for entry in entries {
+            self.replace_indexed_entry(entry)?;
         }
         retain_patches(self, Vec::new())
     }
@@ -1744,7 +1736,7 @@ impl SessionPresentation {
                         .history
                         .as_ref()
                         .is_some_and(|history| history.body.contains_key(&id));
-                open.replace_indexed_entry(notice, &format!("{}:status", self.session_id))?;
+                open.replace_indexed_entry(notice)?;
                 if reload {
                     render_indexed_summary(open, &self.session_id, &id, false)?;
                 }
@@ -1760,6 +1752,7 @@ impl SessionPresentation {
     pub(crate) fn publish_resident_compaction(
         &mut self,
         row_id: i64,
+        display_at_ms: i64,
         compaction: &crate::provider::Compaction,
         status: SessionPhase,
         status_thoughts: bool,
@@ -1778,8 +1771,11 @@ impl SessionPresentation {
                 .unwrap_or_default()
                 .as_bytes();
             let has_body = !detail.is_empty() || !summary.is_empty();
-            if let Some(heading) = render_resident_compaction(width, row_id, compaction, has_body)?
+            if let Some(mut heading) =
+                render_resident_compaction(width, row_id, compaction, has_body)?
             {
+                use crate::timeline::order::{DisplayKind, DisplayOrder};
+                heading.order = Some(DisplayOrder(display_at_ms, DisplayKind::Compaction, row_id));
                 let id = heading.entry.id.clone();
                 let reload = has_body
                     && open.sections.expansion(&id) == Some(true)
@@ -1787,7 +1783,7 @@ impl SessionPresentation {
                         .history
                         .as_ref()
                         .is_some_and(|history| history.body.contains_key(&id));
-                open.replace_indexed_entry(heading, &format!("{}:status", self.session_id))?;
+                open.replace_indexed_entry(heading)?;
                 if reload {
                     let separator: &[u8] = if detail.is_empty() || summary.is_empty() {
                         b""
@@ -2587,6 +2583,12 @@ impl SessionPresentation {
                 .any(|block| block.text.row_count() > 0)
         });
         for entry in self.timeline.entry_list() {
+            if matches!(entry, TimelineEntry::Status { .. }) {
+                status.apply(super::status::StatusProjection::render(entry, &width, now_ms)?)?;
+                if entry.active_comparison().is_none() {
+                    continue;
+                }
+            }
             if history.is_some()
                 && !matches!(
                     entry,
@@ -2603,7 +2605,6 @@ impl SessionPresentation {
                     excerpts: &Default::default(),
                     leading_separator: visible_entry,
                     heading_display: self.heading_display,
-                    render_status: true,
                 },
                 &HashMap::new(),
                 &HashMap::new(),
@@ -2631,7 +2632,6 @@ impl SessionPresentation {
         let mut block = Vec::new();
         let mut staging = staging::Staging::new(&self.timeline);
         for mut projected in projected {
-            status.apply(std::mem::take(&mut projected.status))?;
             for tool in projected.tool.values_mut() {
                 tool.own(&projected.entry.id);
             }
@@ -2653,6 +2653,12 @@ impl SessionPresentation {
             if let Some(history) = &mut history {
                 history.text_body.extend(projected.text_body);
             }
+        }
+        if history.is_some() {
+            block.sort_by_key(|item| {
+                let order = entry[&item.id].order;
+                (order.is_none(), order)
+            });
         }
         let mut transcript = TranscriptDocument::initialize(
             document.clone(),
@@ -3498,6 +3504,7 @@ fn syntax_pending(open: &OpenPresentation) -> bool {
 
 fn entry_presentation(projected: &mut ProjectedEntry) -> EntryPresentation {
     EntryPresentation {
+        order: projected.order,
         prompt: projected.prompt.clone(),
         response: projected
             .entry
@@ -4373,6 +4380,14 @@ fn reflow(
         .iter()
         .any(|entry| entry.block.iter().any(|block| block.text.row_count() > 0));
     for entry in source {
+        if let ProjectionSource::Entry(state @ TimelineEntry::Status { .. }) = entry {
+            if !open.batch_section_refresh {
+                status = super::status::StatusProjection::render(state, &width, now_ms)?;
+            }
+            if state.active_comparison().is_none() {
+                continue;
+            }
+        }
         let mut entry = project_with_options(
             entry,
             &width,
@@ -4381,7 +4396,6 @@ fn reflow(
                 excerpts: &open.excerpts,
                 leading_separator: visible_entry,
                 heading_display,
-                render_status: !open.batch_section_refresh,
             },
             &open.sections.nodes.choice,
             &open.sections.nodes.tool_limit,
@@ -4406,12 +4420,6 @@ fn reflow(
     let mut syntax = HashMap::new();
     let mut tool = HashMap::new();
     for mut projection in projected {
-        if !matches!(
-            projection.status,
-            super::status::StatusProjection::Unchanged
-        ) {
-            status = std::mem::take(&mut projection.status);
-        }
         for tool in projection.tool.values_mut() {
             tool.own(&projection.entry.id);
         }
@@ -4497,6 +4505,7 @@ fn apply_projection<'operation>(
         .clone();
     let mut projected = Vec::new();
     let mut status = Vec::new();
+    let mut retired_comparison = None;
     let mut changed = Vec::new();
     let indexed_root = open.history.is_some() && open.agent_scope.is_none();
     let operations =
@@ -4822,14 +4831,24 @@ fn apply_projection<'operation>(
             _ => None,
         };
         if let Some((index, source, insert)) = changed_entry {
-            if open.batch_section_refresh
-                && matches!(
-                    source,
-                    ProjectionSource::Entry(TimelineEntry::Status { .. })
-                )
-            {
-                open.status_refresh_pending = true;
-            }
+            let insert = if let ProjectionSource::Entry(state @ TimelineEntry::Status { id, .. }) = source {
+                if open.batch_section_refresh {
+                    open.status_refresh_pending = true;
+                } else {
+                    status.push(super::status::StatusProjection::render(state, &width, now_ms)?);
+                }
+                let present = open.entry.contains_key(id);
+                if state.active_comparison().is_none() {
+                    if present {
+                        retired_comparison = Some(id.clone());
+                        changed.push(TranscriptChange::Remove { index, id: id.clone() });
+                    }
+                    continue;
+                }
+                !present
+            } else {
+                insert
+            };
             let mut entry = project_with_options(
                 source,
                 &width,
@@ -4843,7 +4862,6 @@ fn apply_projection<'operation>(
                                 .as_ref()
                                 .is_some_and(|history| !history.entries.is_empty()),
                     heading_display,
-                    render_status: !open.batch_section_refresh,
                 },
                 &open.sections.nodes.choice,
                 &open.sections.nodes.tool_limit,
@@ -4856,7 +4874,6 @@ fn apply_projection<'operation>(
             if !open.unsettled_exchange.contains(&entry.entry.id) {
                 settle_responses(&mut entry);
             }
-            status.push(std::mem::take(&mut entry.status));
             open.excerpts
                 .suggestion
                 .extend(std::mem::take(&mut entry.suggestion));
@@ -5200,6 +5217,9 @@ fn apply_projection<'operation>(
                 } else {
                     status.push(super::status::StatusProjection::Remove { source: id.clone() });
                 }
+                if id == &format!("{}:status", patch.session_id) && !open.entry.contains_key(id) {
+                    continue;
+                }
                 changed.push(TranscriptChange::Remove {
                     index: *index,
                     id: id.clone(),
@@ -5230,6 +5250,10 @@ fn apply_projection<'operation>(
     )?;
     let mut retained_tool = HashMap::new();
     let mut removed = Vec::new();
+    if let Some(id) = &retired_comparison {
+        open.sections.retire_entry(id);
+        removed.push(id);
+    }
     for operation in operations {
         if let TimelineOperation::Remove { id, .. } = operation {
             if indexed_root
@@ -5310,7 +5334,7 @@ fn indexed_root_projects(timeline: &TimelineStream, operation: &TimelineOperatio
     )
 }
 
-/// Resolve live edits relative to the adjacent live entries in the shared transcript.
+/// Merge incoming live rows into the same chronology as indexed history.
 fn indexed_root_changes(
     open: &OpenPresentation,
     timeline: &TimelineStream,
@@ -5335,7 +5359,8 @@ fn indexed_root_changes(
     let mut order = None;
     let mut removed_history = HashSet::new();
     let mut projected = Vec::with_capacity(changes.len());
-    for change in changes {
+    let mut changes = changes.into_iter();
+    while let Some(change) = changes.next() {
         let change = match change {
             TranscriptChange::Insert { entry, .. } => {
                 if let Some(index) = index_of(order.as_deref(), &entry.id) {
@@ -5353,16 +5378,25 @@ fn indexed_root_changes(
                 let rank = timeline
                     .entry_position(&entry.id)
                     .context("new live entry is missing")?;
-                let entries = order.get_or_insert_with(read_order);
-                let position = entries
-                    .iter()
-                    .position(|existing| {
-                        timeline
-                            .entry_position(existing)
-                            .is_some_and(|rank_after| rank_after > rank)
-                    })
-                    .unwrap_or(entries.len());
-                entries.insert(position, entry.id.clone());
+                let key = timeline.entry(&entry.id).and_then(TimelineEntry::display_order);
+                let precedes = |existing: &str| {
+                    let previous = open.entry.get(existing).and_then(|entry| entry.order)
+                        .or_else(|| timeline.entry(existing).and_then(TimelineEntry::display_order));
+                    match (previous, key) {
+                        (Some(previous), Some(key)) => previous <= key,
+                        _ => timeline.entry_position(existing).is_none_or(|index| index <= rank),
+                    }
+                };
+                // A single insertion can search the document directly. Only subsequent
+                // changes in the same patch need a working copy of the shifted positions.
+                let position = if order.is_none() && changes.len() == 0 {
+                    open.transcript.insertion_index(precedes)
+                } else {
+                    let entries = order.get_or_insert_with(read_order);
+                    let position = entries.partition_point(|id| precedes(id));
+                    entries.insert(position, entry.id.clone());
+                    position
+                };
                 TranscriptChange::Insert {
                     index: position,
                     entry,
@@ -5385,7 +5419,9 @@ fn indexed_root_changes(
                     }
                     removed_history.insert(id.clone());
                 }
-                order.get_or_insert_with(read_order).remove(index);
+                if changes.len() > 0 {
+                    order.get_or_insert_with(read_order).remove(index);
+                }
                 TranscriptChange::Remove { index, id }
             }
             change => change,
@@ -7226,6 +7262,70 @@ mod tests {
     }
 
     #[test]
+    fn only_active_declaration_comparisons_add_transcript_content() -> Result<()> {
+        use crate::session::state_machine::{ExecutionStatus, WorkflowActivity};
+
+        let mut owner = SessionPresentation::new("session".into());
+        owner.initialize(Vec::new())?;
+        let document = DocumentId("comparison".into());
+        let opened = owner.open(
+            document.clone(),
+            ViewId("comparison".into()),
+            WidthProfile::default(),
+        )?;
+        owner.update_live(None, SessionPhase::Idle, false)?;
+        owner.sync(&document, opened.transcript.revision)?;
+        assert_eq!(owner.snapshot(&document)?.revision, opened.transcript.revision);
+        let working = SessionPhase::Working {
+            duration_ms: 0,
+            started_at_ms: None,
+            activity: WorkflowActivity::Implementing,
+            reasoning_summary: None,
+            running_tool: None,
+            execution: Some(Box::new(ExecutionStatus {
+                id: "execution".into(),
+                progress: crate::plan::execution::SemanticProgress {
+                    missing: vec!["src/main.rs: entry point".into()],
+                    ..Default::default()
+                },
+            })),
+        };
+        owner.update_live(None, working, false)?;
+        owner.sync(&document, opened.transcript.revision)?;
+        let comparison = owner.snapshot(&document)?;
+        assert!(comparison.block.iter().flat_map(|block| block.text.rows())
+            .any(|row| row.contains("Declaration comparison")));
+        owner.update_live(None, SessionPhase::Idle, false)?;
+        owner.sync(&document, comparison.revision)?;
+        assert_eq!(owner.document(&document)?.transcript.entry_ids().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_insertions_use_creation_time_then_numeric_identity() -> Result<()> {
+        let mut owner = SessionPresentation::new("session".into());
+        owner.initialize(Vec::new())?;
+        let document = DocumentId("chronology".into());
+        owner.open(
+            document.clone(),
+            ViewId("chronology".into()),
+            WidthProfile::default(),
+        )?;
+        for (id, time) in [("10", 20), ("2", 20), ("12", 10)] {
+            let TimelineEntry::Exchange { mut exchange, .. } = interaction_entry(id) else {
+                unreachable!()
+            };
+            exchange.created_at_ms = time;
+            owner.update_live(Some(*exchange), SessionPhase::Idle, false)?;
+        }
+        assert_eq!(
+            owner.document(&document)?.transcript.entry_ids().collect::<Vec<_>>(),
+            ["12", "2", "10"],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn indexed_history_keeps_its_position_when_the_live_entries_change() -> Result<()> {
         use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
 
@@ -8133,7 +8233,6 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
-                    render_status: true,
                 },
                 &HashMap::new(),
                 &HashMap::new(),
@@ -8350,7 +8449,6 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
-                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -8557,7 +8655,6 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
-                    render_status: true,
                 },
                 &HashMap::new(),
                 &HashMap::new(),
@@ -8887,7 +8984,6 @@ mod tests {
                 excerpts: &Default::default(),
                 leading_separator: false,
                 heading_display: HeadingDisplay::default(),
-                render_status: true,
             },
             &HashMap::new(),
             &HashMap::new(),
@@ -9237,7 +9333,6 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
-                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -9415,7 +9510,6 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
-                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -9752,7 +9846,6 @@ mod tests {
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
-                    render_status: true,
                 },
                 &HashMap::new(),
                 &open.sections.nodes.tool_limit,
@@ -11092,7 +11185,6 @@ mod tests {
                 excerpts: &Default::default(),
                 leading_separator: false,
                 heading_display: HeadingDisplay::default(),
-                render_status: true,
             },
             &open.sections.nodes.choice,
             &open.sections.nodes.tool_limit,
@@ -11155,6 +11247,7 @@ mod tests {
             ViewId("elapsed-view".into()),
             WidthProfile::default(),
         )?;
+        assert_eq!(owner.document(&document)?.transcript.entry_ids().count(), 0);
         let mut samples = Vec::new();
         for now_ms in [990, 1_010, 2_005, 2_990, 3_000] {
             clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);

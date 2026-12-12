@@ -176,8 +176,15 @@ after the last wrapped heading row and covers only the opening's detail.
 A notice without detail has no fold. Settled openings load their detail from
 the recorded opening on demand.
 
-Forks start with a derived origin row followed by inherited exchanges and then
-child-local exchanges. A transcript notice with a causal exchange stays with that
+Fork lineage selects inherited exchanges. Saved pages, live insertions and
+late summary refreshes order exchanges by their original creation time
+(`opened_at_ms` in SQLite), with row kind and numeric ID breaking ties.
+Settlement and refresh time do not affect position. The stream publishes
+status alongside transcript updates, but the status buffer owns its rows.
+It contributes no empty transcript entry or insertion anchor. An active
+declaration comparison still contributes its own fold.
+
+A transcript notice with a causal exchange stays with that
 exchange. The standalone notice query serves compactions with no exchange and
 idle task clears. Rename changes session metadata. Settings failures can notify
 the current view as they happen. Settings success, cancellation, and interruption
@@ -215,8 +222,8 @@ outside the presentation owner receive the status and review-answer activity
 captured in the patch alongside that identity.
 
 Ordinary root admission reads the committed opening by exchange identity and
-moves that record into the timeline immediately before the existing status
-entry. It publishes the opening and working status together. Synthetic
+inserts that record at its chronological position. It publishes the opening
+and working status together. Synthetic
 openings keep the structural path. Ordinary resumes and committed question
 waits first try their retained owner. If that owner declines, the broker
 fences queued writes and moves the normalized record into its known slot.

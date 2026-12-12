@@ -445,6 +445,25 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     );
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
+    // A local opening with an earlier clock reading sorts before both inherited rows.
+    connection.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
+         VALUES (13, 'fork-full', 3, 8, 16, 0);
+         INSERT INTO exchange_summary (
+             exchange_id, thinking_has_detail,
+             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
+             check_has_detail, check_run_count, check_definition_count,
+             check_definition_passed_count, check_case_count, check_case_passed_count,
+             checklist_item_count, checklist_completed_count, checklist_superseded_count,
+             timeline_has_notices
+         ) VALUES (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+    )?;
+    let mixed = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
+    assert_eq!(
+        mixed.entries.iter().map(|row| row.entry.id.as_str()).collect::<Vec<_>>(),
+        ["13", "2", "1"],
+    );
+
     // A rollback recorded after the fork keeps exchange 1 visible to `fork-full`, while hiding it
     // from the source session.
     connection.execute(

@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(crate) mod order;
 pub(crate) mod ownership;
 mod planning;
 pub(crate) use planning::execution_event;
@@ -394,12 +395,43 @@ impl TimelineEntry {
         }
     }
 
-    fn order_key(&self) -> (bool, i64, String) {
-        (
-            matches!(self, Self::Status { .. }),
-            self.created_at_ms(),
-            self.id(),
-        )
+    pub(crate) fn active_comparison(&self) -> Option<&crate::session::state_machine::ExecutionStatus> {
+        use crate::session::state_machine::WorkflowActivity;
+
+        match self {
+            Self::Status {
+                status: SessionPhase::Working {
+                    execution: Some(execution),
+                    activity: WorkflowActivity::Implementing,
+                    ..
+                },
+                ..
+            } if execution.has_comparison() => Some(execution),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn display_order(&self) -> Option<order::DisplayOrder> {
+        use order::{DisplayKind, DisplayOrder};
+        let kind = match self {
+            Self::Inherited { entry, .. } => return entry.display_order(),
+            Self::Exchange { .. } => DisplayKind::Exchange,
+            Self::Checks { .. } | Self::SessionEvent { .. } => DisplayKind::Notice,
+            Self::AgentLifecycle { .. } | Self::ObservedAgent { .. } => DisplayKind::Tool,
+            Self::Status { .. } => return None,
+        };
+        let id = self.id_ref().rsplit(':').next()?.parse().ok()?;
+        Some(DisplayOrder(self.created_at_ms(), kind, id))
+    }
+
+    fn order_key(&self) -> (i64, Option<order::DisplayOrder>, &str) {
+        // Synthetic exchanges without a database ID retain admission order on ties.
+        let fallback = match self {
+            Self::Inherited { entry, .. } => return entry.order_key(),
+            Self::Exchange { .. } => "",
+            _ => self.id_ref(),
+        };
+        (self.created_at_ms(), self.display_order(), fallback)
     }
 }
 
@@ -472,7 +504,7 @@ impl TimelineProjector {
                 });
             }
         }
-        timeline.sort_by_key(TimelineEntry::order_key);
+        timeline.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
         Ok(timeline)
     }
 
@@ -607,7 +639,7 @@ impl TimelineProjector {
             !matches!(entry, TimelineEntry::Exchange { exchange, .. }
             if exchange.disposition() != crate::exchange::HistoryDisposition::Current)
         });
-        result.sort_by_key(TimelineEntry::order_key);
+        result.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
         Ok(result)
     }
 }

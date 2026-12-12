@@ -11,23 +11,7 @@ use super::state_code::{StateCode, stored_state};
 
 pub(super) mod write;
 
-/// Order saved display items by time, row family, and stable row ID.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct DisplayOrder(pub(super) i64, pub(super) DisplayKind, pub(super) i64);
-
-/// Break timestamp ties across display families with independent row IDs.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum DisplayKind {
-    Exchange,
-    Tool,
-    Skill,
-    Instruction,
-    Text,
-    Steer,
-    Compaction,
-    Question,
-    Notice,
-}
+pub(super) use crate::timeline::order::{DisplayKind, DisplayOrder};
 
 /// Describe one display row at its captured position within the timeline.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

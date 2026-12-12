@@ -173,8 +173,9 @@ and `/btw`, and the source's last finished turn for a provider fork, whose
 those turns up the fork chain using SQLite entity rows only (preserving source
 exchanges rolled back after the fork via `exchange.rolled_back_at_ms`), and the
 provider fork's `<handoff>`, saved transcript, preview, retention graph, and
-session listing all read that lineage. Inherited entries precede the child's own
-exchanges and strip session-local actions while keeping navigation links. The
+session listing all read that lineage. The transcript and preview merge inherited
+and local exchanges by original opening time. Inherited entries strip session-local
+actions while keeping navigation links. The
 native copy carries the provider conversation through the selected turn. After
 native success the fork row clears its preparation and records that native
 history was copied. Retention keeps every inherited ancestor exchange until the
@@ -675,7 +676,9 @@ process exits between the commits. Mutating transactions take write admission
 before reading baselines, while history readers retain snapshots without
 blocking commits.
 
-The input queue belongs to the live session owner. Authored prompts, admitted
+The input queue belongs to the live session owner. Its journal reads the
+session's inline discussion reservation once at open. Submitting and editing
+prompts reuse that decision without querying the thread table. Authored prompts, admitted
 turn inputs, and workflow delivery evidence commit through their own history
 writers. Changes to unsent edits, ordering, and configured overrides stay with
 the live queue.

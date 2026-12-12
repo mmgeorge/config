@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::exchange::{
     ConversationSection, Exchange, ExchangeActivity, ExchangeNode, ExchangeState, ToolClock,
 };
-use crate::session::state_machine::{ExecutionStatus, SessionPhase, WorkflowActivity};
+use crate::session::state_machine::ExecutionStatus;
 use crate::timeline::{SessionEventKind, TimelineEntry};
 
 use super::changes::ChangeTree;
@@ -140,7 +140,7 @@ pub struct SavedCheckpoint {
 }
 
 pub struct ProjectedEntry {
-    pub(super) status: super::status::StatusProjection,
+    pub(crate) order: Option<crate::timeline::order::DisplayOrder>,
     pub(crate) workspace_error: Option<String>,
     pub entry: TranscriptEntry,
     pub prompt: Vec<BlockId>,
@@ -470,7 +470,7 @@ impl ProjectedEntry {
         super::message::prepare(&mut block, width)?;
         let prompt = prompt.then(|| block.id.clone()).into_iter().collect();
         Ok(Self {
-            status: super::status::StatusProjection::Unchanged,
+            order: None,
             workspace_error: None,
             entry: TranscriptEntry {
                 id: block.id.0.clone(),
@@ -834,7 +834,6 @@ pub fn project<'source>(
             excerpts: &Default::default(),
             leading_separator,
             heading_display: HeadingDisplay::default(),
-            render_status: true,
         },
         expansion,
         tool_limit,
@@ -2007,7 +2006,6 @@ pub(super) struct ProjectionOptions<'a> {
     pub excerpts: &'a super::source_excerpt::ExcerptCache,
     pub leading_separator: bool,
     pub heading_display: HeadingDisplay,
-    pub render_status: bool,
 }
 
 pub(super) fn project_with_options(
@@ -2101,16 +2099,10 @@ pub(super) fn project_with_options(
             projection.check_group(identity, runs.iter())?;
         }
     }
-    if projection.block.is_empty() {
-        if matches!(entry, ProjectionSource::Entry(TimelineEntry::Status { .. })) {
-            projection.push(BufferBlock {
-                id: BlockId(format!("{}:empty", entry.id())),
-                text: Default::default(),
-                metadata: Default::default(),
-            })?;
-        } else {
-            projection.literal(&format!("{}:empty", entry.id()), "", None)?;
-        }
+    if projection.block.is_empty()
+        && !matches!(entry, ProjectionSource::Entry(TimelineEntry::Status { .. }))
+    {
+        projection.literal(&format!("{}:empty", entry.id()), "", None)?;
     }
     let mut blocks: Vec<_> = projection
         .block
@@ -2198,20 +2190,10 @@ pub(super) fn project_with_options(
         super::message::prepare(block, width)?;
     }
     Ok(ProjectedEntry {
-        status: match entry {
-            ProjectionSource::Entry(entry) if options.render_status => {
-                super::status::StatusProjection::render(entry, width, now_ms)?
-            }
-            ProjectionSource::Entry(_)
-            | ProjectionSource::Exchange(_)
-            | ProjectionSource::RetainedQuestion { .. }
-            | ProjectionSource::RetainedPlanSubmission { .. }
-            | ProjectionSource::RetainedRead { .. }
-            | ProjectionSource::RetainedAgentSpawn { .. }
-            | ProjectionSource::RetainedAgentSummary { .. }
-            | ProjectionSource::RetainedCheckGroup { .. } => {
-                super::status::StatusProjection::Unchanged
-            }
+        order: if let ProjectionSource::Entry(source) = entry {
+            source.display_order()
+        } else {
+            None
         },
         workspace_error: projection.workspace_error,
         entry: TranscriptEntry {
@@ -2328,15 +2310,8 @@ impl<'profile> TimelineRenderer<'profile> {
             }
             TimelineEntry::Checks { run, .. } => self.checks(run, true, None)?,
             TimelineEntry::SessionEvent { event, .. } => self.session_event(event)?,
-            TimelineEntry::Status { id, status, .. } => {
-                if let SessionPhase::Working {
-                    execution: Some(execution),
-                    activity,
-                    ..
-                } = status
-                    && WorkflowActivity::Implementing == *activity
-                    && execution.has_comparison()
-                {
+            TimelineEntry::Status { id, .. } => {
+                if let Some(execution) = entry.active_comparison() {
                     self.declaration_comparison(id, execution)?;
                 }
             }
@@ -6098,7 +6073,6 @@ pub(crate) mod tests {
                 excerpts: &Default::default(),
                 leading_separator: false,
                 heading_display: HeadingDisplay::default(),
-                render_status: true,
             },
             &HashMap::new(),
             &HashMap::new(),

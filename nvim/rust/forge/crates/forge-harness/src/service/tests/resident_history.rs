@@ -568,6 +568,73 @@ async fn resident_stop(output_free: bool) -> Result<()> {
     fixture.finish().await
 }
 
+/// A late saved summary must precede a newer root already visible to the editor.
+#[tokio::test]
+async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
+    use crate::buffer::session::SessionPresentation;
+    use crate::session::state_machine::SessionPhase;
+
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let fixture = Box::pin(LiveHistoryFixture::start(initialize(&root, "mock"))).await?;
+    let database = fixture.database()?;
+    let history = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+    let mut presentation = SessionPresentation::new(fixture.session.clone());
+    presentation.initialize(Vec::new())?;
+    let document = DocumentId("late-summary".into());
+    let opened = presentation.open_with_history(
+        &history, document.clone(), ViewId("late-summary".into()), WidthProfile::default(),
+    )?;
+    let hold = TestHoldId::new("goal-in-progress")?;
+    fixture.script(vec![
+        TestPromptStep::UnclassifiedMessageStart {
+            item: "progress".into(),
+            text: "Goal in progress".into(),
+        },
+        TestPromptStep::Barrier { id: hold.clone() },
+    ]).await?;
+    Box::pin(fixture.service.dispatch(
+        Some(fixture.session.clone()),
+        forge_protocol::message::Request {
+            id: 2,
+            method: "session.active.goal.set".into(),
+            params: json!({"operation_id":"ordered-goal","objective":"First goal"}),
+        },
+        &fixture.sink,
+    )).await?;
+    fixture.wait(&hold).await?;
+    fixture.wait_for_text("Goal in progress").await?;
+    let first = fixture.wait_for_started_exchange(&database).await?;
+    fixture.controller.exchange_owner.execute_identified(
+        CommandRequest {
+            id: CommandId::new("stop-goal")?,
+            command: Command::CancelExchange(CancelExchangeRequest {
+                input: CancelledInputPolicy::Retain,
+                ..CancelExchangeRequest::default()
+            }),
+            input_control: InputControl::AtExecution,
+        },
+        fixture.sink.clone(),
+    ).await?;
+    wait_for_close(&database, first).await?;
+    let next = TestHoldId::new("later-chat")?;
+    fixture.script(vec![TestPromptStep::Barrier { id: next.clone() }]).await?;
+    fixture.submit("later", "Later chat").await?;
+    fixture.wait(&next).await?;
+    let later = history.latest_exchange(&fixture.session)?.context("later chat")?;
+    assert_ne!(later.id, first.to_string());
+    presentation.update_live(Some(later), SessionPhase::Idle, false)?;
+    presentation.refresh_indexed_exchange(&history, &first.to_string())?;
+    presentation.sync(&document, opened.transcript.revision)?;
+    let snapshot = presentation.snapshot(&document)?;
+    let rows = snapshot.block.iter().flat_map(|block| block.text.rows()).collect::<Vec<_>>();
+    let goal = rows.iter().position(|row| row.contains("First goal")).context("goal row")?;
+    let chat = rows.iter().position(|row| row.contains("Later chat")).context("chat row")?;
+    assert!(goal < chat, "late summary moved the goal after the chat: {rows:?}");
+    fixture.release(&next).await?;
+    fixture.finish().await
+}
+
 struct LiveHistoryFixture {
     service: HarnessService,
     controller: Arc<SessionController>,

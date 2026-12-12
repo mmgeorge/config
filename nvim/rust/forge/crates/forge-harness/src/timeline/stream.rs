@@ -305,11 +305,10 @@ impl TimelineStream {
         use crate::exchange::{ExchangeOpening, ExchangeState, HistoryDisposition};
         use crate::input::UserInputContent;
 
-        let Some(insertion) = self.live_status_index(status_thoughts) else {
+        let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        if insertion + 1 != self.entry_list.len()
-            || exchange.session_id != self.session_id
+        if exchange.session_id != self.session_id
             || exchange.agent_id
                 != crate::session::HarnessSession::primary_agent_id(&self.session_id)
             || exchange.state() != ExchangeState::Running
@@ -347,8 +346,9 @@ impl TimelineStream {
             exchange: Box::new(exchange),
             agent_by_id: HashMap::new(),
         };
+        let insertion = self.insertion_index(&entry);
         self.upsert(entry, Value::Null, insertion, &mut operation);
-        self.update_live_status(insertion + 1, status, &mut operation);
+        self.update_live_status(status_index + 1, status, &mut operation);
         self.revision += 1;
         Ok(Some(TimelinePatch {
             session_id: self.session_id.clone(),
@@ -3378,6 +3378,7 @@ impl TimelineStream {
             ))
         });
         super::project_agent_tree(&mut entries, runs, children);
+        entries.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
         let agents = super::running_agents(&entries, status_thoughts);
         entries.push(TimelineEntry::Status {
             id: format!("{}:status", self.session_id),
@@ -3468,7 +3469,7 @@ impl TimelineStream {
                 }),
             )?;
         }
-        entries.sort_by_key(TimelineEntry::order_key);
+        entries.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
         let agents = super::running_agents(&entries, status_thoughts);
         entries.push(TimelineEntry::Status {
             id: format!("{}:status", self.session_id),
@@ -3737,11 +3738,7 @@ impl TimelineStream {
                     exchange: exchange.into(),
                     agent_by_id: HashMap::new(),
                 };
-                let insertion = self
-                    .entry_index
-                    .get(&status_id)
-                    .copied()
-                    .unwrap_or(self.entry_list.len());
+                let insertion = self.insertion_index(&entry);
                 self.upsert(entry, Value::Null, insertion, &mut operation);
             }
         }
@@ -3789,6 +3786,19 @@ impl TimelineStream {
             self.ticking.remove(&index);
         }
         entry.into()
+    }
+
+    /// Status travels with the stream for atomic publication but has no chronological rank.
+    fn insertion_index(&self, entry: &TimelineEntry) -> usize {
+        let entries = match self.entry_list.as_slice() {
+            [entries @ .., TimelineEntry::Status { .. }] => entries,
+            entries => entries,
+        };
+        let key = entry.order_key();
+        if entries.last().is_none_or(|last| last.order_key() <= key) {
+            return entries.len();
+        }
+        entries.partition_point(|current| current.order_key() <= key)
     }
 
     fn upsert(
@@ -3960,11 +3970,7 @@ impl TimelineStream {
                     created_at_ms: run.started_at_ms,
                     run: (run.clone()).into(),
                 };
-                let insertion = self
-                    .entry_list
-                    .iter()
-                    .position(|current| current.order_key() > entry.order_key())
-                    .unwrap_or(self.entry_list.len());
+                let insertion = self.insertion_index(&entry);
                 let value = crate::codec::to_value(&entry)?;
                 self.upsert(entry, value, insertion, &mut operation);
             }

@@ -378,23 +378,23 @@ impl SqliteStore {
         view: HistoryView,
     ) -> Result<DocumentPage> {
         let inherited_ids = fork_lineage::inherited_exchange_ids(&self.connection, session_id)?;
-        let display::CollapsedExchanges { inherited, local } = display::collapsed_exchanges(
+        let exchanges = display::collapsed_exchanges(
             &self.connection,
             session_id,
             &inherited_ids,
             width,
             heading_display,
         )?;
-        let mut local = local
+        let mut rows = exchanges
             .into_iter()
             .map(|(position, entry)| (position, entry, true))
             .collect::<Vec<_>>();
-        local.extend(
+        rows.extend(
             display::standalone_notices(&self.connection, session_id, width)?
                 .into_iter()
                 .map(|(position, entry)| (position, entry, false)),
         );
-        local.extend(
+        rows.extend(
             display::standalone_compactions(&self.connection, session_id, width)?
                 .into_iter()
                 .map(|(position, entry)| (position, entry, false)),
@@ -413,15 +413,12 @@ impl SqliteStore {
                 recorded,
             )?
         {
-            local.push((position, entry, true));
+            rows.push((position, entry, true));
         }
-        local.sort_unstable_by_key(|(position, ..)| *position);
-        let mut entries = Vec::with_capacity(inherited.len() + local.len());
-        for (mut entry, exchange) in inherited
-            .into_iter()
-            .map(|entry| (entry, true))
-            .chain(local.into_iter().map(|(_, entry, exchange)| (entry, exchange)))
-        {
+        rows.sort_unstable_by_key(|(position, ..)| *position);
+        let mut entries = Vec::with_capacity(rows.len());
+        for (position, mut entry, exchange) in rows {
+            entry.order = Some(position);
             if exchange && !entries.is_empty() {
                 prepend_exchange_separator(width, &mut entry)?;
             }

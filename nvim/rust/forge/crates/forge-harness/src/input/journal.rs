@@ -8,17 +8,31 @@ pub(super) struct InputJournal {
     writer: crate::storage::writer::HistoryWriter,
     root: std::path::PathBuf,
     session_id: String,
+    /// A discussion reservation belongs to the session for its entire lifetime.
+    inline_discussion: bool,
 }
 
 impl InputJournal {
     /// Open the writer for the owning editor queue.
     pub(super) fn open(root: &std::path::Path, session_id: &str) -> Result<Self> {
         let writer = crate::storage::writer::HistoryWriter::for_root(root)?;
+        let inline_discussion = writer.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread WHERE fork_session_id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )?;
         Ok(Self {
+            inline_discussion,
             writer,
             root: root.to_owned(),
             session_id: session_id.into(),
         })
+    }
+
+    fn is_discussion_input(&self, message: &super::InputMessage) -> bool {
+        self.inline_discussion
+            && message.turn().is_none()
+            && matches!(message.purpose, super::InputPurpose::User)
     }
 
     /// Start with an empty editor queue and a fresh owner-specific revision.
@@ -140,7 +154,7 @@ impl InputJournal {
                         .iter()
                         .find(|entry| entry.id == message.id)
                         .unwrap_or(&message);
-                    let discussion = is_discussion_input(transaction, &self.session_id, message)?;
+                    let discussion = self.is_discussion_input(message);
                     if discussion || is_status_change(message) {
                         let prompt_id = message.prompt_id().or_else(|| prompts.iter()
                             .find_map(|(id, prompt)| (id == &message.id).then_some(*prompt)));
@@ -169,7 +183,7 @@ impl InputJournal {
                     for message in snapshot.messages.iter()
                         .filter(|message| edits.iter().any(|edit| edit.id == message.id))
                     {
-                        let discussion = is_discussion_input(transaction, &self.session_id, message)?;
+                        let discussion = self.is_discussion_input(message);
                         if discussion || is_status_change(message) {
                             crate::storage::pending_messages::save_view_input(
                                 transaction, &self.session_id, message, message.prompt_id(), discussion,
@@ -204,17 +218,4 @@ fn is_status_change(message: &super::InputMessage) -> bool {
         Some(TurnKind::StatusDiff { action: StatusDiffAction::RequestChanges, context, .. })
             if context.source.is_some()
     )
-}
-
-fn is_discussion_input(
-    connection: &rusqlite::Connection,
-    session_id: &str,
-    message: &super::InputMessage,
-) -> Result<bool> {
-    if message.turn().is_some() || !matches!(message.purpose, super::InputPurpose::User) {
-        return Ok(false);
-    }
-    Ok(connection.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM thread WHERE fork_session_id = ?1)",
-    )?.query_row([session_id], |row| row.get(0))?)
 }

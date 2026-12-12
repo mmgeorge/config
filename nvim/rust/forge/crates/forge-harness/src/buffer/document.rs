@@ -320,6 +320,14 @@ impl TranscriptDocument {
         Some((end.checked_sub(start)?.checked_add(1)?, last.clone()))
     }
 
+    /// Find the first entry after a new owner, keeping chronological appends constant time.
+    pub(super) fn insertion_index(&self, precedes: impl Fn(&str) -> bool) -> usize {
+        if self.entry.last().is_none_or(|entry| precedes(&entry.id)) {
+            return self.entry.len();
+        }
+        self.entry.partition_point(|entry| precedes(&entry.id))
+    }
+
     /// Iterate entry identities in document order without taking ownership.
     pub(super) fn entry_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.entry.iter().map(|entry| entry.id.as_str())
@@ -749,22 +757,14 @@ impl TranscriptDocument {
         Ok(changes)
     }
 
-    /// Insert loaded history entries immediately before an existing entry.
-    ///
-    /// An absent anchor appends at the end. Entry and block IDs must be distinct
-    /// from the document's existing IDs. A failed insertion preserves the current layout.
-    pub(crate) fn insert_history(
+    /// Insert saved entries at their chronological position.
+    pub(super) fn insert_history(
         &mut self,
-        before: Option<&str>,
+        index: usize,
         entries: Vec<TranscriptEntry>,
     ) -> Result<Option<BufferPatch>> {
         ensure!(self.synchronized, "transcript document is out of sync");
-        let index = match before {
-            Some(id) => self
-                .entry_position(id)
-                .context("unknown transcript entry anchor")?,
-            None => self.entry.len(),
-        };
+        ensure!(index <= self.entry.len(), "invalid history position");
         let offset = match self.entry.get(index) {
             Some(entry) => self
                 .document

@@ -340,13 +340,7 @@ pub(in crate::storage::event_store) fn capture_open_exchange(
     }))
 }
 
-/// Hold the inherited prefix and the local exchanges that interleave with notices.
-pub(super) struct CollapsedExchanges {
-    pub(super) inherited: Vec<ProjectedEntry>,
-    pub(super) local: Vec<(DisplayOrder, ProjectedEntry)>,
-}
-
-/// Project inherited and local exchanges in opening source order.
+/// Project all exchanges selected by the session and its fork lineage.
 ///
 /// Use the caller's read snapshot for both the heading facts and the pinned text ranges.
 pub(super) fn collapsed_exchanges(
@@ -355,21 +349,20 @@ pub(super) fn collapsed_exchanges(
     inherited_ids: &[i64],
     width: &WidthProfile,
     heading_display: HeadingDisplay,
-) -> Result<CollapsedExchanges> {
+) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
     let sql = format!(
-        "WITH visible(id, ordinal) AS (
-             SELECT id, NULL FROM exchange
+        "WITH visible(id) AS (
+             SELECT id FROM exchange
              WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
              UNION ALL
-             SELECT value, key FROM json_each(?2)
+             SELECT value FROM json_each(?2)
          )
          SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
                 owner.baseline_checkpoint_id AS file_checkpoint_before_id,
                 owner.closing_checkpoint_id AS file_checkpoint_after_id
          FROM visible JOIN exchange AS owner ON owner.id = visible.id
          JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-         LEFT JOIN question ON question.id = owner.opening_question_id
-         ORDER BY visible.ordinal IS NULL, visible.ordinal, owner.opened_at_ms, owner.id"
+         LEFT JOIN question ON question.id = owner.opening_question_id"
     );
     let inherited_json = serde_json::to_string(inherited_ids)?;
     let mut statement = connection.prepare_cached(&sql)?;
@@ -401,8 +394,7 @@ pub(super) fn collapsed_exchanges(
         exchange.questions = questions.remove(&exchange.id()).unwrap_or_default();
     }
     let prefixes = read_text_prefixes(connection, &exchanges)?;
-    let mut inherited = Vec::with_capacity(inherited_ids.len());
-    let mut local = Vec::new();
+    let mut projected = Vec::with_capacity(exchanges.len());
     for exchange in &exchanges {
         let entry = render_exchange_with_sections(
             connection,
@@ -413,13 +405,9 @@ pub(super) fn collapsed_exchanges(
             TextRead::Batch(&prefixes),
             session_id,
         )?;
-        if exchange.session_id == session_id {
-            local.push((exchange.display_order(), entry));
-        } else {
-            inherited.push(entry);
-        }
+        projected.push((exchange.display_order(), entry));
     }
-    Ok(CollapsedExchanges { inherited, local })
+    Ok(projected)
 }
 
 fn read_text_prefixes<'source>(
@@ -620,30 +608,28 @@ pub(super) fn standalone_compaction(
     let Activity::Compaction(compaction) = &row.activity else {
         unreachable!("standalone compaction query uses the compaction decoder");
     };
-    activity_render::render_compaction(width, None, row.id, compaction)
+    let mut entry = activity_render::render_compaction(width, None, row.id, compaction)?;
+    if let Some(entry) = &mut entry {
+        entry.order = Some(row.display_order());
+    }
+    Ok(entry)
 }
 
 /// Check whether a saved exchange needs a separator before its opening.
-///
-/// Inherited exchanges strictly precede local entries, so only the first inherited exchange has
-/// none before it when any inherited history exists.
 pub(super) fn has_preceding_entry(
     connection: &Connection,
     session_id: &str,
     inherited_ids: &[i64],
     exchange: &SavedExchange,
 ) -> Result<bool> {
-    if exchange.session_id != session_id {
-        return Ok(inherited_ids.first().is_some_and(|first| *first != exchange.id()));
-    }
-    if !inherited_ids.is_empty() {
-        return Ok(true);
-    }
     let opening = exchange.display_order();
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM exchange
                        WHERE session_id = ?1 AND (opened_at_ms, id) < (?2, ?3)
                          AND history_disposition = 0 AND retracted_at_ms IS NULL)
+             OR EXISTS(SELECT 1 FROM exchange
+                       WHERE id IN (SELECT value FROM json_each(?4))
+                         AND (opened_at_ms, id) < (?2, ?3))
              OR EXISTS(SELECT 1 FROM notice
                        WHERE session_id = ?1 AND exchange_id IS NULL
                          AND display_at_ms < ?2 AND kind NOT IN (0, 1, 2, 18, 19, 20)
@@ -651,7 +637,7 @@ pub(super) fn has_preceding_entry(
              OR EXISTS(SELECT 1 FROM compaction
                        WHERE session_id = ?1 AND exchange_id IS NULL
                          AND display_at_ms < ?2 AND visible = 1 AND state IN (1, 2, 3))",
-        params![session_id, opening.0, opening.2],
+        params![session_id, opening.0, opening.2, serde_json::to_string(inherited_ids)?],
         |row| row.get(0),
     )?)
 }
@@ -1543,6 +1529,7 @@ fn render_exchange_with_sections(
             notice_patches.remove(&notice.id),
         )?]);
     }
+    entry.order = Some(exchange.display_order());
     if exchange.session_id != viewing_session_id {
         retain_inherited_navigation(&mut entry);
     }
