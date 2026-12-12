@@ -1649,6 +1649,16 @@ impl ProviderBridge {
         }
     }
 
+    /// Forward a title only while the original owner still controls this binding.
+    pub(crate) fn thread_rename(&self, owner: &ThreadOwner, binding: &BindingId, name: &str) {
+        if matches!(
+            self.binding_source_status(binding, owner, None),
+            Ok(NativeBindingStatus::Active)
+        ) {
+            self.native.thread_rename(binding, name);
+        }
+    }
+
     /// Inspect an already open binding without waiting for an opening or retiring owner.
     pub(crate) fn ready_binding(&self, owner: &ThreadOwner) -> Option<BindingId> {
         let sessions = self.sessions.try_lock().ok()?;

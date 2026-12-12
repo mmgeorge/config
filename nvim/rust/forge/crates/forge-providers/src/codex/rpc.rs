@@ -53,6 +53,27 @@ impl RpcHandle {
     pub(super) async fn lock(&self) -> RpcGuard {
         RpcGuard(self.current.read().await.clone())
     }
+    /// Queue a title on the current socket without waiting for a write or reply.
+    /// The dispatcher discards replies without a registered waiter.
+    pub(super) fn rename(&self, thread: &str, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let Ok(rpc) = self.current.try_read() else {
+            return;
+        };
+        let Ok((_, encoded)) = rpc.encode_request(
+            "thread/name/set",
+            json!({"threadId": thread, "name": name}),
+        ) else {
+            return;
+        };
+        if let Err(error) = rpc.connection.enqueue(encoded) {
+            tracing::warn!(target: "forge::provider", event_name = "provider.thread_rename",
+                provider = "codex", error = %error);
+        }
+    }
+
     pub(super) async fn replace_shared(&self, rpc: Arc<NativeRpc>) -> Arc<NativeRpc> {
         let previous = std::mem::replace(&mut *self.current.write().await, rpc);
         self.replacements.send_replace(());
@@ -484,6 +505,18 @@ impl NativeRpc {
             .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))
     }
 
+    /// Allocate an ID from the same sequence for awaited and best-effort requests.
+    fn encode_request(&self, method: &str, params: Value) -> Result<(u64, String), ProviderError> {
+        let id = self
+            .next_id
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown))?;
+        let encoded = serde_json::to_string(&json!({"id":id,"method":method,"params":params}))
+            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        Ok((id, encoded))
+    }
+
     /// Send one server request and retain its private response waiter before writing.
     pub(super) async fn send_request(
         &self,
@@ -507,13 +540,7 @@ impl NativeRpc {
                 | "account/rateLimits/read"
                 | "account/usage/read"
         );
-        let id = self
-            .next_id
-            .fetch_add(1, Ordering::Relaxed)
-            .checked_add(1)
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown))?;
-        let encoded = serde_json::to_string(&json!({"id":id,"method":method,"params":params}))
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        let (id, encoded) = self.encode_request(method, params)?;
         let (sender, receiver) = oneshot::channel();
         self.waiters.lock().await.insert(id, sender);
         self.responses.lock().await.insert(id, receiver);

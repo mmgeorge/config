@@ -311,6 +311,7 @@ pub struct EventFixtureProvider {
     pre_dispatch: std::sync::RwLock<Option<Arc<PreDispatchHandler>>>,
     sending: std::sync::RwLock<Option<Arc<SendingHandler>>>,
     thread_open: std::sync::RwLock<Option<Arc<OpenHandler>>>,
+    names: std::sync::Mutex<Vec<(BindingId, String)>>,
     thread_configure: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     configure_guard: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     session_identity: std::sync::RwLock<Option<Arc<IdentityHandler>>>,
@@ -350,6 +351,7 @@ impl EventFixtureProvider {
             pre_dispatch: Default::default(),
             sending: Default::default(),
             thread_open: Default::default(),
+            names: Default::default(),
             thread_configure: Default::default(),
             configure_guard: Default::default(),
             session_identity: Default::default(),
@@ -364,6 +366,11 @@ impl EventFixtureProvider {
             closed_bindings: Default::default(),
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// Drain native name requests in delivery order.
+    pub(crate) fn take_names(&self) -> Vec<(BindingId, String)> {
+        std::mem::take(&mut *self.names.lock().unwrap())
     }
 
     /// Create the cohesive production registration while preserving fixture capability overrides.
@@ -1400,6 +1407,10 @@ impl EventFixtureProvider {
 
 #[async_trait::async_trait]
 impl Provider for EventFixtureProvider {
+    fn thread_rename(&self, binding: &BindingId, name: &str) {
+        self.names.lock().unwrap().push((binding.clone(), name.to_owned()));
+    }
+
     async fn thread_open(
         &self,
         context: OperationContext,

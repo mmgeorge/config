@@ -42,6 +42,7 @@ pub(crate) struct BrokerObserver {
     pub(super) data_root: PathBuf,
     pub(super) session_id: String,
     pub(super) session_metadata: crate::storage::lifecycle::SessionMetadataWriter,
+    pub(super) name_target: std::sync::Mutex<Option<ThreadNameTarget>>,
     pub(super) runtime_epoch: String,
     pub(super) snapshot_revision: AtomicU64,
     pub(super) metadata: RwLock<ObservationMetadata>,
@@ -52,6 +53,12 @@ pub(crate) struct BrokerObserver {
     pub(super) agent_coordinator: Arc<crate::agent::AgentCoordinator>,
     pub(super) check_runner: Arc<crate::checks::CheckSupervisor>,
     pub(super) trace: Arc<TraceStore>,
+}
+
+/// Root binding that receives committed names for this session.
+pub(super) struct ThreadNameTarget {
+    provider: std::sync::Weak<Provider>,
+    binding: forge_provider_api::BindingId,
 }
 
 #[derive(Clone)]
@@ -287,6 +294,35 @@ impl BrokerObserver {
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
     }
+    /// Serialize binding changes and name publication. Reading the committed name
+    /// inside the lock prevents a late caller from forwarding an older title.
+    pub(super) fn publish_thread_name(
+        &self,
+        opened: Option<(&Arc<Provider>, &forge_provider_api::BindingId)>,
+    ) {
+        let mut target = self.name_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((provider, binding)) = opened {
+            if target.as_ref().is_some_and(|current| current.binding == *binding) {
+                return;
+            }
+            *target = Some(ThreadNameTarget {
+                provider: Arc::downgrade(provider),
+                binding: binding.clone(),
+            });
+        }
+        if let Some(target) = target.as_ref()
+            && let Some(provider) = target.provider.upgrade()
+            && let Some(name) = self.session_metadata.published_name()
+            && (opened.is_none() || !name.is_empty())
+        {
+            provider.thread_rename(
+                &crate::provider::ThreadOwner::root(&self.session_id),
+                &target.binding,
+                &name,
+            );
+        }
+    }
+
     /// Renames the owning session without waiting for the provider turn.
     pub(super) fn rename_session(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
         let session_id = required_text(&params, "session_id")?;
@@ -300,6 +336,7 @@ impl BrokerObserver {
             params.get("expected_name").and_then(Value::as_str),
             SystemClock.now_ms(),
         )?;
+        self.publish_thread_name(None);
         Ok((serde_json::to_value(session)?, Vec::new()))
     }
 

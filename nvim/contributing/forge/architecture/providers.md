@@ -192,6 +192,12 @@ Terminal inventory protocol failures additionally retain a typed field failure: 
 
 ## Sessions
 
+`Provider::thread_rename` accepts a desired name for one binding and defaults
+to ignoring it. Codex retains the latest name until the first native turn ends
+or a saved thread resumes. An empty name withdraws a pending title. Once the
+thread is ready, Codex queues `thread/name/set` on its existing socket and
+discards the reply. A failed rename leaves the Forge title unchanged.
+
 Write-only changes use the existing native interrupt and replay the exchange on the same binding after its admitted tool work settles. Copilot keeps its SDK session and selected resources. Claude Code keeps its stream-json session, and Antigravity keeps its ACP session. Codex sends the committed write scope in the next `turn/start` along with its sandbox policy and applicable roots. Its native thread ID stays the same.
 
 Adapters use provider-specific controls to suppress native workflow tools before model execution. Claude extends its launch-time denylist with plan transitions, task tracking, and agent discovery. Copilot applies source-qualified `builtin:` exclusions on create and resume, including `task_complete`, while preserving custom tools and selected MCP tools. Copilot inputs remain explicitly interactive, native autopilot continuation stays disabled, and root idle remains its turn-completion boundary. Native file, shell, and web tools remain available under the existing permission policy.

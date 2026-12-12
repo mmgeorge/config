@@ -11,6 +11,40 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
+/// Forward committed names across opening and reject a stale generated title.
+#[tokio::test]
+async fn thread_rename_tracks_the_committed_root_name() -> Result<()> {
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    let fixture = crate::provider::test_support::EventFixtureProvider::new(
+        broker.provider.descriptor().clone(),
+        |_, _, _, _| async { panic!("renaming started a turn") },
+    );
+    broker.set_provider_for_test(crate::provider::test_support::host_fixture_provider(
+        data.path(),
+        broker.permission_coordinator(),
+        broker.trace.clone(),
+        fixture.clone(),
+    ));
+    let owner = crate::provider::ThreadOwner::root(&broker.session.id);
+    let mut events = broker.provider.session_events(owner.clone()).await?;
+    broker.change_automatic_session_name("First prompt", 1)?;
+    broker.provider.thread_open(broker.interactive_open_request()?.unwrap()).await?;
+    broker.observe_session_event(events.try_recv()?.event)?;
+    let binding = broker.provider.ready_binding(&owner).unwrap();
+    assert_eq!(fixture.take_names(), vec![(binding.clone(), "First prompt".into())]);
+    broker.change_automatic_session_name("", 2)?;
+    broker.observer.rename_session(json!({
+        "session_id": broker.session.id, "name": "Manual",
+    }))?;
+    assert!(broker.observer.rename_session(json!({
+        "session_id": broker.session.id, "name": "Generated", "expected_name": "",
+    })).is_err());
+    assert_eq!(fixture.take_names(), vec![(binding.clone(), String::new()), (binding, "Manual".into())]);
+    Ok(())
+}
+
 /// A published opening needs the normal state payload but no duplicate timeline.
 #[tokio::test]
 async fn opening_state_publication_matches_the_full_snapshot_payload() -> Result<()> {

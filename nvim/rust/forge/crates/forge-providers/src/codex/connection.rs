@@ -88,6 +88,14 @@ impl CodexConnection {
 
     /// Await only the socket write; cancelling the waiter does not retract a queued write.
     pub async fn send(&self, encoded: String) -> Result<(), CodexConnectionError> {
+        self.enqueue(encoded)?.await.map_err(|_| self.stopped())?
+    }
+
+    /// Queue a frame in wire order. Drop the receipt for best-effort writes.
+    pub(super) fn enqueue(
+        &self,
+        encoded: String,
+    ) -> Result<oneshot::Receiver<Result<(), CodexConnectionError>>, CodexConnectionError> {
         if let Some(error) = self.failure.borrow().clone() {
             return Err(error);
         }
@@ -98,7 +106,7 @@ impl CodexConnection {
                 mpsc::error::TrySendError::Full(_) => CodexConnectionError::Overflow,
                 mpsc::error::TrySendError::Closed(_) => self.stopped(),
             })?;
-        response.await.map_err(|_| self.stopped())?
+        Ok(response)
     }
 
     /// Drain retained frames in order before exposing sticky observation failure.

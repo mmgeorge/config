@@ -570,6 +570,13 @@ the committed name to the runtime owner before returning its lease. Opening
 snapshots read this name from memory even when a separate rename request has
 just changed it.
 
+The broker observer forwards that committed name to the active root binding
+when it first receives negotiated capabilities and after each name update.
+It reads the published name while serializing delivery, so a delayed caller
+cannot send a stale title after a newer one. Retracting the first prompt can
+withdraw a pending title by sending an empty name. Native delivery never
+changes the stored name or holds up the rename for a provider reply.
+
 Recovery selects locally owned unfinished exchanges. A provider restart under
 the same host can continue that owner's resident exchange. The session
 compaction status uses the latest root compaction opening and that operation's

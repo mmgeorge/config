@@ -1108,7 +1108,10 @@ tab and reports the refusal in the tab where you typed the command.
 
 `/rename` or `/r` generates a short name for the current session. Add a name after
 either command to set it directly, as in `/r Release notes`. The new name appears
-in the session title and picker.
+in the session title and picker. Forge also asks supporting providers to update
+the native thread title, including the initial name derived from the first prompt.
+Codex waits for the first turn to finish on a new thread. Forge keeps the name
+even if the provider cannot apply it.
 
 `ForgeHarnessLog` requires an open Harness session. Check-worker and tool-export
 cleanup diagnostics follow the same `/log` setting instead of printing to process

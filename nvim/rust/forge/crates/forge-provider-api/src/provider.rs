@@ -91,6 +91,13 @@ pub trait Provider: Send + Sync + 'static {
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError>;
 
+    /// Request a native thread name without waiting for the provider.
+    ///
+    /// Adapters may ignore the request or defer it until the thread is ready.
+    /// Keep only the latest pending name for this binding. An empty name
+    /// withdraws a pending rename. Delivery and timing are best effort.
+    fn thread_rename(&self, _binding: &BindingId, _name: &str) {}
+
     /// Apply complete defaults to the exact settled binding without interrupting execution.
     /// Preserve binding identity, its stream, and surviving resource ownership. Success contains
     /// the confirmed configuration, matching capabilities, and observation watermark. Reject busy

@@ -3095,6 +3095,7 @@ impl HarnessBroker {
             session_id: session.id.clone(),
             runtime_epoch: Uuid::new_v4().to_string(),
             session_metadata: store.session_metadata_writer(&session.id, &request.client_id)?,
+            name_target: std::sync::Mutex::new(None),
             snapshot_revision: AtomicU64::new(0),
             opening_projection: RwLock::new(None),
             metadata: RwLock::new(observation::ObservationMetadata {
@@ -8914,6 +8915,7 @@ impl HarnessBroker {
                 == crate::provider::NativeBindingStatus::Active
         {
             self.apply_effective_capabilities(manifest.clone())?;
+            self.observer.publish_thread_name(Some((&self.provider, binding_id)));
             // Some providers report the conversation ID only in the open result.
             if let Some(history) = history
                 && self.session.provider_session_id.as_deref() != Some(history.as_str())
@@ -12032,6 +12034,7 @@ impl HarnessBroker {
         )?;
         self.session.name = name;
         self.session.updated_at_ms = updated_at_ms;
+        self.observer.publish_thread_name(None);
         Ok(())
     }
 

@@ -47,7 +47,7 @@ pub struct CodexProvider {
     runtime_root: PathBuf,
     runtime: Arc<CodexRuntime>,
     generation_only: bool,
-    bindings: Arc<Mutex<HashMap<BindingId, Arc<CodexBinding>>>>,
+    bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<CodexBinding>>>>,
     owners: Arc<Mutex<HashMap<forge_provider_api::ThreadId, BindingId>>>,
     catalog: Arc<Mutex<Option<CatalogConnection>>>,
     discovery: Arc<Mutex<Vec<Arc<NativeRpc>>>>,
@@ -78,7 +78,7 @@ impl CodexProvider {
             generation_only: false,
             command,
             runtime_root,
-            bindings: Arc::new(Mutex::new(HashMap::new())),
+            bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
             catalog: Arc::new(Mutex::new(None)),
             discovery: Arc::new(Mutex::new(Vec::new())),
@@ -171,7 +171,7 @@ impl CodexProvider {
     }
 
     async fn binding(&self, id: &BindingId) -> Result<Arc<CodexBinding>, ProviderError> {
-        if let Some(binding) = self.bindings.lock().await.get(id).cloned() {
+        if let Some(binding) = self.bindings.lock_unpoisoned().get(id).cloned() {
             return Ok(binding);
         }
         let kind = if self.closed_bindings.lock().await.contains(id) {
@@ -202,8 +202,7 @@ impl CodexProvider {
         }
         if self
             .bindings
-            .lock()
-            .await
+            .lock_unpoisoned()
             .values()
             .any(|session| &session.history_id() == history)
         {
@@ -480,6 +479,7 @@ impl CodexProvider {
             admitting: Mutex::new(None),
             background_reader: Mutex::new(None),
             terminal_observer: Mutex::new(None),
+            pending_name: std::sync::Mutex::new(resume.is_none().then(String::new)),
             admission: Mutex::new(()),
             observations: Arc::new(tokio::sync::RwLock::new(false)),
             fenced: AtomicBool::new(false),
@@ -502,8 +502,7 @@ impl CodexProvider {
             turn_context: Mutex::new(Default::default()),
         });
         self.bindings
-            .lock()
-            .await
+            .lock_unpoisoned()
             .insert(binding_id.clone(), retained.clone());
         *retained.terminal_observer.lock().await = Some(start_terminal_observer(&retained));
         if let Some(start) = start_background_reader(&retained).await? {
@@ -2065,8 +2064,7 @@ impl CodexProvider {
         drop(catalog);
         let bindings = self
             .bindings
-            .lock()
-            .await
+            .lock_unpoisoned()
             .keys()
             .cloned()
             .collect::<Vec<_>>();
@@ -2087,8 +2085,7 @@ impl CodexProvider {
         // A pending open can complete after the first binding inventory.
         let bindings = self
             .bindings
-            .lock()
-            .await
+            .lock_unpoisoned()
             .keys()
             .cloned()
             .collect::<Vec<_>>();
@@ -2114,8 +2111,7 @@ impl CodexProvider {
         // Admitted opens may finish while the first inventories are being collected.
         let bindings = self
             .bindings
-            .lock()
-            .await
+            .lock_unpoisoned()
             .keys()
             .cloned()
             .collect::<Vec<_>>();
@@ -2423,8 +2419,7 @@ impl CodexProvider {
         }
         let bindings = self
             .bindings
-            .lock()
-            .await
+            .lock_unpoisoned()
             .values()
             .filter(|binding| &binding.opened_by == operation)
             .map(|binding| binding.binding.id.clone())
@@ -2715,7 +2710,7 @@ impl CodexProvider {
         }
         session.sink.fail(events::EventDeliveryError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());
-        self.bindings.lock().await.remove(binding);
+        self.bindings.lock_unpoisoned().remove(binding);
         self.fork_targets
             .lock()
             .await
@@ -2735,7 +2730,7 @@ impl CodexProvider {
         if self.generation_only {
             return self.close_binding(binding).await;
         }
-        let session = match self.bindings.lock().await.get(binding).cloned() {
+        let session = match self.bindings.lock_unpoisoned().get(binding).cloned() {
             Some(session) => session,
             None => return Ok(()),
         };
@@ -2755,7 +2750,7 @@ impl CodexProvider {
         }
         session.sink.fail(events::EventDeliveryError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());
-        self.bindings.lock().await.remove(binding);
+        self.bindings.lock_unpoisoned().remove(binding);
         self.fork_targets
             .lock()
             .await
@@ -2870,6 +2865,20 @@ impl CodexProvider {
 
 #[async_trait]
 impl Provider for CodexProvider {
+    fn thread_rename(&self, binding: &BindingId, name: &str) {
+        let session = self.bindings.lock_unpoisoned().get(binding).cloned();
+        if let Some(session) = session
+            && !session.closing.load(Ordering::Acquire)
+        {
+            let mut pending = session.pending_name.lock_unpoisoned();
+            if let Some(title) = pending.as_mut() {
+                name.clone_into(title);
+            } else {
+                session.rpc.rename(session.history_id().as_str(), name);
+            }
+        }
+    }
+
     async fn thread_open(
         &self,
         context: OperationContext,
@@ -4213,6 +4222,8 @@ struct CodexBinding {
     admitting: Mutex<Option<Arc<AdmittingInput>>>,
     background_reader: Mutex<Option<BackgroundReader>>,
     terminal_observer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// A fresh thread holds its latest title until the first turn ends.
+    pending_name: std::sync::Mutex<Option<String>>,
     rollback: Mutex<Option<RollbackAuthorization>>,
     turn_context: Mutex<super::turn_context::TurnContextDelivery>,
     admission: Mutex<()>,
@@ -4240,6 +4251,14 @@ struct CodexBinding {
 }
 
 impl CodexBinding {
+    /// Flush the latest title before admitting direct renames on this thread.
+    fn finish_first_turn(&self) {
+        let mut pending = self.pending_name.lock_unpoisoned();
+        if let Some(name) = pending.take() {
+            self.rpc.rename(self.history_id().as_str(), &name);
+        }
+    }
+
     /// Read current native history independently of the stable public binding generation.
     fn history_id(&self) -> forge_provider_api::ProviderSessionId {
         self.history
@@ -5632,6 +5651,7 @@ async fn observe_execution(
         }
     };
 
+    session.finish_first_turn();
     session
         .pending_messages
         .lock()
@@ -6870,6 +6890,7 @@ mod continuation_tests {
             admitting: Mutex::new(None),
             background_reader: Mutex::new(None),
             terminal_observer: Mutex::new(None),
+            pending_name: std::sync::Mutex::new(history.resume_id().is_none().then(String::new)),
             rollback: Mutex::new(None),
             turn_context: Mutex::new(Default::default()),
             admission: Mutex::new(()),
@@ -6898,8 +6919,7 @@ mod continuation_tests {
         });
         provider
             .bindings
-            .lock()
-            .await
+            .lock_unpoisoned()
             .insert(binding.id.clone(), session.clone());
         provider.owners.lock().await.insert(owner, binding.id);
         (provider, session, stream, socket)
@@ -7037,7 +7057,7 @@ mod continuation_tests {
                 matches!(error, ProviderError::Failure { failure, .. } if failure.operation() == ProviderOperation::ThreadOpen && failure.kind() == ProviderFailureKind::ResourceConflict)
             );
         }
-        assert_eq!(provider.bindings.lock().await.len(), 1);
+        assert_eq!(provider.bindings.lock_unpoisoned().len(), 1);
         assert!(provider.pending.lock().await.is_empty());
         assert!(provider.runtime.process_id().await.is_none());
         session.rpc.lock().await.close().await.unwrap();
@@ -7192,7 +7212,7 @@ mod continuation_tests {
                 assert!(native_roots.is_null());
             }
         }
-        assert_eq!(provider.bindings.lock().await.len(), 1);
+        assert_eq!(provider.bindings.lock_unpoisoned().len(), 1);
         session.rpc.lock().await.close().await.unwrap();
     }
 
@@ -7273,6 +7293,23 @@ mod continuation_tests {
         assert!(session.active.lock().await.is_none());
         session.rpc.lock().await.close().await.unwrap();
         wire.await.unwrap();
+    }
+
+    /// Defer only the latest title until completion and send later changes directly.
+    #[tokio::test]
+    async fn thread_rename_keeps_the_latest_name_for_the_native_thread() {
+        let (provider, session, _events, mut socket) =
+            compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let binding = &session.binding.id;
+        provider.thread_rename(binding, "First prompt");
+        provider.thread_rename(binding, "Explicit title");
+        session.finish_first_turn();
+        let first = answer_native_request(&mut socket, "thread/name/set", json!({"result": {}})).await;
+        assert_eq!(first["params"], json!({"threadId":"compaction-thread","name":"Explicit title"}));
+        provider.thread_rename(binding, "Final title");
+        let last = answer_native_request(&mut socket, "thread/name/set", json!({"result": {}})).await;
+        assert_eq!(last["params"], json!({"threadId":"compaction-thread","name":"Final title"}));
+        session.rpc.lock().await.close().await.unwrap();
     }
 
     /// Normal native completion collects automatically; late cancellation cannot touch a newer invocation.
