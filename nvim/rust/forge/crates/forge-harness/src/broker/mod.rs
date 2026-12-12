@@ -13601,9 +13601,7 @@ impl HarnessBroker {
                 .readable_directory()
                 .to_string_lossy()
                 .into_owned();
-            if mode == PromptMode::ExecutePlan {
-                request.access.writable_directory.push(directory.clone());
-            } else {
+            if mode != PromptMode::ExecutePlan {
                 request.access.effective_write_roots = Some(Arc::new(vec![directory.clone()]));
             }
             request.access.effective_read_roots = Some(Arc::new(vec![directory, baseline]));

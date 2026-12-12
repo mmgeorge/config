@@ -444,6 +444,7 @@ impl PermissionCoordinator {
             "directory policy belongs to a different invocation owner"
         );
         let policy = Arc::new(DirectoryPolicy {
+            amendment: request.amendment().cloned(),
             access: request.access.clone(),
             root_write_scope: Some(self.root_write_scope(&request.harness_session_id)),
             workspace: request.workspace.clone().into(),
@@ -2388,6 +2389,7 @@ mod test {
         coordinator.directory_by_scope.lock().unwrap().insert(
             scope.clone(),
             Arc::new(DirectoryPolicy {
+                amendment: None,
                 root_write_scope: None,
                 access: Default::default(),
                 workspace: workspace.clone(),
@@ -2665,6 +2667,7 @@ mod test {
         coordinator.directory_by_scope.lock().unwrap().insert(
             scope,
             Arc::new(DirectoryPolicy {
+                amendment: None,
                 access: AccessPolicy {
                     write_access: WriteScope::Full,
                     ..Default::default()

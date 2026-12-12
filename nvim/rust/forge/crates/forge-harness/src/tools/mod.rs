@@ -43,6 +43,6 @@ pub use questions::{
 };
 pub(crate) use registry::is_read_only;
 pub use registry::{ControlToolDefinition, ControlToolRegistry};
-pub(crate) use runtime::ProviderExecutionPreview;
+pub(crate) use runtime::{ProviderExecutionPreview, WorkflowPolicy};
 pub use runtime::{ControlToolResult, ControlTurnContext};
 pub use stdio::run_stdio;

@@ -193,8 +193,8 @@ impl CompletionFiles {
             format!(" Changed: {}.", changed.join(", "))
         };
         format!(
-            "Workspace files changed while completion was being checked.{named} Another session, \
-             an editor, or a saved approval may have written them. Review the current source and \
+            "Workspace changed while completion was being checked.{named} Another session, \
+             an editor, or a saved approval may have edited files. Review the current source and \
              request completion again."
         )
     }

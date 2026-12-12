@@ -94,7 +94,51 @@ pub(crate) struct ProviderExecutionPreview {
     pub batches: Vec<crate::provider::HostEffectBatch>,
 }
 
+/// Derive task capabilities from the invocation the broker dispatched.
+pub(crate) trait WorkflowPolicy {
+    fn amendment(&self) -> Option<&crate::plan::PlanAuthoringScope>;
+    fn allows_task_tool(&self, name: &str) -> bool;
+}
+
+impl WorkflowPolicy for ControlTurnContext {
+    fn amendment(&self) -> Option<&crate::plan::PlanAuthoringScope> {
+        if self.mode != PromptMode::ExecutePlan || self.question_discussion {
+            return None;
+        }
+        self.execution.as_ref()?;
+        self.plan_authoring.as_ref()
+    }
+
+    fn allows_task_tool(&self, name: &str) -> bool {
+        let goal = self.mode == PromptMode::GoalContinuation
+            && matches!(self.task_instructions, Some(crate::provider::TaskInstructions::Goal(_)));
+        match name {
+            "plan_status" => self.plan_authoring.is_some(),
+            "plan_capture_file" | "plan_submit" => {
+                self.amendment().is_some()
+                    || (matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion)
+                        && self.plan_authoring.is_some())
+            }
+            "plan_complete" => self.execution.is_some(),
+            "goal_status" | "goal_blocked" => goal || self.execution.is_some(),
+            "goal_complete" => goal,
+            _ => false,
+        }
+    }
+}
+
 impl ControlTurnContext {
+    /// Keep discussion discovery and dispatch restricted to the same operations.
+    pub(super) fn allows_discussion_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "question_ask" | "question_reply" | "question_revise" | "question_withdraw"
+                | "plan_read" | "plan_status"
+        ) || super::session::is_tool(name)
+            || name == super::config::NAME
+            || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
+    }
+
     /// Install one shared revision handle before permission and tool contexts are cloned.
     pub(crate) fn bind_task_authority_progress(&mut self) {
         if self.task_authority_progress.is_none() {
@@ -302,18 +346,7 @@ impl ControlToolRuntime {
         }
         if self.context.question_discussion {
             crate::tools::error::ensure!(
-                matches!(
-                    invocation.name.as_str(),
-                    "question_ask"
-                        | "question_reply"
-                        | "question_revise"
-                        | "question_withdraw"
-                        | "plan_read"
-                        | "plan_status"
-                ) || (super::session::is_tool(&invocation.name)
-                    || invocation.name == super::config::NAME)
-                    || (super::lsp::is_tool(&invocation.name)
-                        && !super::lsp::is_mutation(&invocation.name)),
+                ControlTurnContext::allows_discussion_tool(&invocation.name),
                 "question discussion cannot change task state or workspace content"
             );
         }
@@ -611,6 +644,13 @@ mod test {
         let catalog =
             super::super::ControlToolRegistry.definition_list_for_context(Some(&context), true);
         assert!(catalog.iter().any(|tool| tool.name == "plan_capture_file"));
+        let sets = super::super::toolsets(&catalog);
+        assert!(sets.iter().any(|set| set.name == "plan_submit" && set.enabled));
+        assert!(!sets.iter().any(|set| set.name == "plan_complete" && set.enabled));
+        assert!(sets.iter().any(|set| set.name == "goal_*" && !set.enabled));
+        let child = super::super::ControlToolRegistry
+            .definition_list_for_context(Some(&context), false);
+        assert!(!child.iter().any(|tool| tool.name.starts_with("plan_")));
         assert!(
             !catalog
                 .iter()

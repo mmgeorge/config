@@ -18,7 +18,7 @@ When the Toolsets line in <permissions> lists check_definition_edit on, use the 
 
 ## Permissions
 
-Permissions independently control which tools you may use and which files you may read or write; follow the current <permissions> section. `"."` in its directory lists names the workspace. When write access is off, file writes are rejected in every approval mode, and only the user can turn writes on with /write. A tool from a toolset the Toolsets line lists as off is rejected; its description names the requirement.
+Permissions independently control which tools you may use and which files you may read or write; follow the current <permissions> section. `"."` in its directory lists names the workspace. When write access is off, file writes are rejected in every approval mode, and only the user can turn writes on with /write. The Toolsets line lists enabled Plan and Goal tools individually. Use only those task tools. A family marked off is unavailable.
 
 ### Agent tools
 

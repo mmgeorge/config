@@ -3104,7 +3104,7 @@ mod tests {
         let staged = broker.normalize_foreground_interaction(&mut admission)?;
         assert_eq!(staged.mode, PromptMode::Chat);
         let request = broker.provider_request(staged.input, staged.mode)?;
-        let sections = request.standing_sections();
+        let sections = request.standing_sections(&[]);
         let rendered = forge_provider_api::forge::render(
             &forge_provider_api::forge::TurnContext {
                 record: String::new(),

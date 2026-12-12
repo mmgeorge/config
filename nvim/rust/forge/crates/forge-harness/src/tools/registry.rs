@@ -1,6 +1,6 @@
 use super::agents::is_tool as is_agent_tool;
 use super::checks::is_tool as is_check_tool;
-use super::{ControlTurnContext, lsp, session};
+use super::{ControlTurnContext, WorkflowPolicy, lsp, session};
 use serde_json::Value;
 
 pub use forge_provider_api::control::ControlToolDefinition;
@@ -105,8 +105,13 @@ impl ControlToolRegistry {
         self.definition_list()
             .into_iter()
             .filter(|definition| {
-                if matches!(definition.name, "plan_capture_file" | "plan_submit" | "plan_status") {
-                    return root && context.is_some_and(|context| context.plan_authoring.is_some());
+                if context.is_some_and(|context| context.question_discussion)
+                    && !ControlTurnContext::allows_discussion_tool(definition.name)
+                {
+                    return false;
+                }
+                if super::plan::is_tool(definition.name) || super::goals::is_tool(definition.name) {
+                    return root && context.is_some_and(|turn| turn.allows_task_tool(definition.name));
                 }
                 if session::is_tool(definition.name) || definition.name == super::config::NAME {
                     return root
@@ -120,7 +125,9 @@ impl ControlToolRegistry {
                     return root && context.is_some_and(|context| context.aside.is_some());
                 }
                 if is_check_tool(definition.name) {
-                    return root && context.is_some_and(|context| context.checks.is_some());
+                    return root && context.and_then(|turn| turn.checks.as_ref()).is_some_and(|scope| {
+                        definition.name != super::CHECK_DEFINITION_EDIT || scope.editing_enabled()
+                    });
                 }
                 if lsp::is_tool(definition.name) {
                     if lsp::is_mutation(definition.name)
@@ -143,7 +150,7 @@ impl ControlToolRegistry {
                         .and_then(|context| context.agent.as_ref())
                         .is_some_and(|scope| scope.available());
                 }
-                definition.name != "plan_complete" || context.is_some_and(|context| context.execution.is_some())
+                true
             })
             .map(|mut definition| {
                 if definition.name == "plan_submit" {

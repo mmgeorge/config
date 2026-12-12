@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 /// Owns reported file authorization for one provider execution without claiming shell confinement.
 pub(crate) struct DirectoryPolicy {
     pub(crate) access: AccessPolicy,
+    /// Active implementation's private authoring scope, independent of saved directory grants.
+    pub(crate) amendment: Option<crate::plan::PlanAuthoringScope>,
     /// Latest committed root scope limits retained invocation and child policies.
     pub(crate) root_write_scope: Option<std::sync::Arc<std::sync::RwLock<WriteScope>>>,
     pub(crate) workspace: PathBuf,
@@ -74,7 +76,10 @@ impl DirectoryPolicy {
             };
             original_paths.push(original);
         }
-        let access = self.effective_access()?;
+        let mut access = self.effective_access()?;
+        if let Some(scope) = &self.amendment {
+            scope.include_amendment(&mut access);
+        }
         let mut evaluation =
             compiled.evaluate_targets(&self.workspace, &request.target_list, allow_tui_test)?;
         let mut denied = evaluation.decision == PermissionDecision::Deny;
@@ -344,6 +349,7 @@ mod test {
             std::fs::create_dir(directory)?;
         }
         let policy = DirectoryPolicy {
+            amendment: None,
             root_write_scope: None,
             access: AccessPolicy {
                 write_access: WriteScope::Full,
@@ -418,6 +424,7 @@ mod test {
             },
         )?;
         let policy = DirectoryPolicy {
+            amendment: None,
             root_write_scope: None,
             access: AccessPolicy {
                 read_access: DirectoryScope::Workspace,
@@ -466,6 +473,7 @@ mod test {
         let root = tempfile::tempdir()?;
         let workspace = dunce::canonicalize(root.path())?;
         let mut policy = DirectoryPolicy {
+            amendment: None,
             root_write_scope: None,
             access: AccessPolicy {
                 write_access: WriteScope::Off,
@@ -515,6 +523,7 @@ mod test {
         let workspace = dunce::canonicalize(root.path())?.join("workspace");
         std::fs::create_dir(&workspace)?;
         let policy = DirectoryPolicy {
+            amendment: None,
             root_write_scope: None,
             access: AccessPolicy::default(),
             workspace,
@@ -555,6 +564,7 @@ mod test {
         std::os::unix::fs::symlink(&external, workspace.join("alias"))?;
         std::os::unix::fs::symlink(root.path().join("missing"), workspace.join("dangling"))?;
         let policy = DirectoryPolicy {
+            amendment: None,
             root_write_scope: None,
             access: AccessPolicy {
                 read_access: DirectoryScope::Workspace,
@@ -669,6 +679,7 @@ mod test {
             },
         )?;
         let policy = DirectoryPolicy {
+            amendment: None,
             root_write_scope: None,
             access: AccessPolicy {
                 read_access: DirectoryScope::Workspace,

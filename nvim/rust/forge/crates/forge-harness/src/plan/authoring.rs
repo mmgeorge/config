@@ -128,6 +128,18 @@ impl PlanAuthoringScope {
             .authoring_directory(&self.session_id, &self.plan_id)
     }
 
+    /// Include this amendment in a resolved workspace policy without altering saved grants.
+    pub(crate) fn include_amendment(&self, access: &mut crate::session::AccessPolicy) {
+        if access.write_access == crate::session::WriteScope::Workspace
+            && access.effective_write_roots.is_none()
+        {
+            let directory = self.directory().display().to_string();
+            if !access.writable_directory.contains(&directory) {
+                access.writable_directory.push(directory);
+            }
+        }
+    }
+
     /// Capture an existing source at its corresponding proposal path.
     pub(crate) fn capture(&self, path: &str) -> Result<PathBuf> {
         ensure!(

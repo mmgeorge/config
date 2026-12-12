@@ -3,10 +3,9 @@
 //! Each toolset is named by the prefix its tools share, or by its single tool, so the model can
 //! map a tool to the `Toolsets` line of the `permissions` context section without reading every
 //! description. Tool descriptions and every rejection read their requirement from [`requirement`],
-//! so the advertised rule and the enforced rule cannot drift apart. Task tools have no toolset;
-//! the active `<task kind="...">` section implies them.
+//! and the permissions section summarizes the invocation's actual catalog.
 
-use super::{ControlToolDefinition, ControlTurnContext};
+use super::ControlToolDefinition;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -28,33 +27,30 @@ fn member(toolset: &str, name: &str) -> bool {
 }
 
 /// List the toolsets for the `Toolsets` line of the permissions section for one turn.
-pub(crate) fn list(
-    context: Option<&ControlTurnContext>,
-) -> Vec<forge_provider_api::forge::Toolset> {
-    let lsp = context
-        .and_then(|context| context.lsp.as_ref())
-        .is_some_and(|scope| scope.available());
-    let session = context
-        .and_then(|context| context.harness.as_ref())
-        .is_some_and(|scope| scope.enabled());
-    let agent = context
-        .and_then(|context| context.agent.as_ref())
-        .is_some_and(|scope| scope.available());
-    let editing = context
-        .and_then(|context| context.checks.as_ref())
-        .is_some_and(|scope| scope.editing_enabled());
-    [
-        (LSP, lsp),
-        (HARNESS_SESSION, session),
-        (AGENT, agent),
-        (CHECK_DEFINITION_EDIT, editing),
-    ]
-    .into_iter()
-    .map(|(name, enabled)| forge_provider_api::forge::Toolset {
-        name: name.into(),
-        enabled,
-    })
-    .collect()
+pub(crate) fn list(tools: &[ControlToolDefinition]) -> Vec<forge_provider_api::forge::Toolset> {
+    let mut sets = Vec::new();
+    for name in [LSP, HARNESS_SESSION, AGENT, CHECK_DEFINITION_EDIT] {
+        sets.push(forge_provider_api::forge::Toolset {
+            name: name.into(),
+            enabled: tools.iter().any(|tool| member(name, tool.name)),
+        });
+    }
+    for family in ["plan_*", "goal_*"] {
+        let start = sets.len();
+        for tool in tools.iter().filter(|tool| member(family, tool.name)) {
+            sets.push(forge_provider_api::forge::Toolset {
+                name: tool.name.into(),
+                enabled: true,
+            });
+        }
+        if sets.len() == start {
+            sets.push(forge_provider_api::forge::Toolset {
+                name: family.into(),
+                enabled: false,
+            });
+        }
+    }
+    sets
 }
 
 /// Describe when a tool is available, or `None` when it has no toolset or task requirement.
@@ -87,7 +83,8 @@ pub(crate) fn requirement(name: &str) -> Option<&'static str> {
             "Available during Plan and Implement."
         }
         "plan_complete" => "Available during Implement.",
-        "goal_status" | "goal_complete" | "goal_blocked" => {
+        "goal_status" | "goal_blocked" => "Available during Goal and Implement.",
+        "goal_complete" => {
             "Available during <task kind=\"goal\">."
         }
         _ => return None,
@@ -196,7 +193,7 @@ mod tests {
             "`question_ask` is not available in this turn."
         );
         assert_eq!(
-            list(None)
+            list(&[])
                 .iter()
                 .map(|toolset| (toolset.name.as_str(), toolset.enabled))
                 .collect::<Vec<_>>(),
@@ -204,7 +201,9 @@ mod tests {
                 (LSP, false),
                 (HARNESS_SESSION, false),
                 (AGENT, false),
-                (CHECK_DEFINITION_EDIT, false)
+                (CHECK_DEFINITION_EDIT, false),
+                ("plan_*", false),
+                ("goal_*", false),
             ]
         );
     }

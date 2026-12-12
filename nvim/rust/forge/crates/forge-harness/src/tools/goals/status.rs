@@ -8,7 +8,7 @@ pub(super) const NAME: &str = "goal_status";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Report observed nonterminal progress toward an active Goal task. This does not complete an \
+        description: "Report observed nonterminal progress toward an active Goal or Implement task. This does not complete an \
                 Execute phase or change permissions.",
         input_schema: strict_object_input_schema(vec![("status", string_schema())], &["status"]),
     }

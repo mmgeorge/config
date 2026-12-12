@@ -833,7 +833,7 @@ impl ProviderBridge {
                     },
                     configuration: forge_provider_api::SessionConfiguration {
                         model: model_selection(request),
-                        access: request.access.clone(),
+                        access: request.provider_access(),
                         approval: request.approval_mode,
                         resources: resources.selection(),
                     },
@@ -1293,7 +1293,7 @@ impl ProviderBridge {
         let tools = crate::tools::ControlToolRegistry
             .definition_list_for_context(Some(&context), scope.owner().is_root());
         let turn_context = {
-            let sections = request.standing_sections();
+            let sections = request.standing_sections(&tools);
             let delivery = host
                 .context_delivery
                 .lock()
@@ -1375,7 +1375,7 @@ impl ProviderBridge {
             .insert(scope.turn_id.clone(), effects.clone());
         let configuration = forge_provider_api::InvocationConfiguration {
             model: model_selection(&request),
-            access: request.access.clone(),
+            access: request.provider_access(),
             approval: request.approval_mode,
         };
         let receipt = request

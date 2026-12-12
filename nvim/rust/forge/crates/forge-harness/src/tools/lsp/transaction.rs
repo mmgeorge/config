@@ -715,6 +715,7 @@ mod tests {
             tokio::sync::watch::channel(false).1,
         );
         let policy = DirectoryPolicy {
+            amendment: None,
             root_write_scope: None,
             access: Default::default(),
             workspace: root.into(),

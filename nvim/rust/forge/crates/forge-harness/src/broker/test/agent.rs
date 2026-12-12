@@ -397,7 +397,7 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
             .context("fixture child has a selection")?
             .instructions
     );
-    assert_eq!(request.standing_sections().agent, Some(section));
+    assert_eq!(request.standing_sections(&[]).agent, Some(section));
     // The fixture acquired the lease directly, so no child worker releases it at completion.
     broker
         .store

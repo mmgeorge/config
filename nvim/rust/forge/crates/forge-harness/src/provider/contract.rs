@@ -51,6 +51,22 @@ pub struct ProviderRequest {
 }
 
 impl ProviderRequest {
+    /// Get the authoring scope that extends the root implementer's workspace access.
+    pub(crate) fn amendment(&self) -> Option<&crate::plan::PlanAuthoringScope> {
+        self.control_context
+            .as_ref()
+            .and_then(crate::tools::WorkflowPolicy::amendment)
+    }
+
+    /// Project the invocation's directory policy for the provider sandbox and instructions.
+    pub(crate) fn provider_access(&self) -> crate::session::AccessPolicy {
+        let mut access = self.access.clone();
+        if let Some(scope) = self.amendment() {
+            scope.include_amendment(&mut access);
+        }
+        access
+    }
+
     /// Retain the original request without keeping dispatch, receipt, or tool capabilities.
     pub(crate) fn invocation_snapshot(&self) -> Self {
         let Self {

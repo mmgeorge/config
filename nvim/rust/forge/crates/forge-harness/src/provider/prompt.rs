@@ -54,15 +54,17 @@ impl ProviderRequest {
 
     /// Build the current standing sections for this turn.
     ///
-    /// Each turn's host tools reach the model through native tool definitions, so no section
-    /// lists them. Background generation receives no sections because its open-time
-    /// instructions are complete.
-    pub(crate) fn standing_sections(&self) -> StandingSections<'_> {
+    /// Summarize the same catalog the invocation accepts, including on providers that
+    /// register a stable superset of tools when the thread opens.
+    pub(crate) fn standing_sections(
+        &self,
+        tools: &[crate::tools::ControlToolDefinition],
+    ) -> StandingSections<'_> {
         if self.mode == PromptMode::Background {
             return StandingSections::default();
         }
         StandingSections {
-            permissions: Some(self.permissions()),
+            permissions: Some(self.permissions(tools)),
             aside: self
                 .control_context
                 .as_ref()
@@ -121,13 +123,14 @@ impl ProviderRequest {
     /// for this turn.
     ///
     /// An invocation-only write root such as the planning directory replaces the workspace.
-    fn permissions(&self) -> Permissions {
+    fn permissions(&self, tools: &[crate::tools::ControlToolDefinition]) -> Permissions {
         use forge_provider_api::access::{DirectoryScope, WriteScope};
-        let read = match self.access.read_access {
+        let access = self.provider_access();
+        let read = match access.read_access {
             DirectoryScope::Full => ReadAccess::Full,
             DirectoryScope::Workspace => {
-                let mut directories = self.access.readable_directory.clone();
-                if let Some(roots) = &self.access.effective_read_roots {
+                let mut directories = access.readable_directory.clone();
+                if let Some(roots) = &access.effective_read_roots {
                     for root in roots.iter() {
                         if !directories.contains(root) {
                             directories.push(root.clone());
@@ -138,8 +141,8 @@ impl ProviderRequest {
             }
         };
         let write = match (
-            self.access.write_access,
-            self.access.effective_write_roots.as_deref(),
+            access.write_access,
+            access.effective_write_roots.as_deref(),
         ) {
             (WriteScope::Off, _) => WriteAccess::Off,
             (_, Some(roots)) => WriteAccess::PlanningDirectory {
@@ -147,14 +150,14 @@ impl ProviderRequest {
             },
             (WriteScope::Full, None) => WriteAccess::Full,
             (WriteScope::Workspace, None) => WriteAccess::Workspace {
-                directories: self.access.writable_directory.clone(),
+                directories: access.writable_directory.clone(),
             },
         };
         Permissions {
             approval: self.approval_mode,
             read,
             write,
-            toolsets: crate::tools::toolsets(self.control_context.as_ref()),
+            toolsets: crate::tools::toolsets(tools),
         }
     }
 }
@@ -190,7 +193,9 @@ mod tests {
 
     /// Render a request's standing sections the way an adapter would.
     fn rendered(request: &ProviderRequest) -> String {
-        let sections = request.standing_sections();
+        let tools = crate::tools::ControlToolRegistry
+            .definition_list_for_context(request.control_context.as_ref(), true);
+        let sections = request.standing_sections(&tools);
         render(
             &TurnContext {
                 record: String::new(),
@@ -224,11 +229,11 @@ mod tests {
                 .open_instructions(ContextChannel::DeveloperMessage)
                 .contains("as a developer message")
         );
-        let sections = request.standing_sections();
+        let sections = request.standing_sections(&[]);
         assert_eq!(sections.task, Some(StandingTask::Owned(Task::None)));
         assert_eq!(
             rendered(&request),
-            "<forge>\n<permissions>\nTool approval: ask.\nRead access: full.\nWrite access: workspace.\nWrite directories: \".\".\nToolsets: lsp_* off, harness_session_* off, agent_* off, check_definition_edit off.\n</permissions>\n<task kind=\"none\">\nNo Harness task is active for this turn. Do not start, clear, or complete a task, and earlier task instructions no longer apply.\n</task>\n</forge>"
+            "<forge>\n<permissions>\nTool approval: ask.\nRead access: full.\nWrite access: workspace.\nWrite directories: \".\".\nToolsets: lsp_* off, harness_session_* off, agent_* off, check_definition_edit off, plan_* off, goal_* off.\n</permissions>\n<task kind=\"none\">\nNo Harness task is active for this turn. Do not start, clear, or complete a task, and earlier task instructions no longer apply.\n</task>\n</forge>"
         );
     }
 
@@ -290,8 +295,14 @@ mod tests {
             objective: "Ship the feature.".into(),
         }));
         goal.control_context = Some(context);
+        let prompt = rendered(&goal);
+        assert!(prompt.contains("goal_complete on"));
+        assert!(prompt.contains("plan_* off"));
+        goal.control_context.as_mut().unwrap().question_discussion = true;
+        assert!(rendered(&goal).contains("goal_* off"));
+        goal.control_context.as_mut().unwrap().question_discussion = false;
         assert_eq!(
-            goal.standing_sections()
+            goal.standing_sections(&[])
                 .task
                 .and_then(|task| task.pending(None)),
             Some(Task::Goal(GoalTask {
@@ -300,7 +311,7 @@ mod tests {
         );
         assert_eq!(
             request(PromptMode::GoalContinuation)
-                .standing_sections()
+                .standing_sections(&[])
                 .task,
             Some(StandingTask::Owned(Task::None)),
             "a turn without resolved instructions has no task"
@@ -311,7 +322,7 @@ mod tests {
     #[test]
     fn background_generation_keeps_its_own_instructions() {
         let request = request(PromptMode::Background);
-        assert_eq!(request.standing_sections(), StandingSections::default());
+        assert_eq!(request.standing_sections(&[]), StandingSections::default());
         assert_eq!(
             request.open_instructions(Default::default()),
             super::super::BACKGROUND_SYSTEM_MESSAGE

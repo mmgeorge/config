@@ -683,6 +683,14 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
             store.terminal_disposition(&session_id, terminal_id)?,
             Some(crate::storage::TerminalDisposition::Rejected { .. })
         ));
+        // Stop acknowledges before native collection releases the provider for shutdown.
+        let permit = tokio::time::timeout(
+            Duration::from_secs(2),
+            controller.coordinator.execution.acquire(),
+        )
+        .await
+        .context("the interrupted planning turn did not release execution")??;
+        drop(permit);
     } else {
         script
             .dispatch(
