@@ -61,7 +61,7 @@ enum Backend {
 #[serde(deny_unknown_fields)]
 struct RawDefinition {
     name: String,
-    /// Run one check at a time within this workspace group.
+    /// Run one check at a time within this workspace group. Defaults to `cargo` for `rust-nextest`.
     serial_group: Option<String>,
     directory: Option<String>,
     #[serde(default)]
@@ -344,8 +344,12 @@ impl ScopeBinding for Selector {
 }
 
 impl Definition {
+    /// Get the configured group or the builtin's default for scheduling and discovery.
     pub(super) fn serial_group(&self) -> Option<&str> {
-        self.serial_group.as_deref()
+        self.serial_group.as_deref().or(match self.builtin() {
+            Some(Builtin::RustNextest) => Some("cargo"),
+            Some(Builtin::Vitest) | None => None,
+        })
     }
 
     /// Show the exact configured template without resolving paths or starting an executable.
@@ -746,18 +750,27 @@ mod tests {
         Ok(())
     }
 
+    /// Resolve the builtin default without writing it into the saved definition.
     #[test]
     fn serial_group_round_trips_for_commands_and_builtins() -> Result<()> {
-        for mut value in [
-            json!({"name":"tests", "builtin":"rust-nextest"}),
-            json!({"name":"build", "command":{"type":"build", "run":{"select":[
-                {"type":"all","argv":["cargo","build"]}
-            ]}}}),
+        for (mut value, default_group) in [
+            (json!({"name":"tests", "builtin":"rust-nextest"}), Some("cargo")),
+            (json!({"name":"tests", "builtin":"vitest"}), None),
+            (
+                json!({"name":"build", "command":{"type":"build", "run":{"select":[
+                    {"type":"all","argv":["cargo","build"]}
+                ]}}}),
+                None,
+            ),
         ] {
-            value["serial_group"] = json!("cargo");
             let definition: Definition = serde_json::from_value(value.clone())?;
-            assert_eq!(definition.serial_group(), Some("cargo"));
-            assert_eq!(serde_json::to_value(definition)?["serial_group"], "cargo");
+            assert_eq!(definition.serial_group(), default_group);
+            assert_eq!(serde_json::to_value(definition)?, value);
+
+            value["serial_group"] = json!("custom");
+            let definition: Definition = serde_json::from_value(value.clone())?;
+            assert_eq!(definition.serial_group(), Some("custom"));
+            assert_eq!(serde_json::to_value(definition)?, value);
             value["serial_group"] = json!(" ");
             assert!(serde_json::from_value::<Definition>(value).is_err());
         }

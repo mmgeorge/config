@@ -38,6 +38,10 @@ Plan and exchange checkpoints belong to their respective owners.
 
 ## Configuration and process ownership
 
+The check definition resolves its serial group for both scheduling and
+`check_definition_list`. An explicit group takes precedence. Only `rust-nextest`
+has a default (`cargo`). Saved definitions retain the authored fields.
+
 The session owner registers each accepted tool run against the serial groups
 in its frozen definitions. The host keeps FIFO tickets keyed by workspace and
 group name. A batch registers all its groups under one lock. Session queues

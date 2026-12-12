@@ -88,10 +88,13 @@ The live row shows the requested scope while the adapter builds or discovers tes
 The `checks` list preserves definition order. Each name is unique. Set
 `directory` relative to the repository root or omit it to use the root.
 
-Set the same `serial_group` on checks that contend for one resource. For
-example, add `"serial_group": "cargo"` to the nextest, Cargo build, and Cargo
-check definitions. The group applies to every operation, including setup.
-Use a nonempty name without surrounding whitespace. Names are case-sensitive.
+The `rust-nextest` builtin uses the `cargo` serial group by default. Set
+`"serial_group": "cargo"` on Cargo build and check commands to have them
+wait in the same queue. An explicit group on `rust-nextest` overrides its
+default. Commands and Vitest have no default group.
+
+The group covers the entire run, including setup and test execution. Use a
+nonempty name without surrounding whitespace. Names are case-sensitive.
 
 Within one Forge host, sessions sharing a workspace run each group in request
 order. A waiting check shows `queued`. Other groups and ungrouped checks can

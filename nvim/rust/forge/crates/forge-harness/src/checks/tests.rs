@@ -18,6 +18,42 @@ fn save_nextest(workspace: &std::path::Path) {
     .unwrap();
 }
 
+/// Admit filtered nextest requests in order even when the definition omits its group.
+#[test]
+fn nextest_serial_group_queues_filtered_runs_by_default() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    crate::storage::layout::prepare(data.path())?;
+    save_nextest(workspace.path());
+    let runner = make_runner(workspace.path(), data.path());
+    let mut tickets = std::collections::VecDeque::new();
+    for index in 0..5 {
+        let invocation = explicit::Invocation {
+            check: "unit".into(),
+            operation: explicit::Operation::Run,
+            select: explicit::Selector::Filter {
+                filter: format!("case_{index}"),
+            },
+        };
+        let run = runner.prepare_request(
+            runner.session_owner(),
+            invocation.into(),
+            None,
+            Default::default(),
+            "check_run".into(),
+        )?;
+        tickets.push_back(
+            serial_group::Ticket::register(workspace.path(), &run, Arc::default())
+                .expect("nextest should join the cargo group"),
+        );
+    }
+    while let Some(first) = tickets.pop_front() {
+        assert!(first.ready());
+        assert!(tickets.iter().all(|ticket| !ticket.ready()));
+    }
+    Ok(())
+}
+
 /// Preserve repeated selections in the accepted order without admitting unrelated commands.
 #[test]
 fn plan_invocations_keep_scope_and_order() -> Result<()> {

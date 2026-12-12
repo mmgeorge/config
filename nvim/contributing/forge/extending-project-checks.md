@@ -6,7 +6,8 @@ command category and its selectors, or use `builtin: "rust-nextest"` or
 command checks, the check runner owns the child process, log, exit status, and
 cancellation. No stdin or JSONL adapter protocol is required.
 
-Set `serial_group` on each definition that uses a shared exclusive resource.
+Set `serial_group` on definitions that share an exclusive resource. The
+`rust-nextest` builtin already uses `cargo` unless the definition overrides it.
 Verify that a second request waits and an unrelated verifier can still start.
 Exercise cancellation both before launch and during process collection.
 
