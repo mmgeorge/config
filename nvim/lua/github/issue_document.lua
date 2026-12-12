@@ -5,6 +5,7 @@ local input = require("forge.input")
 local effects = require("forge.effects")
 local choice_popup = require("forge.infra.choice_popup")
 local issue_gutter = require("github.issue_gutter")
+local description_markdown = require("forge.description_markdown")
 local runner_for_test
 local apply_patch
 local retained = {}
@@ -180,6 +181,7 @@ local function refresh_presentation(state)
   if not state.replica then return end
   issue_gutter.refresh(state.replica)
   sync_editing(state)
+  description_markdown.refresh(state.markdown)
   update_preview(state)
 end
 
@@ -244,7 +246,8 @@ local function attach_view(state, window)
   end
   local view = state.view[window]
   if not view then
-    view = input.open(state.replica, window, { columns = state.columns })
+    -- An empty concealcursor reveals the cursor row's description source in every mode.
+    view = input.open(state.replica, window, { columns = state.columns, conceal = { level = 2, cursor = "" } })
     view.issue_winbar = { previous = vim.wo[window].winbar }
     state.view[window] = view
   end
@@ -317,6 +320,8 @@ local function show_commands()
 end
 
 local function finish_close(state)
+  description_markdown.detach(state.markdown)
+  state.markdown = nil
   if state.closing_request then return end
   state.closing_request = true
   local function close_document()
@@ -579,6 +584,12 @@ local function attach(state, result)
   state.restore_capture = nil
   local native_buffer = state.replica.buffer
   vim.bo[native_buffer].buftype = "acwrite"
+  -- A rebind replaces the replica, so the previous attachment is released first.
+  description_markdown.detach(state.markdown)
+  state.markdown = description_markdown.attach({
+    buffer = native_buffer, editable = state.replica.editable, region = "body",
+    id = state.document .. ":description", reveal_cursor = true,
+  })
   vim.bo[native_buffer].buflisted = true
   if vim.api.nvim_buf_get_name(native_buffer) == "" then
     vim.api.nvim_buf_set_name(native_buffer, "forge://issue/" .. state.document)

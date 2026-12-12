@@ -85,7 +85,12 @@ function M.project_row(decoration, relative, row, length, prefix)
   }, padding and { column = finish + (prefix or 0), options = padding } or nil
 end
 
-local function overlay_chunks(overlay)
+---Get the virtual text chunks that draw a source overlay, adding the filetype icon
+---before a fenced code block's language label. The decoration provider and the
+---description Markdown renderer draw overlays with the same chunks.
+---@param overlay {text: string, capture: string}
+---@return [string, string][]
+function M.overlay_chunks(overlay)
   local language = overlay.capture:match("^RenderMarkdownCodeInfo:(.+)$")
   if not language then return { { overlay.text, overlay.capture } } end
   local icon = language_icon(language)
@@ -236,7 +241,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
             })
           end
           local options = {
-            virt_text = right_aligned and { { overlay.text, "ForgePlanMetadata" } } or overlay_chunks(overlay),
+            virt_text = right_aligned and { { overlay.text, "ForgePlanMetadata" } } or M.overlay_chunks(overlay),
             virt_text_pos = right_aligned and "right_align" or "overlay",
             hl_mode = "combine", priority = overlay.priority, ephemeral = true,
           }

@@ -13,6 +13,7 @@ pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) mod commit_message;
 pub(crate) mod markdown_preview;
+pub(crate) mod markdown_source_style;
 pub(crate) mod repository_write;
 
 /// Owns shared repository resources for one host without opening a repository at construction.

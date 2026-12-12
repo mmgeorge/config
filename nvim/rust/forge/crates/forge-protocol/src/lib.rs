@@ -14,8 +14,9 @@ pub mod outbound;
 pub mod snapshot;
 pub mod transfer;
 
-/// Wire version 69 includes session usage breakdowns.
-pub const WIRE_VERSION: u32 = 74;
+/// Wire version 75 adds the host-scoped `markdown.source_style` request, which returns
+/// rendered-mode marks for editor-owned Markdown source.
+pub const WIRE_VERSION: u32 = 75;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVE_REQUESTS: usize = 256;

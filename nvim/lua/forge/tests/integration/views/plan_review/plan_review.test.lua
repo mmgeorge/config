@@ -1209,10 +1209,63 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   assert(opened[5]:find("<title>First &amp; &lt;flow&gt;</title>", 1, true))
 end
 
+T["acceptance questions wait for the Harness tab"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "pub fn requested_change();" }, use_harness_controller = true,
+  })
+  local client = require("forge.client")
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local picker = require("forge.views.picker")
+  local elicitation = { owner = "plan_review", plan_id = plan_host.plan.id, elicitation = {
+    revision = 1, answer_revision = 0, current_index = 0, answer = {},
+    question_set = { id = "execution", questions = { {
+      id = "approval_mode", header = "Tool approval", question = "Which mode?",
+      options = { { label = "Allow" }, { label = "Deny" }, { label = "Ask" } },
+    } } },
+  } }
+  local receive
+  stub(client, "session_events_subscribe", function(callback) receive = callback return function() end end)
+  local request = client.request
+  stub(client, "request", function(spec, callback, progress)
+    if spec.method == "session.active.state.get" then
+      callback({ session = state.session, status = { kind = "awaiting_input" }, active_elicitation = elicitation })
+    elseif spec.method == "session.active.input.get" then
+      callback({ revision = 0, messages = {}, suspended = false })
+    else
+      return request(spec, callback, progress)
+    end
+  end)
+  stub(controller, "render", function() end)
+  stub(require("forge.views.harness.workspace"), "attach", function() end)
+  state.transcript_buf = vim.api.nvim_get_current_buf()
+  vim.cmd("belowright split")
+  state.composer_win, state.composer_buf = vim.api.nvim_get_current_win(), buffer.scratch()
+  vim.api.nvim_win_set_buf(state.composer_win, state.composer_buf)
+  controller.attach()
+  local review = plan_host.open()
+  keymap.invoke("oY", { buffer = review.buf })
+  keymap.invoke("<CR>", { buffer = vim.api.nvim_get_current_buf(), mode = "i" })
+  wait_until(function() return plan_host.requests[1] end, "Plan decision did not submit")
+
+  receive("question", elicitation, state.session.id)
+  local reconciled = false
+  vim.schedule(function() reconciled = true end)
+  wait_until(function() return reconciled end, "Question presentation did not settle")
+  MiniTest.expect.equality(picker.is_open("plan_question"), false)
+  MiniTest.expect.equality(vim.api.nvim_get_current_win(), review.win)
+
+  plan_host.complete_request(1)
+  wait_until(function() return picker.is_open("plan_question") end, "Tool approval picker did not open after acceptance")
+  MiniTest.expect.equality(vim.api.nvim_get_current_tabpage(), review.return_tab)
+  MiniTest.expect.equality(vim.api.nvim_tabpage_is_valid(review.tab), false)
+end
+
 -- requires-forge-host
 T["accepted_plan_completes_in_implement"] = function()
   local fixture = start_directory_plan()
-  local request, plan, state = fixture.request, fixture.plan, fixture.state
+  local request, state = fixture.request, fixture.state
   local source = vim.fs.joinpath(fixture.workspace, "src", "change.rs")
   local function complete()
     return { kind = "tool_call", name = "plan_complete", arguments = { summary = "Implemented the requested declaration." } }
@@ -1222,13 +1275,16 @@ T["accepted_plan_completes_in_implement"] = function()
     { kind = "barrier", id = "repair-implement" },
     complete(),
   }, terminal = "completed" } })
-  request("session.active.plan.accept", {
-    plan_id = plan.id, digest = plan.review_digest, plan_compact = false,
-  })
+  local review = fixture.open_review()
+  keymap.invoke("oY", { buffer = review.buf })
+  wait_until(function() return vim.bo.filetype == "ForgePlanDecision" end,
+    "Plan approval comment did not open", { errors = fixture.errors })
+  keymap.invoke("<CR>", { buffer = vim.api.nvim_get_current_buf(), mode = "i" })
   local picker = require("forge.views.picker")
   wait_until(function() return picker.is_open("plan_question") end,
     "plan acceptance did not ask for a tool approval mode", { errors = fixture.errors })
-  local approval_picker = picker._state_for_test()
+  local approval_picker = assert(picker._state_for_test())
+  MiniTest.expect.equality(vim.api.nvim_win_get_tabpage(approval_picker.win), review.return_tab)
   keymap.invoke("<CR>", { buffer = approval_picker.buf })
   MiniTest.expect.equality(picker.is_open("plan_question"), false)
   request("session.active.provider.mock_response", { operation = "wait", id = "repair-implement" })

@@ -416,6 +416,8 @@ enum StatusContextRequest {
 
 pub(crate) enum RoutedMethod {
     MarkdownPreview,
+    /// Rendered-mode marks for an editable Markdown source.
+    MarkdownSourceStyle,
     TextInitialize,
     TextCorrect,
     Github(github_routes::GithubRoute),
@@ -471,6 +473,7 @@ pub(crate) enum RoutedMethod {
 fn decode_method(method: &str) -> Result<RoutedMethod> {
     match method {
         "markdown.preview" => Ok(RoutedMethod::MarkdownPreview),
+        "markdown.source_style" => Ok(RoutedMethod::MarkdownSourceStyle),
         "text.initialize" => Ok(RoutedMethod::TextInitialize),
         "text.correct" => Ok(RoutedMethod::TextCorrect),
         "github.actor.get" => Ok(RoutedMethod::Github(github_routes::GithubRoute::ActorGet)),
@@ -664,6 +667,12 @@ impl HostRouter {
                 let result =
                     crate::runtime::markdown_preview::render(&self.host, sink, request.id, params)
                         .await?;
+                send_completed_result(sink, request.id, result).await?;
+            }
+            RoutedMethod::MarkdownSourceStyle => {
+                let params = serde_json::from_value(request.params)?;
+                let result =
+                    crate::runtime::markdown_source_style::style(&self.host, params).await?;
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::TextInitialize => {

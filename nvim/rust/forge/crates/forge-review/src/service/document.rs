@@ -270,9 +270,11 @@ impl ReviewService {
                     if region_id == "body"
                         && let Some(syntax) = &body_syntax
                     {
+                        // The editor draws the description's rendered-mode marks from fresh
+                        // styles, because marks in this snapshot would not follow local typing.
                         body_block.metadata.decoration.clear();
                         for row in 0..body_block.text.row_count() {
-                            forge_diff::projection::append_source_syntax_row(
+                            forge_diff::projection::append_syntax_row(
                                 &mut body_block.metadata,
                                 syntax,
                                 row,

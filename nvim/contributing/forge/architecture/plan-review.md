@@ -164,4 +164,6 @@ After submission, a prompt for the selected waiting Plan task becomes a plan dis
 
 A question-only turn saves `PlanElicitation` under an `AwaitingInput` plan and opens the shared picker across the bottom of the Harness surface. Question pages show each choice and its description. `C` adds instructions to an answer, while `A` asks about the highlighted option without answering. After the final answer, a review page lists every answer before the provider resumes.
 
+The host can publish acceptance questions before it replies to the review decision. The editor holds them while the review tab is active and presents them when the decision returns focus to Harness.
+
 Ordinary questions use the session question controller. Each confirmed answer commits independently and enters the input journal. Clarification remains pending and receives an attributed `question_reply`. The `question_revise` tool changes only a pending question and fences stale choices. The model may withdraw a question with a reason, and only the user can answer it. In the plan acceptance picker, confirming the last choice closes the picker and requests continuation once the host has saved the answers. If a save fails, the question can be retried before continuation.

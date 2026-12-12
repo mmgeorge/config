@@ -64,6 +64,12 @@ activity immediately. After collection and any early rewind,
 `restored_draft_ids`, which let the editor remove the saved copies after
 it merges them into the composer.
 
+Wire version 75 adds the host-scoped `markdown.source_style` request. The editor
+sends authored Markdown with an identity and a generation. The host returns the
+source rows unchanged with `source_highlight`, `conceal`, and `source_overlay`
+marks in source byte columns, and a failed syntax analysis is an error. The
+editor draws a row's marks only while that row still holds the styled text.
+
 Wire version 62 adds `session.prompt.history.recall`. Indexed session snapshots
 advertise `prompt_recall: true`. Recall seeks one authored draft across all sessions
 and reads only its text and attachment metadata. The editor omits `before` to load

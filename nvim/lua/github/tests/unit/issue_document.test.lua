@@ -8,9 +8,16 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+-- Record host requests other than the description renderer's styling, which these cases leave unanswered.
+local function record_requests()
+  return dofile("nvim/lua/forge/tests/support/mock_client.lua").record({
+    unrecorded = { ["markdown.source_style"] = true },
+  })
+end
+
 T["description_preview_uses_authored_draft"] = function()
   local adapter = require("github.issue_document")
-  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local requests = record_requests()
   local source = "**before**"
   local author_window = vim.api.nvim_get_current_win()
   local capture
@@ -61,7 +68,7 @@ end
 
 T["embedded_code_ranges_follow_issue_body_edits"] = function()
   local adapter = require("github.issue_document")
-  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local requests = record_requests()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local rows = { "```lua", "π.", "```" }
   local transport, completion
@@ -136,6 +143,7 @@ T["embedded_code_ranges_follow_issue_body_edits"] = function()
 end
 
 T["issue_document"] = function()
+  record_requests()
   local adapter = require("github.issue_document")
   local editable = require("forge.editable")
   local pending, closed, saves, resolves, views, errors = {}, {}, 0, {}, {}, {}
@@ -288,6 +296,7 @@ T["issue_document"] = function()
 end
 
 T["issue_rebind"] = function()
+  record_requests()
   local adapter = require("github.issue_document")
   local editable = require("forge.editable")
   local pending, closed, saves, resolves, views, errors = {}, {}, 0, {}, {}, {}
@@ -430,6 +439,59 @@ T["issue_rebind"] = function()
   assert(#closed == before_close_count + 1)
   assert(state.document == retained_document and state.save_pending[1].text == "queued")
   eq(buffer.lines(original_buffer), retained_text)
+end
+
+--- An opened issue attaches rendered Markdown to its `body` region with cursor
+--- reveal, opens its window with `conceallevel=2` and an empty `concealcursor`,
+--- and releases the attachment on rebind and close.
+T["issue_description_renders_markdown_with_cursor_reveal"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local markdown = require("forge.description_markdown")
+  local attached, detached = {}, {}
+  stub(markdown, "attach", function(options)
+    local handle = { options = options, active = true }
+    attached[#attached + 1] = handle
+    return handle
+  end)
+  stub(markdown, "detach", function(handle) if handle then detached[#detached + 1] = handle end end)
+  stub(markdown, "refresh", function() end)
+  local adapter = require("github.issue_document")
+  local source = "## Heading"
+  local function snapshot(document)
+    return { snapshot = { document = document, revision = 0, block = {
+      { id = "region:body", text = { source }, metadata = { target = {}, decoration = {}, editable_region = {
+        { id = "body", revision = 0, sequence = 0,
+          range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #source } } },
+      } } },
+    } }, fields = { { region = "body", baseline = source, revision = 0 } } }
+  end
+  adapter._set_runner_for_test(function(_, params, reply)
+    if params.operation == "open" then reply(snapshot(params.document))
+    elseif params.operation == "close" then reply({ collected = true })
+    else reply(vim.NIL) end
+  end)
+  MiniTest.finally(function() adapter._set_runner_for_test(nil) end)
+  local state = adapter.open({ repository = { hostname = "github.com", owner = "a", name = "b" },
+    number = 7, on_error = error })
+  wait_until(function() return state.shown end, "the issue did not open")
+  eq(#attached, 1)
+  local options = attached[1].options
+  eq({ options.buffer, options.region, options.reveal_cursor, options.editable },
+    { state.replica.buffer, "body", true, state.replica.editable })
+  eq(options.id, state.document .. ":description")
+  eq({ vim.wo[state.window].conceallevel, vim.wo[state.window].concealcursor }, { 2, "" })
+
+  local recovered
+  assert(adapter.rebind(state, function(value, failure) assert(not failure, failure) recovered = value end))
+  wait_until(function() return recovered ~= nil end, "issue rebind did not recover")
+  eq(#attached, 2)
+  eq(detached[#detached], attached[1])
+  eq(attached[2].options.editable, state.replica.editable)
+
+  -- A dirty issue hides on close and keeps its renderer; a clean one is released.
+  vim.bo[state.replica.buffer].modified = false
+  adapter.close(state)
+  wait_until(function() return detached[#detached] == attached[2] end, "closing did not release the renderer")
 end
 
 return T

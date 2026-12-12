@@ -1066,6 +1066,57 @@ mod tests {
         Ok(())
     }
 
+    /// `markdown.source_style` answers after the host handshake alone, echoes the
+    /// generation, and returns the source rows unchanged with rendered-mode marks.
+    #[tokio::test]
+    async fn markdown_source_style_uses_only_the_host_handshake() -> Result<()> {
+        let host = ConnectionHost::new(Arc::new(ForgeRuntime::new()?));
+        let (mut editor_requests, host_input) = tokio::io::duplex(4096);
+        let (host_output, editor_frames) = tokio::io::duplex(4096);
+        let connection = tokio::spawn(async move { host.run(host_input, host_output).await });
+        let mut replies = tokio::io::BufReader::new(editor_frames).lines();
+        let initialize = json!({
+            "id": 1, "method": "host.initialize",
+            "params": { "protocol_version": forge_protocol::WIRE_VERSION },
+        });
+        editor_requests
+            .write_all(format!("{initialize}\n").as_bytes())
+            .await?;
+        replies.next_line().await?.context("handshake")?;
+
+        let style = json!({
+            "id": 2, "method": "markdown.source_style",
+            "params": { "id": "description:test", "generation": 7, "source": "# Title\nbody" },
+        });
+        editor_requests
+            .write_all(format!("{style}\n").as_bytes())
+            .await?;
+        let response: Value =
+            serde_json::from_str(&replies.next_line().await?.context("style result")?)?;
+        let result = &response["result"];
+        assert_eq!(response["id"], 2, "{response}");
+        assert_eq!(result["generation"], 7);
+        assert_eq!(result["block"]["id"], "description:test");
+        assert_eq!(result["block"]["text"], json!(["# Title", "body"]));
+        assert!(
+            result["block"]["metadata"]["conceal"]
+                .as_array()
+                .is_some_and(|conceal| conceal
+                    .iter()
+                    .any(|mark| mark["range"]["start"]["row"] == 0)),
+            "{result}"
+        );
+
+        editor_requests
+            .write_all(b"{\"id\":3,\"method\":\"host.shutdown\",\"params\":{}}\n")
+            .await?;
+        let shutdown: Value =
+            serde_json::from_str(&replies.next_line().await?.context("shutdown")?)?;
+        assert_eq!(shutdown["id"], 3);
+        connection.await??;
+        Ok(())
+    }
+
     /// Rejections produced while the editor stops reading output wait for capacity in order, and
     /// the connection survives to answer each one and shut down cleanly once reading resumes.
     #[tokio::test]

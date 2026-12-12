@@ -1338,6 +1338,9 @@ function M.present_plan_question(force)
   -- A view closed with `q` keeps its subscription but has no window to anchor the picker; the
   -- question stays unpresented until the view reopens.
   if #host.window_list == 0 then return end
+  -- The picker opens in the current tab. A plan acceptance can publish its questions before
+  -- the review's reply closes that tab and returns focus to Harness.
+  if not force and not vim.tbl_contains(vim.api.nvim_tabpage_list_wins(0), host.control_win) then return end
   if not force and M.hold_while_typing(state, "plan_question", function()
     M.reconcile_question_presentation(state)
   end) then return end
@@ -1435,7 +1438,7 @@ end
 ---Open the pending question when current state allows it, and do nothing otherwise.
 ---
 ---Idempotent: it decides from the held question, whether this view already presented it, the
----session's activity, an available Harness window, and typing mode alone, so every state change
+---session's activity, a Harness window in the current tab, and typing mode, so every state change
 ---and focus change that can lift a blocker calls it. Only a successful open marks the question
 ---presented, so a deferral leaves it for the next call.
 ---@param state table
@@ -1450,7 +1453,7 @@ vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter", "TabEnter" }, {
   callback = function()
     local state = harness_state()
     local buf = vim.api.nvim_get_current_buf()
-    -- Entering the view is the only event that follows a question deferred for lack of a window.
+    -- Retry when the user enters the owning view after a question arrived outside it.
     if state and state.session and (buf == state.transcript_buf or buf == state.composer_buf)
       and not state.plan_question_open and question_presentation.should_present(state) then
       vim.schedule(function() M.reconcile_question_presentation(state) end)

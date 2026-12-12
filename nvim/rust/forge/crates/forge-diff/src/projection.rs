@@ -77,6 +77,10 @@ pub fn fold_header(
     }];
 }
 
+/// Append a Markdown source row's syntax highlights and its rendered-mode marks.
+///
+/// Plan review uses this for authored Markdown that should read as rendered
+/// text while keeping its source coordinates.
 pub fn append_source_syntax_row(
     metadata: &mut BlockMetadata,
     syntax: &SyntaxHandle,
@@ -85,6 +89,24 @@ pub fn append_source_syntax_row(
     text: &str,
 ) -> Result<(), ContractError> {
     append_syntax_row(metadata, syntax, source_row, row, text)?;
+    append_markdown_render_row(metadata, syntax, source_row, row, text)
+}
+
+/// Append the marks that make one Markdown source row read as rendered text.
+///
+/// The marks are `source_highlight` backgrounds for headings, fenced code, and
+/// inline code, `conceal` ranges for heading markers, fence lines, and
+/// tree-sitter conceal captures such as emphasis delimiters and link
+/// destinations, and `source_overlay` text for bullets, heading padding, and
+/// fence language labels. Every mark keeps source byte columns, so a viewer can
+/// drop the marks on any row it wants to show as raw source.
+pub fn append_markdown_render_row(
+    metadata: &mut BlockMetadata,
+    syntax: &SyntaxHandle,
+    source_row: usize,
+    row: usize,
+    text: &str,
+) -> Result<(), ContractError> {
     let capture_list: Vec<_> = syntax
         .captures_intersecting_rows(source_row, source_row.saturating_add(1))
         .collect();

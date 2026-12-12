@@ -316,6 +316,10 @@ including editable fields, to switch the same buffer to Review and resume any ex
 
 Press `A` in the editable PR description to open a line below and start typing.
 
+The editable PR and issue descriptions render as Markdown: heading markers,
+emphasis delimiters, and fence lines are hidden. The row under the cursor shows
+its Markdown source, so edits always act on the text you see.
+
 Inline thread boxes use 90% of the narrowest split's text width, as in
 ForgeStatus. Their width does not change as the cursor moves over them.
 Press `Tab` to expand or collapse a thread. Press `Enter` on an

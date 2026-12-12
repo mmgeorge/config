@@ -418,6 +418,46 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
     assert!(remote.writes.lock().unwrap().is_empty());
 }
 
+/// A PR description with a heading, a bullet, and emphasis keeps its
+/// tree-sitter syntax highlights but carries no `conceal`, `source_overlay`, or
+/// `source_highlight` marks, because the editor draws rendered Markdown itself.
+#[tokio::test]
+async fn pr_description_keeps_syntax_highlights_without_rendered_mode_marks() {
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    let remote = remote();
+    remote.state.lock().unwrap().body = Some("## Heading\n- item with **bold** text".into());
+    let diff = DiffEngine::new(CacheLimits::default(), 2);
+    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
+    let opened = service.open_pr(remote.clone(), target()).await.unwrap();
+    let frame = service
+        .materialize(&opened.document, Default::default())
+        .await
+        .unwrap();
+    let body = frame
+        .snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == "region:body")
+        .expect("description block");
+    assert_eq!(body.text.row(0), Some("## Heading"));
+    assert!(
+        !body.metadata.visible_decoration.is_empty(),
+        "description lost its syntax highlights"
+    );
+    assert!(body.metadata.conceal.is_empty(), "{:?}", body.metadata.conceal);
+    assert!(
+        body.metadata.source_overlay.is_empty(),
+        "{:?}",
+        body.metadata.source_overlay
+    );
+    assert!(
+        body.metadata.source_highlight.is_empty(),
+        "{:?}",
+        body.metadata.source_highlight
+    );
+}
+
 #[tokio::test]
 async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() {
     use forge_buffer::{

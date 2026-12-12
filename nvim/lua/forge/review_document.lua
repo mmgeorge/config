@@ -5,6 +5,7 @@ local input = require("forge.input")
 local effects = require("forge.effects")
 local log = require("forge.startup_log")
 local accepted_completion = require("forge.shared.accepted_completion")
+local description_markdown = require("forge.description_markdown")
 local runner_for_test
 local finish_close
 local dispatch_save
@@ -207,6 +208,8 @@ finish_close = function(state, dispose)
   end
   if state.cache_key and retained[state.cache_key] == state then retained[state.cache_key] = nil end
   state.active = false
+  description_markdown.detach(state.markdown)
+  state.markdown = nil
   if state.walkthrough_run then
     if state.walkthrough_run.stop then state.walkthrough_run.stop() end
     state.walkthrough_run = nil
@@ -340,6 +343,33 @@ local function heading_mark(replica, row)
     local chunks = mark[4].virt_text
     if chunks and #chunks == 1 and chunks[1][1]:match("^.-%*?:%s*$") then return mark end
   end
+end
+
+---Keep the PR description's rendered Markdown bound to the current buffer and
+---editable state, and restyle it when its text changed.
+---
+---Overview publishes the description as the editable `body` region. Batched
+---mode has no description, and a rebind replaces the replica, so this attaches,
+---replaces, or releases the description renderer to match.
+---@param state table
+function M.sync_markdown(state)
+  local replica = state.replica
+  local native = replica and replica.editable.native
+  if not state.active or not native or not native.anchor or not native.anchor.body then
+    description_markdown.detach(state.markdown)
+    state.markdown = nil
+    return
+  end
+  if state.markdown and state.markdown.active and state.markdown.options.editable == replica.editable
+    and state.markdown.options.buffer == replica.buffer then
+    description_markdown.refresh(state.markdown)
+    return
+  end
+  description_markdown.detach(state.markdown)
+  state.markdown = description_markdown.attach({
+    buffer = replica.buffer, editable = replica.editable, region = "body",
+    id = state.document .. ":description", reveal_cursor = true,
+  })
 end
 
 ---@param state table
@@ -479,6 +509,7 @@ function M.refresh(state, callback)
 
     M.sync_editing(state)
     M.sync_dirty(state)
+    M.sync_markdown(state)
     if applied.kind == "Applied" then watch_diff_redraw(state) end
     log.write("pr.presentation.applied", { load_id = state.load_id, document = state.document,
       apply_us = math.floor((vim.uv.hrtime() - apply_started) / 1000),
@@ -625,6 +656,7 @@ function M.activate(state, action)
       or captured.action:match("^source_")) then M.refresh(state) end
     M.sync_editing(state)
     M.sync_dirty(state)
+    M.sync_markdown(state)
     settled(state)
     if is_compose_effect(delivery.effect) then open_compose_effect(state, delivery) end
     if type(delivery.choice) == "table" and #delivery.choice > 0 then
@@ -704,6 +736,7 @@ function M.generate_walkthrough(state)
       end
       M.sync_editing(state)
       M.sync_dirty(state)
+      M.sync_markdown(state)
       settled(state)
     end)
   end
@@ -806,6 +839,7 @@ function M.step_walkthrough(state, forward)
     end
     M.sync_editing(state)
     M.sync_dirty(state)
+    M.sync_markdown(state)
     settled(state)
   end)
   return true
@@ -1410,6 +1444,7 @@ function M.comment(state, command, callback)
     notify_operation(state, pending.callback, delivery, failure)
     M.sync_editing(state)
     M.sync_dirty(state)
+    M.sync_markdown(state)
     settled(state)
   end)
     return true
@@ -1616,6 +1651,7 @@ function M.rebind(state, callback)
           M.resize(state)
           M.sync_editing(state)
           M.sync_dirty(state)
+          M.sync_markdown(state)
           -- Draft cards are not editable regions, so Review reloads its committed draft after the replacement renders.
           if state.mode == "batched" then M.begin_batched(state) end
           if callback then callback(state) end

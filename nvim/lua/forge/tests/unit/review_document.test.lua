@@ -7,6 +7,16 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+-- Replace the description renderer for cases that open an Overview but do not test its styling, so
+-- they need no `markdown.source_style` host reply.
+local function stub_description_markdown()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local markdown = require("forge.description_markdown")
+  stub(markdown, "attach", function(options) return { options = options, active = true } end)
+  stub(markdown, "refresh", function() end)
+  stub(markdown, "detach", function(handle) if handle then handle.active = false end end)
+end
+
 -- Draft cases use a mock host runner. Each case answers the requests it sends through `callback`.
 local function draft_harness()
   local review = require("forge.review_document")
@@ -242,6 +252,7 @@ T["review_operation_queue"] = function()
 end
 
 T["document"] = function()
+  stub_description_markdown()
   local adapter = require("forge.review_document")
   local editable = require("forge.editable")
   local fallback_review = 0
@@ -648,6 +659,7 @@ T["document"] = function()
 end
 
 T["editing"] = function()
+  stub_description_markdown()
   local adapter = require("forge.review_document")
   dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.text.service"), "initialize", function() end)
   dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
@@ -1027,9 +1039,87 @@ T["editing"] = function()
   vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
 end
 
+--- Overview attaches rendered Markdown to the PR description's `body` region,
+--- a render without a description releases it, and closing the document
+--- releases it.
+T["PR description renders Markdown only in Overview"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local markdown = require("forge.description_markdown")
+  local attached, detached = {}, {}
+  stub(markdown, "attach", function(options)
+    local handle = { options = options, active = true }
+    attached[#attached + 1] = handle
+    return handle
+  end)
+  stub(markdown, "detach", function(handle)
+    if handle and handle.active then handle.active = false detached[#detached + 1] = handle end
+  end)
+  stub(markdown, "refresh", function() end)
+  stub(require("forge.text.service"), "initialize", function() end)
+  dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local cache = require("github.repo_cache")
+  local index = require("github.issue_index")
+  stub(cache, "ensure_metadata", function() end)
+  stub(index, "ensure_repo", function() end)
+  local adapter = require("forge.review_document")
+  local overview, revision = true, 0
+  local function block(identity, text, metadata)
+    return { id = identity, text = vim.split(text, "\n", { plain = true }), metadata = vim.tbl_extend("force", {
+      target = {}, decoration = {}, visible_decoration = {}, fold = {}, gutter = {}, editable_region = {},
+    }, metadata or {}) }
+  end
+  local function fields()
+    return overview and { { region = "body", text = "## Heading", baseline = "## Heading", revision = 0, sequence = 0 } } or {}
+  end
+  local function snapshot()
+    local blocks = { block("repo", "Repo:   owner/repo") }
+    if overview then
+      blocks[#blocks + 1] = block("label:body", "Description:")
+      blocks[#blocks + 1] = block("region:body", "## Heading", { editable_region = { {
+        id = "body", revision = 0, sequence = 0,
+        range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #"## Heading" } },
+      } } })
+    else
+      blocks[#blocks + 1] = block("summary", "Review summary")
+    end
+    return { document = "markdown", revision = revision, block = blocks }
+  end
+  adapter._set_runner_for_test(function(method, _, callback)
+    if method == "github.review.document.open" then callback({ document = "markdown", field = fields() })
+    elseif method == "github.actor.get" then callback({ login = "viewer" })
+    elseif method == "github.review.document.header.load" then callback({ ready = true })
+    elseif method == "github.review.document.render" then callback({ snapshot = snapshot(), field = fields() })
+    elseif method == "github.review.document.load" then callback({ diagnostic = {} })
+    elseif method ~= "github.review.document.reconcile" then callback({}) end
+  end)
+  MiniTest.finally(function() adapter._set_runner_for_test(nil) end)
+  local state = adapter.open({ directory = vim.fn.getcwd(), number = 7,
+    repository = { hostname = cache.hostname(), owner = "owner", name = "repo" }, on_error = error })
+  wait_until(function() return state.shown and #attached == 1 end, "Overview did not attach the description renderer")
+  local options = attached[1].options
+  eq({ options.buffer, options.region, options.reveal_cursor, options.editable },
+    { state.replica.buffer, "body", true, state.replica.editable })
+
+  -- Each following render replaces the whole presentation, as a mode switch does.
+  overview, revision = false, revision + 1
+  state.snapshot_required = true
+  adapter.refresh(state)
+  wait_until(function() return detached[1] == attached[1] end, "a render without a description kept the renderer")
+  eq(#attached, 1)
+
+  overview, revision = true, revision + 1
+  state.snapshot_required = true
+  adapter.refresh(state)
+  wait_until(function() return #attached == 2 end, "the description renderer did not return with Overview")
+  -- Closing a cached document only hides it; unloading its buffer disposes it.
+  vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
+  wait_until(function() return detached[2] == attached[2] end, "disposing the document did not release the renderer")
+end
+
 T["file expansion preserves the newest multiline draft"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.markdown_preview"), "request", function() end)
+  stub_description_markdown()
   local adapter = require("forge.review_document")
   local editable = require("forge.editable")
   local document = "draft-review"
@@ -1306,6 +1396,7 @@ T["rebind"] = function()
 end
 
 T["semantic"] = function()
+  stub_description_markdown()
   local commit_fixture = vim.g.forge_commit_semantic_fixture == true
   local fixture_path = "nvim/lua/forge/tests/fixtures/protocol/"
     .. (commit_fixture and "review-commit-semantic.json" or "review-semantic.json")
@@ -1411,6 +1502,7 @@ end
 local function open_walkthrough_review(routes, walkthrough)
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.markdown_preview"), "request", function() end)
+  stub_description_markdown()
   local adapter = require("forge.review_document")
   local document = "walkthrough-review"
   local function block(id, text, rows)
