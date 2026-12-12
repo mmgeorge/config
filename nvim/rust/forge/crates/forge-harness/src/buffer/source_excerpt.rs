@@ -8,7 +8,7 @@ use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::markdown::{LinkedCodeFence, MarkdownLink, MarkdownLinkKind, RenderedMarkdown};
 use forge_buffer::text::BufferText;
 use forge_diff::source::{Representation, SourceVersion};
-use forge_diff::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
+use forge_diff::syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest};
 use forge_diff::workers::WorkPriority;
 
 /// Enrichment retained for each block in an open transcript.
@@ -16,11 +16,33 @@ use forge_diff::workers::WorkPriority;
 pub(super) struct ExcerptCache {
     /// Reuse captures across message settlement, role changes, and layout reflow.
     pub(super) code: HashMap<super::syntax::MarkdownCodeSource, super::syntax::CodeCaptures>,
-    pub(super) fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
+    fragment_owner: HashMap<BlockId, BlockId>,
+    fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
     pub(super) math: HashMap<BlockId, HashMap<String, String>>,
     /// Suggestion targets for settled response blocks, resolved from the prompt
     /// of the exchange that owns each response.
     pub(super) suggestion: HashMap<BlockId, Arc<forge_buffer::suggestion::SuggestionTarget>>,
+}
+
+impl ExcerptCache {
+    /// Track the message that will replace a streaming fragment at settlement.
+    pub(super) fn register_fragment(&mut self, fragment: &BlockId, message: &BlockId) {
+        if fragment != message {
+            self.fragment_owner.insert(fragment.clone(), message.clone());
+        }
+    }
+
+    /// Retain the verified excerpt independently of its position in a Markdown fragment.
+    pub(super) fn remember(
+        &mut self,
+        block: &BlockId,
+        mut fence: LinkedCodeFence,
+        context: Option<ExcerptContext>,
+    ) {
+        let owner = self.fragment_owner.get(block).unwrap_or(block);
+        fence.first_row = 0;
+        self.fence.entry(owner.clone()).or_default().insert(fence, context);
+    }
 }
 
 #[derive(Default)]
@@ -38,13 +60,17 @@ struct ContextRow {
 /// Insert resolved context before layout, so the fence's ordinary border, syntax and selection
 /// cover the whole excerpt. Keep unresolved fences for the asynchronous syntax queue.
 pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> anyhow::Result<()> {
-    let Some(resolved) = cache.fence.get(&rendered.block.id) else {
+    let block = &rendered.block.id;
+    let owner = cache.fragment_owner.get(block).unwrap_or(block);
+    let Some(resolved) = cache.fence.get(owner) else {
         return Ok(());
     };
     let mut insertions = std::collections::BTreeMap::new();
     let mut authored = HashMap::new();
     rendered.linked_fence.retain(|fence| {
-        let Some(context) = resolved.get(fence) else {
+        let mut key = fence.clone();
+        key.first_row = 0;
+        let Some(context) = resolved.get(&key) else {
             return true;
         };
         if let Some(context) = context {
@@ -184,7 +210,7 @@ pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> 
 pub(super) async fn context(
     workspace: &Path,
     fence: &LinkedCodeFence,
-    engine: &Arc<SyntaxEngine>,
+    engine: &Arc<SourceAnalysis>,
     deadline: Instant,
 ) -> Option<ExcerptContext> {
     let path = workspace_source(workspace, &fence.path).await?;
@@ -206,13 +232,13 @@ async fn declaration_context(
     path: &Path,
     source: String,
     fence: &LinkedCodeFence,
-    engine: &Arc<SyntaxEngine>,
+    engine: &Arc<SourceAnalysis>,
     deadline: Instant,
 ) -> Option<ExcerptContext> {
     let language = SyntaxLanguage::for_path(path.to_str()?)?;
     let source = SourceVersion::new(source.into_bytes(), Representation::Raw).ok()?;
     let syntax = engine
-        .analyze(SyntaxRequest {
+        .analyze(ParseRequest {
             source,
             language,
             priority: WorkPriority::Visible,

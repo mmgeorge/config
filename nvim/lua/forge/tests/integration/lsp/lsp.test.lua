@@ -72,7 +72,7 @@ T["semantic_tools_wait_for_rust_workspace_and_preserve_write_access"] = function
   local selected_startup = startup.selected
   local mock = { id = 8901, name = "rename-fixture", initialized = true, root_dir = workspace,
     config = { root_dir = workspace, filetypes = { "rust" } }, offset_encoding = "utf-16",
-    server_capabilities = {} }
+    server_capabilities = {}, attached_buffers = {} }
   function mock:is_stopped() return false end
   function mock:supports_method() return true end
   function mock:cancel_request() end
@@ -89,6 +89,7 @@ T["semantic_tools_wait_for_rust_workspace_and_preserve_write_access"] = function
     return true, 1
   end
   vim.api.nvim_set_current_dir(workspace)
+  stub(require("forge.text.harper"), "attach", function() end)
   require("forge").setup({ diff_logging = false, harness_logging = false,
     harness = { provider = "mock", providers = { mock = { selectable = true } } } })
   require("forge.views.harness").open()
@@ -186,6 +187,7 @@ T["workspace_diagnostics_include_pull_reports"] = function()
   local state = require("forge.session").harness
   local mock = { id = 8910, name = "publishing-fixture", initialized = true, root_dir = workspace,
     config = { root_dir = workspace, filetypes = { "rust" } }, offset_encoding = "utf-16",
+    attached_buffers = {}, _enabled_capabilities = {},
     server_capabilities = { diagnosticProvider = { workspaceDiagnostics = false } },
     is_stopped = function() return false end, supports_method = function() return true end,
     request = function() error("snapshot query sent a server request") end }
@@ -272,6 +274,7 @@ T["editor_diagnostic_replacement_reaches_agent"] = function()
   local mock = { id = 8911, name = "replacement-fixture", initialized = true, root_dir = workspace,
     config = { root_dir = workspace, filetypes = { "rust" } }, offset_encoding = "utf-8",
     handlers = { ["textDocument/diagnostic"] = function() end }, requests = {},
+    attached_buffers = {}, _enabled_capabilities = {},
     server_capabilities = { diagnosticProvider = { identifier = "fixture", workspaceDiagnostics = false } },
     is_stopped = function() return false end, supports_method = function() return true end,
     cancel_request = function() end }
@@ -326,7 +329,9 @@ T["editor_diagnostic_replacement_reaches_agent"] = function()
       if node and node ~= vim.NIL and node.display == "heading" then state.presentation.set_section(node.id, true, false) end
     end
     return buffer.text(state.transcript_buf):find("expected bool, found integer", 1, true)
-  end, "replacement diagnostic missing from tool output")
+  end, "replacement diagnostic missing from tool output", {
+    context = function() return buffer.text(state.transcript_buf) end,
+  })
 end
 
 -- requires-forge-host

@@ -324,7 +324,7 @@ async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
         )?;
     }
     let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
-    let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
+    let syntax = forge_diff::syntax::SourceAnalysis::new(diff.analysis_pool());
     let service = HarnessService::new(Arc::new(RepositoryStore::default()), diff, syntax);
     let response = service
         .open_session(
@@ -409,7 +409,7 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
         retain_resume_checkpoint(&data_root, &session, "retained-native-checkpoint")?;
     }
     let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
-    let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
+    let syntax = forge_diff::syntax::SourceAnalysis::new(diff.analysis_pool());
     let service = HarnessService::new(Arc::new(RepositoryStore::default()), diff, syntax);
     parameters["session_id"] = json!(&session);
     let opened = service

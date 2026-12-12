@@ -44,7 +44,7 @@ LFS display sources carry `Representation::DisplayOnly`, so their analysis ident
 
 ## Statistics and caches
 
-Statistics compare only changed sides with the pinned `gix-imara-diff` histogram algorithm, and counts and display hunks come from the same comparison. Each repository keeps a count cache of at most 8,192 entries and 4 MiB, keyed by object IDs, modes, and worktree metadata, so an edit that preserves time and size can leave stale counts. `RepositoryStore` and `DiffEngine` share one `AnalysisStore` of at most 512 entries, 128 MiB of sources, and 64 MiB of results. Explicit analysis may exceed those budgets and returns a live handle without caching. Cache entries never authorize a mutation.
+Statistics compare only changed sides with the pinned `gix-imara-diff` histogram algorithm, and counts and display hunks come from the same comparison. Each repository keeps a count cache of at most 8,192 entries and 4 MiB, keyed by object IDs, modes, and worktree metadata, so an edit that preserves time and size can leave stale counts. `RepositoryStore` and `DiffEngine` share one `AnalysisStore` of at most 4,096 entries, 128 MiB of sources, and 64 MiB of results. Explicit analysis may exceed those budgets and returns a live handle without caching. Cache entries never authorize a mutation.
 
 ## Revision completion
 

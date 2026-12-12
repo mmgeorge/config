@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use forge_diff::engine::{DiffEngine, DiffRequest};
 use forge_diff::source::{Representation, SourcePair, SourceVersion};
-use forge_diff::syntax::SyntaxEngine;
+use forge_diff::syntax::SourceAnalysis;
 use forge_diff::workers::WorkPriority;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
 use forge_git::repository::RepositoryState;
@@ -28,7 +28,7 @@ struct ComparisonSource {
 pub async fn collect(
     store: &RepositoryStore,
     diff: &Arc<DiffEngine>,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
     request: &GenerationRequest,
 ) -> Result<CommitContext> {
     let background =
@@ -392,7 +392,7 @@ mod tests {
         std::fs::write(root.join("git-ignored.txt"), "git ignored value\n").unwrap();
         let store = RepositoryStore::default();
         let diff = DiffEngine::with_cache(Arc::clone(&store.analysis), 4);
-        let syntax = SyntaxEngine::new(diff.analysis_pool());
+        let syntax = SourceAnalysis::new(diff.analysis_pool());
         let mut request = GenerationRequest {
             operation: "generate".into(),
             workspace: root.to_string_lossy().into_owned(),

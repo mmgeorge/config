@@ -5,7 +5,7 @@ use forge_diff::declaration_change::DeclarationPartition;
 use forge_diff::engine::DiffEngine;
 use forge_diff::raw::{compute_hunks, compute_partitioned_hunks};
 use forge_diff::source::{Representation, SourcePair, SourceVersion};
-use forge_diff::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
+use forge_diff::syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest};
 use forge_diff::workers::{WorkBudget, WorkPriority};
 
 #[tokio::main(flavor = "current_thread")]
@@ -13,7 +13,7 @@ async fn main() {
     let partitioned = std::env::args().skip(1).any(|arg| arg == "--partitioned");
     let mode = if partitioned { "declarations" } else { "lines" };
     let diff = DiffEngine::new(Default::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let budget = WorkBudget::new(0, None);
     let ordinary = (0..5000)
         .map(|line| format!("fn value_{line}() -> usize {{\n    {line}\n}}\n"))
@@ -39,7 +39,7 @@ async fn main() {
             new: SourceVersion::new(new.into_bytes(), Representation::GitCanonical).unwrap(),
         };
         let syntax_pair = if partitioned {
-            let request = |source| SyntaxRequest {
+            let request = |source| ParseRequest {
                 source,
                 language: SyntaxLanguage::Rust,
                 priority: WorkPriority::Foreground,

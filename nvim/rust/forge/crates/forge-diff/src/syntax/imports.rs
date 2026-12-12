@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use tree_sitter::{Node, QueryCursor, StreamingIterator};
+use tree_sitter::Node;
 
 use super::language::LanguageQueries;
 use super::{DeclarationPosition, LanguageCapability, LanguageSpec, SyntaxLanguage};
@@ -79,25 +79,20 @@ struct LeafFacts<'tree> {
 
 impl<'tree> ImportSet<'tree> {
     /// Read import roots, group prefixes and leaves before composing paths in source order.
-    pub fn extract(root: Node<'tree>, source: &str, language: SyntaxLanguage) -> Self {
+    pub fn extract(tree: &'tree super::ParsedSource, source: &str, language: SyntaxLanguage, budget: &crate::workers::WorkBudget) -> Result<Self, super::SyntaxError> {
         let Some(query) = LanguageQueries::of(language).get(LanguageCapability::Imports) else {
-            return Self {
+            return Ok(Self {
                 statement: Vec::new(),
                 module: Vec::new(),
-            };
+            });
         };
         let separator = LanguageSpec::of(language).map_or("", |spec| spec.path_separator.as_str());
         let mut statement = HashMap::<usize, ImportFacts>::new();
         let mut group = HashMap::new();
         let mut leaves = HashMap::<usize, LeafFacts>::new();
         let mut module = HashMap::new();
-        let mut cursor = QueryCursor::new();
-        cursor.set_match_limit(u32::MAX);
-        let mut matches = cursor.matches(&query.query, root, source.as_bytes());
-        while let Some(matched) = matches.next() {
-            if !query.accepts(matched, source.as_bytes()) {
-                continue;
-            }
+        for matched in tree.imports.matches(tree, query, budget)? {
+            budget.check().map_err(super::service::stop_error)?;
             let capture = |name| {
                 matched
                     .captures()
@@ -288,7 +283,7 @@ impl<'tree> ImportSet<'tree> {
         statement.sort_unstable_by_key(|entry| entry.node.start_byte());
         let mut module: Vec<_> = module.into_values().collect();
         module.sort_unstable_by_key(|entry| entry.node.start_byte());
-        Self { statement, module }
+        Ok(Self { statement, module })
     }
 }
 
@@ -307,12 +302,8 @@ mod tests {
     #[test]
     fn rust_import_leaves_keep_paths_aliases_globs_and_positions() {
         let source = "use root::Direct;\nuse a::{b, c};\nuse a::{b, c::{d as e, self}, *};\n";
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&SyntaxLanguage::Rust.grammar())
-            .unwrap();
-        let tree = parser.parse(source, None).unwrap();
-        let imports = ImportSet::extract(tree.root_node(), source, SyntaxLanguage::Rust);
+        let tree = crate::syntax::tree::acquire(SyntaxLanguage::Rust, source).unwrap();
+        let imports = ImportSet::extract(&tree, source, SyntaxLanguage::Rust, &crate::workers::WorkBudget::new(0, None)).unwrap();
         let leaves: Vec<_> = imports
             .statement
             .iter()

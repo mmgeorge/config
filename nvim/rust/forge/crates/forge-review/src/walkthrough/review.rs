@@ -5,7 +5,7 @@ use forge_diff::{
     engine::DiffEngine,
     source::{Representation, SourcePair, SourceSide, SourceVersion},
     source_projection::{SourceDiffElement, SourceDiffProjection},
-    syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest},
+    syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest},
     view::{DiffViewAction, DiffViewOptions},
     workers::WorkPriority,
 };
@@ -336,7 +336,7 @@ impl WalkthroughService {
         annotation_id: &DocumentId,
         change: &mut WalkthroughChange,
         diff: &Arc<DiffEngine>,
-        syntax: &Arc<SyntaxEngine>,
+        syntax: &Arc<SourceAnalysis>,
     ) -> Result<()> {
         let owner = self.get(&input.document)?;
         let (repository, observed, old_side) = {
@@ -437,13 +437,13 @@ impl WalkthroughService {
             let mut new_syntax = None;
             if let Some(language) = SyntaxLanguage::for_path(&change.path.display_label()) {
                 let (old, new) = tokio::join!(
-                    syntax.analyze(SyntaxRequest {
+                    syntax.analyze(ParseRequest {
                         source: pair.old.clone(),
                         language,
                         priority: WorkPriority::Visible,
                         deadline: None
                     }),
-                    syntax.analyze(SyntaxRequest {
+                    syntax.analyze(ParseRequest {
                         source: pair.new.clone(),
                         language,
                         priority: WorkPriority::Visible,

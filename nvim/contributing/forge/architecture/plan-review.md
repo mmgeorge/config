@@ -6,7 +6,9 @@ A review that drifts from the submitted revision, or loses comments when a reque
 
 ## Document
 
-Working plans, frozen revisions, and execution reports carry their owning plan store's analysis cache into rendering and navigation. A presentation matches the parser path, declaration text, and ordered callable owners and behavior blocks. Editing only an Algorithm or Change block refreshes the displayed rows and source mappings even when declaration analysis remains reusable. Visibility selection, annotations, and viewed state stay with the review. The broker retains up to 64 presentations within an estimated 8 MiB budget. Larger results render normally without retention. Rendering outside a cache scope uses the same builder.
+Working plans, frozen revisions, and execution reports carry their owning plan store's analysis cache into rendering and navigation. A presentation matches the parser path, declaration text, and ordered callable owners and behavior blocks. Editing only an Algorithm or Change block refreshes the displayed rows and source mappings even when declaration analysis remains reusable. Visibility selection, annotations, and viewed state stay with the review. The broker retains up to 4,096 presentations within an estimated 8 MiB budget. Larger results render normally without retention. Rendering outside a cache scope uses the same builder.
+
+The shared parser retains token maps for exact declaration and formatted text. The broker combines them with ordered behavior blocks for the selected revision. Highlighting uses display-only bytes and selects the Algorithm grammar separately. Temporary syntax repairs stay on private trees with restored source coordinates.
 
 Submission validates the plan and saves its Markdown and navigation index. PlanReview loads these artifacts for the selected revision, verifies their identity, and projects the review into one compact block snapshot. The submitted overview appears in the author's order, followed by the generated Flows, declaration changes, Tests, and Checks sections where applicable. Manual checks appear where the author placed them in the overview.
 

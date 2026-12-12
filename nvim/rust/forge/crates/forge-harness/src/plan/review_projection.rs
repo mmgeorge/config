@@ -11,7 +11,7 @@ use forge_buffer::identity::{BlockId, EditSequence, FoldId, RegionId, RegionRevi
 use forge_buffer::markdown::MarkdownRenderer;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
-use forge_diff::syntax::SyntaxHandle;
+use forge_diff::syntax::HighlightedSource;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -656,7 +656,7 @@ impl NarrativeRow {
 pub(super) fn narrative_rows(
     source: &[BufferBlock],
     width: &WidthProfile,
-    syntax: &HashMap<MarkdownCodeSource, Option<SyntaxHandle>>,
+    syntax: &HashMap<MarkdownCodeSource, Option<HighlightedSource>>,
 ) -> Result<HashMap<BlockId, NarrativeRow>> {
     let mut result = HashMap::new();
     for run in source

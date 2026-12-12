@@ -18,7 +18,7 @@ use forge_buffer::{
 };
 use forge_diff::{
     source::SourceVersion,
-    syntax::{SyntaxEngine, SyntaxHandle, SyntaxRequest},
+    syntax::{SourceAnalysis, HighlightedSource, ParseRequest},
     workers::WorkPriority,
 };
 use forge_git::{RepositoryPath, content::ContentSource, store::RepositoryStore};
@@ -68,7 +68,7 @@ pub struct SourceSnapshot {
 pub struct SourceDocumentService {
     store: Arc<RepositoryStore>,
     diff: Arc<forge_diff::engine::DiffEngine>,
-    syntax: Arc<SyntaxEngine>,
+    syntax: Arc<SourceAnalysis>,
     document: Mutex<HashMap<DocumentId, Arc<tokio::sync::Mutex<SourceDocument>>>>,
     admitted: Arc<crate::document::DocumentAdmissionStore>,
     closed: AtomicBool,
@@ -80,7 +80,7 @@ struct SourceDocument {
     diff_view: Option<forge_diff::view::DiffViewState>,
     buffer: BufferDocument,
     source: Option<SourceVersion>,
-    syntax: Option<SyntaxHandle>,
+    syntax: Option<HighlightedSource>,
     offset: usize,
     row: usize,
     retained: usize,
@@ -91,7 +91,7 @@ struct SourceDocument {
 
 struct PreparedSource {
     source: SourceVersion,
-    syntax: Option<SyntaxHandle>,
+    syntax: Option<HighlightedSource>,
     syntax_diagnostic: Option<String>,
 }
 
@@ -99,7 +99,7 @@ impl SourceDocumentService {
     pub fn new(
         store: Arc<RepositoryStore>,
         diff: Arc<forge_diff::engine::DiffEngine>,
-        syntax: Arc<SyntaxEngine>,
+        syntax: Arc<SourceAnalysis>,
     ) -> Self {
         Self {
             store,
@@ -168,7 +168,7 @@ impl SourceDocumentService {
         let (syntax, syntax_diagnostic) = if let Some(language) = language(&path) {
             optional_syntax(
                 &self.syntax,
-                SyntaxRequest {
+                ParseRequest {
                     source: source.clone(),
                     language,
                     priority: WorkPriority::Visible,
@@ -329,7 +329,7 @@ impl SourceDocumentService {
                 if let Some(language) = language(&path) {
                     let (syntax, diagnostic) = optional_syntax(
                         &self.syntax,
-                        SyntaxRequest {
+                        ParseRequest {
                             source: source.clone(),
                             language,
                             priority: WorkPriority::Visible,
@@ -650,7 +650,7 @@ mod tests {
     async fn historical_markdown_keeps_original_rows() -> Result<()> {
         let store = Arc::new(RepositoryStore::default());
         let diff = DiffEngine::new(CacheLimits::default(), 2);
-        let syntax = SyntaxEngine::new(diff.analysis_pool());
+        let syntax = SourceAnalysis::new(diff.analysis_pool());
         let service = SourceDocumentService::new(store, diff, syntax);
         let literal = "# Historical heading\n\n**bold** [label](relative.md)\n";
         let source = SourceVersion::new(
@@ -678,7 +678,7 @@ mod tests {
         use forge_diff::view::{DiffPresentation, DiffVisibility};
         let store = Arc::new(RepositoryStore::default());
         let diff = DiffEngine::new(CacheLimits::default(), 2);
-        let syntax = SyntaxEngine::new(diff.analysis_pool());
+        let syntax = SourceAnalysis::new(diff.analysis_pool());
         let service = SourceDocumentService::new(store, diff.clone(), syntax.clone());
         let id = DocumentId("saved-control".into());
         let text = "--- a/source.rs\n+++ b/source.rs\n@@ -20 +20 @@\n-before();\n+after();\n";

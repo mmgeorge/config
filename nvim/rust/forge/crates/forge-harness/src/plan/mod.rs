@@ -1078,7 +1078,7 @@ impl std::error::Error for WorkingDocumentChanged {}
 
 /// Owns physical plan files and immutable revision history.
 pub struct PlanFileStore {
-    pub(crate) analysis: std::sync::Arc<analysis::DeclarationCache>,
+    pub(crate) analysis: std::sync::Arc<analysis::PlanAnalysisCache>,
     review_cache: review_cache::ReviewCache,
     implementation_report_cache: std::sync::Mutex<
         std::collections::HashMap<

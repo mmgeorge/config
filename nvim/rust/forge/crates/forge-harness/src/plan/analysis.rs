@@ -1,4 +1,4 @@
-//! Broker-local memoization of pure file analysis. Reuse graph results only for verified source views.
+//! Bind broker observations to shared syntax. Reuse graph results only for verified source views.
 
 #[cfg(test)]
 mod tests;
@@ -7,9 +7,10 @@ use super::FunctionBody;
 use crate::storage::objects::{FileStamp, source_stamp};
 use crate::trace::TraceStore;
 use anyhow::Result;
+use forge_diff::source::{Representation, SourceError, SourceVersion};
 use forge_diff::syntax::{
-    DeclarationCallable, DeclarationCalls, DeclarationComment, DeclarationContract, DeclarationIndex,
-    DeclarationIndexTiming, DeclarationOverview,
+    DeclarationAnalysis, SourceProvider, DeclarationComment, DeclarationContract, DeclarationIndex,
+    DeclarationIndexTiming,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -20,33 +21,106 @@ use std::{
 };
 
 tokio::task_local! {
-    static ACTIVE: Arc<DeclarationCache>;
+    static ACTIVE: Arc<PlanAnalysisCache>;
 }
 
 /// Keep the previous resolver cache's entry budget. Evict one oldest entry at a time.
 const CAPACITY: usize = 512;
 
 #[derive(Default)]
-pub(crate) struct DeclarationCache {
+pub(crate) struct PlanAnalysisCache {
     pub(super) presentations: super::calls::PresentationCache,
     pub(crate) resolution: crate::declaration::ResolutionCache,
     analysis: Mutex<AnalysisStore>,
-    drafts: Mutex<Entries<PathBuf, (FileStamp, Arc<str>)>>,
-    objects: Mutex<Entries<String, Arc<str>>>,
+    runtime: Option<Arc<forge_diff::syntax::SourceAnalysis>>,
+    inputs: Mutex<Entries<Input, Arc<Observed>>>,
+    drafts: Mutex<Entries<PathBuf, (FileStamp, Arc<Observed>)>>,
+    objects: Mutex<Entries<String, Arc<Observed>>>,
     trace: Option<(Arc<TraceStore>, String)>,
 }
 
-impl DeclarationCache {
-    pub(crate) fn new(trace: Arc<TraceStore>, session: String) -> Self {
-        Self { trace: Some((trace, session)), ..Self::default() }
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct Input(Arc<String>);
+
+impl std::borrow::Borrow<str> for Input {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+struct Observed {
+    text: Input,
+    version: Result<SourceVersion, SourceError>,
+    local: Mutex<Vec<Arc<forge_diff::syntax::ParsedSource>>>,
+}
+
+impl SourceProvider for PlanAnalysisCache {
+    fn budget(&self) -> forge_diff::workers::WorkBudget {
+        super::resolution_deadline::ResolutionDeadline::budget()
+    }
+
+    fn acquire(
+        &self,
+        language: forge_diff::syntax::SyntaxLanguage,
+        text: &str,
+    ) -> Result<Arc<forge_diff::syntax::ParsedSource>, forge_diff::syntax::SyntaxError> {
+        use forge_diff::syntax::{ParsedSource, SyntaxError};
+        let budget = self.budget();
+        budget.check().map_err(|_| SyntaxError::Deadline)?;
+        let input = self.observe(text);
+        let version = input.version.clone().map_err(|error| SyntaxError::Language(error.to_string()))?;
+        if let Some(runtime) = &self.runtime {
+            return runtime.parse_inline(version, language, &budget);
+        }
+        // Standalone plan stores have no runtime or worker pool.
+        if let Some(root) = input.local.lock().unwrap().iter().find(|root| root.language() == language) {
+            return Ok(root.clone());
+        }
+        let root = ParsedSource::standalone(version, language, &budget)?;
+        input.local.lock().unwrap().push(root.clone());
+        Ok(root)
+    }
+}
+
+impl PlanAnalysisCache {
+    pub(crate) fn account(&self, counts: &mut crate::service::PlanCacheCounts) {
+        counts.presentations += self.presentations.entry_count();
+        counts.resolvers += self.resolution.entry_count();
+        counts.analyses += self.analysis.lock().expect("analysis cache poisoned").order.len();
+        counts.inputs += self.inputs.lock().expect("input cache poisoned").values.len();
+        counts.drafts += self.drafts.lock().expect("draft cache poisoned").values.len();
+        counts.objects += self.objects.lock().expect("object cache poisoned").values.len();
+    }
+
+    pub(crate) fn new(trace: Arc<TraceStore>, session: String, runtime: Option<Arc<forge_diff::syntax::SourceAnalysis>>) -> Self {
+        Self { runtime, trace: Some((trace, session)), ..Self::default() }
     }
 
     pub(crate) async fn scope<T>(self: Arc<Self>, work: impl Future<Output = T>) -> T {
-        ACTIVE.scope(self, work).await
+        forge_diff::syntax::INPUTS.scope(self.clone(), ACTIVE.scope(self, work)).await
     }
 
     pub(crate) fn run<T>(self: Arc<Self>, work: impl FnOnce() -> T) -> T {
-        ACTIVE.sync_scope(self, work)
+        forge_diff::syntax::INPUTS.sync_scope(self.clone(), || ACTIVE.sync_scope(self, work))
+    }
+
+    /// Bind a draft, immutable object or transformation to one shared byte allocation.
+    fn observe(&self, text: &str) -> Arc<Observed> {
+        if let Some(input) = self.inputs.lock().unwrap().values.get(text) {
+            return input.clone();
+        }
+        let key = Input(Arc::new(text.to_owned()));
+        let value = Arc::new(Observed {
+            version: SourceVersion::from_shared(key.0.clone(), Representation::Raw),
+            text: key.clone(),
+            local: Mutex::default(),
+        });
+        let mut inputs = self.inputs.lock().unwrap();
+        if let Some(existing) = inputs.values.get(text) {
+            return existing.clone();
+        }
+        inputs.insert(key, value.clone());
+        value
     }
 
     pub(crate) fn log(&self, kind: &str, path: &str, hit: bool, started: Instant) {
@@ -68,11 +142,11 @@ impl DeclarationCache {
         {
             drop(entries);
             self.log("object", id, true, started);
-            return Ok(text.to_string());
+            return Ok(text.text.0.as_ref().clone());
         }
         let text = load()?;
         if let Ok(mut entries) = self.objects.lock() {
-            entries.insert(id.into(), Arc::from(text.as_str()));
+            entries.insert(id.into(), self.observe(&text));
         }
         self.log("object", id, false, started);
         Ok(text)
@@ -83,7 +157,7 @@ impl DeclarationCache {
             && source_stamp(path).is_ok_and(|current| current == stamp)
             && let Ok(mut entries) = self.drafts.lock()
         {
-            entries.insert(path.into(), (stamp, Arc::from(text)));
+            entries.insert(path.into(), (stamp, self.observe(text)));
         }
     }
 
@@ -101,7 +175,7 @@ impl DeclarationCache {
             let text = text.clone();
             drop(entries);
             self.log("draft", &path.to_string_lossy(), true, started);
-            return Ok(text.to_string());
+            return Ok(text.text.0.as_ref().clone());
         }
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
@@ -113,77 +187,20 @@ impl DeclarationCache {
             && source_stamp(path).is_ok_and(|after| after == before)
             && let Ok(mut entries) = self.drafts.lock()
         {
-            entries.insert(path.into(), (before, Arc::from(text.as_str())));
+            entries.insert(path.into(), (before, self.observe(&text)));
         }
         self.log("draft", &path.to_string_lossy(), false, started);
         Ok(text)
     }
 }
 
-/// Per-line candidates preserve extraction order and support cursors inside names.
-#[derive(Default)]
-pub(crate) struct Positions {
-    references: BTreeMap<u32, Vec<usize>>,
-    symbols: BTreeMap<u32, Vec<usize>>,
-}
-
-impl Positions {
-    fn new(index: &DeclarationIndex) -> Self {
-        let mut positions = Self::default();
-        for (offset, reference) in index.reference.iter().enumerate() {
-            positions.references.entry(reference.position.line).or_default().push(offset);
-        }
-        for (offset, symbol) in index.symbol.iter().enumerate() {
-            positions.symbols.entry(symbol.position.line).or_default().push(offset);
-        }
-        positions
-    }
-
-    pub(crate) fn references(&self, line: u32) -> impl Iterator<Item = usize> + '_ {
-        self.references.get(&line).into_iter().flatten().copied()
-    }
-
-    pub(crate) fn symbols(&self, line: u32) -> impl Iterator<Item = usize> + '_ {
-        self.symbols.get(&line).into_iter().flatten().copied()
-    }
-}
-
-pub(crate) struct Indexed {
-    pub index: Arc<DeclarationIndex>,
-    pub positions: Arc<Positions>,
-}
-
-pub(super) struct Callables {
-    functions: Vec<DeclarationCallable>,
-    owners: BTreeMap<String, usize>,
-}
-
-impl Callables {
-    pub fn get(&self, owner: &str) -> Option<&DeclarationCallable> {
-        self.owners.get(owner).map(|offset| &self.functions[*offset])
-    }
-
-    pub fn iter(&self) -> std::slice::Iter<'_, DeclarationCallable> {
-        self.functions.iter()
-    }
-
-    pub fn ordered(&self) -> &[DeclarationCallable] {
-        &self.functions
-    }
-}
+pub(crate) use forge_diff::syntax::{Callables, Indexed, Positions};
 
 type Slot<T> = Mutex<Option<Arc<T>>>;
 
 #[derive(Default)]
 struct Analysis {
-    overview: Slot<String>,
-    formatted: Slot<String>,
-    validated: Slot<String>,
-    proposal: Slot<(String, Vec<FunctionBody>)>,
-    index: Slot<Indexed>,
-    callables: Slot<Callables>,
-    comments: Slot<Vec<DeclarationComment>>,
-    contract: Slot<DeclarationContract>,
+    proposal: once_cell::sync::OnceCell<(String, Vec<FunctionBody>)>,
     exposure: Slot<super::conformance::Exposure>,
 }
 
@@ -191,16 +208,15 @@ struct Analysis {
 /// have simultaneous baseline, proposal and workspace versions.
 #[derive(Default)]
 struct AnalysisStore {
-    paths: BTreeMap<String, BTreeMap<Arc<str>, Arc<Analysis>>>,
-    order: VecDeque<(String, Arc<str>)>,
+    paths: BTreeMap<String, BTreeMap<Input, Arc<Analysis>>>,
+    order: VecDeque<(String, Input)>,
 }
 
 impl AnalysisStore {
-    fn entry(&mut self, path: &str, text: &str) -> Arc<Analysis> {
-        if let Some(value) = self.paths.get(path).and_then(|versions| versions.get(text)) {
+    fn entry(&mut self, path: &str, text: Input) -> Arc<Analysis> {
+        if let Some(value) = self.paths.get(path).and_then(|versions| versions.get(&text)) {
             return value.clone();
         }
-        let text = Arc::<str>::from(text);
         let value = Arc::new(Analysis::default());
         self.paths.entry(path.into()).or_default().insert(text.clone(), value.clone());
         self.order.push_back((path.into(), text));
@@ -249,7 +265,8 @@ pub(super) fn exposure(
 ) -> Result<Arc<super::conformance::Exposure>> {
     let started = Instant::now();
     let Some(cache) = active() else { return build().map(Arc::new) };
-    let entry = cache.analysis.lock().ok().map(|mut store| store.entry(path, text));
+    let observed = cache.observe(text);
+    let entry = cache.analysis.lock().ok().map(|mut store| store.entry(path, observed.text.clone()));
     let Some(entry) = entry else { return build().map(Arc::new) };
     let previous = entry.exposure.lock().ok().and_then(|slot| slot.clone());
     if let Some(previous) = previous
@@ -266,7 +283,7 @@ pub(super) fn exposure(
     Ok(value)
 }
 
-pub(crate) fn active() -> Option<Arc<DeclarationCache>> {
+pub(crate) fn active() -> Option<Arc<PlanAnalysisCache>> {
     ACTIVE.try_with(Arc::clone).ok()
 }
 
@@ -283,15 +300,8 @@ pub(crate) fn indexed(
     text: &str,
     timing: &mut DeclarationIndexTiming,
 ) -> Result<(Arc<Indexed>, bool)> {
-    lookup(path, text, "index", |entry| &entry.index, || {
-        let (index, measured) = DeclarationIndex::extract_timed(path, text)
-            .map_err(|error| anyhow::anyhow!("{path}: {error:?}"))?;
-        *timing = measured;
-        Ok(Indexed {
-            positions: Arc::new(Positions::new(&index)),
-            index: Arc::new(index),
-        })
-    })
+    project(path, text, "index", |analysis| analysis.indexed(timing))
+        .map_err(|error| anyhow::anyhow!("{path}: {error:?}"))
 }
 
 pub(crate) fn index(path: &str, text: &str) -> Result<Arc<DeclarationIndex>> {
@@ -299,30 +309,22 @@ pub(crate) fn index(path: &str, text: &str) -> Result<Arc<DeclarationIndex>> {
 }
 
 pub(crate) fn overview(path: &str, source: &str) -> Result<Arc<String>> {
-    lookup(path, source, "overview", |entry| &entry.overview, || {
-        DeclarationOverview::extract(path, source).map_err(|error| anyhow::anyhow!("{error:?}"))
-    }).map(|(value, _)| value)
+    project(path, source, "overview", |analysis| analysis.overview()).map(|pair| pair.0)
 }
 
 pub(super) fn formatted(path: &str, source: &str, width: usize) -> Result<String> {
     let text = overview(path, source)?;
-    let key = format!("{width}:{path}");
-    lookup(&key, &text, "formatted", |entry| &entry.formatted, || {
-        DeclarationOverview::format_with_width(path, &text, width)
-            .map_err(|error| anyhow::anyhow!("format captured declarations for {path}: {error:?}"))
-    }).map(|(value, _)| (*value).clone())
+    project(path, &text, "formatted", |analysis| analysis.formatted(width))
+        .map(|pair| (*pair.0).clone())
+        .map_err(|error| anyhow::anyhow!("format captured declarations for {path}: {error}"))
 }
 
 pub(crate) fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
-    lookup(path, text, "contract", |entry| &entry.contract, || {
-        DeclarationContract::parse(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))
-    }).map(|(value, _)| value)
+    project(path, text, "contract", |analysis| analysis.contract()).map(|pair| pair.0)
 }
 
 pub(super) fn validated(path: &str, text: &str) -> Result<String> {
-    lookup(path, text, "declarations", |entry| &entry.validated, || {
-        DeclarationOverview::parse(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))
-    }).map(|(value, _)| (*value).clone())
+    project(path, text, "declarations", |analysis| analysis.declarations()).map(|pair| (*pair.0).clone())
 }
 
 pub(super) fn proposal(
@@ -330,61 +332,39 @@ pub(super) fn proposal(
     text: &str,
     parse: impl FnOnce() -> Result<(String, Vec<FunctionBody>)>,
 ) -> Result<(String, Vec<FunctionBody>)> {
-    lookup(path, text, "proposal", |entry| &entry.proposal, parse)
-        .map(|(value, _)| (*value).clone())
+    let Some(cache) = active() else { return parse() };
+    let started = Instant::now();
+    let input = cache.observe(text);
+    let entry = cache.analysis.lock().unwrap().entry(path, input.text.clone());
+    let mut hit = true;
+    let value = entry.proposal.get_or_try_init(|| {
+        hit = false;
+        parse()
+    });
+    cache.log("proposal", path, hit, started);
+    value.cloned()
 }
 
-pub(super) fn callables(path: &str, text: &str) -> Result<Arc<Callables>> {
-    lookup(path, text, "callables", |entry| &entry.callables, || {
-        let functions = DeclarationCalls::extract(path, text, true)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let owners = functions.iter().enumerate()
-            .map(|(offset, function)| (function.owner.clone(), offset))
-            .collect();
-        Ok(Callables { functions, owners })
-    }).map(|(value, _)| value)
+pub(crate) fn callables(path: &str, text: &str) -> Result<Arc<Callables>> {
+    project(path, text, "callables", |analysis| analysis.callables()).map(|pair| pair.0)
 }
 
 pub(super) fn comments(path: &str, text: &str) -> Result<Arc<Vec<DeclarationComment>>> {
-    lookup(path, text, "comments", |entry| &entry.comments, || {
-        DeclarationOverview::comments(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))
-    }).map(|(value, _)| value)
+    project(path, text, "comments", |analysis| analysis.comments()).map(|pair| pair.0)
 }
 
-/// In-memory texts include frozen, rewritten and synthetic inputs without a filesystem stamp.
-/// Match exact bytes and parser path. Only builders for the same input and stage serialize.
-fn lookup<T>(
+fn project<T>(
     path: &str,
     text: &str,
-    kind: &'static str,
-    slot: impl FnOnce(&Analysis) -> &Slot<T>,
-    build: impl FnOnce() -> Result<T>,
+    kind: &str,
+    build: impl FnOnce(&DeclarationAnalysis) -> Result<(Arc<T>, bool), forge_diff::syntax::SyntaxError>,
 ) -> Result<(Arc<T>, bool)> {
     let started = Instant::now();
-    let Ok(cache) = ACTIVE.try_with(Arc::clone) else {
-        return Ok((Arc::new(build()?), false));
-    };
-    let entry = {
-        let Ok(mut entries) = cache.analysis.lock() else {
-            return Ok((Arc::new(build()?), false));
-        };
-        entries.entry(path, text)
-    };
-    let Ok(mut stored) = slot(&entry).lock() else {
-        return Ok((Arc::new(build()?), false));
-    };
-    let hit = stored.is_some();
-    let value = match &*stored {
-        Some(value) => value.clone(),
-        None => {
-            let value = Arc::new(build().inspect_err(|_| {
-                cache.log(kind, path, false, started);
-            })?);
-            *stored = Some(value.clone());
-            value
-        }
-    };
-    drop(stored);
-    cache.log(kind, path, hit, started);
-    Ok((value, hit))
+    let cache = active();
+    let result = DeclarationAnalysis::for_input(path, text).and_then(|analysis| build(&analysis));
+    if let Some(cache) = cache {
+        cache.log(kind, path, result.as_ref().is_ok_and(|pair| pair.1), started);
+    }
+    super::resolution_deadline::ResolutionDeadline::check()?;
+    result.map_err(|error| anyhow::anyhow!("{error:?}"))
 }

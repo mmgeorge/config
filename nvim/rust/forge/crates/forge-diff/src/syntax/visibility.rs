@@ -52,15 +52,10 @@ pub struct DeclarationVisibility {
 impl DeclarationVisibility {
     /// Select exact source rows using the retained syntax tree.
     /// Unsupported languages and malformed regions retain their complete source rows.
-    pub fn from_source(syntax: &super::SyntaxHandle, public_only: bool) -> Self {
+    pub fn from_source(syntax: &super::ParsedSource, public_only: bool) -> Self {
         let text = syntax.source().text();
         let language = syntax.language();
-        let Some(tree) = syntax.0.tree.first() else {
-            return Self {
-                rows: vec![true; text.lines().count()],
-                replacement: HashMap::new(),
-            };
-        };
+        let tree = &syntax.tree;
         if !public_only || !language.supports(LanguageCapability::Declarations) {
             return Self {
                 rows: vec![true; text.lines().count()],
@@ -68,7 +63,8 @@ impl DeclarationVisibility {
             };
         }
         let root = tree.root_node();
-        let mut visibility = Visibility::new(root, text, text, language, true);
+        let mut visibility = Visibility::new(syntax, text, text, language, true, &crate::workers::WorkBudget::new(0, None))
+            .expect("unbounded visibility extraction cannot be stopped");
         visibility.group(root, Scope::Top);
         Self {
             rows: visibility.rows,
@@ -102,7 +98,7 @@ impl DeclarationVisibility {
             ));
         }
         let root = tree.root_node();
-        let mut visibility = Visibility::new(root, &surrogate, text, language, false);
+        let mut visibility = Visibility::new(&tree, &surrogate, text, language, false, &super::tree::budget())?;
         Ok(DeclarationFilter::modes()
             .map(|filter| Self::inspection(path, text, root, filter, &mut visibility)))
     }
@@ -171,15 +167,16 @@ struct Visibility<'tree> {
 
 impl<'tree> Visibility<'tree> {
     fn new(
-        root: Node<'tree>,
+        tree: &'tree super::ParsedSource,
         text: &'tree str,
         display: &'tree str,
         language: SyntaxLanguage,
         source: bool,
-    ) -> Self {
+        budget: &crate::workers::WorkBudget,
+    ) -> Result<Self, SyntaxError> {
         let spec = LanguageSpec::of(language).expect("a declaration grammar has a language spec");
-        let facts = DeclarationFacts::read(root, text, language);
-        let imports = ImportSet::extract(root, text, language)
+        let facts = DeclarationFacts::read(tree, text, language, budget)?;
+        let imports = ImportSet::extract(tree, text, language, budget)?
             .statement
             .into_iter()
             .filter(|entry| !entry.export)
@@ -199,7 +196,7 @@ impl<'tree> Visibility<'tree> {
             .into_iter()
             .map(|(name, visible)| (&text[name.byte_range()], visible))
             .collect();
-        Self {
+        Ok(Self {
             source,
             text,
             rows: vec![false; display.lines().count()],
@@ -209,7 +206,7 @@ impl<'tree> Visibility<'tree> {
             replacement: HashMap::new(),
             lines: display.lines().collect(),
             spec,
-        }
+        })
     }
 
     fn filter_items(&mut self, node: Node<'_>, filter: DeclarationFilter) {

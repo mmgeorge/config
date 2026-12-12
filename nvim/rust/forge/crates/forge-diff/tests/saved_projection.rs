@@ -7,7 +7,7 @@ use forge_diff::{
     saved_source::{SavedDiffSource, SavedFileSource},
     source::{Representation, SourcePair, SourceVersion},
     source_projection::SourceDiffProjection,
-    syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest},
+    syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest},
     view::{DiffPresentation, DiffViewOptions, DiffVisibility},
     workers::{AnalysisPool, PoolLimits, WorkPriority},
 };
@@ -40,7 +40,7 @@ async fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
     let target = frame.target.values().next().unwrap().clone();
     assert!(!rows(&model).contains("@@"));
     assert!(model.pending_source(&target.file).is_none());
-    let syntax = SyntaxEngine::new(Arc::new(AnalysisPool::new(PoolLimits {
+    let syntax = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
         workers: 1,
         jobs: 2,
     })));
@@ -161,7 +161,7 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
     .unwrap();
     let key = model.next_file().unwrap().to_owned();
     assert!(model.pending_source(&key).is_some());
-    let syntax = SyntaxEngine::new(Arc::new(AnalysisPool::new(PoolLimits {
+    let syntax = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
         workers: 1,
         jobs: 2,
     })));
@@ -169,7 +169,7 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
     for source in [source.old.clone(), source.new.clone()] {
         parsed.push(
             syntax
-                .analyze(SyntaxRequest {
+                .analyze(ParseRequest {
                     source,
                     language: SyntaxLanguage::Rust,
                     priority: WorkPriority::Foreground,

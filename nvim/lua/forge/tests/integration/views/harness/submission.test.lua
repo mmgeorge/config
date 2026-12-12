@@ -190,10 +190,21 @@ readline.createInterface({input:process.stdin}).on('line', line => {
             and node.display ~= "full" and not expanded[node.id] then
             expanded[node.id] = true
             state.presentation.set_section(node.id, true, false)
+            return false
           end
         end
         local found = {}
         for row, text in ipairs(buffer.lines(state.transcript_buf)) do
+          -- Edits owns individual patch previews. Only open the group here.
+          if text:find("Edits · 2 operations", 1, true) then
+            local location = require("forge.buffer").locate(transcript, row - 1, 0)
+            local node = transcript.sequence.node[location.block].entry.metadata.node
+            if node.display ~= "full" and not expanded[node.id] then
+              expanded[node.id] = true
+              state.presentation.set_section(node.id, true, false)
+              return false
+            end
+          end
           for _, label in ipairs({ read_label, "File changes", "Changed 1 file" }) do
             if text:find(label, 1, true) then
               local location = require("forge.buffer").locate(transcript, row - 1, 0)
@@ -201,7 +212,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
               local node = entry.metadata.node
               local current = node and node ~= vim.NIL and entries[node.id]
               local parent = current and entries[node.parent]
-              while parent and parent.node.kind ~= "tool_group" do
+              local group = label == read_label and "tool_group" or "changes"
+              while parent and parent.node.kind ~= group do
                 parent = entries[parent.node.parent]
               end
               if parent and current and parent.index < current.index then

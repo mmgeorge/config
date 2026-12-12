@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const PRESENTATION_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const PRESENTATION_CACHE_ENTRIES: usize = 64;
+const PRESENTATION_CACHE_ENTRIES: usize = 4096;
 
 /// The semantic operation a navigation or search target performs on its declaration.
 #[derive(
@@ -140,7 +140,7 @@ impl BehaviorRow {
 pub(crate) struct CallPresentation {
     visibility: OnceLock<[forge_diff::syntax::DeclarationVisibility; 8]>,
     folding: OnceLock<Vec<forge_diff::syntax::DeclarationFold>>,
-    callable: OnceLock<Vec<forge_diff::syntax::DeclarationCallable>>,
+    callable: OnceLock<std::sync::Arc<forge_diff::syntax::Callables>>,
     /// Signature-only text used by declaration analysis before synthetic bodies are rendered.
     pub plain: String,
     pub declaration: DeclarationPresentation,
@@ -159,11 +159,10 @@ impl CallPresentation {
         path: &str,
     ) -> Result<&[forge_diff::syntax::DeclarationCallable]> {
         if let Some(callable) = self.callable.get() {
-            return Ok(callable);
+            return Ok(callable.ordered());
         }
-        let callable = DeclarationCalls::extract(path, &self.plain, true)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        Ok(self.callable.get_or_init(|| callable))
+        let callable = super::analysis::callables(path, &self.plain)?;
+        Ok(self.callable.get_or_init(|| callable).ordered())
     }
 
     /// Isolate pseudocode from native declarations while preserving authored byte columns.
@@ -232,6 +231,10 @@ struct CachedPresentation {
 }
 
 impl PresentationCache {
+    pub(super) fn entry_count(&self) -> usize {
+        self.files.lock().expect("presentation cache poisoned").values().map(Vec::len).sum()
+    }
+
     fn get(&self, path: &str, text: &str, calls: &[FunctionBody]) -> Option<Arc<CallPresentation>> {
         let mut files = self.files.lock().ok()?;
         let entry = files.get_mut(path)?.iter_mut()

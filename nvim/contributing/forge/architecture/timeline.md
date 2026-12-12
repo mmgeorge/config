@@ -698,8 +698,10 @@ layout changes. Completed linked fences also enter the asynchronous syntax queue
 The host matches the excerpt against the indicated workspace file and uses
 the Tree-sitter outline to find the smallest containing declaration. It returns
 declaration rows with source highlights and line destinations. The open presentation
-retains results by message and exact closed fence, so appending prose reuses the
-same context. It inserts physical rows inside the Markdown fence before layout.
+retains results by message and exact closed fence. Streaming fragments register
+their owning message. The fence's first displayed row belongs to the current
+layout, so settlement can reuse the context when the fragment joins the full
+message. The host inserts physical rows inside the Markdown fence before layout.
 Neovim includes them in selections and keeps their syntax highlighting.
 Stored messages and provider history retain the authored excerpt.
 

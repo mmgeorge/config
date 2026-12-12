@@ -5,7 +5,7 @@ use forge_diff::{
     display::{ChunkLimits, DisplayCursor, DisplayRow, DisplayState, RowKind, group_hunks},
     raw::compute_hunks,
     source::{Representation, SourcePair, SourceVersion},
-    syntax::{SyntaxEngine, SyntaxHandle, SyntaxLanguage, SyntaxRequest},
+    syntax::{SourceAnalysis, HighlightedSource, SyntaxLanguage, ParseRequest},
     workers::{AnalysisPool, PoolLimits, WorkPriority},
 };
 
@@ -445,12 +445,12 @@ async fn analysis(
     language: SyntaxLanguage,
     old: &str,
     new: &str,
-) -> (AnalysisHandle, SyntaxHandle, SyntaxHandle) {
+) -> (AnalysisHandle, HighlightedSource, HighlightedSource) {
     let source = SourcePair {
         old: SourceVersion::new(old.as_bytes().to_vec(), Representation::Raw).unwrap(),
         new: SourceVersion::new(new.as_bytes().to_vec(), Representation::Raw).unwrap(),
     };
-    let engine = SyntaxEngine::new(Arc::new(AnalysisPool::new(PoolLimits {
+    let engine = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
         workers: 1,
         jobs: 2,
     })));
@@ -458,7 +458,7 @@ async fn analysis(
     for source in [source.old.clone(), source.new.clone()] {
         syntax.push(
             engine
-                .analyze(SyntaxRequest {
+                .analyze(ParseRequest {
                     source,
                     language,
                     priority: WorkPriority::Foreground,

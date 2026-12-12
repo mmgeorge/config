@@ -19,7 +19,7 @@ use crate::{
     presentation::{DiffPresenter, HunkHeading, PresentationOptions, declaration_body_summary},
     semantic_view::{SourceComparison, SourceDeclarationNode},
     source_view::{DeclarationSignature, SourceViewCursor},
-    syntax::{SyntaxHandle, SyntaxLanguage},
+    syntax::{HighlightedSource, SyntaxLanguage},
     view::{DiffPresentation, DiffViewOptions, DiffVisibility},
 };
 
@@ -35,8 +35,8 @@ pub enum SourceDiffElement<'source> {
 #[derive(Clone)]
 pub struct SourceDiffProjection {
     diff: AnalysisHandle,
-    old_syntax: Option<SyntaxHandle>,
-    new_syntax: Option<SyntaxHandle>,
+    old_syntax: Option<HighlightedSource>,
+    new_syntax: Option<HighlightedSource>,
     comparison: Option<Arc<SourceComparison>>,
     options: DiffViewOptions,
     presentation: Arc<PresentationOptions>,
@@ -83,8 +83,8 @@ struct SourceVisibilityCache {
 impl SourceDiffProjection {
     pub fn new(
         diff: AnalysisHandle,
-        old_syntax: Option<SyntaxHandle>,
-        new_syntax: Option<SyntaxHandle>,
+        old_syntax: Option<HighlightedSource>,
+        new_syntax: Option<HighlightedSource>,
         presentation: PresentationOptions,
     ) -> Self {
         Self::from_parts(diff, old_syntax, new_syntax, Arc::new(presentation))
@@ -92,8 +92,8 @@ impl SourceDiffProjection {
 
     fn from_parts(
         diff: AnalysisHandle,
-        old_syntax: Option<SyntaxHandle>,
-        new_syntax: Option<SyntaxHandle>,
+        old_syntax: Option<HighlightedSource>,
+        new_syntax: Option<HighlightedSource>,
         presentation: Arc<PresentationOptions>,
     ) -> Self {
         Self {
@@ -272,8 +272,8 @@ impl SourceDiffProjection {
     pub fn replace_source(
         &self,
         diff: AnalysisHandle,
-        old: Option<SyntaxHandle>,
-        new: Option<SyntaxHandle>,
+        old: Option<HighlightedSource>,
+        new: Option<HighlightedSource>,
     ) -> Self {
         let mut next = Self::from_parts(diff, old, new, Arc::clone(&self.presentation));
         next.restore_expansion(self.expansion_state());

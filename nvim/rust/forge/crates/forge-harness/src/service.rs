@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use forge_diff::engine::DiffEngine;
-use forge_diff::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
+use forge_diff::syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest};
 use forge_git::store::RepositoryStore;
 use forge_protocol::message::{Request, Response, SessionEvent};
 use forge_protocol::outbound::MessageSender;
@@ -141,11 +141,22 @@ enum QuestionPayload {
     Batch(crate::question::QuestionBatch),
 }
 
+/// Resident plan entries across live session controllers.
+#[derive(Default)]
+pub struct PlanCacheCounts {
+    pub presentations: usize,
+    pub resolvers: usize,
+    pub analyses: usize,
+    pub inputs: usize,
+    pub drafts: usize,
+    pub objects: usize,
+}
+
 /// Owns lazy Harness initialization and independently serialized session controllers.
 pub struct HarnessService {
     repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
-    syntax: Arc<SyntaxEngine>,
+    syntax: Arc<SourceAnalysis>,
     markdown_math: Option<Arc<crate::markdown_math::MarkdownMath>>,
     registry: Mutex<Option<Arc<SessionControllerRegistry>>>,
     /// Independent owner for non-interactive persistent conversations.
@@ -156,6 +167,20 @@ pub struct HarnessService {
 }
 
 impl HarnessService {
+    /// Snapshot live plan caches without opening sessions or acquiring broker locks.
+    pub async fn plan_cache_counts(&self) -> PlanCacheCounts {
+        let mut counts = PlanCacheCounts::default();
+        let registry = self.registry.lock().await.clone();
+        if let Some(registry) = registry {
+            let caches: Vec<_> = registry.controller_by_id.read().await.values()
+                .map(|controller| controller.observer.plan_file.analysis.clone()).collect();
+            for cache in caches {
+                cache.account(&mut counts);
+            }
+        }
+        counts
+    }
+
     /// Prepare a repository generation spare while the caller collects its evidence.
     pub async fn prepare_generation(
         &self,
@@ -654,7 +679,7 @@ impl HarnessService {
     pub fn new(
         repositories: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
-        syntax: Arc<SyntaxEngine>,
+        syntax: Arc<SourceAnalysis>,
     ) -> Self {
         Self {
             background: crate::background::BackgroundManager::new(
@@ -2910,7 +2935,7 @@ async fn generate_isolated_text(
 
 async fn analyze_plan_source(
     source: &mut crate::plan::review_source::ReviewSourceData,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
     check: impl Fn() -> Result<()> + Send + Sync,
     trace: Option<&crate::plan::edit_trace::PlanEditTrace>,
 ) -> Result<()> {
@@ -2979,7 +3004,7 @@ async fn analyze_plan_source(
     } else {
         source.syntax.legacy = Some(
             syntax
-                .analyze(SyntaxRequest {
+                .analyze(ParseRequest {
                     source: forge_diff::source::SourceVersion::new(
                         source.rendered.markdown.as_bytes().to_vec(),
                         forge_diff::source::Representation::Raw,
@@ -2998,14 +3023,14 @@ async fn analyze_plan_source(
 pub(crate) async fn analyze_review_side(
     path: &str,
     presentation: &crate::plan::calls::CallPresentation,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
     check: impl Fn() -> Result<()> + Send + Sync,
 ) -> Result<Option<crate::plan::review_source::ReviewSyntax>> {
     let Some(language) = forge_diff::syntax::DeclarationOverview::language(path) else {
         return Ok(None);
     };
     let handle = syntax
-        .analyze(SyntaxRequest {
+        .analyze(ParseRequest {
             source: forge_diff::source::SourceVersion::new(
                 presentation.plain.as_bytes().to_vec(),
                 forge_diff::source::Representation::DisplayOnly,
@@ -3020,7 +3045,7 @@ pub(crate) async fn analyze_review_side(
     let algorithm = if let Some(algorithm) = presentation.algorithm_source() {
         Some(
             syntax
-                .analyze(SyntaxRequest {
+                .analyze(ParseRequest {
                     source: forge_diff::source::SourceVersion::new(
                         algorithm.into_bytes(),
                         forge_diff::source::Representation::DisplayOnly,
@@ -3054,7 +3079,7 @@ async fn route_request(
     mut request: Request,
     method: RuntimeMethod,
     message_sink: &MessageSender,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
     permits: RequestAdmission<'_>,
 ) -> Result<()> {
     let RequestAdmission {

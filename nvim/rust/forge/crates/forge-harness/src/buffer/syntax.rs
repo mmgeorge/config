@@ -11,7 +11,7 @@ use forge_buffer::text::BufferText;
 use forge_diff::patch::UnifiedPatch;
 use forge_diff::presentation::patch_syntax::PatchHunkSource;
 use forge_diff::source::{Representation, SourceVersion};
-use forge_diff::syntax::{SyntaxEngine, SyntaxHandle, SyntaxLanguage, SyntaxRequest};
+use forge_diff::syntax::{SourceAnalysis, HighlightedSource, SyntaxLanguage, ParseRequest};
 use forge_diff::workers::WorkPriority;
 
 /// Captures one saved diff independently of the mutable presentation and its lock.
@@ -49,7 +49,7 @@ impl TranscriptSyntax {
     /// Analyze immutable source outside the presentation lock.
     pub async fn analyze(
         &self,
-        engine: &Arc<SyntaxEngine>,
+        engine: &Arc<SourceAnalysis>,
         workspace: Option<&Path>,
         convert: Option<&crate::markdown_math::MarkdownMath>,
     ) -> Result<SyntaxAnalysis> {
@@ -86,7 +86,7 @@ impl MarkdownSyntax {
     /// Map code-language captures onto literal rows without altering displayed Markdown.
     pub async fn analyze(
         &self,
-        engine: &Arc<SyntaxEngine>,
+        engine: &Arc<SourceAnalysis>,
         workspace: Option<&Path>,
         convert: Option<&crate::markdown_math::MarkdownMath>,
     ) -> Result<SyntaxAnalysis> {
@@ -141,11 +141,11 @@ impl MarkdownCodeSource {
     /// Analyze the fragment in its own language with the supplied deadline.
     pub(crate) async fn analyze(
         &self,
-        engine: &Arc<SyntaxEngine>,
+        engine: &Arc<SourceAnalysis>,
         deadline: Instant,
-    ) -> Result<SyntaxHandle> {
+    ) -> Result<HighlightedSource> {
         engine
-            .analyze(SyntaxRequest {
+            .analyze(ParseRequest {
                 source: SourceVersion::new(self.text.as_bytes().to_vec(), Representation::Raw)?,
                 language: self.language,
                 priority: WorkPriority::Visible,
@@ -160,7 +160,7 @@ impl MarkdownCodeSource {
 pub async fn markdown_code_decorate(
     block: &mut BufferBlock,
     code_blocks: &[MarkdownCode],
-    engine: &Arc<SyntaxEngine>,
+    engine: &Arc<SourceAnalysis>,
     deadline: Instant,
 ) -> Result<()> {
     analyze_code(block, code_blocks, engine, deadline).await?;
@@ -170,7 +170,7 @@ pub async fn markdown_code_decorate(
 async fn analyze_code(
     block: &mut BufferBlock,
     code_blocks: &[MarkdownCode],
-    engine: &Arc<SyntaxEngine>,
+    engine: &Arc<SourceAnalysis>,
     deadline: Instant,
 ) -> Result<HashMap<MarkdownCodeSource, CodeCaptures>> {
     let mut analyzed = HashMap::new();
@@ -194,7 +194,7 @@ async fn analyze_code(
 pub(crate) struct CodeCaptures(Vec<forge_buffer::block::Decoration>);
 
 impl CodeCaptures {
-    fn new(code: &MarkdownCode, syntax: &SyntaxHandle) -> Result<Self> {
+    fn new(code: &MarkdownCode, syntax: &HighlightedSource) -> Result<Self> {
         let mut metadata = BlockMetadata::default();
         for (index, row) in code.row.iter().enumerate() {
             forge_diff::projection::append_syntax_row(
@@ -221,7 +221,7 @@ impl CodeCaptures {
 pub(crate) fn markdown_code_apply(
     metadata: &mut BlockMetadata,
     code: &MarkdownCode,
-    syntax: &SyntaxHandle,
+    syntax: &HighlightedSource,
 ) -> Result<()> {
     CodeCaptures::new(code, syntax)?.apply(metadata, code);
     Ok(())
@@ -229,7 +229,7 @@ pub(crate) fn markdown_code_apply(
 
 impl SavedDiffSyntax {
     /// Parse only included source fragments, then project captures into unchanged diff rows.
-    pub async fn analyze(&self, engine: &Arc<SyntaxEngine>) -> Result<Vec<BufferBlock>> {
+    pub async fn analyze(&self, engine: &Arc<SourceAnalysis>) -> Result<Vec<BufferBlock>> {
         let patch = UnifiedPatch::parse(&self.text)?.display()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut block = Vec::new();

@@ -30,17 +30,15 @@ impl ReviewDeclarationInventory {
         if root.has_error() {
             return None;
         }
-        let lines: Vec<_> = std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
-        let entries = super::structure::declarations(root, &source, language, &lines, true);
+        let lines = &tree.line;
+        let entries = tree.signatures().ok()?;
         let mut contents: Vec<_> = entries
             .iter()
             .map(|_| DeclarationTokens::default())
             .collect();
         let mut result = Self::default();
-        let facts = DeclarationFacts::read(root, &source, language);
-        let ignored = ImportSet::extract(root, &source, language)
+        let facts = DeclarationFacts::read(&tree, &source, language, &super::tree::budget()).ok()?;
+        let ignored = ImportSet::extract(&tree, &source, language, &super::tree::budget()).ok()?
             .statement
             .into_iter()
             .filter(|entry| entry.skip_summary)

@@ -372,7 +372,7 @@ mod partition_tests {
     use crate::engine::{DiffEngine, DiffMatcher, DiffRequest};
     use crate::semantic_view::SourceComparison;
     use crate::source::{Representation, SourceVersion};
-    use crate::syntax::{SyntaxEngine, SyntaxHandle, SyntaxLanguage, SyntaxRequest};
+    use crate::syntax::{SourceAnalysis, HighlightedSource, SyntaxLanguage, ParseRequest};
     use crate::view::DiffVisibility;
     use crate::workers::WorkPriority;
 
@@ -394,11 +394,11 @@ mod partition_tests {
     }
 
     async fn syntax(
-        engine: &std::sync::Arc<SyntaxEngine>,
+        engine: &std::sync::Arc<SourceAnalysis>,
         source: &SourcePair,
         language: SyntaxLanguage,
-    ) -> (SyntaxHandle, SyntaxHandle) {
-        let request = |source| SyntaxRequest {
+    ) -> (HighlightedSource, HighlightedSource) {
+        let request = |source| ParseRequest {
             source,
             language,
             priority: WorkPriority::Visible,
@@ -414,7 +414,7 @@ mod partition_tests {
     #[tokio::test]
     async fn partition_bounds_every_hunk_and_reproduces_the_new_source() {
         let engine = DiffEngine::new(CacheLimits::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let budget = WorkBudget::new(0, None);
         for (old, new, language) in [
             (BEFORE, AFTER, SyntaxLanguage::Rust),
@@ -445,7 +445,7 @@ mod partition_tests {
     #[tokio::test]
     async fn extract_function_keeps_moved_lines_out_of_context() {
         let engine = DiffEngine::new(CacheLimits::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let source = sources(BEFORE, AFTER);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
         let raw = engine
@@ -478,7 +478,7 @@ mod partition_tests {
     #[tokio::test]
     async fn scoped_extraction_can_apply_only_the_new_helper() {
         let engine = DiffEngine::new(CacheLimits::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let after = AFTER.replace("\n\nfn helper", "\nfn helper");
         let source = sources(BEFORE, &after);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
@@ -512,7 +512,7 @@ mod partition_tests {
     #[tokio::test]
     async fn an_unpaired_lua_function_cannot_claim_a_block_opener() {
         let engine = DiffEngine::new(CacheLimits::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let source = sources(LUA_BEFORE, LUA_AFTER);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Lua).await;
         let raw = engine
@@ -549,7 +549,7 @@ mod partition_tests {
         let before = "impl Owner {\n    fn a() {\n        before();\n    }\n    fn b() {}\n}\n";
         let after = "impl Owner {\n    fn a() {\n        after();\n    }\n    fn b() {}\n}\n";
         let engine = DiffEngine::new(Default::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let source = sources(before, after);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
         let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
@@ -569,7 +569,7 @@ mod partition_tests {
         let old = "fn same() {}\nfn a() {}\nfn b() {}\nfn same() {}\n";
         let new = "fn same() {}\nfn b() {}\nfn a() {}\nfn same() {}\n";
         let engine = DiffEngine::new(Default::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let source = sources(old, new);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
         let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
@@ -585,7 +585,7 @@ mod partition_tests {
         let before = "fn bad() { let = ; }\nfn stable() {}\n";
         let after = "fn bad() { let value = 1; }\nfn stable() {}\n";
         let engine = DiffEngine::new(Default::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let source = sources(before, after);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
         let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
@@ -605,7 +605,7 @@ mod partition_tests {
         let before = "fn a() {} fn b() {}\nfn stable() {}\n";
         let after = "fn a() {}\nfn b() {}\nfn stable() {}\n";
         let engine = DiffEngine::new(Default::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let source = sources(before, after);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
         let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
@@ -627,7 +627,7 @@ mod partition_tests {
         let old = "function run() {\n  const value = read();\n}\n";
         let new = "function run() {\n  const value = get();\n}\n";
         let engine = DiffEngine::new(Default::default(), 4);
-        let syntax_engine = SyntaxEngine::new(engine.analysis_pool());
+        let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
         let source = sources(old, new);
         let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Typescript).await;
         let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))

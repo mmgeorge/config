@@ -121,7 +121,7 @@ pub(super) fn order_files<'path>(
         let mut outgoing = Vec::new();
         match extension(path) {
             "rs" | "ts" | "tsx" | "mts" | "cts" | "lua" => {
-                if let Ok(index) = DeclarationIndex::extract(path, text) {
+                if let Ok(index) = super::analysis::index(path, text) {
                     match extension(path) {
                         "rs" => rust_edges(path, &index, source, &packages, &owner, &mut outgoing),
                         "lua" => lua_edges(path, &index, source, &mut outgoing),

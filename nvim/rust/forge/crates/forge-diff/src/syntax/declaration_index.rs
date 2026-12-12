@@ -161,8 +161,8 @@ impl DeclarationIndex {
             source
         };
         let root = tree.root_node();
-        let evidence = IndexEvidence::load(root, source, language, &mut index)?;
-        walk(root, source, &evidence, &mut index);
+        let evidence = IndexEvidence::load(&tree, source, language, &mut index)?;
+        walk(root, source, &evidence, &mut index)?;
         Ok((
             index,
             DeclarationIndexTiming {
@@ -208,16 +208,18 @@ struct IndexEvidence<'tree> {
 
 impl<'tree> IndexEvidence<'tree> {
     fn load(
-        root: Node<'tree>,
+        tree: &'tree super::ParsedSource,
         source: &'tree str,
         language: SyntaxLanguage,
         index: &mut DeclarationIndex,
     ) -> Result<Self, SyntaxError> {
+        let root = tree.root_node();
         let query = LanguageQueries::of(language)
             .get(LanguageCapability::References)
             .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
         let spec = LanguageSpec::of(language)
             .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
+        let budget = super::tree::budget();
         let mut cursor = QueryCursor::new();
         cursor.set_match_limit(u32::MAX);
         let mut matches = cursor.matches(&query.query, root, source.as_bytes());
@@ -225,6 +227,7 @@ impl<'tree> IndexEvidence<'tree> {
         let mut local = HashSet::new();
         let mut exported = HashSet::new();
         while let Some(matched) = matches.next() {
+            budget.check().map_err(super::service::stop_error)?;
             if !query.accepts(matched, source.as_bytes()) {
                 continue;
             }
@@ -288,7 +291,7 @@ impl<'tree> IndexEvidence<'tree> {
         let root_record = record.get(&root.id());
         let qualified_bindings = root_record.is_some_and(|entry| entry.flag("qualified_bindings"));
         let global_file = root_record.is_some_and(|entry| entry.flag("global_file"));
-        let imports = ImportSet::extract(root, source, language);
+        let imports = ImportSet::extract(tree, source, language, &super::tree::budget())?;
         index.external_module = root.named_children(&mut root.walk()).any(|child| {
             record
                 .get(&child.id())
@@ -321,7 +324,7 @@ impl<'tree> IndexEvidence<'tree> {
             import.insert(entry.node.id(), entry);
         }
         Ok(Self {
-            declaration: DeclarationFacts::read(root, source, language),
+            declaration: DeclarationFacts::read(tree, source, language, &super::tree::budget())?,
             node: record,
             import,
             module: imports
@@ -406,12 +409,14 @@ struct DeclarationFrame<'tree> {
     only_references: bool,
 }
 
-fn walk(root: Node<'_>, source: &str, evidence: &IndexEvidence<'_>, index: &mut DeclarationIndex) {
+fn walk(root: Node<'_>, source: &str, evidence: &IndexEvidence<'_>, index: &mut DeclarationIndex) -> Result<(), SyntaxError> {
+    let budget = super::tree::budget();
     let mut pending = vec![DeclarationFrame {
         node: Some(root),
         ..Default::default()
     }];
     while let Some(frame) = pending.pop() {
+        budget.check().map_err(super::service::stop_error)?;
         let node = frame.node.expect("a pending frame has a node");
         let scope = &frame.scope;
         let conditional = frame.conditional;
@@ -737,6 +742,7 @@ fn walk(root: Node<'_>, source: &str, evidence: &IndexEvidence<'_>, index: &mut 
         }
         pending.extend(work.into_iter().rev());
     }
+    Ok(())
 }
 
 fn qualified_symbol(

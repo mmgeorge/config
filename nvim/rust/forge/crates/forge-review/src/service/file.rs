@@ -11,7 +11,7 @@ use forge_diff::{
     cache::AnalysisHandle,
     engine::DiffRequest,
     source::{Representation, SourcePair, SourceVersion},
-    syntax::{SyntaxHandle, SyntaxLanguage, SyntaxRequest},
+    syntax::{HighlightedSource, SyntaxLanguage, ParseRequest},
     workers::{WorkBudget, WorkPriority},
 };
 use forge_git::{RepositoryPath, revision::pinned};
@@ -78,8 +78,8 @@ pub(crate) struct RetainedFile {
     pub identity: ReviewComparisonIdentity,
     pub summary: ReviewFileAnalysis,
     pub diff: AnalysisHandle,
-    pub old_syntax: Option<SyntaxHandle>,
-    pub new_syntax: Option<SyntaxHandle>,
+    pub old_syntax: Option<HighlightedSource>,
+    pub new_syntax: Option<HighlightedSource>,
     pub(super) rows: ReviewRows,
     pub(super) target:
         Arc<std::collections::BTreeMap<TargetId, super::thread_projection::ReviewTarget>>,
@@ -565,7 +565,7 @@ impl crate::review::ReviewDocument {
 
 pub(super) async fn analyze_file(
     diff: &Arc<forge_diff::engine::DiffEngine>,
-    syntax: &Arc<forge_diff::syntax::SyntaxEngine>,
+    syntax: &Arc<forge_diff::syntax::SourceAnalysis>,
     identity: ReviewComparisonIdentity,
     summary: ReviewFileAnalysis,
     [old_bytes, new_bytes]: [Vec<u8>; 2],
@@ -625,7 +625,7 @@ pub(super) async fn analyze_file(
             (source.new, &mut result.new_syntax),
         ] {
             match syntax
-                .analyze(SyntaxRequest {
+                .analyze(ParseRequest {
                     source,
                     language,
                     priority: WorkPriority::Foreground,

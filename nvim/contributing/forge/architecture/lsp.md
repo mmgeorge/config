@@ -10,6 +10,8 @@ Eleven read-only `lsp_*` tools expose source overview, symbol discovery, navigat
 
 Rust owns one interaction scope per root or child turn, with the read policy and setting generation. It admits at most four requests per host, each with a five-minute startup/readiness allowance and a 30-second semantic-query deadline. The host response deadline includes these allowances and a delivery margin. Correlated `lsp.request` events reach the editor regardless of the selected view, and `session.active.lsp.authorize`, `session.active.lsp.respond`, and `session.active.lsp.analyze` bypass the busy broker lock. Target authorization precedes every editor read, and Rust checks returned paths again before publishing text. Cancellation sends `lsp.cancel`, and late replies cannot revive the request.
 
+After authorization, source queries submit the observed editor or disk bytes to `SourceAnalysis` as raw text. The worker prepares root declarations without loading injections. Successful root analysis establishes completeness even for an empty file. A cache hit leaves scope invalidation and live buffer precedence unchanged. Semantic requests still use the selected language server.
+
 ## Editor adapter
 
 The shared Lua adapter owns client selection, hidden source buffers, and reference-counted leases. Agent queries read live editor contents, while plan navigation rejects source that differs from its captured digest. Unused hidden buffers expire 60 seconds after their last request.

@@ -2207,6 +2207,7 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
   request("session.active.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "tool_call", name = "check_cancel", arguments = { run_id = run } },
     { kind = "message", content = "response", text = "Requested cancellation" },
+    { kind = "barrier", id = "cancellation-reply" },
   }, terminal = "completed" } })
   local hold = request("session.active.provider.mock_response", { operation = "hold" })
   local prompt = "Inspect the running check"
@@ -2227,10 +2228,13 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
   eq(request("session.active.check.status", { run_id = run }).state, "running")
   eq(buffer.text(state.transcript_buf):find("Mock response: " .. queued, 1, true), nil)
   request("session.active.provider.mock_response", { operation = "release", id = hold.id })
+  -- Observe the reply before the check result can replace it with a follow-up turn.
+  request("session.active.provider.mock_response", { operation = "wait", id = "cancellation-reply" })
   wait_until(function() return buffer.text(state.transcript_buf):find("Requested cancellation", 1, true) end,
-    "later turn did not answer")
+    "later turn did not answer", { context = function() return buffer.text(state.transcript_buf) end })
   wait_until(function() return request("session.active.check.status", { run_id = run }).state == "interrupted" end,
     "agent cancellation did not collect the original run")
+  request("session.active.provider.mock_response", { operation = "release", id = "cancellation-reply" })
   wait_until(function() return buffer.text(state.transcript_buf):find("Mock response: " .. queued, 1, true) end,
     "queued follow-up did not run after the check")
   eq(host.stop(), true)

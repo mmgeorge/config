@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use forge_buffer::identity::BlockId;
 use forge_buffer::markdown::MarkdownRenderer;
 use forge_buffer::width::WidthProfile;
-use forge_diff::syntax::{SyntaxEngine, SyntaxHandle};
+use forge_diff::syntax::{SourceAnalysis, HighlightedSource};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::Path;
@@ -16,18 +16,18 @@ use std::time::{Duration, Instant};
 /// Native declarations and isolated Algorithm rows for one immutable file side.
 pub(crate) struct ReviewSyntax {
     /// Native-language analysis of the declaration-only source.
-    pub declaration: forge_diff::syntax::SyntaxHandle,
+    pub declaration: forge_diff::syntax::HighlightedSource,
     /// Algorithm analysis with rows aligned to the displayed declaration source.
-    pub algorithm: Option<forge_diff::syntax::SyntaxHandle>,
+    pub algorithm: Option<forge_diff::syntax::HighlightedSource>,
 }
 
 /// Retains syntax analysis for the lifetime of an open review revision.
 #[derive(Default)]
 pub(crate) struct ReviewSyntaxCache {
-    pub legacy: Option<SyntaxHandle>,
+    pub legacy: Option<HighlightedSource>,
     pub declaration: HashMap<(String, String), ReviewSyntax>,
     /// A failed analysis keeps the plain code styling for each occurrence of the fragment.
-    pub narrative: HashMap<MarkdownCodeSource, Option<SyntaxHandle>>,
+    pub narrative: HashMap<MarkdownCodeSource, Option<HighlightedSource>>,
 }
 
 impl ReviewSyntaxCache {
@@ -35,7 +35,7 @@ impl ReviewSyntaxCache {
     async fn analyze_fences(
         &mut self,
         text: &str,
-        engine: &Arc<SyntaxEngine>,
+        engine: &Arc<SourceAnalysis>,
         deadline: Instant,
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
@@ -72,7 +72,7 @@ pub(crate) enum PlanReviewSource {
 }
 
 pub(crate) struct ReviewSourceData {
-    pub analysis: std::sync::Arc<super::analysis::DeclarationCache>,
+    pub analysis: std::sync::Arc<super::analysis::PlanAnalysisCache>,
     pub files: Option<super::review_files::ReviewFiles>,
     pub execution_review: Option<String>,
     pub trace: Option<ReviewTrace>,
@@ -108,7 +108,7 @@ impl ReviewSourceData {
     /// Analyze the authored Markdown before publishing a review or refreshing its source.
     pub(crate) async fn analyze_narrative(
         &mut self,
-        engine: &Arc<SyntaxEngine>,
+        engine: &Arc<SourceAnalysis>,
         check: impl Fn() -> Result<()> + Send + Sync,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);

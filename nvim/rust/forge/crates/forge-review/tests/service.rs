@@ -231,7 +231,7 @@ fn stable_commit_ids(recording: serde_json::Value, commit: &[(&str, char)]) -> s
 
 #[tokio::test]
 async fn extracted_function_preserves_pull_request_inline_comment_sides() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SourceAnalysis};
     use forge_github::review_api::ReviewPage;
     use forge_review::{comments::CommentSide, service::ReviewSectionKind};
 
@@ -270,7 +270,7 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
         },
     ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
     let document = service
         .open_pr(remote.clone(), target())
@@ -423,11 +423,11 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
 /// `source_highlight` marks, because the editor draws rendered Markdown itself.
 #[tokio::test]
 async fn pr_description_keeps_syntax_highlights_without_rendered_mode_marks() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SourceAnalysis};
     let remote = remote();
     remote.state.lock().unwrap().body = Some("## Heading\n- item with **bold** text".into());
     let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
     let frame = service
@@ -468,7 +468,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     use forge_diff::{
         cache::CacheLimits,
         engine::DiffEngine,
-        syntax::SyntaxEngine,
+        syntax::SourceAnalysis,
         view::{DiffPresentation, DiffVisibility},
     };
     use forge_github::review_api::ReviewPage;
@@ -495,7 +495,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
         ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":blob,"additions":2,"deletions":2})], next_cursor:None, complete:true },
     ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
     for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
@@ -673,7 +673,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
 
 #[tokio::test]
 async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SourceAnalysis};
     use forge_github::review_api::ReviewPage;
     use forge_review::service::ReviewSectionKind;
     let remote = remote();
@@ -694,7 +694,7 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         ReviewPage { records: vec![], next_cursor:None, complete:true },
     ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service =
         ReviewService::with_engines(github(&remote), Arc::default(), diff.clone(), syntax);
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
@@ -1673,7 +1673,7 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
 
 #[tokio::test]
 async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SourceAnalysis};
     use forge_github::review_api::ReviewPage;
     use forge_review::service::ReviewSectionKind;
     let remote = remote();
@@ -1706,7 +1706,7 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
     ReviewPage { records: vec![serde_json::json!({"filename":"src/new.rs","previous_filename":"src/old.rs","status":"renamed","sha":blob})], next_cursor:None, complete:true },
 ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service = ReviewService::with_engines(
         github(&remote),
         Arc::default(),
@@ -2492,7 +2492,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     use forge_diff::{
         cache::CacheLimits,
         engine::DiffEngine,
-        syntax::SyntaxEngine,
+        syntax::SourceAnalysis,
         view::{DiffPresentation, DiffVisibility},
     };
     use forge_github::review_api::ReviewPage;
@@ -2548,7 +2548,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     ], next_cursor:None, complete:true },
 ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service = ReviewService::with_engines(
         github(&remote),
         Arc::default(),
@@ -2870,7 +2870,7 @@ async fn local_commit_diff_reads_the_first_parent_and_binary_patch() {
 
 #[tokio::test]
 async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SourceAnalysis};
     use forge_github::review_api::ReviewPage;
     use forge_review::service::{ReviewSectionKind, WalkthroughSide};
     let remote = remote();
@@ -2911,7 +2911,7 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
         .unwrap()
         .extend([overview(&head), files()]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
     let document = service
         .open_pr(remote.clone(), target())

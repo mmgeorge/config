@@ -753,6 +753,12 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "cache.usage": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "markdown.preview": {
       "session_context": "none",
       "readiness": "host",

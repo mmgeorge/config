@@ -4,7 +4,7 @@ use crate::declaration_change::{DeclarationBoundary, declaration_evidence, match
 use crate::display::DisplayRow;
 use crate::raw::{RawDiff, RawHunkId};
 use crate::source::{SourceError, SourcePair};
-use crate::syntax::{DeclarationVisibility, SourceDeclaration, SyntaxHandle};
+use crate::syntax::{DeclarationVisibility, SourceDeclaration, HighlightedSource};
 use crate::view::DiffVisibility;
 use crate::workers::WorkBudget;
 use std::collections::BTreeSet;
@@ -82,8 +82,8 @@ impl SourceComparison {
     /// InconsistentIdentity before any result is published. No parser or I/O runs here.
     pub fn analyze(
         diff: &RawDiff,
-        old: Option<&SyntaxHandle>,
-        new: Option<&SyntaxHandle>,
+        old: Option<&HighlightedSource>,
+        new: Option<&HighlightedSource>,
     ) -> Result<Self, SourceError> {
         for (syntax, source) in [(old, &diff.source().old), (new, &diff.source().new)] {
             if syntax.is_some_and(|syntax| syntax.source_identity() != source.identity()) {
@@ -308,8 +308,8 @@ impl SourceComparison {
 }
 
 impl DeclarationInventory {
-    fn from_syntax(syntax: Option<&SyntaxHandle>) -> Self {
-        let declaration = syntax.map(SyntaxHandle::declarations).unwrap_or_default();
+    fn from_syntax(syntax: Option<&HighlightedSource>) -> Self {
+        let declaration = syntax.map(|source| source.declarations()).unwrap_or_default();
         let (identity, semantic) = declaration_evidence(&declaration, &WorkBudget::new(0, None))
             .expect("unbounded declaration classification cannot be stopped");
         let mut private_scope = Vec::with_capacity(declaration.len());

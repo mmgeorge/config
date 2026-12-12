@@ -300,7 +300,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::syntax::{LanguageCapability, LanguageSpec, SyntaxLanguage, tree::PARSE_QUERY};
+    use crate::syntax::{LanguageCapability, LanguageSpec, SyntaxLanguage, highlight::PARSE_QUERY};
 
     fn bundled_paths(root: &Path) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
@@ -363,14 +363,50 @@ mod tests {
         })
     }
 
-    #[test]
-    fn every_registered_query_compiles() {
-        for (language, kind) in registered_roots() {
-            let query = source(language.name(), kind);
-            if !query.is_empty() {
-                CompiledQuery::new(&language.grammar(), &query).unwrap_or_else(|error| {
-                    panic!("{} {kind}: {error:?}", language.name());
-                });
+    mod every_registered_query_compiles {
+        use super::*;
+
+        #[test]
+        fn rust() {
+            compile(Some(SyntaxLanguage::Rust));
+        }
+
+        #[test]
+        fn typescript() {
+            compile(Some(SyntaxLanguage::Typescript));
+        }
+
+        #[test]
+        fn tsx() {
+            compile(Some(SyntaxLanguage::Tsx));
+        }
+
+        #[test]
+        fn cpp() {
+            compile(Some(SyntaxLanguage::Cpp));
+        }
+
+        #[test]
+        fn other() {
+            compile(None);
+        }
+
+        fn compile(selected: Option<SyntaxLanguage>) {
+            for (language, kind) in registered_roots() {
+                let group = match language {
+                    SyntaxLanguage::Rust | SyntaxLanguage::Typescript
+                    | SyntaxLanguage::Tsx | SyntaxLanguage::Cpp => Some(language),
+                    _ => None,
+                };
+                if group != selected {
+                    continue;
+                }
+                let query = source(language.name(), kind);
+                if !query.is_empty() {
+                    CompiledQuery::new(&language.grammar(), &query).unwrap_or_else(|error| {
+                        panic!("{} {kind}: {error:?}", language.name());
+                    });
+                }
             }
         }
     }

@@ -16,7 +16,7 @@ use forge_diff::{
     engine::DiffRequest,
     raw::{RawHunkId, compute_hunks},
     source::{Representation, SourcePair, SourceVersion},
-    syntax::{SyntaxHandle, SyntaxRequest},
+    syntax::{HighlightedSource, ParseRequest},
     view::DiffVisibility,
     workers::WorkPriority,
 };
@@ -46,8 +46,8 @@ struct PreparedContext {
     file_id: u64,
     generation: u64,
     analysis: AnalysisHandle,
-    old: Option<SyntaxHandle>,
-    new: Option<SyntaxHandle>,
+    old: Option<HighlightedSource>,
+    new: Option<HighlightedSource>,
     diagnostic: Vec<String>,
     started: Instant,
 }
@@ -1928,7 +1928,7 @@ impl StatusService {
                     } else {
                         crate::service::optional_syntax(
                             &service.syntax,
-                            SyntaxRequest {
+                            ParseRequest {
                                 source,
                                 language,
                                 priority: WorkPriority::Visible,

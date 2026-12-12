@@ -5,7 +5,7 @@ use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     patch::BufferSnapshot,
 };
-use forge_diff::{engine::DiffEngine, syntax::SyntaxEngine};
+use forge_diff::{engine::DiffEngine, syntax::SourceAnalysis};
 use forge_git::{store::RepositoryStore, writer::GitWriteService};
 
 use forge_git::test_support::{
@@ -39,7 +39,7 @@ pub(crate) async fn fixture() -> (
         .unwrap();
     let store = Arc::new(RepositoryStore::default());
     let diff = DiffEngine::with_cache(Arc::clone(&store.analysis), 4);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     let writer = Arc::new(GitWriteService::new(Arc::clone(&store)));
     let service = StatusService::new(store, Arc::clone(&diff), syntax, Arc::clone(&writer));
     (directory, service, diff, writer)

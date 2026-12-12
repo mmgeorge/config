@@ -44,10 +44,10 @@ impl DeclarationContract {
         }
         let mut contract = Self::default();
         let root = tree.root_node();
-        let imports = ImportSet::extract(root, &source, language);
+        let imports = ImportSet::extract(&tree, &source, language, &super::tree::budget())?;
         let inputs = ContractInput {
             source: &source,
-            facts: DeclarationFacts::read(root, &source, language),
+            facts: DeclarationFacts::read(&tree, &source, language, &super::tree::budget())?,
             imports: imports
                 .statement
                 .into_iter()

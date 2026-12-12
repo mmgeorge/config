@@ -651,7 +651,7 @@ pub(super) async fn apply_plan_edit_review(
     controller: &SessionController,
     request: &Request,
     sink: &MessageSender,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
 ) -> Result<bool> {
     if !is_plan_edit_method(&request.method) {
         return Ok(false);
@@ -665,7 +665,7 @@ async fn apply_plan_edit_inner(
     controller: &SessionController,
     request: &Request,
     sink: &MessageSender,
-    syntax: Option<&Arc<SyntaxEngine>>,
+    syntax: Option<&Arc<SourceAnalysis>>,
 ) -> Result<()> {
     use crate::exchange::command::{
         Command, CommandId, CommandRequest, InputControl, PlanEdit, TaskCommand,
@@ -914,7 +914,7 @@ async fn refresh_edited_review(
     controller: &SessionController,
     result: &crate::exchange::command::CommandResult,
     document: &forge_buffer::identity::DocumentId,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
 ) -> Result<Value> {
     let crate::exchange::command::CommandOutcome::Task(
         crate::exchange::command::TaskCommandOutcome::PlanEdited {

@@ -218,7 +218,7 @@ impl LspService {
         path: &str,
         source: String,
         position: Option<(usize, usize)>,
-        syntax: &Arc<forge_diff::syntax::SyntaxEngine>,
+        syntax: &Arc<forge_diff::syntax::SourceAnalysis>,
     ) -> Result<Value> {
         let Some((offset, total)) = position else {
             return self.analyze(session, id, path, source, syntax).await;
@@ -284,7 +284,7 @@ impl LspService {
         id: &str,
         path: &str,
         source: String,
-        syntax: &Arc<forge_diff::syntax::SyntaxEngine>,
+        syntax: &Arc<forge_diff::syntax::SourceAnalysis>,
     ) -> Result<Value> {
         let (scope, mut lifetime) = {
             let pending = self.pending.lock().unwrap();
@@ -302,7 +302,7 @@ impl LspService {
             language.supports(forge_diff::syntax::LanguageCapability::Declarations),
             "unsupported structural language"
         );
-        let request = forge_diff::syntax::SyntaxRequest {
+        let request = forge_diff::syntax::ParseRequest {
             source: forge_diff::source::SourceVersion::new(
                 source.into_bytes(),
                 forge_diff::source::Representation::Raw,
@@ -311,7 +311,7 @@ impl LspService {
             priority: forge_diff::workers::WorkPriority::Foreground,
             deadline: Some(std::time::Instant::now() + Duration::from_secs(10)),
         };
-        let analysis = syntax.analyze(request);
+        let analysis = syntax.declarations(request);
         tokio::pin!(analysis);
         let handle = tokio::select! {
             result = &mut analysis => result.map_err(|failure| anyhow::anyhow!("source analysis failed: {failure:?}"))?,
@@ -326,7 +326,7 @@ impl LspService {
                 "range_start_line":declaration.range_start_line,"range_start_column":declaration.range_start_column,
                 "range_end_line":declaration.range_end_line,"range_end_column":declaration.range_end_column,
         })).collect();
-        Ok(json!({"declarations":declarations, "complete":handle.tree_count() > 0}))
+        Ok(json!({"declarations":declarations, "complete":true}))
     }
 
     /// Settle exactly one matching editor response while preserving its scope validation.

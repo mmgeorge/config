@@ -60,8 +60,8 @@ impl SourceViewCursor {
     /// Preserve ordinary Full/All delivery without preparing semantic analysis.
     pub fn full(
         diff: AnalysisHandle,
-        old: Option<&crate::syntax::SyntaxHandle>,
-        new: Option<&crate::syntax::SyntaxHandle>,
+        old: Option<&crate::syntax::HighlightedSource>,
+        new: Option<&crate::syntax::HighlightedSource>,
     ) -> Self {
         let cursor = DisplayCursor::new(diff, 3);
         let cursor = if old.is_some() || new.is_some() {

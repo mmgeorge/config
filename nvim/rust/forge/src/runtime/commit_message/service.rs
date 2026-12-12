@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use forge_diff::engine::DiffEngine;
-use forge_diff::syntax::SyntaxEngine;
+use forge_diff::syntax::SourceAnalysis;
 use forge_git::store::RepositoryStore;
 use forge_harness::{
     background::CancellationToken,
@@ -99,7 +99,7 @@ pub struct GenerationResponse {
 pub struct GenerationService {
     repository: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
-    syntax: Arc<SyntaxEngine>,
+    syntax: Arc<SourceAnalysis>,
     admission: Arc<Semaphore>,
     completed: Arc<Notify>,
     cancellation: Arc<Mutex<HashMap<u64, CancellationToken>>>,
@@ -109,7 +109,7 @@ impl GenerationService {
     pub fn new(
         repository: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
-        syntax: Arc<SyntaxEngine>,
+        syntax: Arc<SourceAnalysis>,
     ) -> Result<Self> {
         Ok(Self {
             repository,
@@ -318,7 +318,7 @@ mod tests {
         let data = directory.path().join("data");
         let repositories = Arc::new(RepositoryStore::default());
         let diff = DiffEngine::new(CacheLimits::default(), 1);
-        let syntax = SyntaxEngine::new(diff.analysis_pool());
+        let syntax = SourceAnalysis::new(diff.analysis_pool());
         let harness = HarnessService::new(repositories.clone(), diff.clone(), syntax.clone());
         let service = GenerationService::new(repositories, diff, syntax)?;
         for id in 1..=2 {

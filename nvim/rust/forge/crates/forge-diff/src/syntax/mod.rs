@@ -13,15 +13,20 @@ pub use algorithm_diff::{
 };
 mod configuration;
 mod context;
+mod cache;
+mod highlight;
 mod declaration;
 mod declaration_contract;
 mod query;
+mod projections;
+pub use projections::{DeclarationAnalysis, Positions, Indexed, Callables};
 pub use declaration_contract::{ContractDeclaration, ContractDifference, DeclarationContract};
 mod declaration_calls;
 mod declaration_fold;
 mod declaration_index;
 mod declaration_summary;
 mod extract;
+mod evidence;
 mod imports;
 mod language;
 mod plan_surrogate;
@@ -49,9 +54,10 @@ pub use structure::{ReviewSymbol, SourceDeclaration, SourceSymbol, resolve_symbo
 
 pub use assets::SyntaxLanguage;
 pub use context::HunkContext;
-pub use service::{SyntaxEngine, SyntaxRequest, SyntaxUsage};
-pub use tree::{
-    SyntaxCapture, SyntaxFamily, SyntaxHandle, SyntaxInjection, SyntaxPoint, SyntaxRange,
+pub use service::{SourceAnalysis, ParseRequest, SyntaxUsage};
+pub use tree::{INPUTS, ParsedSource, SourceProvider};
+pub use highlight::{
+    SyntaxCapture, SyntaxFamily, HighlightedSource, SyntaxInjection, SyntaxPoint, SyntaxRange,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]

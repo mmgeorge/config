@@ -7,7 +7,7 @@ use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::text::BufferText;
 
 use crate::display::{DisplayHunk, DisplayRow, RowKind};
-use crate::syntax::{SyntaxCapture, SyntaxFamily, SyntaxHandle, SyntaxLanguage};
+use crate::syntax::{SyntaxCapture, SyntaxFamily, HighlightedSource, SyntaxLanguage};
 
 /// Build a file or hunk heading with an independent display margin and unchanged text coordinates.
 pub fn header(
@@ -83,7 +83,7 @@ pub fn fold_header(
 /// text while keeping its source coordinates.
 pub fn append_source_syntax_row(
     metadata: &mut BlockMetadata,
-    syntax: &SyntaxHandle,
+    syntax: &HighlightedSource,
     source_row: usize,
     row: usize,
     text: &str,
@@ -102,7 +102,7 @@ pub fn append_source_syntax_row(
 /// drop the marks on any row it wants to show as raw source.
 pub fn append_markdown_render_row(
     metadata: &mut BlockMetadata,
-    syntax: &SyntaxHandle,
+    syntax: &HighlightedSource,
     source_row: usize,
     row: usize,
     text: &str,
@@ -371,8 +371,8 @@ pub(crate) fn append_change_row(
 /// Projects source coordinates, change styling, syntax, and intraline emphasis.
 /// Syntax trees for both sides of a projected diff row.
 pub struct RowSyntax<'syntax> {
-    pub old: Option<&'syntax SyntaxHandle>,
-    pub new: Option<&'syntax SyntaxHandle>,
+    pub old: Option<&'syntax HighlightedSource>,
+    pub new: Option<&'syntax HighlightedSource>,
 }
 
 pub fn append_display_row(
@@ -487,7 +487,7 @@ pub fn append_display_row(
 
 pub fn append_syntax_row(
     metadata: &mut BlockMetadata,
-    syntax: &SyntaxHandle,
+    syntax: &HighlightedSource,
     source_row: usize,
     row: usize,
     text: &str,
@@ -507,7 +507,7 @@ pub fn append_syntax_row(
 /// Project source highlights onto a fragment using the original syntax byte coordinates.
 pub fn append_syntax_fragment(
     metadata: &mut BlockMetadata,
-    syntax: &SyntaxHandle,
+    syntax: &HighlightedSource,
     source: crate::syntax::SyntaxPoint,
     row: usize,
     text: &str,

@@ -11,6 +11,7 @@ use forge_review::service::ReviewService;
 
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
+mod cache;
 pub(crate) mod commit_message;
 pub(crate) mod markdown_preview;
 pub(crate) mod markdown_source_style;
@@ -22,7 +23,7 @@ pub struct ForgeRuntime {
     pub(crate) writes: repository_write::RepositoryWriteGateway,
     pub(crate) generation: commit_message::GenerationService,
     pub(crate) text: forge_text::TextCorrectionService,
-    pub(crate) syntax: Arc<forge_diff::syntax::SyntaxEngine>,
+    pub(crate) syntax: Arc<forge_diff::syntax::SourceAnalysis>,
     pub(crate) status: forge_status::StatusService,
     pub(crate) sources: forge_status::source_document::SourceDocumentService,
     pub(crate) walkthrough: forge_review::walkthrough::WalkthroughService,
@@ -42,7 +43,7 @@ impl ForgeRuntime {
         let repositories = Arc::new(RepositoryStore::default());
         let writes = repository_write::RepositoryWriteGateway::new(Arc::clone(&repositories))?;
         let diff = DiffEngine::with_cache(Arc::clone(&repositories.analysis), 4);
-        let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
+        let syntax = diff.source_analysis();
         let status = forge_status::StatusService::new(
             Arc::clone(&repositories),
             Arc::clone(&diff),

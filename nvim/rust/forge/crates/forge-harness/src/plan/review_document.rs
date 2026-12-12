@@ -46,7 +46,7 @@ impl PlanReviewStore {
     pub(crate) async fn walkthrough(
         &self,
         input: &DocumentInput,
-        syntax: &Arc<forge_diff::syntax::SyntaxEngine>,
+        syntax: &Arc<forge_diff::syntax::SourceAnalysis>,
     ) -> Result<serde_json::Value> {
         let (index, file, digest, deferred) = {
             let mut store = self
@@ -114,7 +114,7 @@ impl PlanReviewStore {
         id: &DocumentId,
         digest: &str,
         file: &str,
-        syntax: &Arc<forge_diff::syntax::SyntaxEngine>,
+        syntax: &Arc<forge_diff::syntax::SourceAnalysis>,
     ) -> Result<serde_json::Value> {
         let started = std::time::Instant::now();
         let sides = {
@@ -2958,7 +2958,7 @@ mod tests {
             opened["walkthrough"],
             serde_json::json!({"step":0,"total":6})
         );
-        let syntax = forge_diff::syntax::SyntaxEngine::new(
+        let syntax = forge_diff::syntax::SourceAnalysis::new(
             forge_diff::engine::DiffEngine::new(Default::default(), 1).analysis_pool(),
         );
         let action = |sequence, action: &str, block: &BlockId, row| -> Result<_> {

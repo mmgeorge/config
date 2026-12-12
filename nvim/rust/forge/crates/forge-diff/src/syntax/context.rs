@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::{SyntaxFamily, SyntaxHandle, SyntaxRange};
+use super::{SyntaxFamily, HighlightedSource, SyntaxRange};
 use tree_sitter::{Node, Point};
 
 /// Describes structural context in zero-based coordinates of one immutable source version.
@@ -13,7 +13,7 @@ pub struct HunkContext {
     pub after: Vec<usize>,
 }
 
-impl SyntaxHandle {
+impl HighlightedSource {
     /// Finds parent boundaries and nearby siblings in the same parsed source used for highlights.
     /// Display grouping can use scope relationships without changing raw edit identities.
     pub fn hunk_context(&self, row: usize) -> Option<HunkContext> {
@@ -57,8 +57,8 @@ impl SyntaxHandle {
         if names.is_empty() {
             return None;
         }
-        let root = self.0.tree.get(selected.tree)?.root_node();
-        let mut node = row_node(root, &self.0.line, self.source().text(), row)?;
+        let root = self.highlights.tree.get(selected.tree)?.root_node();
+        let mut node = row_node(root, &self.line, self.source().text(), row)?;
         let target_parent = node.parent();
         let mut before = BTreeSet::new();
         let mut after = BTreeSet::new();
@@ -93,7 +93,7 @@ impl SyntaxHandle {
                 if neighbor < selected.range.start.row || neighbor > final_row(selected.range) {
                     break;
                 }
-                let Some(node) = row_node(root, &self.0.line, self.source().text(), neighbor)
+                let Some(node) = row_node(root, &self.line, self.source().text(), neighbor)
                 else {
                     break;
                 };

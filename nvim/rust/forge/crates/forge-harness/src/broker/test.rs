@@ -5852,7 +5852,7 @@ async fn reopened_file_change_diff(broker: &HarnessBroker) -> String {
             &request,
             broker.data_root.clone(),
             broker.diff.clone(),
-            forge_diff::syntax::SyntaxEngine::new(broker.diff.analysis_pool()),
+            forge_diff::syntax::SourceAnalysis::new(broker.diff.analysis_pool()),
             broker.repositories.clone(),
         )
         .await

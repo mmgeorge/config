@@ -12,7 +12,7 @@ use forge_diff::{
     display::ChunkLimits,
     engine::DiffEngine,
     saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
-    syntax::SyntaxEngine,
+    syntax::SourceAnalysis,
     view::{
         DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewRequest, DiffViewState,
         DiffVisibility,
@@ -196,7 +196,7 @@ pub(crate) async fn update(
     request: &PresentationRequest,
     data_root: PathBuf,
     diff: Arc<DiffEngine>,
-    syntax: Arc<SyntaxEngine>,
+    syntax: Arc<SourceAnalysis>,
     repositories: Arc<forge_git::store::RepositoryStore>,
 ) -> Result<Option<serde_json::Value>> {
     let (document, transition, operation) = {
@@ -547,7 +547,7 @@ async fn prepare_diff(
     options: DiffViewOptions,
     data_root: &std::path::Path,
     diff: &Arc<DiffEngine>,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
     reads: &forge_git::read_pool::BlockingReadPool,
 ) -> Result<PreparedDiff> {
     let DiffWork {

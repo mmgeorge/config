@@ -13,7 +13,7 @@ A language feature can work in one consumer and silently fail in another, becaus
 | Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
 | Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |
 | Structural references | `query/forge/<language>/references.scm` and `imports.scm` | Scopes, bindings, namespaces, imports, and source coordinates |
-| Commit-message excerpts | `SyntaxHandle::outline` and `src/runtime/commit_message/excerpt.rs` | Signatures and changed-body excerpts, with plain diff fallback |
+| Commit-message excerpts | `ParsedSource::outline` and `src/runtime/commit_message/excerpt.rs` | Signatures and changed-body excerpts, with plain diff fallback |
 | Workspace definitions and agent queries | The shared Lua LSP adapter and the running project server | Definitions, references, and diagnostics for real source |
 | Check invocation | Harness typed inputs and literal argv substitution | One configured command with recorded inputs |
 
@@ -39,7 +39,11 @@ The registry compiles structural queries on first use and caches each capability
 
 ## Declarations and coordinates
 
-Each syntax snapshot caches its complete root declaration list. Parsers and cursors stay local to each operation. Plan projection parses a separate tree and admits signature-only captures for plan review. Complete configuration documents use their own validation and inspection filetype even when a highlighting grammar is unavailable. Formatting can move rows, so source-token maps stay separate from displayed coordinates.
+The runtime shares one `SourceAnalysis` across diff, LSP and planning. A `ParseRequest` selects a grammar and immutable source version. The cache key includes the grammar, byte digest and representation. Raw, Git-canonical and display-only inputs remain distinct. The shared pool admits parse, declaration and highlighting jobs separately. A synchronous worker can claim a newly discovered input inline without waiting for a job queued behind itself.
+
+A `ParsedSource` owns the root and line offsets. Its declaration and import queries retain ordered capture evidence for that tree. Source extraction omits plan-only patterns when interpreting the evidence. Parsers, borrowed nodes and cursors stay local to each traversal. A rendering request prepares a `HighlightedSource` with captures, an interval index and included-range injection trees. Structural work remains available after a highlight failure.
+
+Plan projection admits signature-only captures for plan review. Complete configuration documents use their own validation and inspection filetype even when a highlighting grammar is unavailable. Formatting can move rows, so source-token maps stay separate from displayed coordinates.
 
 Forge's declaration files use a language-specific plan format, not a separate grammar or compilable source. `forge-diff/src/syntax/plan_surrogate.rs` adapts that format to the bundled source grammars. For example, the TypeScript adapter supplies temporary method bodies for decorated signatures and methods inside decorator arguments, then maps the tree back to the original plan byte ranges. Capture still parses real TypeScript as source, and the temporary bodies never enter saved or displayed declaration text.
 
@@ -54,4 +58,4 @@ The Rust navigation boundary uses one-based lines and zero-based UTF-8 byte colu
 
 ## Syntax analysis
 
-Native rendering and structural queries analyze complete sources without byte, line, capture, or decoration limits. The shared worker pool bounds concurrent jobs and propagates cancellation and deadlines. The syntax cache keeps up to 256 results, evicting old entries without invalidating live handles. See [Git repositories](git-repositories.md#statistics-and-caches) for the shared analysis cache budgets.
+Native rendering and structural queries analyze complete sources without byte, line, capture, or decoration limits. The shared worker pool bounds concurrent jobs and propagates cancellation and deadlines. The syntax cache keeps up to 4,096 roots. Each root builds its declaration and import outline on first use. Commit prompt previews, commit generation, and transcript excerpts share that outline for the same source and grammar. Eviction releases cache ownership while live views retain their results. Closing source admission wakes waiters and leaves pool shutdown to the runtime. See [Git repositories](git-repositories.md#statistics-and-caches) for the shared analysis cache budgets.

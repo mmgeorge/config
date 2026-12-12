@@ -10,7 +10,7 @@ use crate::cache::AnalysisHandle;
 use crate::intraline::{FallbackReason, IntralinePolicy, IntralineResult, compare_replacement};
 use crate::raw::{RawDiff, RawHunkId};
 use crate::source::{SourceCoordinate, SourceSide};
-use crate::syntax::{HunkContext, SyntaxHandle, SyntaxRange};
+use crate::syntax::{HunkContext, HighlightedSource, SyntaxRange};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisplayHunk {
@@ -301,8 +301,8 @@ impl DisplayCursor {
     /// Raw identities remain intact. Shared boundaries appear once, outside changed rows.
     pub fn with_syntax_context(
         self,
-        old: Option<&SyntaxHandle>,
-        new: Option<&SyntaxHandle>,
+        old: Option<&HighlightedSource>,
+        new: Option<&HighlightedSource>,
     ) -> Self {
         self.with_context(|side, row| match side {
             SourceSide::Old => old?.hunk_context(row),

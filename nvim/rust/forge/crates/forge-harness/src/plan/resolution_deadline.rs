@@ -23,6 +23,12 @@ tokio::task_local! {
 pub(crate) struct ResolutionDeadline(Instant);
 
 impl ResolutionDeadline {
+    /// Propagate only an active submission deadline to synchronous parsers.
+    pub(super) fn budget() -> forge_diff::workers::WorkBudget {
+        let deadline = PROCESSING.try_with(|deadline| deadline.0.into_std()).ok();
+        forge_diff::workers::WorkBudget::new(0, deadline)
+    }
+
     /// Start with the portion of the processing allowance still available to this owner.
     pub(crate) fn new(remaining: Duration) -> Self {
         Self(Instant::now() + remaining.min(LIMIT))

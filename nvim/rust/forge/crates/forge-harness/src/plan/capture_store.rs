@@ -32,7 +32,7 @@ impl CaptureRecord {
     fn read(
         &self,
         objects: &ObjectStore,
-        cache: Option<&super::analysis::DeclarationCache>,
+        cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<DeclarationFile> {
         let read = |id: &str| -> Result<String> {
             let load = || Ok(String::from_utf8(objects.get(id)?)?);
@@ -107,7 +107,7 @@ impl CaptureStore<'_> {
 
     pub fn baseline(
         &self,
-        cache: Option<&super::analysis::DeclarationCache>,
+        cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<BTreeMap<String, DeclarationFile>> {
         ensure!(!self.directory.join(REFRESH).try_exists()?, "interrupted baseline refresh");
         let mut files = BTreeMap::new();

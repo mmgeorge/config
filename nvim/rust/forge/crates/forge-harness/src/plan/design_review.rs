@@ -2211,14 +2211,11 @@ pub(super) fn test_inventory(
             .find(|(_, destination)| *destination == &file.file)
             .map_or(&file.file, |(original, _)| original);
         let declarations =
-            |text: Option<&str>| -> Result<Vec<forge_diff::syntax::DeclarationCallable>> {
+            |text: Option<&str>| -> Result<std::sync::Arc<forge_diff::syntax::Callables>> {
                 if forge_diff::syntax::DeclarationOverview::language(&file.file).is_none() {
-                    return Ok(Vec::new());
+                    return Ok(Default::default());
                 }
-                text.map(|text| {
-                    forge_diff::syntax::DeclarationCalls::extract(&file.file, text, true)
-                        .map_err(|error| anyhow::anyhow!("{error:?}"))
-                })
+                text.map(|text| super::analysis::callables(&file.file, text))
                 .transpose()
                 .map(Option::unwrap_or_default)
             };
@@ -2231,7 +2228,7 @@ pub(super) fn test_inventory(
         let after = declarations(parsed.proposed.get(&file.file).map(String::as_str))?;
         let line_width = before
             .iter()
-            .chain(&after)
+            .chain(after.iter())
             .map(|function| function.line)
             .max()
             .unwrap_or(0)
@@ -2254,10 +2251,10 @@ pub(super) fn test_inventory(
             };
             let lines = [
                 (case.change != super::DesignTestChange::New)
-                    .then(|| super::design_tests::declaration_line(&before, &case.name))
+                    .then(|| super::design_tests::declaration_line(before.ordered(), &case.name))
                     .flatten(),
                 (case.change != super::DesignTestChange::Removed)
-                    .then(|| super::design_tests::declaration_line(&after, &case.name))
+                    .then(|| super::design_tests::declaration_line(after.ordered(), &case.name))
                     .flatten(),
             ];
             let mut heading =

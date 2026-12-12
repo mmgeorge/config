@@ -26,7 +26,7 @@ Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans
 5. **Integrate saved-plan behavior.** Review `crates/forge-harness/src/declaration/` and `src/plan/`, including `calls.rs`, `references.rs`, `workspace_definition.rs`, and `conformance.rs`. Decide which internal references can be validated and which stay unverified. Do not use the current workspace as proof that a changed proposal is valid.
 6. **Verify LSP selection.** Check `DeclarationOverview::filetype` against the client's `filetypes` and workspace root. Extend the mapping in `nvim/lua/forge/views/plan_review/workspace_definition.lua` rather than adding another per-language adapter.
 7. **Add tests.** Cover a local declaration, a relative dependency, and a member-reference case in the Rust declaration tests, and add a case to `nvim/lua/forge/tests/integration/views/plan_review/plan_review.test.lua` when editor navigation changes.
-8. **Verify commit excerpts.** Exercise `SyntaxHandle::outline` against real source, and extend `src/runtime/commit_message/excerpt/tests.rs`. See [Commit-message excerpts](#commit-message-excerpts).
+8. **Verify commit excerpts.** Exercise `ParsedSource::outline` against real source, and extend `src/runtime/commit_message/excerpt/tests.rs`. See [Commit-message excerpts](#commit-message-excerpts).
 9. **Verify the complete path.** Run the targeted Rust tests, then the adapter tests and the real host fixture. Confirm the editor selects the actual definition token and can return to the plan. Update the relevant architecture chapter.
 
 The agent LSP tools use the declaration query to get identifier coordinates, ranges, nesting, and visibility. Leave unknown visibility explicit and verify with [the host fixture](verification-by-area.md#agent-lsp-tools).
@@ -63,7 +63,7 @@ Signature-aware coverage currently tests Rust, TypeScript, JavaScript, Lua, Pyth
 | Symptom | Check |
 | --- | --- |
 | Highlighting works, but plan capture skips the file | Check the resolved plan projection query or the configuration format's admission rules. |
-| Excerpts omit signatures or include body text | Check `SyntaxHandle::outline` and the grammar's body and name fields. |
+| Excerpts omit signatures or include body text | Check `ParsedSource::outline` and the grammar's body and name fields. |
 | A query no longer matches | Compare the grammar's `node-types.json`, field names, and predicates. |
 | A jump selects a receiver instead of a member | Check extraction byte columns and LSP encoding conversion. |
 | No running client matches | Check the configured filetype, project root, and definition capability. |

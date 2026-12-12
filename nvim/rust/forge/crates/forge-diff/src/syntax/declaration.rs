@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
+use tree_sitter::Node;
+use std::sync::Arc;
 
 use super::extract::{DeclarationFacts, attached_row};
 use super::imports::{ImportSet, ImportStatement};
@@ -54,11 +55,7 @@ impl DeclarationOverview {
         let Some(language) = Self::language(path) else {
             return Ok(Vec::new());
         };
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(text, None).ok_or(SyntaxError::Cancelled)?;
+        let tree = super::tree::acquire(language, text)?;
         let mut comment = Vec::new();
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
@@ -129,11 +126,11 @@ impl DeclarationOverview {
             })
             .map(|(index, _)| index as u32 + 1);
         if let Some(display_row) = display_row {
-            for (identity, (position, token)) in displayed_tokens {
+            for (identity, (position, token)) in displayed_tokens.iter() {
                 if position.line == display_row
                     && position.column as usize <= column
                     && column < position.column as usize + token.len()
-                    && let Some((source, _)) = saved_tokens.get(&identity)
+                    && let Some((source, _)) = saved_tokens.get(identity)
                 {
                     return Ok(*source);
                 }
@@ -185,7 +182,7 @@ impl DeclarationOverview {
         path: &str,
         source: &str,
         formatted: bool,
-        parse_tree: fn(SyntaxLanguage, &str) -> Result<tree_sitter::Tree, SyntaxError>,
+        parse_tree: fn(SyntaxLanguage, &str) -> Result<std::sync::Arc<super::ParsedSource>, SyntaxError>,
     ) -> Result<String, SyntaxError> {
         if let Some(config) = ConfigurationFormat::for_path(path) {
             config.validate(path, source)?;
@@ -223,20 +220,17 @@ impl DeclarationOverview {
         source: &str,
         formatted: bool,
         language: SyntaxLanguage,
-        tree: &tree_sitter::Tree,
+        tree: &super::ParsedSource,
     ) -> Result<String, SyntaxError> {
         let compiled = super::language::LanguageQueries::of(language)
             .get(LanguageCapability::PlanProjection)
             .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
         let query = &compiled.query;
-        let mut cursor = QueryCursor::new();
+        let budget = super::tree::budget();
         let root = tree.root_node();
         let mut design = HashMap::new();
-        let mut matches = cursor.matches(query, root, source.as_bytes());
-        while let Some(matched) = matches.next() {
-            if !compiled.accepts(matched, source.as_bytes()) {
-                continue;
-            }
+        for matched in tree.projection.matches(tree, compiled, &budget)? {
+            budget.check().map_err(super::service::stop_error)?;
             let capture = |name| {
                 matched
                     .captures()
@@ -255,10 +249,10 @@ impl DeclarationOverview {
                 }
             }
         }
-        let imports = ImportSet::extract(root, source, language);
+        let imports = ImportSet::extract(tree, source, language, &super::tree::budget())?;
         let projection = Projection {
             source,
-            facts: DeclarationFacts::read(root, source, language),
+            facts: DeclarationFacts::read(tree, source, language, &super::tree::budget())?,
             design,
             imports: imports
                 .statement
@@ -346,13 +340,13 @@ impl DeclarationOverview {
         let original = layout_tokens(language, overview)?;
         let formatted = layout_tokens(language, &text)?;
         let mut source = vec![None; text.lines().count()];
-        let mut formatted = formatted.into_iter().collect::<Vec<_>>();
+        let mut formatted = formatted.iter().collect::<Vec<_>>();
         formatted.sort_by_key(|(_, (position, _))| (position.line, position.column));
         for (identity, (position, contents)) in formatted {
-            let Some((saved, saved_contents)) = original.get(&identity) else {
+            let Some((saved, saved_contents)) = original.get(identity) else {
                 continue;
             };
-            if contents != *saved_contents {
+            if contents != saved_contents {
                 continue;
             }
             for offset in 0..contents.lines().count().max(1) {
@@ -436,7 +430,7 @@ fn xml_comments(text: &str) -> Result<Vec<DeclarationComment>, SyntaxError> {
     Ok(comment)
 }
 
-fn formatting_tree(language: SyntaxLanguage, text: &str) -> Result<tree_sitter::Tree, SyntaxError> {
+fn formatting_tree(language: SyntaxLanguage, text: &str) -> Result<std::sync::Arc<super::ParsedSource>, SyntaxError> {
     let tree = declaration_tree(language, &declaration_surrogate(language, text)?)?;
     if tree.root_node().has_error() {
         return Err(SyntaxError::Query(
@@ -655,9 +649,14 @@ fn flush_comment(
     paragraph.clear();
 }
 
-type LayoutTokenMap = std::collections::BTreeMap<Vec<(u16, usize)>, (DeclarationPosition, String)>;
+pub(super) type LayoutTokenMap = std::collections::BTreeMap<Vec<(u16, usize)>, (DeclarationPosition, String)>;
 
-fn layout_tokens(language: SyntaxLanguage, text: &str) -> Result<LayoutTokenMap, SyntaxError> {
+fn layout_tokens(language: SyntaxLanguage, text: &str) -> Result<Arc<LayoutTokenMap>, SyntaxError> {
+    let input = super::tree::acquire(language, text)?;
+    input.layout.get_or_try_init(|| build_tokens(language, text).map(Arc::new)).cloned()
+}
+
+fn build_tokens(language: SyntaxLanguage, text: &str) -> Result<LayoutTokenMap, SyntaxError> {
     let surrogate = declaration_surrogate(language, text)?;
     let tree = declaration_tree(language, &surrogate)?;
     let lengths = text.lines().map(str::len).collect::<Vec<_>>();

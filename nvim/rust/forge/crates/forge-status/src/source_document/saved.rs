@@ -13,7 +13,7 @@ use forge_diff::{
     saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     saved_source::SavedDiffSource,
     source::{Representation, SourceVersion},
-    syntax::SyntaxEngine,
+    syntax::SourceAnalysis,
     view::{DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewState, DiffVisibility},
     workers::{AnalysisPool, WorkBudget, WorkPriority},
 };
@@ -391,7 +391,7 @@ async fn prepare_saved(
     mut model: SavedDiffProjection,
     change: SavedChange,
     diff: Arc<DiffEngine>,
-    syntax: Arc<SyntaxEngine>,
+    syntax: Arc<SourceAnalysis>,
 ) -> Result<PreparedSaved> {
     let key = match &change {
         SavedChange::Options(_) | SavedChange::Section(_, false) => None,

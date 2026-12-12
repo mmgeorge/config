@@ -10,7 +10,7 @@ use forge_diff::{
     raw::{RawDiff, RawHunkId},
     semantic_view::SourceComparison,
     source::SourceCoordinate,
-    syntax::SyntaxHandle,
+    syntax::HighlightedSource,
     view::DiffVisibility,
     workers::{WorkBudget, WorkPriority},
 };
@@ -130,8 +130,8 @@ pub(crate) struct SelectedSource {
     pub(crate) section: StatusSection,
     pub(crate) analysis: Option<AnalysisHandle>,
     pub(crate) comparison: Option<Arc<SourceComparison>>,
-    pub(crate) old_syntax: Option<SyntaxHandle>,
-    pub(crate) new_syntax: Option<SyntaxHandle>,
+    pub(crate) old_syntax: Option<HighlightedSource>,
+    pub(crate) new_syntax: Option<HighlightedSource>,
     pub(crate) prepared: Option<forge_git::snapshot::PreparedAnalysis>,
     pub(crate) projected: Option<Arc<ProjectedIndex>>,
     pub(crate) generation: u64,
@@ -195,7 +195,7 @@ impl SelectedSource {
                     *syntax = Some(
                         service
                             .syntax
-                            .analyze(forge_diff::syntax::SyntaxRequest {
+                            .analyze(forge_diff::syntax::ParseRequest {
                                 source: source.clone(),
                                 language,
                                 priority: WorkPriority::Foreground,

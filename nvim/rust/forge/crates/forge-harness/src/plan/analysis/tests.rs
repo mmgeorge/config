@@ -6,7 +6,7 @@ async fn worker_reuses_only_matching_inputs_and_reports_hits() -> Result<()> {
     let root = tempfile::tempdir()?;
     let trace = Arc::new(TraceStore::open(root.path())?);
     trace.configure(crate::trace::LogLevel::Trace)?;
-    let cache = Arc::new(DeclarationCache::new(trace.clone(), "session".into()));
+    let cache = Arc::new(PlanAnalysisCache::new(trace.clone(), "session".into(), None));
     let path = "lib.rs";
     let text = "pub fn original();\n";
     let first = cache.clone().run(|| index(path, text))?;
@@ -17,7 +17,7 @@ async fn worker_reuses_only_matching_inputs_and_reports_hits() -> Result<()> {
     let changed = cache.clone().run(|| index(path, "pub fn changed();\n"))?;
     assert!(!Arc::ptr_eq(&first, &changed));
     assert_eq!(changed.symbol[0].name, "changed");
-    let other = Arc::new(DeclarationCache::default()).run(|| index(path, text))?;
+    let other = Arc::new(PlanAnalysisCache::default()).run(|| index(path, text))?;
     assert!(!Arc::ptr_eq(&first, &other));
 
     trace.flush()?;
@@ -35,7 +35,7 @@ async fn worker_reuses_only_matching_inputs_and_reports_hits() -> Result<()> {
 
 #[test]
 fn proposal_miss_retries_and_behavior_edits_reuse_declarations() -> Result<()> {
-    let cache = Arc::new(DeclarationCache::default());
+    let cache = Arc::new(PlanAnalysisCache::default());
     cache.run(|| {
         let path = "lib.rs";
         let text = "pub fn example();\n";
@@ -54,7 +54,7 @@ fn proposal_miss_retries_and_behavior_edits_reuse_declarations() -> Result<()> {
 #[test]
 fn exposure_rechecks_missing_and_transitive_sources() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let cache = Arc::new(DeclarationCache::default());
+    let cache = Arc::new(PlanAnalysisCache::default());
     let sources = std::cell::RefCell::new(BTreeMap::<String, String>::new());
     let inspect = || cache.clone().run(|| {
         crate::plan::conformance::contract_from(
@@ -87,7 +87,7 @@ fn presentation_matches_ordered_behavior_and_broker() -> Result<()> {
     let (text, calls) = parse(path, "pub fn example();\nAlgorithm\n  return 1\n")?;
     let (_, changed) = parse(path, "pub fn example();\nAlgorithm\n  return 2\n")?;
     let cold = present(path, &text, &calls)?;
-    let cache = Arc::new(DeclarationCache::default());
+    let cache = Arc::new(PlanAnalysisCache::default());
     let first = cache.clone().run(|| present(path, &text, &calls))?;
     assert_eq!(first.plain, cold.plain);
     assert_eq!(first.declaration_row, cold.declaration_row);
@@ -95,7 +95,7 @@ fn presentation_matches_ordered_behavior_and_broker() -> Result<()> {
     let second = cache.clone().run(|| present(path, &text, &changed))?;
     assert_ne!(first.declaration.text, second.declaration.text);
     assert!(Arc::ptr_eq(&first, &cache.run(|| present(path, &text, &calls))?));
-    let other = Arc::new(DeclarationCache::default()).run(|| present(path, &text, &calls))?;
+    let other = Arc::new(PlanAnalysisCache::default()).run(|| present(path, &text, &calls))?;
     assert!(!Arc::ptr_eq(&first, &other));
     Ok(())
 }
@@ -139,7 +139,7 @@ fn capture_and_status_share_draft_bytes_but_freshness_rechecks_the_file() -> Res
 fn draft_read_detects_replacement_and_missing_file() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("source.rs");
-    let cache = DeclarationCache::default();
+    let cache = PlanAnalysisCache::default();
     std::fs::write(&path, "old")?;
     assert_eq!(cache.read_draft(&path)?, "old");
     assert_eq!(cache.read_draft(&path)?, "old");
@@ -157,9 +157,56 @@ fn same_path_and_different_formatting_widths_do_not_alias() -> Result<()> {
     let source = "pub fn example(first: String, second: String, third: String) {}";
     let narrow = formatted("src/lib.rs", source, 40)?;
     let wide = formatted("src/lib.rs", source, 120)?;
-    Arc::new(DeclarationCache::default()).run(|| {
+    Arc::new(PlanAnalysisCache::default()).run(|| {
         assert_eq!(formatted("src/lib.rs", source, 40)?, narrow);
         assert_eq!(formatted("src/lib.rs", source, 120)?, wide);
+        Ok(())
+    })
+}
+
+#[test]
+fn brokers_share_only_file_local_results_across_revisions() -> Result<()> {
+    let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
+    let broker = || Arc::new(PlanAnalysisCache {
+        runtime: Some(diff.source_analysis()),
+        ..Default::default()
+    });
+    let first = broker();
+    let second = broker();
+    let text = "use crate::Thing as Alias;\npub fn café(input: Alias);\n";
+    let resolve = |cache: Arc<PlanAnalysisCache>, path: &str| cache.run(|| -> Result<_> {
+        Ok((index(path, text)?, callables(path, text)?, contract(path, text)?))
+    });
+    let baseline = resolve(first.clone(), "a.rs")?;
+    let changed = first.clone().run(|| index("a.rs", "pub fn changed();"))?;
+    assert!(!Arc::ptr_eq(&baseline.0, &changed));
+    let other = resolve(second.clone(), "b.rs")?;
+    assert!(Arc::ptr_eq(&baseline.0, &other.0));
+    assert!(Arc::ptr_eq(&baseline.1, &other.1));
+    assert!(Arc::ptr_eq(&baseline.2, &other.2));
+    assert!(Arc::ptr_eq(&baseline.0, &resolve(first.clone(), "a.rs")?.0));
+    assert!(!std::ptr::eq(&first.resolution, &second.resolution));
+    assert!(!std::ptr::eq(&first.presentations, &second.presentations));
+    Ok(())
+}
+
+#[test]
+fn plan_repairs_never_authorize_invalid_repository_capture() -> Result<()> {
+    let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
+    let cache = Arc::new(PlanAnalysisCache {
+        runtime: Some(diff.source_analysis()),
+        ..Default::default()
+    });
+    cache.run(|| {
+        let path = "layer.ts";
+        let source = "export class Layer { @property({ apply(value) { return value } }) label: string = 'x'; }";
+        let plan = overview(path, source)?;
+        assert!(overview(path, &plan).is_err());
+        let validated = validated(path, &plan)?;
+        assert_eq!(validated, *plan);
+        assert!(!index(path, &plan)?.incomplete);
+        assert!(overview(path, &plan).is_err());
+        assert!(Arc::ptr_eq(&plan, &overview(path, source)?));
         Ok(())
     })
 }

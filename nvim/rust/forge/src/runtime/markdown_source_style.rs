@@ -5,7 +5,7 @@ use forge_buffer::block::{BlockMetadata, BufferBlock};
 use forge_buffer::identity::BlockId;
 use forge_buffer::text::BufferText;
 use forge_diff::source::{Representation, SourceVersion};
-use forge_diff::syntax::{SyntaxLanguage, SyntaxRequest};
+use forge_diff::syntax::{SyntaxLanguage, ParseRequest};
 use forge_diff::workers::WorkPriority;
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +61,7 @@ pub(crate) async fn style(
     id.validate()?;
     let syntax = host
         .syntax
-        .analyze(SyntaxRequest {
+        .analyze(ParseRequest {
             source: SourceVersion::new(source.as_bytes().to_vec(), Representation::Raw)?,
             language: SyntaxLanguage::Markdown,
             priority: WorkPriority::Visible,

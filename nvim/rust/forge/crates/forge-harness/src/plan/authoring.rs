@@ -68,7 +68,7 @@ pub(crate) struct PlanAuthoringScope {
 }
 
 impl PlanAuthoringScope {
-    pub(crate) fn analysis(&self) -> Arc<super::analysis::DeclarationCache> {
+    pub(crate) fn analysis(&self) -> Arc<super::analysis::PlanAnalysisCache> {
         self.files.analysis.clone()
     }
 
@@ -727,7 +727,7 @@ impl PlanFileStore {
         session_id: &str,
         plan_id: &str,
         directory: &Path,
-        cache: Option<&super::analysis::DeclarationCache>,
+        cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<BTreeMap<String, String>> {
         ensure!(
             !self
@@ -743,7 +743,7 @@ impl PlanFileStore {
         &self,
         session_id: &str,
         plan_id: &str,
-        cache: Option<&super::analysis::DeclarationCache>,
+        cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<DraftSnapshot> {
         let directory = self.authoring_directory(session_id, plan_id);
         let contents = self.observe_contents(session_id, plan_id, &directory, cache)?;
@@ -755,7 +755,7 @@ impl PlanFileStore {
         &self,
         session_id: &str,
         original: &PlanDocument,
-        cache: Option<&super::analysis::DeclarationCache>,
+        cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<PlanDocument> {
         let snapshot = self.observe_draft(session_id, &original.plan_id, cache)?;
         let fingerprint = snapshot.fingerprint()?;
@@ -1183,7 +1183,7 @@ fn directory_contents(root: &Path) -> Result<BTreeMap<String, String>> {
 
 fn read_directory(
     root: &Path,
-    cache: Option<&super::analysis::DeclarationCache>,
+    cache: Option<&super::analysis::PlanAnalysisCache>,
 ) -> Result<BTreeMap<String, String>> {
     ensure!(
         fs::symlink_metadata(root)?.is_dir(),

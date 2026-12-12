@@ -28,6 +28,8 @@ Empty parameters encode as `{}`, including an explicitly supplied empty Lua tabl
 
 ### Session-independent requests
 
+`:ForgeCache` requests `cache.usage` with empty parameters after the host handshake. The response groups resident counts under `syntax`, `diff`, `git`, and `plan`. Git counts span cached repositories and plan counts span live sessions. The request opens neither repositories nor sessions. Each owner samples its own cache, so concurrent work can change counts between samples. A single parsed source can contribute to several categories. Captures count individual matches and outlines count completed outlines, including empty ones.
+
 Repository operations omit `session_id`. Keep the workspace captured from the initiating action rather than rereading it in a delayed callback.
 
 ```lua

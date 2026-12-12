@@ -2697,9 +2697,10 @@ impl SessionPresentation {
             syntax_done: HashSet::new(),
             syntax_in_flight: HashSet::new(),
             syntax_worker: std::sync::Weak::new(),
-            excerpts: super::source_excerpt::ExcerptCache {
-                suggestion,
-                ..Default::default()
+            excerpts: {
+                let mut cache = super::source_excerpt::ExcerptCache::default();
+                cache.suggestion = suggestion;
+                cache
             },
             syntax,
             agent_scope: None,
@@ -2958,11 +2959,7 @@ impl SessionPresentation {
             let mut matched = false;
             for (fence, context) in highlighted.excerpt {
                 if current.linked_fence.contains(&fence) {
-                    open.excerpts
-                        .fence
-                        .entry(job.block.clone())
-                        .or_default()
-                        .insert(fence, context);
+                    open.excerpts.remember(&job.block, fence, context);
                     matched = true;
                 }
             }
@@ -10253,7 +10250,7 @@ mod tests {
     async fn timeline_semantic_controls_retain_captured_sources_and_lazy_native_nodes() -> Result<()>
     {
         use super::super::nodes::{NodeAction, NodeRequest};
-        use forge_diff::{engine::DiffEngine, syntax::SyntaxEngine};
+        use forge_diff::{engine::DiffEngine, syntax::SourceAnalysis};
         let data = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let before = "pub fn visible() {\n    previous();\n}\nfn hidden() { old_private(); }\n";
@@ -10317,7 +10314,7 @@ mod tests {
         owner.open(document.clone(), view.clone(), WidthProfile::default())?;
         let presentation = std::sync::Arc::new(std::sync::Mutex::new(owner));
         let diff = DiffEngine::new(Default::default(), 2);
-        let syntax = SyntaxEngine::new(diff.analysis_pool());
+        let syntax = SourceAnalysis::new(diff.analysis_pool());
         let mut sequence = 0;
         let repositories = Arc::new(forge_git::store::RepositoryStore::default());
         for selector in [

@@ -6,7 +6,7 @@ use std::ops::Range;
 use crate::raw::LineAnchor;
 use crate::source::SourceError;
 use crate::syntax::{
-    LanguageCapability, SourceDeclaration, SourceDeclarationRole, SyntaxError, SyntaxHandle,
+    LanguageCapability, SourceDeclaration, SourceDeclarationRole, SyntaxError, ParsedSource,
 };
 use crate::workers::{WorkBudget, WorkStop};
 
@@ -176,8 +176,8 @@ pub struct DeclarationPartition {
 impl DeclarationPartition {
     /// Pair only well-formed semantic declarations and their directly paired children.
     pub fn between(
-        old: &SyntaxHandle,
-        new: &SyntaxHandle,
+        old: &ParsedSource,
+        new: &ParsedSource,
         budget: &WorkBudget,
     ) -> Result<Option<Self>, SyntaxError> {
         budget.check().map_err(syntax_stop)?;
@@ -235,7 +235,7 @@ struct Boundaries {
 }
 
 impl Boundaries {
-    fn of(syntax: &SyntaxHandle, budget: &WorkBudget) -> Result<Self, SyntaxError> {
+    fn of(syntax: &ParsedSource, budget: &WorkBudget) -> Result<Self, SyntaxError> {
         let declarations = syntax.declarations_with_budget(budget)?;
         let (identity, semantic) =
             declaration_evidence(&declarations, budget).map_err(syntax_stop)?;

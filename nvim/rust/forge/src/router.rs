@@ -415,6 +415,7 @@ enum StatusContextRequest {
 }
 
 pub(crate) enum RoutedMethod {
+    CacheUsage,
     MarkdownPreview,
     /// Rendered-mode marks for an editable Markdown source.
     MarkdownSourceStyle,
@@ -472,6 +473,7 @@ pub(crate) enum RoutedMethod {
 
 fn decode_method(method: &str) -> Result<RoutedMethod> {
     match method {
+        "cache.usage" => Ok(RoutedMethod::CacheUsage),
         "markdown.preview" => Ok(RoutedMethod::MarkdownPreview),
         "markdown.source_style" => Ok(RoutedMethod::MarkdownSourceStyle),
         "text.initialize" => Ok(RoutedMethod::TextInitialize),
@@ -662,6 +664,9 @@ impl HostRouter {
         let harness_question = envelope.harness_question;
         let request = envelope.request;
         match method {
+            RoutedMethod::CacheUsage => {
+                send_completed_result(sink, request.id, self.host.cache_usage().await).await?;
+            }
             RoutedMethod::MarkdownPreview => {
                 let params = serde_json::from_value(request.params)?;
                 let result =

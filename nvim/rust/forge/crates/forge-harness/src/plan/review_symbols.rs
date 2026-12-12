@@ -5,7 +5,7 @@ use crate::declaration::DeclarationDestination;
 use forge_buffer::block::{BufferBlock, Decoration, TargetRange, TextPosition, TextRange};
 use forge_buffer::identity::TargetId;
 use forge_buffer::markdown::MarkdownRenderer;
-use forge_diff::syntax::{DeclarationIndex, DeclarationRole};
+use forge_diff::syntax::DeclarationRole;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -93,12 +93,12 @@ fn matches(symbol: &Symbol, name: &str) -> bool {
 }
 
 fn symbols(path: &str, text: &str, workspace: &Path) -> Vec<Symbol> {
-    let Ok(index) = DeclarationIndex::extract(path, text) else {
+    let Ok(index) = super::analysis::index(path, text) else {
         return Vec::new();
     };
     index
         .symbol
-        .into_iter()
+        .iter()
         .filter(|symbol| !symbol.parameter)
         .map(|symbol| {
             let capture = match symbol.role {
@@ -109,7 +109,7 @@ fn symbols(path: &str, text: &str, workspace: &Path) -> Vec<Symbol> {
                 DeclarationRole::Variant => "@constant",
                 DeclarationRole::Value | DeclarationRole::Binding => "@variable",
             };
-            let mut qualified = symbol.scope;
+            let mut qualified = symbol.scope.clone();
             qualified.push(symbol.name.clone());
             Symbol {
                 qualified: qualified.join("."),
@@ -118,7 +118,7 @@ fn symbols(path: &str, text: &str, workspace: &Path) -> Vec<Symbol> {
                     path: workspace.join(path).to_string_lossy().into_owned(),
                     line: symbol.position.line,
                     column: symbol.position.column,
-                    name: symbol.name,
+                    name: symbol.name.clone(),
                     proposed: true,
                     module_file: false,
                 },

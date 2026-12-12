@@ -142,7 +142,7 @@ struct CachedEntry {
 impl Default for CacheLimits {
     fn default() -> Self {
         Self {
-            entries: 512,
+            entries: 4096,
             source_bytes: 128 * 1024 * 1024,
             result_bytes: 64 * 1024 * 1024,
         }

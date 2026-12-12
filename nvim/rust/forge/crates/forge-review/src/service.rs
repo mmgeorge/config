@@ -201,7 +201,7 @@ pub struct ReviewShutdown {
 pub struct ReviewService {
     repositories: Arc<forge_git::store::RepositoryStore>,
     diff: Option<Arc<forge_diff::engine::DiffEngine>>,
-    syntax: Option<Arc<forge_diff::syntax::SyntaxEngine>>,
+    syntax: Option<Arc<forge_diff::syntax::SourceAnalysis>>,
     section_bytes: Arc<std::sync::atomic::AtomicUsize>,
     analysis: Option<Arc<forge_diff::workers::AnalysisPool>>,
     epoch: uuid::Uuid,
@@ -931,7 +931,7 @@ impl ReviewService {
         github: GithubService,
         repositories: Arc<forge_git::store::RepositoryStore>,
         diff: Arc<forge_diff::engine::DiffEngine>,
-        syntax: Arc<forge_diff::syntax::SyntaxEngine>,
+        syntax: Arc<forge_diff::syntax::SourceAnalysis>,
     ) -> Self {
         let mut service = Self::with_analysis(github, diff.analysis_pool());
         service.repositories = repositories;

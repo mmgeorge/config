@@ -122,6 +122,7 @@ fn replace(
         let raw = &source[range];
         let text = if trim && last { raw.trim_end_matches(['\r', '\n']) } else { raw };
         let part = fragment(id, offset);
+        open.excerpts.register_fragment(&part, id);
         let mut layout = root.metadata.layout.clone();
         if offset != 0 && let Some(layout) = &mut layout {
             layout.marker = None;

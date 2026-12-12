@@ -14,7 +14,7 @@ use crate::cache::{
 use crate::declaration_change::DeclarationPartition;
 use crate::raw::{PartitionError, RawDiff, RawHunk, compute_hunks, compute_partitioned_hunks};
 use crate::source::{Representation, SourceError, SourcePair};
-use crate::syntax::{LanguageCapability, SyntaxError, SyntaxHandle};
+use crate::syntax::{LanguageCapability, SyntaxError, HighlightedSource, ParsedSource};
 use crate::workers::{
     AnalysisPool, PoolError, PoolLimits, PoolUsage, WorkBudget, WorkPriority, WorkStop, WorkTicket,
 };
@@ -38,17 +38,17 @@ pub enum DiffMatcher {
     /// Match within declaration boundaries from the exact source pair.
     Declarations {
         /// Baseline syntax.
-        old: SyntaxHandle,
+        old: Arc<ParsedSource>,
         /// Proposed syntax.
-        new: SyntaxHandle,
+        new: Arc<ParsedSource>,
     },
 }
 
 impl DiffMatcher {
     fn for_source(
         source: &SourcePair,
-        old: Option<SyntaxHandle>,
-        new: Option<SyntaxHandle>,
+        old: Option<Arc<ParsedSource>>,
+        new: Option<Arc<ParsedSource>>,
     ) -> Self {
         match (old, new) {
             (Some(old), Some(new))
@@ -111,6 +111,7 @@ type ComputeDiff =
     dyn Fn(SourcePair, DiffMatcher, &WorkBudget) -> Result<RawDiff, EngineError> + Send + Sync;
 
 pub struct DiffEngine {
+    syntax: Arc<crate::syntax::SourceAnalysis>,
     state: Mutex<EngineState>,
     completed: Notify,
     max_jobs: usize,
@@ -156,6 +157,11 @@ struct AnalysisCompletion {
 }
 
 impl DiffEngine {
+    /// Share the runtime's parser with document and broker owners.
+    pub fn source_analysis(&self) -> Arc<crate::syntax::SourceAnalysis> {
+        self.syntax.clone()
+    }
+
     /// Shares native admission with syntax analysis without starting another worker pool.
     pub fn analysis_pool(&self) -> Arc<AnalysisPool> {
         Arc::clone(&self.pool)
@@ -181,6 +187,7 @@ impl DiffEngine {
             }),
             completed: Notify::new(),
             max_jobs,
+            syntax: crate::syntax::SourceAnalysis::new(pool.clone()),
             pool,
             compute: Arc::new(compute_comparison),
         })
@@ -213,11 +220,15 @@ impl DiffEngine {
     pub async fn compare_with_syntax(
         self: &Arc<Self>,
         source: SourcePair,
-        old: Option<SyntaxHandle>,
-        new: Option<SyntaxHandle>,
+        old: Option<HighlightedSource>,
+        new: Option<HighlightedSource>,
         priority: WorkPriority,
     ) -> Result<AnalysisHandle, EngineError> {
-        let matcher = DiffMatcher::for_source(&source, old, new);
+        let matcher = DiffMatcher::for_source(
+            &source,
+            old.map(|prepared| prepared.root),
+            new.map(|prepared| prepared.root),
+        );
         self.compare(DiffRequest {
             source,
             priority,
@@ -530,7 +541,7 @@ mod tests {
 
     use super::*;
     use crate::source::SourceVersion;
-    use crate::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
+    use crate::syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest};
 
     fn pair(before: &str, after: &str) -> SourcePair {
         let version = |text: &str| {
@@ -546,9 +557,9 @@ mod tests {
         engine: &Arc<DiffEngine>,
         source: &SourcePair,
         language: SyntaxLanguage,
-    ) -> (SyntaxHandle, SyntaxHandle) {
-        let syntax = SyntaxEngine::new(engine.analysis_pool());
-        let request = |source| SyntaxRequest {
+    ) -> (HighlightedSource, HighlightedSource) {
+        let syntax = SourceAnalysis::new(engine.analysis_pool());
+        let request = |source| ParseRequest {
             source,
             language,
             priority: WorkPriority::Visible,

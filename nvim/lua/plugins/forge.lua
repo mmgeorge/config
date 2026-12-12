@@ -16,6 +16,7 @@ return {
       "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePermissions", "ForgeStartupLog",
       "ForgeInline", "ForgeAsk",
       "ForgeGitConfigCacheReset",
+      "ForgeCache",
       "ForgeDebugCommitPromptPreview",
       "ForgeDebugBackgroundTimeline",
     },
@@ -63,6 +64,9 @@ return {
     config = function(_, opts)
       local forge = require("forge")
       forge.setup(opts)
+      vim.api.nvim_create_user_command("ForgeCache", function()
+        require("forge.views.cache").open()
+      end, { desc = "Inspect Forge analysis cache counts" })
       vim.api.nvim_create_user_command("ForgeDebugBackgroundTimeline", function(command)
         forge.open_background_timeline(command.args ~= "" and command.args or nil)
       end, { nargs = "?", desc = "Inspect the Background session timeline" })

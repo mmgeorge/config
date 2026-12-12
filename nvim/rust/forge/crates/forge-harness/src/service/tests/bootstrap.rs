@@ -1,7 +1,7 @@
 use super::super::{HarnessService, InitializeRequest};
 use forge_diff::cache::CacheLimits;
 use forge_diff::engine::DiffEngine;
-use forge_diff::syntax::SyntaxEngine;
+use forge_diff::syntax::SourceAnalysis;
 use forge_git::store::RepositoryStore;
 use serde_json::json;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// Create the isolated service runtime used by owner workflows.
 pub(super) fn service() -> HarnessService {
     let diff = DiffEngine::new(CacheLimits::default(), 1);
-    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let syntax = SourceAnalysis::new(diff.analysis_pool());
     HarnessService::new(Arc::new(RepositoryStore::default()), diff, syntax)
 }
 

@@ -9,7 +9,7 @@ use crate::{
     patch::PatchHunk,
     projection::append_syntax_row,
     source::{Representation, SourceError, SourceSide, SourceVersion},
-    syntax::{SyntaxEngine, SyntaxError, SyntaxHandle, SyntaxLanguage, SyntaxRequest},
+    syntax::{SourceAnalysis, SyntaxError, HighlightedSource, SyntaxLanguage, ParseRequest},
     workers::WorkPriority,
 };
 
@@ -24,8 +24,8 @@ pub struct PatchHunkSource {
 /// Retain hunk-local syntax captures without treating either fragment as a full file.
 #[derive(Clone)]
 pub struct PatchHunkSyntax {
-    old: PatchFragment<Option<SyntaxHandle>>,
-    new: PatchFragment<Option<SyntaxHandle>>,
+    old: PatchFragment<Option<HighlightedSource>>,
+    new: PatchFragment<Option<HighlightedSource>>,
 }
 
 #[derive(Clone)]
@@ -48,7 +48,7 @@ impl PatchHunkSource {
     /// Parse the captured source through the shared syntax cache and workers.
     pub async fn analyze(
         &self,
-        engine: &Arc<SyntaxEngine>,
+        engine: &Arc<SourceAnalysis>,
         deadline: Instant,
     ) -> Result<PatchHunkSyntax, SyntaxError> {
         let parse = |source: &PatchFragment<SourceVersion>| {
@@ -63,7 +63,7 @@ impl PatchHunkSource {
                 } else {
                     Some(
                         engine
-                            .analyze(SyntaxRequest {
+                            .analyze(ParseRequest {
                                 source,
                                 language: self.language,
                                 priority: WorkPriority::Visible,

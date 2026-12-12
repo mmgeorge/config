@@ -363,7 +363,7 @@ impl WorkspaceCaptureJob {
 
 /// Own the accepted design and baseline needed for an unlocked conformance scan.
 pub(super) struct ExecutionConformanceJob {
-    analysis: Arc<crate::plan::analysis::DeclarationCache>,
+    analysis: Arc<crate::plan::analysis::PlanAnalysisCache>,
     design: crate::plan::DeclarationDesign,
     identity: ComparisonIdentity,
     previous: Option<Arc<ComparisonRetry>>,
@@ -1611,7 +1611,7 @@ mod comparison_tests {
     async fn completion_reuses_only_verified_inputs() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
-        let analysis = Arc::new(crate::plan::analysis::DeclarationCache::default());
+        let analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::default());
         let objects = crate::storage::objects::ObjectStore::open(data.path())?;
         let design = crate::plan::DeclarationDesign::scratch(BTreeMap::from([(
             "lib.rs".into(), "pub fn planned();\n".into(),

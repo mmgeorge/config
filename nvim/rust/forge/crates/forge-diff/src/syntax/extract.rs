@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 
-use tree_sitter::{Node, QueryCursor, QueryCursorOptions, StreamingIterator};
+use tree_sitter::Node;
+use super::ParsedSource;
 
 use crate::workers::WorkBudget;
 
@@ -109,7 +110,7 @@ impl<'query, 'tree> Facts<'query, 'tree> {
     fn merge(
         &mut self,
         query: &'query CompiledQuery,
-        matched: &tree_sitter::QueryMatch<'_, 'tree>,
+        matched: &super::evidence::BoundMatch<'tree>,
     ) {
         let pattern = matched.pattern_index;
         for property in query.query.property_settings(pattern) {
@@ -172,19 +173,18 @@ pub(super) struct DeclarationFacts<'query, 'tree> {
 
 impl<'tree> DeclarationFacts<'static, 'tree> {
     /// Read all declaration evidence for a synchronous consumer.
-    pub(super) fn read(root: Node<'tree>, source: &'tree str, language: SyntaxLanguage) -> Self {
+    pub(super) fn read(tree: &'tree ParsedSource, source: &'tree str, language: SyntaxLanguage, budget: &WorkBudget) -> Result<Self, SyntaxError> {
         let Some(query) = LanguageQueries::of(language).get(LanguageCapability::Declarations)
         else {
-            return Self::default();
+            return Ok(Self::default());
         };
-        collect_facts(root, source, query, true, &WorkBudget::new(0, None))
-            .expect("synchronous declaration extraction has no work deadline")
+        collect_facts(tree, source, query, true, budget)
     }
 }
 
 /// Extract declarations in source order using the registered root grammar's query.
 pub(super) fn extract_declarations(
-    root: Node<'_>,
+    tree: &ParsedSource,
     source: &str,
     language: SyntaxLanguage,
     lines: &[usize],
@@ -199,11 +199,11 @@ pub(super) fn extract_declarations(
     ) else {
         return Ok(Vec::new());
     };
-    extract(root, source, query, spec, lines, plan_signatures, budget)
+    extract(tree, source, query, spec, lines, plan_signatures, budget)
 }
 
 fn extract(
-    root: Node<'_>,
+    tree: &ParsedSource,
     source: &str,
     query: &CompiledQuery,
     spec: &LanguageSpec,
@@ -215,37 +215,21 @@ fn extract(
         node: records,
         exports,
         ..
-    } = collect_facts(root, source, query, plan_signatures, budget)?;
+    } = collect_facts(tree, source, query, plan_signatures, budget)?;
     resolve_records(records, &exports, source, spec, lines, budget)
 }
 
 fn collect_facts<'query, 'tree>(
-    root: Node<'tree>,
+    tree: &'tree ParsedSource,
     source: &'tree str,
     query: &'query CompiledQuery,
     plan_signatures: bool,
     budget: &WorkBudget,
 ) -> Result<DeclarationFacts<'query, 'tree>, SyntaxError> {
     let mut facts = DeclarationFacts::default();
-    let mut cursor = QueryCursor::new();
-    cursor.set_match_limit(u32::MAX);
-    let mut progress = |_: &tree_sitter::QueryCursorState| {
-        if budget.check().is_ok() {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    };
-    let mut matches = cursor.matches_with_options(
-        &query.query,
-        root,
-        source.as_bytes(),
-        QueryCursorOptions::new().progress_callback(&mut progress),
-    );
-    while let Some(matched) = matches.next() {
+    for matched in tree.facts.matches(tree, query, budget)? {
         budget.check().map_err(stop_error)?;
-        if !query.accepts(matched, source.as_bytes())
-            || !plan_signatures
+        if !plan_signatures
                 && query
                     .query
                     .property_settings(matched.pattern_index)
@@ -260,14 +244,14 @@ fn collect_facts<'query, 'tree>(
                 "declaration" => {
                     let record = facts.node.entry(node.id()).or_default();
                     record.node = Some(node);
-                    record.merge(query, matched);
+                    record.merge(query, &matched);
                 }
                 "annotate" | "inspect" | "structure" => {
                     facts
                         .node
                         .entry(node.id())
                         .or_default()
-                        .merge(query, matched);
+                        .merge(query, &matched);
                 }
                 "module.export" => {
                     facts.exports.insert(&source[node.byte_range()]);
@@ -462,10 +446,8 @@ mod tests {
         plan: bool,
         query: Option<&str>,
     ) -> Vec<SourceDeclaration> {
-        let mut parser = tree_sitter::Parser::new();
         let grammar = language.grammar();
-        parser.set_language(&grammar).unwrap();
-        let tree = parser.parse(source, None).unwrap();
+        let tree = crate::syntax::tree::acquire(language, source).unwrap();
         let lines = std::iter::once(0)
             .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
             .collect::<Vec<_>>();
@@ -473,7 +455,7 @@ mod tests {
         if let Some(query) = query {
             let query = CompiledQuery::new(&grammar, query).unwrap();
             extract(
-                tree.root_node(),
+                &tree,
                 source,
                 &query,
                 LanguageSpec::of(language).unwrap(),
@@ -482,7 +464,7 @@ mod tests {
                 &budget,
             )
         } else {
-            extract_declarations(tree.root_node(), source, language, &lines, plan, &budget)
+            extract_declarations(&tree, source, language, &lines, plan, &budget)
         }
         .unwrap()
     }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use forge_diff::cache::AnalysisHandle;
 use forge_diff::raw::RawDiff;
 use forge_diff::source::SourceVersion;
-use forge_diff::syntax::{SourceOutline, SyntaxEngine, SyntaxLanguage, SyntaxRequest};
+use forge_diff::syntax::{SourceOutline, SourceAnalysis, SyntaxLanguage, ParseRequest};
 use forge_diff::workers::WorkPriority;
 
 /// Maximum combined UTF-8 size of constructed system instructions and prompt text.
@@ -99,7 +99,7 @@ struct ObjectRows {
 /// Construct one bounded prompt for every comparison and provider route.
 pub(super) async fn prompt(
     files: &mut [ChangedFile],
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
     limit: usize,
 ) -> String {
     files.sort_by(|left, right| {
@@ -137,7 +137,7 @@ pub(super) async fn prompt(
             Some("md" | "txt")
         );
         let (old, new) = if document {
-            (SourceOutline::default(), SourceOutline::default())
+            (Arc::default(), Arc::default())
         } else {
             let old = outline(&file.path, &analysis.source().old, syntax, deadline).await;
             let new = outline(&file.path, &analysis.source().new, syntax, deadline).await;
@@ -206,18 +206,18 @@ fn inventory_only(path: &str) -> bool {
 async fn outline(
     path: &str,
     source: &SourceVersion,
-    syntax: &Arc<SyntaxEngine>,
+    syntax: &Arc<SourceAnalysis>,
     deadline: Instant,
-) -> SourceOutline {
+) -> Arc<SourceOutline> {
     let Some(language) = SyntaxLanguage::for_path(path) else {
-        return SourceOutline::default();
+        return Arc::default();
     };
     if source.bytes().is_empty() || Instant::now() >= deadline {
-        return SourceOutline::default();
+        return Arc::default();
     }
     match tokio::time::timeout_at(
         deadline.into(),
-        syntax.analyze(SyntaxRequest {
+        syntax.parse(ParseRequest {
             source: source.clone(),
             language,
             priority: WorkPriority::Speculative,
@@ -227,7 +227,7 @@ async fn outline(
     .await
     {
         Ok(Ok(parsed)) => parsed.outline(),
-        _ => SourceOutline::default(),
+        _ => Arc::default(),
     }
 }
 

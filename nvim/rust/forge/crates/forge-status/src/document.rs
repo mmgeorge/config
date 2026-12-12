@@ -6,7 +6,7 @@ use forge_buffer::{
     identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
     text::BufferText,
 };
-use forge_diff::{cache::AnalysisHandle, raw::RawHunkId, syntax::SyntaxHandle};
+use forge_diff::{cache::AnalysisHandle, raw::RawHunkId, syntax::HighlightedSource};
 use forge_git::{
     repository::RepositoryState,
     snapshot::{
@@ -78,8 +78,8 @@ pub(crate) struct FileTarget {
     pub changed_row: Arc<HashMap<BlockId, (RawHunkId, forge_diff::source::SourceCoordinate)>>,
     pub projection: SourceProjection,
     pub source_view: Option<forge_diff::source_projection::SourceDiffProjection>,
-    pub old_syntax: Option<SyntaxHandle>,
-    pub new_syntax: Option<SyntaxHandle>,
+    pub old_syntax: Option<HighlightedSource>,
+    pub new_syntax: Option<HighlightedSource>,
     pub projected: Option<Arc<crate::mutation::ProjectedIndex>>,
     pub context_requested: bool,
 }

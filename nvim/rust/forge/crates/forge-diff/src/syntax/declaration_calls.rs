@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use super::extract::DeclarationFacts;
 use super::{DeclarationOverview, DeclarationPosition, LanguageSpec, SyntaxError, SyntaxLanguage};
@@ -38,23 +38,23 @@ impl DeclarationCalls {
     ) -> Result<Vec<std::ops::Range<usize>>, SyntaxError> {
         let language = DeclarationOverview::language(path)
             .ok_or_else(|| SyntaxError::Language(path.into()))?;
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
-        let mut protected = Vec::new();
-        let mut work = vec![tree.root_node()];
-        while let Some(node) = work.pop() {
-            if node.kind().contains("string") || node.kind().contains("comment") {
-                protected.push(node.start_position().row..node.end_position().row + 1);
-            } else {
-                let mut cursor = node.walk();
-                work.extend(node.named_children(&mut cursor));
+        let tree = super::tree::acquire(language, source)?;
+        tree.protected.get_or_try_init(|| {
+            let budget = super::tree::budget();
+            let mut protected = Vec::new();
+            let mut work = vec![tree.root_node()];
+            while let Some(node) = work.pop() {
+                budget.check().map_err(super::service::stop_error)?;
+                if node.kind().contains("string") || node.kind().contains("comment") {
+                    protected.push(node.start_position().row..node.end_position().row + 1);
+                } else {
+                    let mut cursor = node.walk();
+                    work.extend(node.named_children(&mut cursor));
+                }
             }
-        }
-        protected.sort_unstable_by_key(|region| region.start);
-        Ok(protected)
+            protected.sort_unstable_by_key(|region| region.start);
+            Ok(protected)
+        }).cloned()
     }
     /// Read calls in source order, including closures but separating named functions.
     pub fn extract(
@@ -84,16 +84,18 @@ impl DeclarationCalls {
     pub(super) fn from_tree(
         source: &str,
         language: SyntaxLanguage,
-        tree: &tree_sitter::Tree,
+        tree: &super::ParsedSource,
     ) -> Result<Vec<DeclarationCallable>, SyntaxError> {
         let root = tree.root_node();
         let spec = LanguageSpec::of(language)
             .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
-        let records = DeclarationFacts::read(root, source, language);
+        let records = DeclarationFacts::read(tree, source, language, &super::tree::budget())?;
+        let budget = super::tree::budget();
         let mut callable = Vec::new();
         let mut returns = HashMap::new();
         let mut pending = vec![(root, Vec::<String>::new(), None::<String>)];
         while let Some((node, mut scope, receiver)) = pending.pop() {
+            budget.check().map_err(super::service::stop_error)?;
             let mut child_receiver = receiver.clone();
             if let Some(facts) = records.node.get(&node.id()) {
                 if let Some(name) = facts.capture("callable.name") {

@@ -1,6 +1,7 @@
 use std::ops::Range;
+use std::sync::Arc;
 
-use super::{SyntaxHandle, SyntaxLanguage};
+use super::{ParsedSource, SyntaxLanguage};
 use tree_sitter::Node;
 
 /// Source-line regions used to select excerpts from an exact parsed source.
@@ -29,14 +30,16 @@ pub struct SourceScope {
     pub closing: Option<usize>,
 }
 
-impl SyntaxHandle {
+impl ParsedSource {
     /// Locate declaration and import rows without language-specific rendering rules.
     /// Malformed declarations retain ordinary diff rows without disabling valid siblings.
-    pub fn outline(&self) -> SourceOutline {
+    pub fn outline(&self) -> Arc<SourceOutline> {
+        self.outline.get_or_init(|| Arc::new(self.build_outline())).clone()
+    }
+
+    fn build_outline(&self) -> SourceOutline {
         let mut outline = SourceOutline::default();
-        let Some(tree) = self.0.tree.first() else {
-            return outline;
-        };
+        let tree = &self.tree;
         let source = self.source().text();
         let source_lines: Vec<_> = source.lines().collect();
         let mut pending = vec![tree.root_node()];

@@ -15,7 +15,7 @@ use crate::display::{DisplayHunk, DisplayRow, RowKind};
 use crate::file_header::FileChange;
 use crate::patch::PatchHunk;
 
-use crate::syntax::SyntaxHandle;
+use crate::syntax::HighlightedSource;
 
 /// Render a review heading as a full status-header row, including its trailing cells.
 pub fn title_block(identity: String, title: &str) -> Result<BufferBlock, ContractError> {
@@ -265,8 +265,8 @@ impl DiffPresenter {
         &self,
         id: BlockId,
         signature: &crate::source_view::DeclarationSignature,
-        old: Option<&SyntaxHandle>,
-        new: Option<&SyntaxHandle>,
+        old: Option<&HighlightedSource>,
+        new: Option<&HighlightedSource>,
     ) -> Result<BufferBlock, ContractError> {
         let syntax = match signature.origin.side {
             crate::source::SourceSide::Old => old,
@@ -390,8 +390,8 @@ impl DiffPresenter {
         id: BlockId,
         rows: &[DisplayRow],
         group: &DisplayHunk,
-        old: Option<&SyntaxHandle>,
-        new: Option<&SyntaxHandle>,
+        old: Option<&HighlightedSource>,
+        new: Option<&HighlightedSource>,
     ) -> Result<BufferBlock, ContractError> {
         self.batch(id, rows, |_| Some(group), old, new)
     }
@@ -431,8 +431,8 @@ impl DiffPresenter {
         id: BlockId,
         rows: &[DisplayRow],
         group: impl Fn(usize) -> Option<&'group DisplayHunk>,
-        old: Option<&SyntaxHandle>,
-        new: Option<&SyntaxHandle>,
+        old: Option<&HighlightedSource>,
+        new: Option<&HighlightedSource>,
     ) -> Result<BufferBlock, ContractError> {
         let mut block = BufferBlock {
             id,

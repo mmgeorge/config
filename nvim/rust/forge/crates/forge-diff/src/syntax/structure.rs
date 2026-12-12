@@ -1,11 +1,9 @@
 use std::sync::Arc;
 
-use tree_sitter::Node;
-
 use super::{LanguageSpec, SourceDeclarationRole, SyntaxError};
 use crate::workers::WorkBudget;
 
-use super::{DeclarationCalls, DeclarationOverview, SyntaxHandle, SyntaxLanguage};
+use super::{DeclarationCalls, DeclarationOverview, ParsedSource};
 
 /// Names a declaration and its inclusive, one-based range in a plan signature document.
 #[derive(Debug)]
@@ -33,10 +31,7 @@ impl DeclarationOverview {
         if root.has_error() {
             return None;
         }
-        let lines: Vec<_> = std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
-            .collect();
-        let entries = declarations(root, &source, language, &lines, true);
+        let entries = tree.signatures().ok()?;
         let separator = LanguageSpec::of(language)?.path_separator.as_str();
         let mut symbols = Vec::new();
         for entry in entries
@@ -87,7 +82,7 @@ pub struct SourceSymbol {
     pub last: usize,
 }
 
-impl SyntaxHandle {
+impl ParsedSource {
     /// Get the named declarations of this snapshot in source order, except implementation
     /// blocks and modules.
     ///
@@ -99,7 +94,7 @@ impl SyntaxHandle {
             return Vec::new();
         };
         let separator = spec.path_separator.as_str();
-        let line = &self.0.line;
+        let line = &self.line;
         let source = self.source().text();
         let mut repeats = std::collections::HashMap::<String, usize>::new();
         declarations
@@ -223,7 +218,7 @@ pub struct SourceDeclaration {
     pub depth: usize,
 }
 
-impl SyntaxHandle {
+impl ParsedSource {
     /// Get the cached declaration list for the complete source snapshot.
     pub fn declarations(&self) -> Arc<[SourceDeclaration]> {
         self.declarations_with_budget(&WorkBudget::new(0, None))
@@ -235,41 +230,34 @@ impl SyntaxHandle {
         &self,
         budget: &WorkBudget,
     ) -> Result<Arc<[SourceDeclaration]>, SyntaxError> {
-        if let Some(cached) = self.0.declaration.get() {
-            return Ok(Arc::clone(cached));
-        }
-        let declarations: Arc<[_]> = if let Some(tree) = self.0.tree.first() {
-            super::extract::extract_declarations(
-                tree.root_node(),
+        self.extract_list(false, budget)
+    }
+
+    /// Include the plan-only patterns without changing the source declaration list.
+    pub(super) fn signatures(&self) -> Result<Arc<[SourceDeclaration]>, SyntaxError> {
+        self.extract_list(true, &super::tree::budget())
+    }
+
+    fn extract_list(
+        &self,
+        signatures: bool,
+        budget: &WorkBudget,
+    ) -> Result<Arc<[SourceDeclaration]>, SyntaxError> {
+        budget.check().map_err(super::service::stop_error)?;
+        let slot = if signatures { &self.signatures } else { &self.declaration };
+        let entries = slot.get_or_try_init(|| {
+            let declarations = super::extract::extract_declarations(
+                self,
                 self.source().text(),
                 self.language(),
-                &self.0.line,
-                false,
+                &self.line,
+                signatures,
                 budget,
-            )?
-            .into()
-        } else {
-            Arc::default()
-        };
+            )?;
+            budget.check().map_err(super::service::stop_error)?;
+            Ok::<_, SyntaxError>(declarations.into())
+        })?;
         budget.check().map_err(super::service::stop_error)?;
-        Ok(Arc::clone(self.0.declaration.get_or_init(|| declarations)))
+        Ok(entries.clone())
     }
-}
-
-pub(super) fn declarations(
-    root: Node<'_>,
-    source: &str,
-    language: SyntaxLanguage,
-    lines: &[usize],
-    plan_signatures: bool,
-) -> Vec<SourceDeclaration> {
-    super::extract::extract_declarations(
-        root,
-        source,
-        language,
-        lines,
-        plan_signatures,
-        &WorkBudget::new(0, None),
-    )
-    .expect("unbounded declaration extraction cannot be stopped")
 }

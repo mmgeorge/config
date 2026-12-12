@@ -311,7 +311,7 @@ pub(crate) struct DeclarationResolver {
     /// Correlates navigation work with the currently admitted review input.
     pub(crate) trace: Option<trace::DeclarationTrace>,
     work: ResolutionWork,
-    returns: HashMap<PathBuf, Vec<forge_diff::syntax::DeclarationCallable>>,
+    returns: HashMap<PathBuf, Arc<forge_diff::syntax::Callables>>,
 }
 
 /// Queries mutate traversal state. Only retain the pristine graph before any query.
@@ -319,6 +319,13 @@ pub(crate) struct DeclarationResolver {
 pub(crate) struct ResolutionCache {
     baseline: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
     proposed: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
+}
+
+impl ResolutionCache {
+    pub(crate) fn entry_count(&self) -> usize {
+        [&self.baseline, &self.proposed].into_iter()
+            .filter(|slot| slot.lock().expect("resolution cache poisoned").is_some()).count()
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -1156,7 +1163,7 @@ impl DeclarationResolver {
                 return false;
             };
             let Ok(functions) =
-                forge_diff::syntax::DeclarationCalls::extract(&destination.path, &source, true)
+                crate::plan::analysis::callables(&destination.path, &source)
             else {
                 return false;
             };
@@ -1897,7 +1904,7 @@ mod resolution_cache_tests {
     #[test]
     fn resolver_matches_complete_view_and_isolates_queries() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cache = Arc::new(crate::plan::analysis::DeclarationCache::default());
+        let cache = Arc::new(crate::plan::analysis::PlanAnalysisCache::default());
         let resolve = |sources| cache.clone().run(|| {
             let design = DeclarationDesign::scratch(sources)?;
             DeclarationResolver::planned(root.path(), &design, false)

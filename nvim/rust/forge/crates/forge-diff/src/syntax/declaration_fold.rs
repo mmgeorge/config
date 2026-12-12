@@ -1,5 +1,3 @@
-use tree_sitter::Parser;
-
 use super::declaration::declaration_surrogate;
 use super::{ConfigurationFormat, DeclarationOverview, LanguageSpec, SyntaxError};
 
@@ -33,24 +31,15 @@ impl DeclarationFolding {
         let Some(spec) = LanguageSpec::of(language) else {
             return Ok(Vec::new());
         };
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
         let source = declaration_surrogate(language, text)?;
-        let tree = parser
-            .parse(&source, None)
-            .ok_or_else(|| SyntaxError::Query("declaration fold parsing was cancelled".into()))?;
-        let offsets = std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
-            .collect::<Vec<_>>();
+        let tree = super::tree::acquire(language, &source)?;
+        let offsets = &tree.line;
         let lines = text.lines().collect::<Vec<_>>();
-        let entries =
-            super::structure::declarations(tree.root_node(), &source, language, &offsets, true);
+        let entries = tree.signatures()?;
         let folds = entries
-            .into_iter()
+            .iter()
             .filter_map(|entry| {
-                let body = entry.body_bytes?;
+                let body = entry.body_bytes.as_ref()?;
                 let closed = entry.fold_closed?;
                 let row = |byte| {
                     offsets

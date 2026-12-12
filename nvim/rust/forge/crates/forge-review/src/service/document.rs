@@ -216,7 +216,7 @@ impl ReviewService {
         ) {
             Some(
                 engine
-                    .analyze(forge_diff::syntax::SyntaxRequest {
+                    .analyze(forge_diff::syntax::ParseRequest {
                         source: forge_diff::source::SourceVersion::new(
                             body.text.as_bytes().to_vec(),
                             forge_diff::source::Representation::Raw,

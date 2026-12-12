@@ -1,4 +1,6 @@
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
+use std::sync::Arc;
+use super::ParsedSource;
 
 use super::extract::DeclarationFacts;
 use super::imports::ImportStatement;
@@ -8,12 +10,13 @@ use super::{SyntaxError, SyntaxLanguage};
 pub(super) fn declaration_tree(
     language: SyntaxLanguage,
     source: &str,
-) -> Result<tree_sitter::Tree, SyntaxError> {
+) -> Result<Arc<ParsedSource>, SyntaxError> {
     let tree = source_declaration_tree(language, source)?;
     if tree.root_node().has_error()
         && matches!(language, SyntaxLanguage::Typescript | SyntaxLanguage::Tsx)
     {
-        return TypeScript::repair_method_tree(language, source, tree);
+        let repair = tree.repair.get_or_try_init(|| TypeScript::repair_method_tree(language, source, &tree))?;
+        return Ok(repair.clone().unwrap_or(tree));
     }
     Ok(tree)
 }
@@ -22,19 +25,24 @@ pub(super) fn declaration_tree(
 pub(super) fn source_declaration_tree(
     language: SyntaxLanguage,
     source: &str,
-) -> Result<tree_sitter::Tree, SyntaxError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.grammar())
-        .map_err(|error| SyntaxError::Query(error.to_string()))?;
-    let tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
+) -> Result<Arc<ParsedSource>, SyntaxError> {
+    let tree = super::tree::acquire(language, source)?;
     if language != SyntaxLanguage::Rust || !tree.root_node().has_error() {
         return Ok(tree);
     }
+    let repair = tree.repair.get_or_try_init(|| repair_extern(language, source, &tree))?;
+    Ok(repair.clone().unwrap_or(tree))
+}
+
+fn repair_extern(
+    language: SyntaxLanguage,
+    source: &str,
+    original: &ParsedSource,
+) -> Result<Option<Arc<ParsedSource>>, SyntaxError> {
     // tree-sitter-rust 0.24 parses `pub type T;` in an extern block as ERROR + empty_statement.
     // Parse that item as a type alias, then remove the stand-in from every source range.
     let mut insertions = Vec::new();
-    let mut pending = vec![tree.root_node()];
+    let mut pending = vec![original.root_node()];
     while let Some(node) = pending.pop() {
         let mut cursor = node.walk();
         if node.is_error()
@@ -60,7 +68,7 @@ pub(super) fn source_declaration_tree(
         }
     }
     if insertions.is_empty() {
-        return Ok(tree);
+        return Ok(None);
     }
     const ALIAS: &str = "=()";
     insertions.sort_unstable_by_key(|&(byte, _)| byte);
@@ -72,7 +80,7 @@ pub(super) fn source_declaration_tree(
         previous = byte;
     }
     repaired.push_str(&source[previous..]);
-    let mut tree = parser.parse(repaired, None).ok_or(SyntaxError::Cancelled)?;
+    let mut tree = super::tree::acquire(language, &repaired)?.tree.clone();
     for (byte, point) in insertions {
         tree.edit(&tree_sitter::InputEdit {
             start_byte: byte,
@@ -83,7 +91,7 @@ pub(super) fn source_declaration_tree(
             new_end_position: point,
         });
     }
-    Ok(tree)
+    Ok(Some(original.repaired(tree)))
 }
 
 /// Provide the syntax repairs that run before a complete declaration tree exists.
@@ -152,8 +160,8 @@ impl TypeScript {
     fn repair_method_tree(
         language: SyntaxLanguage,
         source: &str,
-        tree: tree_sitter::Tree,
-    ) -> Result<tree_sitter::Tree, SyntaxError> {
+        tree: &ParsedSource,
+    ) -> Result<Option<Arc<ParsedSource>>, SyntaxError> {
         let mut delimiters = Vec::new();
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
@@ -166,7 +174,7 @@ impl TypeScript {
             pending.extend(node.named_children(&mut cursor).filter(Node::has_error));
         }
         if delimiters.is_empty() {
-            return Ok(tree);
+            return Ok(None);
         }
 
         delimiters.sort_unstable();
@@ -179,9 +187,9 @@ impl TypeScript {
             previous = byte + 1;
         }
         repaired.push_str(&source[previous..]);
-        let mut repaired_tree = source_declaration_tree(language, &repaired)?;
+        let mut repaired_tree = source_declaration_tree(language, &repaired)?.tree.clone();
         if repaired_tree.root_node().has_error() {
-            return Ok(tree);
+            return Ok(None);
         }
         // Give the temporary body the terminator's original span so consumers can slice plan text.
         for (byte, point) in delimiters {
@@ -195,7 +203,7 @@ impl TypeScript {
                 new_end_position: restored_end,
             });
         }
-        Ok(repaired_tree)
+        Ok(Some(tree.repaired(repaired_tree)))
     }
 
     /// Find the terminator of a recovered method signature, not an arbitrary syntax error.
@@ -239,11 +247,7 @@ impl PlanSurrogate for TypeScript {
         overview: &str,
     ) -> Result<String, SyntaxError> {
         let mut source = normalize_lines(overview);
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(&source, None).ok_or(SyntaxError::Cancelled)?;
+        let tree = super::tree::acquire(language, &source)?;
         let mut pending = vec![tree.root_node()];
         let mut insertions = Vec::new();
         while let Some(node) = pending.pop() {
@@ -320,11 +324,7 @@ impl PlanSurrogate for Lua {
         overview: &str,
     ) -> Result<String, SyntaxError> {
         let mut lua_parameter_end = std::collections::HashSet::new();
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(overview, None).ok_or(SyntaxError::Cancelled)?;
+        let tree = super::tree::acquire(language, overview)?;
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
             if node.kind() == ")" && !node.is_missing() {

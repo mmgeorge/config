@@ -1,0 +1,37 @@
+{
+  "syntax": {
+    "root_trees": 0,
+    "outlines": 0,
+    "highlights": 0,
+    "injected_trees": 0,
+    "repaired_trees": 0,
+    "captures": 0,
+    "evidence_sets": 0,
+    "signatures": 0,
+    "declarations": 0,
+    "declaration_indexes": 0,
+    "layouts": 0,
+    "protected_ranges": 0,
+    "overviews": 0,
+    "formatted": 0,
+    "validated": 0,
+    "callables": 0,
+    "comments": 0,
+    "contracts": 0
+  },
+  "diff": {
+    "analyses": 0
+  },
+  "git": {
+    "repositories": 0,
+    "line_counts": 0
+  },
+  "plan": {
+    "presentations": 0,
+    "resolvers": 0,
+    "analyses": 0,
+    "inputs": 0,
+    "drafts": 0,
+    "objects": 0
+  }
+}

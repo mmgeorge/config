@@ -1,7 +1,6 @@
 use super::{DeclarationOverview, SyntaxLanguage, declaration_surrogate};
 use tree_sitter::{Node, Parser};
 
-const WIDTHS: [usize; 6] = [40, 60, 80, 100, 120, 240];
 
 #[derive(Debug, PartialEq)]
 struct Meaning {
@@ -87,7 +86,7 @@ fn difference(expected: &[String], actual: &[String]) -> String {
     )
 }
 
-fn inspect(path: &str, source: &str) -> Vec<String> {
+fn inspect(path: &str, source: &str, width: usize) -> Vec<String> {
     let language = DeclarationOverview::language(path).unwrap();
     let expected = meaning(language, source);
     DeclarationOverview::parse(path, source)
@@ -95,44 +94,42 @@ fn inspect(path: &str, source: &str) -> Vec<String> {
     let mut failures = Vec::new();
     for newline in ["\n", "\r\n"] {
         let input = source.replace('\n', newline);
-        for width in WIDTHS {
-            let label = format!(
-                "{path}, width {width}, {}",
-                if newline == "\n" { "LF" } else { "CRLF" }
-            );
-            let mut current = input.clone();
-            for pass in 1..=3 {
-                let formatted = match DeclarationOverview::format_with_width(path, &current, width)
-                {
-                    Ok(formatted) => formatted,
-                    Err(error) => {
-                        failures.push(format!("{label}, pass {pass}: {error:?}"));
-                        break;
-                    }
-                };
-                let actual = meaning(language, &formatted);
-                if actual.syntax != expected.syntax {
-                    failures.push(format!(
-                        "{label}, pass {pass}: syntax changed: {}",
-                        difference(&expected.syntax, &actual.syntax)
-                    ));
+        let label = format!(
+            "{path}, width {width}, {}",
+            if newline == "\n" { "LF" } else { "CRLF" }
+        );
+        let mut current = input.clone();
+        for pass in 1..=3 {
+            let formatted = match DeclarationOverview::format_with_width(path, &current, width)
+            {
+                Ok(formatted) => formatted,
+                Err(error) => {
+                    failures.push(format!("{label}, pass {pass}: {error:?}"));
                     break;
                 }
-                if actual.comments != expected.comments {
-                    failures.push(format!(
-                        "{label}, pass {pass}: comment changed: {}",
-                        difference(&expected.comments, &actual.comments)
-                    ));
-                    break;
-                }
-                if pass > 1 && current != formatted {
-                    failures.push(format!(
-                        "{label}, pass {pass}: formatting is not idempotent"
-                    ));
-                    break;
-                }
-                current = formatted;
+            };
+            let actual = meaning(language, &formatted);
+            if actual.syntax != expected.syntax {
+                failures.push(format!(
+                    "{label}, pass {pass}: syntax changed: {}",
+                    difference(&expected.syntax, &actual.syntax)
+                ));
+                break;
             }
+            if actual.comments != expected.comments {
+                failures.push(format!(
+                    "{label}, pass {pass}: comment changed: {}",
+                    difference(&expected.comments, &actual.comments)
+                ));
+                break;
+            }
+            if pass > 1 && current != formatted {
+                failures.push(format!(
+                    "{label}, pass {pass}: formatting is not idempotent"
+                ));
+                break;
+            }
+            current = formatted;
         }
     }
     // Presentation is another public entry into the same formatter, without wrapping.
@@ -148,14 +145,14 @@ fn inspect(path: &str, source: &str) -> Vec<String> {
     failures
 }
 
-fn check_corpus(path: &str, source: &str) {
+fn check_corpus(path: &str, source: &str, width: usize) {
     let language = DeclarationOverview::language(path).unwrap();
     let surrogate = declaration_surrogate(language, source).unwrap();
     let mut parser = Parser::new();
     parser.set_language(&language.grammar()).unwrap();
     let tree = parser.parse(&surrogate, None).unwrap();
     let lines: Vec<_> = source.lines().collect();
-    let mut failures = inspect(path, source);
+    let mut failures = inspect(path, source, width);
     let mut cursor = tree.root_node().walk();
     let mut start = 0;
     // Test declarations independently so one corrupted tuple does not hide failures
@@ -167,17 +164,43 @@ fn check_corpus(path: &str, source: &str) {
         let end = (node.end_position().row + 1).min(lines.len());
         let declaration = format!("{}\n", lines[start..end].join("\n"));
         let label = format!("{path}:{}:{}", start + 1, node.kind());
-        let issues = inspect(path, &declaration);
+        let issues = inspect(path, &declaration, width);
         failures.extend(issues.into_iter().map(|issue| format!("{label}: {issue}")));
         start = end;
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[test]
-fn rust_declaration_corpus_preserves_meaning() {
-    check_corpus(
-        "corpus.rs",
-        include_str!("../../../tests/fixtures/declaration_formatting/rust.rs.txt"),
-    );
+mod rust_declaration_corpus_preserves_meaning {
+    const CORPUS: &str = include_str!("../../../tests/fixtures/declaration_formatting/rust.rs.txt");
+
+    #[test]
+    fn width_40() {
+        super::check_corpus("corpus.rs", CORPUS, 40);
+    }
+
+    #[test]
+    fn width_60() {
+        super::check_corpus("corpus.rs", CORPUS, 60);
+    }
+
+    #[test]
+    fn width_80() {
+        super::check_corpus("corpus.rs", CORPUS, 80);
+    }
+
+    #[test]
+    fn width_100() {
+        super::check_corpus("corpus.rs", CORPUS, 100);
+    }
+
+    #[test]
+    fn width_120() {
+        super::check_corpus("corpus.rs", CORPUS, 120);
+    }
+
+    #[test]
+    fn width_240() {
+        super::check_corpus("corpus.rs", CORPUS, 240);
+    }
 }

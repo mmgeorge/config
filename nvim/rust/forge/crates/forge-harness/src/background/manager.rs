@@ -92,7 +92,7 @@ impl Drop for BackgroundLease {
 pub struct BackgroundManager {
     pub(super) repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
-    syntax: Arc<forge_diff::syntax::SyntaxEngine>,
+    syntax: Arc<forge_diff::syntax::SourceAnalysis>,
     markdown_math: std::sync::OnceLock<Arc<crate::markdown_math::MarkdownMath>>,
     admission: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     tasks: Mutex<JoinSet<()>>,
@@ -111,7 +111,7 @@ impl BackgroundManager {
     pub fn new(
         repositories: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
-        syntax: Arc<forge_diff::syntax::SyntaxEngine>,
+        syntax: Arc<forge_diff::syntax::SourceAnalysis>,
     ) -> Arc<Self> {
         Arc::new(Self {
             repositories,
@@ -1108,7 +1108,7 @@ mod tests {
         forge_git::test_support::init_repository(&workspace);
         let repositories = Arc::new(RepositoryStore::default());
         let diff = DiffEngine::new(CacheLimits::default(), 1);
-        let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
+        let syntax = forge_diff::syntax::SourceAnalysis::new(diff.analysis_pool());
         let first = BackgroundManager::new(repositories.clone(), diff.clone(), syntax.clone());
         let second = BackgroundManager::new(repositories.clone(), diff, syntax);
         let mut request = background_request(fixture.path(), &workspace, &repositories).await?;
@@ -1179,7 +1179,7 @@ mod tests {
         let third = BackgroundManager::new(
             repositories.clone(),
             DiffEngine::new(CacheLimits::default(), 1),
-            forge_diff::syntax::SyntaxEngine::new(first.diff.analysis_pool()),
+            forge_diff::syntax::SourceAnalysis::new(first.diff.analysis_pool()),
         );
         let trace = Arc::new(crate::trace::TraceStore::open(&request.config.data_root)?);
         let (mut broker, lease, _) = third.prepare(&request, &key, trace).await?;
@@ -1201,7 +1201,7 @@ mod tests {
         forge_git::test_support::init_repository(&workspace);
         let repositories = Arc::new(RepositoryStore::default());
         let diff = DiffEngine::new(CacheLimits::default(), 1);
-        let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
+        let syntax = forge_diff::syntax::SourceAnalysis::new(diff.analysis_pool());
         let writer = BackgroundManager::new(repositories.clone(), diff.clone(), syntax.clone());
         let reader = BackgroundManager::new(repositories.clone(), diff, syntax);
         let request = background_request(fixture.path(), &workspace, &repositories).await?;

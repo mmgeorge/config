@@ -1,5 +1,5 @@
 use anyhow::Result;
-use forge_diff::syntax::{DeclarationIndex, DeclarationPosition};
+use forge_diff::syntax::DeclarationPosition;
 use serde::{Deserialize, Serialize};
 
 /// Immutable real-source evidence for one on-demand editor definition request.
@@ -38,10 +38,8 @@ pub(super) fn map_position(
     to: &str,
     position: DeclarationPosition,
 ) -> Result<Option<DeclarationPosition>> {
-    let source =
-        DeclarationIndex::extract(path, from).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let target =
-        DeclarationIndex::extract(path, to).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let source = super::analysis::index(path, from)?;
+    let target = super::analysis::index(path, to)?;
     for symbol in &source.symbol {
         if symbol.position.line == position.line
             && symbol.position.column <= position.column

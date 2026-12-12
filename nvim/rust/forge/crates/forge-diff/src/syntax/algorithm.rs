@@ -1,4 +1,4 @@
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use super::{SyntaxError, SyntaxLanguage};
 
@@ -58,11 +58,7 @@ pub fn algorithm_reference(
 
 /// Enumerate parsed identifier segments, excluding strings and comments even in incomplete drafts.
 pub fn algorithm_references(source: &str) -> Result<Vec<AlgorithmReference>, SyntaxError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&SyntaxLanguage::Algorithm.grammar())
-        .map_err(|error| SyntaxError::Language(error.to_string()))?;
-    let tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
+    let tree = super::tree::acquire(SyntaxLanguage::Algorithm, source)?;
     let mut cursor = tree.root_node().walk();
     let mut result = Vec::new();
     loop {
@@ -209,12 +205,7 @@ type PreviousStatement<'tree> = (&'tree str, usize, usize, bool);
 pub fn validate_algorithm(
     source: &str,
 ) -> Result<Vec<AlgorithmInvocation>, AlgorithmValidationError> {
-    let language = SyntaxLanguage::Algorithm.grammar();
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language)
-        .map_err(|error| SyntaxError::Language(error.to_string()))?;
-    let tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
+    let tree = super::tree::acquire(SyntaxLanguage::Algorithm, source)?;
     let parse_diagnostics = parse_errors(tree.root_node(), source);
     if !parse_diagnostics.is_empty() {
         return Err(AlgorithmValidationError::Invalid(parse_diagnostics));

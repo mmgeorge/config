@@ -18,7 +18,7 @@ use forge_buffer::{
 use forge_diff::{
     engine::{DiffEngine, DiffRequest},
     source::Representation,
-    syntax::{SyntaxEngine, SyntaxHandle, SyntaxRequest},
+    syntax::{SourceAnalysis, HighlightedSource, ParseRequest},
     workers::WorkPriority,
 };
 use forge_git::{
@@ -188,7 +188,7 @@ pub(crate) use crate::selection::ChangeSelection as SelectedFile;
 pub struct StatusService {
     pub(crate) store: Arc<RepositoryStore>,
     pub(crate) diff: Arc<DiffEngine>,
-    pub(crate) syntax: Arc<SyntaxEngine>,
+    pub(crate) syntax: Arc<SourceAnalysis>,
     pub(crate) writer: Arc<GitWriteService>,
     context: Arc<crate::context::StatusContextService>,
     pub(crate) document: Arc<Mutex<HashMap<DocumentId, Arc<tokio::sync::Mutex<StatusDocument>>>>>,
@@ -210,7 +210,7 @@ impl StatusService {
     pub fn new(
         store: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
-        syntax: Arc<SyntaxEngine>,
+        syntax: Arc<SourceAnalysis>,
         writer: Arc<GitWriteService>,
     ) -> Self {
         Self {
@@ -1590,8 +1590,8 @@ impl StatusService {
         projected: Option<&crate::mutation::ProjectedIndex>,
     ) -> Result<(
         forge_diff::cache::AnalysisHandle,
-        Option<SyntaxHandle>,
-        Option<SyntaxHandle>,
+        Option<HighlightedSource>,
+        Option<HighlightedSource>,
         Option<String>,
     )> {
         let generation = repository.generation();
@@ -1616,7 +1616,7 @@ impl StatusService {
                 let ((old_syntax, old_diagnostic), (new_syntax, new_diagnostic)) = tokio::join!(
                     optional_syntax(
                         &self.syntax,
-                        SyntaxRequest {
+                        ParseRequest {
                             source: source.old.clone(),
                             language,
                             priority: WorkPriority::Visible,
@@ -1625,7 +1625,7 @@ impl StatusService {
                     ),
                     optional_syntax(
                         &self.syntax,
-                        SyntaxRequest {
+                        ParseRequest {
                             source: source.new.clone(),
                             language,
                             priority: WorkPriority::Visible,
@@ -1664,9 +1664,9 @@ impl StatusService {
 }
 
 pub(crate) async fn optional_syntax(
-    engine: &Arc<SyntaxEngine>,
-    request: SyntaxRequest,
-) -> (Option<SyntaxHandle>, Option<String>) {
+    engine: &Arc<SourceAnalysis>,
+    request: ParseRequest,
+) -> (Option<HighlightedSource>, Option<String>) {
     match engine.analyze(request).await {
         Ok(syntax) => (Some(syntax), None),
         Err(error) => (
@@ -1846,7 +1846,7 @@ fn whole_action(
 }
 
 pub(crate) fn syntax_decorations(
-    syntax: &SyntaxHandle,
+    syntax: &HighlightedSource,
     source_row: usize,
     row: usize,
     text: &str,

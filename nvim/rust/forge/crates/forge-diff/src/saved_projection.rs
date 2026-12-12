@@ -12,7 +12,7 @@ use crate::{
     saved_source::SavedDiffSource,
     source::SourcePair,
     source_projection::{SourceDiffElement, SourceDiffProjection, SourceExpansionState},
-    syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest},
+    syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest},
     view::DiffViewOptions,
     workers::WorkPriority,
 };
@@ -366,7 +366,7 @@ impl SavedDiffProjection {
         &self,
         key: &str,
         diff: &Arc<DiffEngine>,
-        syntax: &Arc<SyntaxEngine>,
+        syntax: &Arc<SourceAnalysis>,
         priority: WorkPriority,
     ) -> Result<Option<SavedFileAnalysis>, EngineError> {
         let Some(source) = self.pending_source(key) else {
@@ -381,7 +381,7 @@ impl SavedDiffProjection {
                 (source.new.clone(), &mut after),
             ] {
                 match syntax
-                    .analyze(SyntaxRequest {
+                    .analyze(ParseRequest {
                         source,
                         language,
                         priority,
@@ -622,7 +622,7 @@ impl SavedDiffProjection {
     ///
     /// Reopening and paging within a parsed hunk reuse its captures. If a language or parser
     /// is unavailable, the hunk retains its line and intraline diff highlights.
-    pub async fn highlight_demanded_hunks(&mut self, engine: &Arc<SyntaxEngine>) {
+    pub async fn highlight_demanded_hunks(&mut self, engine: &Arc<SourceAnalysis>) {
         let deadline = Instant::now() + Duration::from_secs(10);
         for file in self.file.iter_mut().filter(|file| file.expanded) {
             let SavedFileContent::Hunks { body, .. } = file.content.as_ref() else {
