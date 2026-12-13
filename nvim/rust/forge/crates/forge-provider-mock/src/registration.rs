@@ -29,7 +29,7 @@ fn create(
     runtime_root: PathBuf,
     _generation_only: bool,
 ) -> Result<ProviderInstance, ProviderError> {
-    let provider = super::MockProvider::new(runtime_root)?;
+    let provider = crate::provider::MockProvider::new(runtime_root)?;
     Ok(ProviderInstance {
         test_control: Some(provider.fixture_control()),
         adapter: Arc::new(provider),

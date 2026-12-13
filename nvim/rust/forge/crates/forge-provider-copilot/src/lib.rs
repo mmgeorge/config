@@ -1,4 +1,82 @@
 //! GitHub Copilot SDK sessions and native event translation.
+//!
+//! Start in `provider.rs` for the Forge contract and follow each operation into
+//! `provider/`. For example, `provider/steer.rs` decides whether the active turn
+//! can accept more input, `input.rs` sends it, and `turn.rs` tracks which inputs
+//! Copilot actually consumed.
+//!
+//! # Connection and session state
+//!
+//! [CopilotProvider] keeps an SDK runtime per interactive thread. Discovery
+//! uses a separate runtime. A generation-only provider reuses its runtime and
+//! accepts only temporary sessions. [CopilotProvider::attach_streams] lets a
+//! caller supply the SDK transport for a thread or for discovery.
+//!
+//! `provider/open.rs` binds the Forge thread to a new or resumed Copilot
+//! session. `session.rs` applies the selected tools, instructions and MCP
+//! configuration on both paths. The binding outlives individual prompts.
+//! `events/intake.rs` keeps draining the SDK subscription between turns, while
+//! `provider/callbacks.rs` routes tool and permission requests to the invocation
+//! that owns them. Harness makes the permission decision.
+//!
+//! A resumed event log can contain a tool call without a matching result.
+//! `history_repair.rs` follows event ancestry through delegated agents because
+//! a root abort can close that call without writing a result. Repair removes
+//! only a proven incomplete tail, such as an unanswered request, and reads the
+//! log again to verify the retained prefix. Ambiguous history blocks admission.
+//!
+//! # Turns and input
+//!
+//! `provider/prompt.rs` starts the turn and drives it to completion.
+//! `provider/steer.rs` targets the same invocation with immediate delivery.
+//! Both paths pass explicit attachments as file paths and use `session.send`.
+//! For tracked input, the adapter records the native history boundary before
+//! sending and the message ID when Copilot acknowledges it.
+//!
+//! Dispatch, acknowledgement and consumption can happen at different times.
+//! Unlike an ordinary request in `transport/request.rs`, `input.rs` polls the SDK
+//! call once under the turn's send lock. The SDK hands the frame to its writer
+//! on that poll, so Forge can report dispatch and admit Stop while the reply
+//! is outstanding. Copilot can still discard an acknowledged message from its
+//! queue before the root turn starts.
+//!
+//! # Stop and shell commands
+//!
+//! When Harness requests withdrawal, `provider/interrupt.rs` first tries
+//! `session.queue.withdrawMessage` for an eligible unanswered message, using
+//! its ID and expected prompt. If Copilot refuses withdrawal or lacks that
+//! method, the adapter follows the normal abort path. An early abort can race
+//! a queued turn, so the adapter allows up to two seconds for native start
+//! before sending `session.abort`. It then waits for pending sends and the
+//! turn to settle. If interruption fails or times out while the turn remains
+//! active, the adapter invalidates the SDK client and collects its bindings
+//! before replacement.
+//!
+//! Shell commands run in a private helper session beyond the model session's
+//! abort. Steering releases a foreground wait and leaves the command running.
+//! Stop also cancels the foreground launch. Because native cancellation can
+//! stop only the wrapper, `tools/shell_session.rs` captures its descendants
+//! before cancellation and stops verified survivors. Background tasks survive
+//! Stop, including commands whose foreground wait already expired. They remain
+//! available for explicit termination until they exit or the binding closes.
+//!
+//! # Capabilities and limitations
+//!
+//! `definition/src/lib.rs` declares support before runtime restrictions apply.
+//! Check the operation module for the conditions that apply to a live session.
+//!
+//! - `provider/catalog.rs` can discover MCP servers for a workspace. Listing
+//!   skills requires a live binding.
+//! - `provider/configure.rs` checks explicit reasoning levels against the
+//!   selected model. Resetting to the default requires a catalog entry marked
+//!   as default.
+//! - `provider/compact.rs` and `provider/history.rs` require an idle session for
+//!   manual compaction and rewind. Rewind truncates native conversation history.
+//!   `provider/fork.rs` can instead branch at a verified checkpoint.
+//! - `provider/retract.rs` can report an input as never consumed. Removing
+//!   consumed input requires an interrupted invocation and a matching history
+//!   boundary. If the adapter loses the result after dispatching the rewind,
+//!   it reports an unknown outcome and closes admission to that binding.
 
 #![recursion_limit = "256"]
 

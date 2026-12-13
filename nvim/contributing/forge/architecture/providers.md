@@ -4,7 +4,7 @@ Each provider reports identities, phases, tools, and failures differently, and a
 
 [Harness](harness.md) covers the session lifecycle, [Permissions](permissions.md) covers approvals, and [Provider configuration](provider-configuration.md) covers settings, resources, and models. Input delivery is in [Provider submissions](../provider-submissions.md).
 
-## Native adapter layout
+## Provider adapter layout
 
 Start in the adapter's `src/provider.rs` for the provider contract and state shared across operations. Follow the matching module under `src/provider/` for the operation itself. For example, `open.rs` establishes a binding, `prompt.rs` starts a turn, `steer.rs` addresses a running turn, and `interrupt.rs` handles Stop. An adapter implements only the operations its protocol supports.
 
@@ -16,10 +16,11 @@ Use these entry points to compare how adapters deliver and interrupt turns.
 | Copilot | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-copilot/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-copilot/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-copilot/src/provider/interrupt.rs) | [input.rs](../../../rust/forge/crates/forge-provider-copilot/src/input.rs) |
 | Claude | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/interrupt.rs) | [provider/input.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/input.rs) |
 | Antigravity | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-antigravity/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-antigravity/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-antigravity/src/provider/interrupt.rs) | [input.rs](../../../rust/forge/crates/forge-provider-antigravity/src/input.rs) |
+| Mock | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-mock/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-mock/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-mock/src/provider/interrupt.rs) | [provider/input.rs](../../../rust/forge/crates/forge-provider-mock/src/provider/input.rs) |
 
 The `transport/` modules own native requests and connections. The `events/` modules translate observations, and `tools/` handles tool and permission callbacks. Claude keeps its decoder under `session/events/` because it updates the running session as it reads frames.
 
-Session state, input dispatch and recovery stay with the adapter that owns the native evidence. The shared `forge-provider-runtime` turn runner retains the worker, collects its resources and publishes the terminal result. The mock provider follows the same public contract through scripted responses.
+Session state, input dispatch and recovery stay with the adapter that owns the native evidence. The shared `forge-provider-runtime` turn runner retains the worker, collects its resources and publishes the terminal result. Mock uses that runner in process. Its [script interpreter](../../../rust/forge/crates/forge-provider-mock/src/provider/script.rs) produces responses, and its [fixture controls](../../../rust/forge/crates/forge-provider-mock/src/provider/fixtures.rs) let tests queue scripts and hold or release operations.
 
 ## Transport ownership
 
