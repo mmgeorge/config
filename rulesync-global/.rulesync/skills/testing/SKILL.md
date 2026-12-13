@@ -1,14 +1,19 @@
 ---
 name: testing
 description: >-
-  Design, write, review, migrate, or prune automated tests. Use when choosing
+  Decide whether a change needs tests. Design, write, review, migrate, or
+  prune automated tests. Use when choosing
   between integration and unit tests, building test clients and fixtures,
   mocking external systems, reproducing races, or reducing slow or brittle suites.
 ---
 
 # Testing
 
-Start with the failure a user or another component would notice. Decide what observation distinguishes correct behavior from a plausible bug. Skip the test if the only claim is that a constructor assigned its arguments, a library serialized a struct, or a mock returned what the test told it to return.
+## Decide whether a test is needed
+
+Trust the underlying library for its documented behavior. Adding tracing calls, applying `#[instrument]`, or deriving Serde's `Serialize` and `Deserialize` on a type generally needs no new tests. Skip assertions that a log call emitted a message, a derived type round-tripped, a constructor assigned its arguments, or a mock returned its configured response.
+
+Start with a failure a user or another component would notice. Add a test when the application owns a decision that could plausibly go wrong, such as redacting credentials, routing diagnostics to the right session, or preserving compatibility with an existing wire format. Exercise that decision at the smallest public boundary.
 
 ## Choose the smallest public boundary
 
