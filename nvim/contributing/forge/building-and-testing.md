@@ -13,11 +13,12 @@ Run `rust-build` inside Harness, or build the development executable with Cargo.
 
 Inspect `check_definition_list` before selecting a Rust check. With the
 [Cargo builtins](../../docs/forge/checks.md#rust-builtins), use `rust-check`
-or `rust-clippy` with a package selector for focused feedback. Neither
+or `rust-lint` with a package selector for focused feedback. Neither
 refreshes the executable. For compiler failures, start with the locations
 in `check_result` and request structured details for related notes and edits.
-When switching an existing project, keep its Nextest definition and any
-command that provides lint fixes. Publish the binary build definition last
+Use `rust-lint` with `fix` to apply Clippy suggestions, then run its
+`check` operation to inspect remaining diagnostics. Keep the Nextest definition
+when switching adapters. Publish the binary build definition last
 after the running host advertises the new builtins.
 
 ```nu

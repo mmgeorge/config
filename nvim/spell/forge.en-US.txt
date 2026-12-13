@@ -134,3 +134,5 @@ vitest
 jsonl
 
 impl'd
+
+clippy

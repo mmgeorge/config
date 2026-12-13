@@ -135,7 +135,7 @@ pub fn catalog() -> Vec<AdapterCatalogEntry> {
             kind: "rust_clippy",
             categories: &[CheckCategory::Lint],
             summary: "Runs Clippy and reports lint and compiler diagnostics.",
-            use_when: "Clippy is installed and the project needs read-only Rust linting.",
+            use_when: "Check Rust code or apply Clippy fixes in a workspace or package.",
             options: schemars::schema_for!(CargoOptions),
         },
         AdapterCatalogEntry {

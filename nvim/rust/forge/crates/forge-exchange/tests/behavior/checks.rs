@@ -454,8 +454,10 @@ fn completion_groups_compiler_errors_before_any_test_executes() {
     assert_eq!(summary.counts[&CheckSeverity::Error], 3);
     assert_eq!(summary.counts[&CheckSeverity::Warning], 3);
     assert_eq!(summary.omitted_diagnostics, 2);
-    assert_eq!(summary.summary_omitted, 2);
-    assert_eq!(summary.diagnostics.len(), 2);
+    assert_eq!(summary.summary_omitted, 1);
+    assert_eq!(summary.diagnostics.len(), 3);
+    assert_eq!(summary.diagnostics[2].severity, CheckSeverity::Warning);
+    assert_eq!(summary.diagnostics[2].message, "unused");
     assert_eq!(
         summary.diagnostics[0].related.as_ref().unwrap().path,
         "src/other.rs"
@@ -469,7 +471,7 @@ fn completion_groups_compiler_errors_before_any_test_executes() {
     assert!(serde_json::from_value::<CommandCheck>(saved).is_err());
 }
 
-/// A passing build reports artifacts and warning totals without expanding advisory text.
+/// A passing build includes the warning alongside the artifact and totals.
 #[test]
 fn completion_summarizes_successful_build() {
     let mut report = diagnostics(vec![diagnostic(
@@ -491,6 +493,8 @@ fn completion_summarizes_successful_build() {
     assert_eq!(summary.duration_ms, Some(1));
     assert_eq!(summary.artifacts, ["target/debug/forge"]);
     assert_eq!(summary.counts[&CheckSeverity::Warning], 1);
-    assert_eq!(summary.summary_omitted, 1);
-    assert!(summary.diagnostics.is_empty());
+    assert_eq!(summary.summary_omitted, 0);
+    assert_eq!(summary.diagnostics.len(), 1);
+    assert_eq!(summary.diagnostics[0].severity, CheckSeverity::Warning);
+    assert_eq!(summary.diagnostics[0].message, "unused");
 }

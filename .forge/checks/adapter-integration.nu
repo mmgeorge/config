@@ -498,7 +498,7 @@ def main [probe_workspace?: path, probe_root?: path, --nextest-only, --measureme
   mkdir ($workspace | path join '.forge/checks')
   let fixture = $workspace | path join '.forge/checks/adapter-fixture.nu'
   cp ($repository | path join '.forge/checks/adapter-fixture.nu') $fixture
-  for script in [adapter-common.nu nushell-syntax.nu git-whitespace.nu cargo.nu] {
+  for script in [adapter-common.nu nushell-syntax.nu git-whitespace.nu] {
     cp ($repository | path join '.forge/checks' $script) ($workspace | path join '.forge/checks' $script)
   }
   "**/target/\n" | save ($workspace | path join '.gitignore')
@@ -674,14 +674,14 @@ test = false
     | insert nushell-real {trigger: {}, action: {category: 'typecheck', adapter: {script: {command: [$nu.current-exe '--stdin' '--no-config-file' '.forge/checks/nushell-syntax.nu' 'adapter']}}}}
     | insert whitespace-real {trigger: {}, action: {category: 'lint', adapter: {script: {command: [$nu.current-exe '--stdin' '--no-config-file' '.forge/checks/git-whitespace.nu' 'adapter']}}}}
   let cargo_cases = [
-    {name: 'cargo-typecheck', category: 'typecheck', directory: 'cargo-invalid', state: 'failed'}
-    {name: 'cargo-lint', category: 'lint', directory: 'cargo-valid', state: 'failed'}
-    {name: 'cargo-format', category: 'format', directory: 'cargo-valid', state: 'failed'}
-    {name: 'cargo-build', category: 'build', directory: 'cargo-valid', state: 'passed'}
+    {name: 'cargo-typecheck', category: 'typecheck', directory: 'cargo-invalid', state: 'failed', adapter: {rust_check: {}}}
+    {name: 'cargo-lint', category: 'lint', directory: 'cargo-valid', state: 'passed', adapter: {rust_clippy: {}}}
+    {name: 'cargo-format', category: 'format', directory: 'cargo-valid', state: 'failed', adapter: {rust_format: {}}}
+    {name: 'cargo-build', category: 'build', directory: 'cargo-valid', state: 'passed', adapter: {rust_build: {}}}
   ]
   let definitions = $cargo_cases | reduce --fold $definitions {|case, definitions|
     $definitions | insert $case.name {trigger: {}, action: {category: $case.category, directory: $case.directory,
-      adapter: {script: {command: [$nu.current-exe '--stdin' '--no-config-file' '.forge/checks/cargo.nu' 'adapter']}}}}
+      adapter: $case.adapter}}
   }
   let diagnostics = ['typecheck' 'lint' 'build'] | each {|category|
     ['diagnostic_error' 'diagnostic_warning'] | each {|mode|
@@ -873,7 +873,7 @@ test = false
       assert equal $command.state $case.state ($command | to json)
       if $case.category in ['typecheck' 'lint'] {
         assert equal $command.result.diagnostics.0.path ($case.directory + '/src/main.rs')
-        assert equal $command.result.diagnostics.0.severity 'error'
+        assert equal $command.result.diagnostics.0.severity (if $case.category == 'lint' { 'warning' } else { 'error' })
         assert ($command.result.diagnostics.0.range.start.column > 0)
       } else if $case.category == 'format' {
         assert equal $command.result.files.0.path 'cargo-valid/src/main.rs'

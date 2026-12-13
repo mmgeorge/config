@@ -192,14 +192,20 @@ impl CheckAdapter for DiagnosticCheck<'_> {
     async fn execute(
         &self,
         context: &ExecutionContext<'_>,
-        _request: &Invocation,
+        request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError> {
         let selection = PathSelection::default();
         let mut events = DiagnosticSink::new(self.1.category(), selection.clone())?;
         let progress = events.progress_subscribe();
         let result = context
             .observe(
-                self.1.run(&context.adapter, &selection, &mut events),
+                async {
+                    if request.operation == super::Operation::Fix {
+                        self.1.fix(&context.adapter, &selection, &mut events).await
+                    } else {
+                        self.1.run(&context.adapter, &selection, &mut events).await
+                    }
+                },
                 progress,
                 AdapterProgress::Diagnostics,
             )

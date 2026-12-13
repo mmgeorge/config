@@ -223,9 +223,15 @@ impl AdapterConfig {
     /// Get the fixed invocation shown during admission and check review.
     pub fn display(&self) -> String {
         let command = match self {
-            Self::RustBuild(options) => return options.display("build"),
-            Self::RustCheck(options) => return options.display("check"),
-            Self::RustClippy(options) => return options.display("clippy"),
+            Self::RustBuild(options) => {
+                return options.display("build", crate::explicit::Operation::Run);
+            }
+            Self::RustCheck(options) => {
+                return options.display("check", crate::explicit::Operation::Check);
+            }
+            Self::RustClippy(options) => {
+                return options.display("clippy", crate::explicit::Operation::Check);
+            }
             Self::RustNextest(options) => match &options.nextest_command {
                 Some(command) => command,
                 None => return "cargo nextest".into(),
@@ -311,7 +317,7 @@ impl CargoOptions {
     }
 
     /// Get the selected scope and policy flags for execution and review.
-    pub fn arguments(&self) -> Vec<String> {
+    pub fn arguments(&self, operation: crate::explicit::Operation) -> Vec<String> {
         let mut args = vec!["--profile".into(), self.cargo_profile.clone()];
         if self.locked {
             args.push("--locked".into());
@@ -328,16 +334,22 @@ impl CargoOptions {
         if let Some(bin) = &self.bin {
             args.extend(["--bin".into(), bin.clone()]);
         }
-        if self.deny_warnings {
+        if operation == crate::explicit::Operation::Fix {
+            args.extend([
+                "--fix".into(),
+                "--allow-staged".into(),
+                "--allow-dirty".into(),
+            ]);
+        } else if self.deny_warnings {
             args.extend(["--".into(), "-D".into(), "warnings".into()]);
         }
         args
     }
 
     /// Show the selected Cargo scope without resolving a manifest or launching Cargo.
-    fn display(&self, command: &str) -> String {
+    pub(crate) fn display(&self, command: &str, operation: crate::explicit::Operation) -> String {
         let mut args = vec![command.into()];
-        args.extend(self.arguments());
+        args.extend(self.arguments(operation));
         crate::invocation::display("cargo", &args)
     }
 }

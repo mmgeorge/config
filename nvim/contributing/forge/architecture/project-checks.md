@@ -170,7 +170,9 @@ Agent configuration replacements preserve ignored definitions. Legacy
 `ignore` fields do not affect selection.
 
 The validated definition selects a fixed CLI template or a builtin adapter.
-Build, check, Clippy and Nextest share the Cargo message decoder. An artifact
+Build, check, Clippy and Nextest share the Cargo message decoder. The
+`rust-lint` definition routes verification and source preparation to the
+same Clippy adapter. Only explicit `fix` requests apply suggestions. An artifact
 identifies the latest completed package. Fresh artifacts can supply a binary
 path without suggesting new compilation. The process owner retains raw output
 separately from the phase and package displayed in status.
@@ -178,7 +180,8 @@ separately from the phase and package displayed in status.
 Category sinks share diagnostic validation, counting and retention. Each
 finding owns its related locations, notes and grouped edits. These details
 do not increase the finding count. Completion selects distinct findings for
-the agent summary while structured detail pages preserve retained occurrences.
+the agent summary, showing errors before warnings and including warnings
+on success. Structured detail pages preserve retained occurrences.
 Nextest keeps compiler diagnostics alongside case results so discovery can
 fail before any case runs.
 

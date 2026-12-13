@@ -177,7 +177,7 @@ These definitions target a binary and two workspace checks in a nested project.
   "checks": [
     {"name":"rust-build","directory":"nvim/rust/forge","builtin":"rust-build","cargo":{"cargo_profile":"dev","locked":true,"bin":"forge"}},
     {"name":"rust-check","directory":"nvim/rust/forge","builtin":"rust-check","cargo":{"cargo_profile":"dev","locked":true,"workspace":true,"all_targets":true}},
-    {"name":"rust-clippy","directory":"nvim/rust/forge","builtin":"rust-clippy","cargo":{"cargo_profile":"dev","locked":true,"workspace":true,"all_targets":true}}
+    {"name":"rust-lint","directory":"nvim/rust/forge","builtin":"rust-clippy","cargo":{"cargo_profile":"dev","locked":true,"workspace":true,"all_targets":true}}
   ]
 }
 ```
@@ -185,10 +185,15 @@ These definitions target a binary and two workspace checks in a nested project.
 Use `run` with `all` for the binary build. A build with `workspace: true`
 and no fixed binary or package also accepts `package`. Use `check` with `all` or
 `package` for the workspace checks. Selecting a package replaces the workspace
-scope. Clippy reports suggested edits without applying them. Set
-`deny_warnings` to true for Clippy to treat warnings as errors.
+scope. The `rust-lint` check uses the `rust-clippy` adapter. Its `check`
+operation reports suggestions and leaves warnings as warnings. Its
+`fix` operation accepts the same scopes,
+applies Clippy fixes even with dirty or staged files, and reports remaining
+warnings without promoting them to errors.
 
-The initial result summarizes compiler findings. Open `check_detail` with
+The initial result includes individual warnings even on success. Errors
+appear first. Repeated findings appear once and still count toward totals.
+Open `check_detail` with
 `results: true` for retained diagnostics, related locations, suggested edits
 and artifacts. Omit `results` for the original output while the owner is live.
 

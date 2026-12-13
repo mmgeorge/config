@@ -28,7 +28,7 @@ pub enum SelectorType {
 }
 
 /// Advertise the arguments that a selector accepts for one operation.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SelectorCapability<'a> {
     #[serde(rename = "type")]
     pub selector: SelectorType,
@@ -501,7 +501,13 @@ impl Definition {
             Backend::Builtin {
                 builtin: Builtin::Vitest,
             } => Ok(super::adapter::VITEST_COMMAND.into()),
-            Backend::Builtin { .. } => Ok(self.cargo_config(&invocation.select)?.display()),
+            Backend::Builtin { .. } => {
+                let config = self.cargo_config(&invocation.select)?;
+                if let AdapterConfig::RustClippy(options) = &config {
+                    return Ok(options.display("clippy", invocation.operation));
+                }
+                Ok(config.display())
+            }
         }
     }
 
@@ -672,10 +678,10 @@ impl Definition {
             }
             Backend::Builtin { .. } => {
                 ensure!(
-                    invocation.operation == self.default_operation(),
-                    "{} requires {:?}",
+                    self.capabilities().contains_key(&invocation.operation),
+                    "{} does not support {:?}",
                     self.name,
-                    self.default_operation()
+                    invocation.operation
                 );
                 self.cargo_config(&invocation.select)?;
             }
@@ -771,7 +777,12 @@ impl Definition {
                 options
             }
         };
-        BTreeMap::from([(self.default_operation(), options)])
+        let mut operations = BTreeMap::new();
+        if self.builtin() == Some(Builtin::RustClippy) {
+            operations.insert(Operation::Fix, options.clone());
+        }
+        operations.insert(self.default_operation(), options);
+        operations
     }
 }
 

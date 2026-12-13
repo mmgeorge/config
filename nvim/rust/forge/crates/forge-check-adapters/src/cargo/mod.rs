@@ -7,6 +7,7 @@ use crate::{
     OutputFormat, PathSelection, ProcessSpec, RunExit, TypeCheckAdapter,
     events::{DiagnosticEvent, DiagnosticSink, TestPhase},
 };
+use forge_checks::explicit::Operation;
 use message::CargoMessage;
 use std::path::Path;
 
@@ -37,7 +38,7 @@ impl BuildAdapter for CargoAdapter {
         selection: &PathSelection,
         events: &mut DiagnosticSink,
     ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events).await
+        self.run(context, selection, events, Operation::Run).await
     }
 }
 
@@ -50,7 +51,7 @@ impl TypeCheckAdapter for CargoAdapter {
         selection: &PathSelection,
         events: &mut DiagnosticSink,
     ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events).await
+        self.run(context, selection, events, Operation::Check).await
     }
 }
 
@@ -63,7 +64,19 @@ impl LintAdapter for CargoAdapter {
         selection: &PathSelection,
         events: &mut DiagnosticSink,
     ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events).await
+        self.run(context, selection, events, Operation::Check).await
+    }
+
+    async fn fix(
+        &self,
+        context: &AdapterContext<'_>,
+        selection: &PathSelection,
+        events: &mut DiagnosticSink,
+    ) -> Result<RunExit, AdapterError> {
+        if !matches!(self, Self::Clippy(_)) {
+            return Err(AdapterError::Unsupported("fix requires Clippy".into()));
+        }
+        self.run(context, selection, events, Operation::Fix).await
     }
 }
 
@@ -74,6 +87,7 @@ impl CargoAdapter {
         context: &AdapterContext<'_>,
         selection: &PathSelection,
         events: &mut DiagnosticSink,
+        operation: Operation,
     ) -> Result<RunExit, AdapterError> {
         if !selection.paths.is_empty() {
             return Err(AdapterError::Unsupported("Cargo file selection".into()));
@@ -84,7 +98,7 @@ impl CargoAdapter {
             Self::Clippy(options) => ("clippy", options, TestPhase::Check),
         };
         let mut args = vec![command.into(), "--message-format=json".into()];
-        args.extend(options.arguments());
+        args.extend(options.arguments(operation));
         events.accept(DiagnosticEvent::Phase {
             name: phase,
             message: None,
@@ -107,6 +121,7 @@ impl CargoAdapter {
         let mut stream = CargoStream {
             workspace: context.workspace,
             directory: context.directory,
+            binary: options.bin.as_deref(),
             phase,
             finished: None,
         };
@@ -129,6 +144,7 @@ impl CargoAdapter {
 }
 
 struct CargoStream<'a> {
+    binary: Option<&'a str>,
     workspace: &'a Path,
     directory: &'a Path,
     phase: TestPhase,
@@ -166,6 +182,13 @@ impl CargoStream<'_> {
                     })?;
                 }
                 if self.phase == TestPhase::Build {
+                    // Dependencies contribute progress, but only the requested binary is a deliverable.
+                    if self
+                        .binary
+                        .is_some_and(|name| name != target || executable.is_none())
+                    {
+                        return Ok(());
+                    }
                     if let Some(path) = executable {
                         self.artifact(events, &path, "executable")?;
                     } else {

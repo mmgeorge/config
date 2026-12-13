@@ -98,7 +98,10 @@ fn cargo_checks_narrow_the_workspace_only_for_package_selection() -> Result<()> 
         assert_eq!(definition.category(), category);
         assert_eq!(definition.serial_group(), Some("cargo"));
         let capabilities = definition.capabilities();
-        assert_eq!(capabilities.len(), 1);
+        assert_eq!(
+            capabilities.contains_key(&Operation::Fix),
+            builtin == Builtin::RustClippy
+        );
         let selectors = capabilities[&Operation::Check]
             .iter()
             .map(|item| item.selector)
@@ -117,7 +120,15 @@ fn cargo_checks_narrow_the_workspace_only_for_package_selection() -> Result<()> 
         invocation.select = Selector::All;
         assert!(definition.template(&invocation)?.contains("--workspace"));
         invocation.operation = Operation::Fix;
-        assert!(definition.validate_invocation(&invocation).is_err());
+        if builtin == Builtin::RustClippy {
+            assert!(
+                definition
+                    .template(&invocation)?
+                    .contains("--workspace --fix")
+            );
+        } else {
+            assert!(definition.validate_invocation(&invocation).is_err());
+        }
         invocation.operation = Operation::Check;
         invocation.select = Selector::File {
             path: "src/lib.rs".into(),
@@ -239,6 +250,23 @@ fn cargo_options_must_match_the_builtin_and_target() -> Result<()> {
         definition.cargo_config(&Selector::All)?,
         AdapterConfig::RustClippy(lint)
     );
+    let mut request = Invocation {
+        check: "verify".into(),
+        operation: Operation::Check,
+        select: Selector::Package {
+            package: "forge-checks".into(),
+        },
+    };
+    assert!(definition.template(&request)?.ends_with("-- -D warnings"));
+    request.operation = Operation::Fix;
+    assert_eq!(
+        definition.template(&request)?,
+        "cargo clippy --profile dev --locked --all-targets --package forge-checks --fix --allow-staged --allow-dirty"
+    );
+    request.select = Selector::File {
+        path: "src/lib.rs".into(),
+    };
+    assert!(definition.validate_invocation(&request).is_err());
     Ok(())
 }
 

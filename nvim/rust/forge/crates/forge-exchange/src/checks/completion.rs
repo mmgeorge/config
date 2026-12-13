@@ -61,23 +61,6 @@ pub fn result(run: &CheckRun, exchange_id: &str) -> CheckResult {
                     for finding in findings {
                         *counts.entry(severity(finding.severity)).or_default() += 1;
                     }
-                    let level = if findings.iter().any(|item| item.severity == Severity::Error) {
-                        Severity::Error
-                    } else {
-                        Severity::Warning
-                    };
-                    if has_reportable_failure(command) {
-                        let mut seen = HashSet::new();
-                        for finding in findings.iter().filter(|item| item.severity == level) {
-                            let item = project(finding);
-                            let bytes = summary_bytes(&item);
-                            if bytes <= remaining && seen.insert(item.clone()) {
-                                remaining -= bytes;
-                                diagnostics.push(item);
-                            }
-                        }
-                    }
-                    summary_omitted = findings.len() - diagnostics.len();
                 }
                 match &command.result {
                     Some(AdapterResult::Diagnostics(result)) => {
@@ -189,6 +172,21 @@ pub fn result(run: &CheckRun, exchange_id: &str) -> CheckResult {
                         );
                     }
                     None => {}
+                }
+                if let Some(report) = &command.result {
+                    let findings = report.diagnostics();
+                    let mut seen = HashSet::new();
+                    for level in [Severity::Error, Severity::Warning] {
+                        for finding in findings.iter().filter(|item| item.severity == level) {
+                            let item = project(finding);
+                            let bytes = summary_bytes(&item);
+                            if bytes <= remaining && seen.insert(item.clone()) {
+                                remaining -= bytes;
+                                diagnostics.push(item);
+                            }
+                        }
+                    }
+                    summary_omitted = findings.len() - seen.len();
                 }
                 CheckOutcome {
                     invocation: command.context.as_ref().and_then(|context| {
